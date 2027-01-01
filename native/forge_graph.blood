@@ -1,0 +1,1665 @@
+// BloodForge module graph: builds an app with library modules without Gradle.
+// Each module is a node. Sources, generated R and the compile classpath go
+// in; classes, an ABI signature and one DEX archive come out. Nodes run in
+// dependency order, several at a time when cores and free memory allow, each
+// in its own short-lived worker process. A node whose key is unchanged is not
+// compiled. The key holds the ABI signatures of the modules it compiles
+// against, not their classes, so a change inside a method body rebuilds one
+// module and nothing above it. See docs/module-builds.md.
+namespace bs.forge_graph
+
+pub struct Outcome {
+    pub result: str
+    pub reason: str
+}
+
+pub struct Graph {
+    pub root: str
+    pub dir: str
+    pub tools: str
+    pub plan: str
+    pub min: str
+    // Nodes. Kinds: 0 app, 1 Android library, 2 JVM library, 3 R classes, 4 libraries.
+    pub paths: Vec<str>
+    pub dirs: Vec<str>
+    pub names: Vec<str>
+    pub models: Vec<str>
+    pub kinds: Vec<i32>
+    pub kotlin: Vec<bool>
+    pub spaces: Vec<str>
+    pub jvm: Vec<str>
+    pub libs: Vec<str>
+    pub kt: Vec<str>
+    pub java: Vec<str>
+    pub code: Vec<str>
+    pub state: Vec<i32>
+    pub pids: Vec<i32>
+    pub abi: Vec<str>
+    pub built: Vec<bool>
+    pub kept: Vec<bool>
+    // Compile edges: `from` compiles against `to`.
+    pub from: Vec<u64>
+    pub to: Vec<u64>
+    pub runtime: Vec<str>
+    pub predex: Vec<str>
+    pub res: str
+    pub sums: str
+}
+
+fn graph(root: str, dir: str) -> Graph {
+    Graph { root: root.clone(), dir: dir.clone(), tools: "", plan: "", min: "", paths: [], dirs: [], names: [],
+        models: [], kinds: [], kotlin: [], spaces: [], jvm: [], libs: [],
+        kt: [], java: [], code: [], state: [], pids: [], abi: [],
+        built: [], kept: [], from: [], to: [], runtime: [], predex: [],
+        res: "", sums: "" }
+}
+
+fn find(s: str, at: u64, needle: str) -> u64 { bs.scaffold.find(s, at, needle) }
+
+fn val(obj: str, key: str) -> str {
+    let v = bs.json.field(obj, key)
+    if v.is_empty() || v == "null" { return "" }
+    if v.starts_with("\"") { return bs.json.unquote(v) }
+    v.to_owned()
+}
+
+fn items(array: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = bs.json.first(array)
+    while i != 0 {
+        let end = bs.json.stop(array, i)
+        if end == 0 { break }
+        out.push(bs.text.sub(array, i, end))
+        i = bs.json.after(array, end)
+    }
+    out
+}
+
+fn strings(array: str) -> Vec<str> {
+    let quoted = items(array)
+    let out: Vec<str> = []
+    for i in 0..quoted.len() {
+        out.push(bs.json.unquote(quoted[i]))
+    }
+    out
+}
+
+fn split(text: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = find(text, i, by)
+        if end > i { out.push(bs.text.sub(text, i, end)) }
+        i = end + by.len()
+    }
+    out
+}
+
+fn joined(list: [str], by: str) -> str {
+    let b = bs.mem.new(4096)
+    for i in 0..list.len() {
+        if i > 0 { bs.mem.put(mut b, by) }
+        bs.mem.put(mut b, list[i])
+    }
+    let text = bs.mem.text(b)
+    bs.mem.release(mut b)
+    text
+}
+
+fn has(list: [str], s: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == s { return true }
+    }
+    false
+}
+
+fn put(path: str, text: str) -> bool needs { bs.sys.Host } { bs.sys.mkdirs(bs.sys.parent(path)) && bs.sys.atomic(path, text) }
+
+fn number(text: str) -> u64 {
+    let b: [u8] = text
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        n = n * 10 + ((b[i] - 48).to_u64())
+        i += 1
+    }
+    n
+}
+
+fn digits(n: u64) -> str { "$n" }
+
+fn node(g: Graph, path: str) -> u64 {
+    for i in 0..g.paths.len() {
+        if g.paths[i] == path { return i }
+    }
+    g.paths.len()
+}
+
+fn home(g: Graph, i: u64) -> str { bs.sys.join(bs.sys.join(g.dir, "mod"), g.names[i]) }
+
+// --- Machine limits ---------------------------------------------------------
+
+fn after(text: str, label: str) -> str {
+    let at = find(text, 0, label)
+    if at >= text.len() { return "" }
+    let b: [u8] = text
+    let i = at + label.len()
+    while i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1 }
+    let end = i
+    while end < b.len() && b[end] != 10 { end += 1 }
+    bs.text.sub(text, i, end)
+}
+
+// Kernel files report no size, so they are read to their end.
+fn kernel(path: str) -> str needs { bs.sys.Host } {
+    let b = bs.mem.new(256)
+    let text = ""
+    if bs.mem.load(mut b, path, 65536) { text = bs.mem.text(b) }
+    bs.mem.release(mut b)
+    text
+}
+
+// Cores this process may use, which honours taskset and container limits.
+pub fn cores() -> u64 needs { bs.sys.Host } {
+    let forced = number(bs.sys.env("BS_FORGE_JOBS"))
+    if forced > 0 { return forced }
+    let mask = after(kernel("/proc/self/status"), "Cpus_allowed:")
+    let b: [u8] = mask
+    let count: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i].to_u64()
+        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 0 }
+        count += (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + ((v >> 3) & 1)
+    }
+    if count == 0 { return 2 }
+    count
+}
+
+// MiB the compile jobs of this build may use together: what is free now,
+// inside every memory limit that applies to this process, less a reserve for
+// the editor and the system. A machine with 8 GiB or less keeps the whole
+// build within 1.5 GiB.
+// Free and total memory in MiB, within the limits of the control groups.
+fn memory(total_wanted: bool) -> u64 needs { bs.sys.Host } {
+    let info = kernel("/proc/meminfo")
+    let free = number(after(info, "MemAvailable:")) / 1024
+    let total = number(after(info, "MemTotal:")) / 1024
+    if free == 0 || total == 0 { return 0 }
+    let groups = kernel("/proc/self/cgroup")
+    let group = after(groups, "0::")
+    while group.len() > 1 && group.starts_with("/") && !group.contains("..") {
+        let base = "/sys/fs/cgroup$group"
+        let limit = kernel(bs.sys.join(base, "memory.max"))
+        if !limit.is_empty() && !limit.starts_with("max") {
+            let cap = number(limit) / 1048576
+            let used = number(kernel(bs.sys.join(base, "memory.current"))) / 1048576
+            let room = if cap > used { cap - used } else { 0 }
+            if room < free { free = room }
+            if cap < total { total = cap }
+        }
+        group = bs.sys.parent(group).to_owned()
+    }
+    if total_wanted { total } else { free }
+}
+
+fn budget() -> u64 needs { bs.sys.Host } {
+    let forced = number(bs.sys.env("BS_FORGE_MEM_MB"))
+    if forced > 0 { return forced }
+    let free = memory(false)
+    let total = memory(true)
+    if free == 0 || total == 0 { return 1536 }
+    let share = if free > 1024 { free - 512 } else { free / 2 }
+    if total <= 8192 && share > 1536 { share = 1536 }
+    share
+}
+
+fn weight(g: Graph, i: u64) -> u64 {
+    if g.kinds[i] == 4 { return 640 }
+    if g.kinds[i] == 3 || !g.kotlin[i] || g.kt[i].is_empty() { return 384 }
+    768
+}
+
+// --- Tools ------------------------------------------------------------------
+
+fn d8_jar() -> str needs { bs.sys.Host } {
+    let r8 = bs.sys.env("BS_R8")
+    if !r8.is_empty() { return r8 }
+    let tool = bs.apk.tool("d8")
+    if tool.is_empty() { return "" }
+    bs.sys.join(bs.sys.parent(tool), "lib/d8.jar")
+}
+
+fn kotlin_version() -> str needs { bs.sys.Host } {
+    let jar = bs.sys.env("BS_KOTLIN_STDLIB")
+    let at = find(jar, 0, "kotlin-stdlib-")
+    if at >= jar.len() || !jar.ends_with(".jar") { return "" }
+    bs.text.sub(jar, at + 14, jar.len() - 4)
+}
+
+fn tools() -> str needs { bs.sys.Host } {
+    let bin = bs.sys.env("BS_BIN")
+    let out = ""
+    out.push("forge-graph 1\n")
+    out.push(bs.forge_helper.stat_id(bs.apk.platform()))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(d8_jar()))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(bs.sys.real(bs.sys.which("java"))))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(bs.sys.real(bs.sys.which("javac"))))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(bs.sys.env("BS_KOTLIN_STDLIB")))
+    out.push("\n")
+    out.push(bs.sys.env("BS_KOTLIN_CP"))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(bs.sys.join(bin, "builder")))
+    out.push("\n")
+    out.push(bs.forge_helper.stat_id(bs.sys.join(bin, "deps")))
+    out.push("\n")
+    out
+}
+
+fn run(args: [str], dir: str, timeout: i32) -> str needs { bs.sys.Host } {
+    let result = bs.sys.run_tail(args, dir, "", timeout.to_i64(), 30000)
+    if result.code == 0 { return "" }
+    if result.timed_out { return "${args[0]} timed out" }
+    "${args[0]} exited with ${result.code}\n${result.err}\n${result.out}"
+}
+
+// SHA-256 lines for files, in the order given.
+fn sums(files: [str], mut out: std.bytes.Bytes) -> bool needs { bs.sys.Host } {
+    let i: u64 = 0
+    while i < files.len() {
+        let args = bs.artifact_digest.checksum()
+        let first = i
+        let size: u64 = 0
+        while i < files.len() && i - first < 2000 && size < 400000 {
+            args.push(files[i].clone())
+            size += files[i].len() + 1
+            i += 1
+        }
+        let result = bs.sys.run(args, "", "", 120000, 1048576)
+        if result.code != 0 || result.truncated || result.timed_out { return false }
+        bs.mem.put(mut out, result.out)
+    }
+    true
+}
+
+// --- Plan: modules, what the build supports, dependency resolution ----------
+
+fn plugin_ok(id: str) -> bool {
+    id == "com.android.application" || id == "com.android.library" ||
+    id == "org.jetbrains.kotlin.android" || id == "kotlin-android" ||
+    id == "org.jetbrains.kotlin.jvm" || id == "kotlin" ||
+    id == "java-library" || id == "java"
+}
+
+fn test_conf(conf: str) -> bool { conf.contains("test") || conf.contains("Test") || conf.starts_with("lint") }
+
+fn processor_conf(conf: str) -> bool {
+    conf.starts_with("kapt") || conf.starts_with("ksp") || conf.contains("nnotationProcessor") ||
+    conf.contains("Kapt") || conf.contains("Ksp") || conf.contains("oreLibraryDesugaring")
+}
+
+fn safe_name(path: str) -> str {
+    let b: [u8] = path
+    let out = bs.mem.new(64)
+    for i in 1..b.len() {
+        let c = b[i]
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        if c == 58 { bs.mem.put(mut out, "--") }
+        else if plain { bs.mem.push(mut out, c) }
+        else { bs.mem.release(mut out); return "" }
+    }
+    let name = bs.mem.text(out)
+    bs.mem.release(mut out)
+    if name.starts_with(".") { return "" }
+    name
+}
+
+fn level(text: str) -> str {
+    let v = text.clone()
+    if v.starts_with("VERSION_") { v = bs.text.sub(v, 8, v.len()) }
+    if v.starts_with("1_") || v.starts_with("1.") { v = bs.text.sub(v, 2, v.len()) }
+    let n = number(v)
+    if n < 8 || n > 25 { return "" }
+    digits(n)
+}
+
+fn jvm_level(m: str) -> str {
+    let android = bs.json.field(m, "android")
+    let v = level(val(bs.json.field(m, "kotlin"), "jvmTarget"))
+    if v.is_empty() { v = level(val(bs.json.field(android, "compileOptions"), "targetCompatibility")) }
+    if v.is_empty() { v = level(val(bs.json.field(m, "java"), "targetCompatibility")) }
+    if v.is_empty() { v = level(val(m, "jvmToolchain")) }
+    if v.is_empty() { return "8" }
+    v
+}
+
+// Major version of the JDK whose javac runs, or 0 when it cannot be read.
+fn jdk() -> u64 needs { bs.sys.Host } {
+    let home = bs.sys.env("JAVA_HOME")
+    if home.is_empty() { home = bs.sys.parent(bs.sys.parent(bs.sys.real(bs.sys.which("javac")))).to_owned() }
+    let version = bs.apk.between(bs.sys.read(bs.sys.join(home, "release"), 65536), "JAVA_VERSION=\"", "\"")
+    if version.starts_with("1.") { return number(bs.text.sub(version, 2, version.len())) }
+    number(version)
+}
+
+// Adds the module to the graph, or returns why this build needs Gradle.
+fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
+    let path = val(m, "path")
+    let who = "$path: "
+    let status = val(m, "status")
+    if status != "native" && status != "imported" { return "${who}the project model is incomplete" }
+    let name = safe_name(path)
+    if name.is_empty() { return "${who}unsupported project path" }
+    let plugins = strings(bs.json.field(m, "plugins"))
+    let kind: i32 = 2
+    let kotlin = false
+    let i: u64 = 0
+    while i < plugins.len() {
+        let id = plugins[i]
+        if !plugin_ok(id) { return "${who}plugin $id needs Gradle" }
+        if id == "com.android.application" { kind = 0 }
+        if id == "com.android.library" { kind = 1 }
+        if id.contains("kotlin") { kotlin = true }
+        i += 1
+    }
+    if plugins.len() == 0 { return "${who}no supported plugin" }
+    let dir = bs.sys.join(g.root, val(m, "dir"))
+    let android = bs.json.field(m, "android")
+    let space = ""
+    if kind != 2 {
+        space = val(android, "namespace")
+        if !bs.scaffold.valid_id(space, false) { return "${who}no namespace in the build file" }
+        if items(bs.json.field(android, "productFlavors")).len() > 0 { return "${who}product flavors need Gradle" }
+        if items(bs.json.field(android, "sourceSets")).len() > 0 { return "${who}custom source sets need Gradle" }
+        let features = bs.json.field(android, "buildFeatures")
+        if bs.json.boolval(features, "compose") || bs.json.boolval(features, "viewBinding") || bs.json.boolval(features, "dataBinding") ||
+           bs.json.boolval(features, "aidl") || bs.json.boolval(features, "renderScript") || bs.json.boolval(features, "mlModelBinding") {
+            return "${who}Compose, view binding, data binding and AIDL need Gradle"
+        }
+        if bs.json.boolval(bs.json.field(android, "compileOptions"), "coreLibraryDesugaringEnabled") {
+            return "${who}core library desugaring needs Gradle"
+        }
+        if bs.sys.exists(bs.sys.join(dir, "src/main/jniLibs")) || bs.sys.exists(bs.sys.join(dir, "src/main/aidl")) {
+            return "${who}native libraries and AIDL need Gradle"
+        }
+    }
+    let deps = items(bs.json.field(m, "dependencies"))
+    i = 0
+    while i < deps.len() {
+        let d = deps[i]
+        let conf = val(d, "configuration")
+        if !test_conf(conf) {
+            let kind_of = val(d, "kind")
+            if processor_conf(conf) { return "$who$conf dependencies need Gradle" }
+            if kind_of == "files" && items(bs.json.field(d, "files")).len() > 0 { return "${who}file dependencies need Gradle" }
+            if !val(d, "classifier").is_empty() || !val(d, "ext").is_empty() || !val(d, "targetConfiguration").is_empty() ||
+               bs.json.boolval(d, "testFixtures") { return "${who}classified dependencies need Gradle" }
+        }
+        i += 1
+    }
+    g.paths.push(path)
+    g.dirs.push(dir)
+    g.names.push(name)
+    g.models.push(m.clone())
+    g.kinds.push(kind)
+    g.kotlin.push(kotlin)
+    g.spaces.push(space)
+    g.jvm.push(jvm_level(m))
+    g.libs.push("")
+    g.kt.push("")
+    g.java.push("")
+    g.code.push("")
+    g.state.push(0)
+    g.pids.push(0)
+    g.abi.push("")
+    g.built.push(false)
+    g.kept.push(false)
+    ""
+}
+
+// The app and every module it reaches through project dependencies.
+fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
+    let app = mods.len()
+    let apps: u64 = 0
+    for i in 0..mods.len() {
+        if has(strings(bs.json.field(mods[i], "plugins")), "com.android.application") {
+            if apps == 0 || val(mods[i], "path") == ":app" { app = i }
+            apps += 1
+        }
+    }
+    if app == mods.len() { return "no Android application module" }
+    if apps > 1 && val(mods[app], "path") != ":app" { return "several application modules and none is :app" }
+    let first = admit(mut g, mods[app])
+    if !first.is_empty() { return first }
+    for at in 0..g.paths.len() {
+        let deps = items(bs.json.field(g.models[at], "dependencies"))
+        for k in 0..deps.len() {
+            let d = deps[k]
+            if val(d, "kind") == "project" && !test_conf(val(d, "configuration")) {
+                let path = val(d, "path")
+                if node(g, path) == g.paths.len() {
+                    let found = mods.len()
+                    for j in 0..mods.len() {
+                        if val(mods[j], "path") == path { found = j }
+                    }
+                    if found == mods.len() { return "project $path is not in the settings" }
+                    if has(strings(bs.json.field(mods[found], "plugins")), "com.android.application") {
+                        return "project $path is a second application"
+                    }
+                    let error = admit(mut g, mods[found])
+                    if !error.is_empty() { return error }
+                }
+            }
+        }
+    }
+    let android = bs.json.field(g.models[0], "android")
+    // Each node is one DEX file, and old runtimes load about a hundred.
+    if g.paths.len() > 90 { return "more than 90 modules need Gradle" }
+    let have = jdk()
+    for i in 0..g.paths.len() {
+        if have > 0 && number(g.jvm[i]) > have { return "${g.paths[i]}: Java ${g.jvm[i]} needs a newer JDK than Studio runs" }
+    }
+    g.min = val(android, "minSdk")
+    if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle" }
+    ""
+}
+
+// The request `deps graph` reads. Kotlin modules get the standard library of
+// the bundled compiler, as the Kotlin Gradle plugin adds it.
+fn request(g: Graph) -> str needs { bs.sys.Host } {
+    let stdlib = kotlin_version()
+    let out = ""
+    let i: u64 = 0
+    while i < g.paths.len() {
+        if i > 0 { out.push(",") }
+        out.push(bs.json.quote(g.paths[i]))
+        out.push(":{\"dependencies\":[")
+        let deps = items(bs.json.field(g.models[i], "dependencies"))
+        let count: u64 = 0
+        if g.kotlin[i] && !stdlib.is_empty() {
+            out.push("{\"configuration\":\"api\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:$stdlib\"}")
+            count += 1
+        }
+        let k: u64 = 0
+        while k < deps.len() {
+            let d = deps[k]
+            let conf = val(d, "configuration")
+            let kind = val(d, "kind")
+            k += 1
+            if test_conf(conf) || kind == "files" { continue }
+            if count > 0 { out.push(",") }
+            count += 1
+            out.push("{\"configuration\":${bs.json.quote(conf)}")
+            if kind == "project" {
+                out.push(",\"project\":${bs.json.quote(val(d, "path"))}")
+            } else {
+                let id = "${val(d, "group")}:${val(d, "name")}"
+                if !val(d, "version").is_empty() { id = "$id:${val(d, "version")}" }
+                out.push(",\"module\":${bs.json.quote(id)}")
+                let platform = val(d, "platform")
+                if platform == "platform" { out.push(",\"platform\":true") }
+                if platform == "enforcedPlatform" { out.push(",\"platform\":\"enforced\"") }
+                if bs.json.field(d, "transitive") == "false" { out.push(",\"transitive\":false") }
+                let excludes = strings(bs.json.field(d, "excludes"))
+                if excludes.len() > 0 {
+                    out.push(",\"exclude\":[")
+                    for e in 0..excludes.len() {
+                        let colon = find(excludes[e], 0, ":")
+                        if e > 0 { out.push(",") }
+                        out.push("{\"group\":${bs.json.quote(bs.text.sub(excludes[e], 0, colon))}")
+                        if colon + 1 < excludes[e].len() {
+                            out.push(",\"module\":${bs.json.quote(bs.text.sub(excludes[e], colon + 1, excludes[e].len()))}")
+                        }
+                        out.push("}")
+                    }
+                    out.push("]")
+                }
+            }
+            out.push("}")
+        }
+        out.push("]}")
+        i += 1
+    }
+    out
+}
+
+fn answer(g: Graph, i: u64) -> str { bs.sys.join(bs.sys.join(g.dir, "deps"), "${g.names[i]}.json") }
+
+// Classpaths for every module. The resolver runs when a build file, the
+// resolver or the Kotlin version changed and its answers are kept until then.
+fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let key = "$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
+    let mark = bs.sys.join(g.dir, "plan.key")
+    let fresh = bs.sys.read(mark, 65536) == key
+    let i: u64 = 0
+    while fresh && i < g.paths.len() {
+        if !bs.sys.is_file(answer(g, i)) { fresh = false }
+        i += 1
+    }
+    if fresh {
+        // A library removed from the cache is resolved again.
+        let jars = strings(bs.json.field(bs.sys.read(answer(g, 0), 33554432), "runtime"))
+        i = 0
+        while i < jars.len() {
+            if !bs.sys.is_file(jars[i]) { fresh = false }
+            i += 1
+        }
+    }
+    if !fresh {
+        bs.sys.remove(mark)
+        let modules = request(g)
+        let kotlin = if has_kotlin(g) { "true" } else { "false" }
+        i = 0
+        while i < g.paths.len() {
+            let req = ""
+            req.push("{\"schema\":1,\"root\":${bs.json.quote(g.paths[i])},\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}")
+            req.push(",\"kotlin\":$kotlin")
+            if i == 0 { req.push(",\"predex\":true,\"minSdk\":${g.min}") }
+            req.push(",\"modules\":{$modules}}")
+            let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), "graph"]
+            let child = bs.sys.run(args, g.root, req, 1200000, 33554432)
+            if child.code != 0 || child.truncated || !bs.json.valid(child.out) { return "the dependency resolver is unavailable or timed out" }
+            if !bs.json.boolval(child.out, "ok") {
+                let why = val(child.out, "error")
+                return "${g.paths[i]}: ${if !why.is_empty() && why.len() < 4096 { why } else { "unsupported dependencies" }}"
+            }
+            if !put(answer(g, i), child.out) { return "cannot save the dependency plan" }
+            i += 1
+        }
+        if !put(mark, key) { return "cannot save the dependency plan" }
+        bs.apk.timing(mut log, "Resolve dependencies of every module", start)
+    }
+    g.plan = key
+    i = 0
+    while i < g.paths.len() {
+        let reply = bs.sys.read(answer(g, i), 33554432)
+        if i == 0 {
+            g.runtime = strings(bs.json.field(reply, "runtime"))
+            let dex = items(bs.json.field(reply, "dex"))
+            for k in 0..dex.len() {
+                g.predex.push(val(dex[k], "dex"))
+            }
+        }
+        g.libs[i] = joined(strings(bs.json.field(reply, "compile")), ":")
+        let projects = items(bs.json.field(reply, "projects"))
+        for k in 0..projects.len() {
+            let path = val(projects[k], "path")
+            if bs.json.boolval(projects[k], "compile") && path != g.paths[i] {
+                let target = node(g, path)
+                if target == g.paths.len() { return "project $path is outside the build" }
+                g.from.push(i)
+                g.to.push(target)
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn has_kotlin(g: Graph) -> bool {
+    for i in 0..g.kotlin.len() {
+        if g.kotlin[i] { return true }
+    }
+    false
+}
+
+// --- Inputs -----------------------------------------------------------------
+
+// One checksum batch over the sources and resources of every module.
+fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
+    let files: Vec<str> = []
+    let code_end: Vec<u64> = []
+    let res_end: Vec<u64> = []
+    let i: u64 = 0
+    while i < g.paths.len() {
+        let dir = g.dirs[i]
+        let found: Vec<str> = []
+        let ok = bs.apk.gather(bs.sys.join(dir, "src/main/java"), "", mut found, 0) &&
+            bs.apk.gather(bs.sys.join(dir, "src/main/kotlin"), "", mut found, 0) &&
+            (g.kinds[i] == 2 || (bs.apk.gather(bs.sys.join(dir, "src/debug/java"), "", mut found, 0) &&
+                bs.apk.gather(bs.sys.join(dir, "src/debug/kotlin"), "", mut found, 0)))
+        if !ok { return "${g.paths[i]}: unsupported symlink or source path" }
+        let kt: Vec<str> = []
+        let java: Vec<str> = []
+        for k in 0..found.len() {
+            if found[k].ends_with(".kt") { kt.push(found[k].clone()); files.push(found[k].clone()) }
+            if found[k].ends_with(".java") { java.push(found[k].clone()); files.push(found[k].clone()) }
+        }
+        if kt.len() > 0 && !g.kotlin[i] { return "${g.paths[i]}: Kotlin sources without the Kotlin plugin" }
+        g.kt[i] = joined(kt, "\n")
+        g.java[i] = joined(java, "\n")
+        code_end.push(files.len())
+        if g.kinds[i] != 2 {
+            let good = bs.apk.gather(bs.sys.join(dir, "src/main/res"), "", mut files, 0) &&
+                bs.apk.gather(bs.sys.join(dir, "src/debug/res"), "", mut files, 0) &&
+                bs.apk.gather(bs.sys.join(dir, "src/main/assets"), "", mut files, 0)
+            if !good { return "${g.paths[i]}: unsupported symlink or resource path" }
+            let manifest = bs.sys.join(dir, "src/main/AndroidManifest.xml")
+            if bs.sys.is_file(manifest) { files.push(manifest) }
+            let overlay = bs.sys.join(dir, "src/debug/AndroidManifest.xml")
+            if bs.sys.is_file(overlay) { files.push(overlay) }
+        }
+        res_end.push(files.len())
+        i += 1
+    }
+    let out = bs.mem.new(65536)
+    if !sums(files, mut out) { return "cannot fingerprint the sources" }
+    let lines = split(bs.mem.text(out), "\n")
+    if lines.len() != files.len() { return "cannot fingerprint the sources" }
+    let res: Vec<str> = []
+    let at: u64 = 0
+    i = 0
+    while i < g.paths.len() {
+        let code: Vec<str> = []
+        while at < code_end[i] { code.push(lines[at].clone()); at += 1 }
+        while at < res_end[i] { res.push(lines[at].clone()); at += 1 }
+        g.code[i] = joined(code, "\n")
+        i += 1
+    }
+    g.res = joined(res, "\n")
+    bs.mem.release(mut out)
+    ""
+}
+
+// --- Resources, R classes and assets -----------------------------------------
+
+fn quoted_list(mut out: str, list: [str]) {
+    out.push("[")
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push(bs.json.quote(list[i]))
+    }
+    out.push("]")
+}
+
+fn module_set(g: Graph, i: u64, mut out: str) needs { bs.sys.Host } {
+    let dir = g.dirs[i]
+    let android = bs.json.field(g.models[i], "android")
+    out.push("{\"name\":${bs.json.quote(g.paths[i])}${if i == 0 { ",\"kind\":\"app\"" } else { ",\"kind\":\"module\"" }}")
+    out.push(",\"namespace\":${bs.json.quote(g.spaces[i])},\"res\":")
+    let res: Vec<str> = []
+    if bs.sys.is_dir(bs.sys.join(dir, "src/main/res")) { res.push(bs.sys.join(dir, "src/main/res")) }
+    if bs.sys.is_dir(bs.sys.join(dir, "src/debug/res")) { res.push(bs.sys.join(dir, "src/debug/res")) }
+    quoted_list(mut out, res)
+    let manifest = bs.sys.join(dir, "src/main/AndroidManifest.xml")
+    if bs.sys.is_file(manifest) { out.push(",\"manifest\":${bs.json.quote(manifest)}") }
+    let overlay = bs.sys.join(dir, "src/debug/AndroidManifest.xml")
+    if bs.sys.is_file(overlay) { out.push(",\"manifestOverlays\":[${bs.json.quote(overlay)}]") }
+    if i > 0 && !val(android, "minSdk").is_empty() { out.push(",\"minSdk\":${val(android, "minSdk")}") }
+    let values = bs.json.field(android, "resValues")
+    if items(values).len() > 0 { out.push(",\"resValues\":$values") }
+    if bs.json.boolval(bs.json.field(android, "buildFeatures"), "buildConfig") {
+        let fields = bs.json.field(android, "buildConfigFields")
+        out.push(",\"buildConfig\":{\"buildType\":\"debug\",\"flavor\":\"\",\"fields\":${if !fields.is_empty() { fields.to_owned() } else { "[]" }}}")
+    }
+    out.push("}")
+}
+
+fn debug_type(android: str) -> str {
+    let types = items(bs.json.field(android, "buildTypes"))
+    for i in 0..types.len() {
+        if val(types[i], "name") == "debug" { return types[i].clone() }
+    }
+    "{}"
+}
+
+// The model native/forge_res.blood links: libraries lowest, then modules, then the app.
+fn resource_model(g: Graph, reply: str, mut assets: Vec<str>) -> str needs { bs.sys.Host } {
+    let android = bs.json.field(g.models[0], "android")
+    let debug = debug_type(android)
+    let id = val(android, "applicationId")
+    if id.is_empty() { id = g.spaces[0].clone() }
+    id = "$id${val(debug, "applicationIdSuffix")}"
+    let out = ""
+    out.push("{\"namespace\":${bs.json.quote(g.spaces[0])},\"applicationId\":")
+    out.push("${bs.json.quote(id)},\"minSdk\":${g.min}")
+    let target = val(android, "targetSdk")
+    out.push(",\"targetSdk\":${if !target.is_empty() { target } else { g.min }}")
+    if !val(android, "versionCode").is_empty() { out.push(",\"versionCode\":${val(android, "versionCode")}") }
+    out.push(",\"versionName\":${bs.json.quote("${val(android, "versionName")}${val(debug, "versionNameSuffix")}")}")
+    out.push(",\"debuggable\":true,\"platform\":${bs.json.quote(bs.apk.platform())}")
+    if bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false") {
+        out.push(",\"transitiveR\":true")
+    }
+    if number(g.min) >= 23 { out.push(",\"extractNativeLibs\":false") }
+    out.push(",\"sets\":[")
+    let parts = items(bs.json.field(reply, "components"))
+    let count: u64 = 0
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let aar = bs.json.field(parts[i], "aar")
+        if val(parts[i], "kind") != "aar" || !bs.json.is_object(aar) { continue }
+        if !val(aar, "assets").is_empty() { assets.push(val(aar, "assets")) }
+        let manifest = val(aar, "manifest")
+        let res = val(aar, "res")
+        if manifest.is_empty() && res.is_empty() { continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push("{\"name\":${bs.json.quote(val(parts[i], "id"))},\"kind\":\"aar\",\"namespace\":")
+        out.push(bs.json.quote(bs.apk.between(bs.sys.read(manifest, 1048576), "package=\"", "\"")))
+        if !res.is_empty() { out.push(",\"res\":[${bs.json.quote(res)}]") }
+        if !manifest.is_empty() { out.push(",\"manifest\":${bs.json.quote(manifest)}") }
+        if !val(aar, "rtxt").is_empty() { out.push(",\"symbols\":${bs.json.quote(val(aar, "rtxt"))}") }
+        out.push(",\"key\":${bs.json.quote("${val(parts[i], "id")} ${val(parts[i], "sha256")}")}}")
+    }
+    i = g.paths.len()
+    while i > 0 {
+        i -= 1
+        if g.kinds[i] == 2 { continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        module_set(g, i, mut out)
+        let dir = bs.sys.join(g.dirs[i], "src/main/assets")
+        if bs.sys.is_dir(dir) { assets.push(dir) }
+    }
+    out.push("]}")
+    out
+}
+
+// A library module compiles against R fields that are not constants, as it
+// does in Gradle: its classes then never hold a resource ID, and a changed ID
+// does not recompile it. The values are left out so the file only changes
+// when a name does.
+fn stub(text: str) -> str {
+    let lines = split(text, "\n")
+    let out = bs.mem.new(text.len() + 64)
+    for i in 0..lines.len() {
+        let line = bs.text.replace(lines[i], "static final int", "static int")
+        let eq = find(line, 0, " = ")
+        if eq < line.len() && line.ends_with(";") && !line.contains("{") && !line.contains("int[]") {
+            line = "${bs.text.sub(line, 0, eq)};"
+        }
+        bs.mem.put(mut out, line)
+        bs.mem.push(mut out, 10)
+    }
+    let result = bs.mem.text(out)
+    bs.mem.release(mut out)
+    result
+}
+
+fn zip_tree(dir: str, prefix: str, zip: str) -> str needs { bs.sys.Host } {
+    let base = bs.sys.join(dir, prefix)
+    let files: Vec<str> = []
+    if !bs.apk.gather(base, "", mut files, 0) { return "Unsupported file under $base" }
+    let skip = dir.len() + 1
+    let i: u64 = 0
+    while i < files.len() {
+        let add: Vec<str> = [bs.apk.tool("aapt"), "add", zip.clone()]
+        let first = i
+        let size: u64 = 0
+        while i < files.len() && i - first < 1000 && size < 200000 {
+            if !files[i].ends_with(".class") && !files[i].ends_with(".kotlin_module") {
+                add.push(bs.text.sub(files[i], skip, files[i].len()))
+                size += files[i].len()
+            }
+            i += 1
+        }
+        if add.len() > 3 {
+            let error = run(add, dir, 120000)
+            if !error.is_empty() { return error }
+        }
+    }
+    ""
+}
+
+fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let out = bs.sys.join(g.dir, "res")
+    let mark = bs.sys.join(g.dir, "res.key")
+    let tool = bs.forge_helper.stat_id(bs.forge_res.aapt2())
+    let key = "${g.plan}\n${g.tools}$tool\n${joined(g.models, "\n")}\n${g.res}\n"
+    if bs.sys.read(mark, 67108864) == key && bs.sys.is_file(bs.sys.join(out, "resources.ap_")) {
+        g.sums = bs.sys.read(bs.sys.join(g.dir, "gen.sums"), 33554432)
+        log.push("Resources unchanged. Kept the linked resources and R classes.\n")
+        return ""
+    }
+    bs.sys.remove(mark)
+    bs.apk.cleanup(out)
+    bs.apk.cleanup(bs.sys.join(g.dir, "rstub"))
+    bs.apk.cleanup(bs.sys.join(g.dir, "rfinal"))
+    bs.apk.cleanup(bs.sys.join(g.dir, "assets"))
+    let assets: Vec<str> = []
+    let model = resource_model(g, bs.sys.read(answer(g, 0), 33554432), mut assets)
+    let error = bs.forge_res.model(model, out, mut log)
+    if !error.is_empty() { return error }
+    let source = bs.sys.join(out, "gen")
+    let made: Vec<str> = []
+    if !bs.apk.gather(source, ".java", mut made, 0) { return "Invalid generated files" }
+    let own = "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/"
+    let hashed: Vec<str> = []
+    let i: u64 = 0
+    while i < made.len() {
+        let rel = bs.text.sub(made[i], source.len() + 1, made[i].len())
+        if made[i].ends_with("/R.java") && made[i] != "${own}R.java" {
+            let text = bs.sys.read(made[i], 67108864)
+            let plain = bs.sys.join(bs.sys.join(g.dir, "rstub"), rel)
+            let fixed = bs.sys.join(bs.sys.join(g.dir, "rfinal"), rel)
+            if !bs.sys.mkdirs(bs.sys.parent(plain)) || !bs.sys.write(plain, stub(text)) ||
+               !bs.sys.mkdirs(bs.sys.parent(fixed)) || !bs.sys.write(fixed, text) { return "Cannot stage R classes" }
+            hashed.push(plain)
+            hashed.push(fixed)
+        } else { hashed.push(made[i].clone()) }
+        i += 1
+    }
+    let digest = bs.mem.new(65536)
+    if !sums(hashed, mut digest) { return "Cannot fingerprint generated sources" }
+    g.sums = bs.mem.text(digest)
+    bs.mem.release(mut digest)
+    // Assets: the app first, then modules, then libraries. The first copy of a path wins.
+    let list = ""
+    i = assets.len()
+    let n: u64 = 0
+    while i > 0 {
+        i -= 1
+        let zip = bs.sys.join(bs.sys.join(g.dir, "assets"), "${digits(n)}.zip")
+        if !bs.sys.mkdirs(bs.sys.parent(zip)) { return "Cannot stage assets" }
+        let failed = zip_tree(bs.sys.parent(assets[i]), "assets", zip)
+        if !failed.is_empty() { return failed }
+        if bs.sys.is_file(zip) { list.push(zip); list.push("\n") }
+        n += 1
+    }
+    if !put(bs.sys.join(g.dir, "assets.list"), list) || !put(bs.sys.join(g.dir, "gen.sums"), g.sums) || !put(mark, key) {
+        return "Cannot save the resource state"
+    }
+    bs.apk.timing(mut log, "Resources, manifest and R classes", start)
+    ""
+}
+
+// --- Keys and jobs -----------------------------------------------------------
+
+fn generated(g: Graph, i: u64, name: str) -> str {
+    bs.sys.join(bs.sys.join(bs.sys.join(g.dir, "res/gen"), bs.text.replace(g.spaces[i], ".", "/")), name)
+}
+
+// Checksum lines of generated files under a directory.
+fn lines_under(g: Graph, prefix: str, mut out: str) {
+    let lines = split(g.sums, "\n")
+    for i in 0..lines.len() {
+        if lines[i].contains(prefix) { out.push(lines[i]); out.push("\n") }
+    }
+}
+
+fn r_files(g: Graph) -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    bs.apk.gather(bs.sys.join(g.dir, "rfinal"), ".java", mut out, 0)
+    out
+}
+
+// Everything that decides the output of a node.
+fn key(g: Graph, i: u64) -> str {
+    let out = ""
+    out.push(g.tools)
+    out.push("min ${g.min}\n")
+    let kind = g.kinds[i]
+    if kind == 3 {
+        lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
+        return out
+    }
+    if kind == 4 {
+        out.push(joined(g.runtime, "\n"))
+        out.push("\n")
+        out.push(joined(g.predex, "\n"))
+        return out
+    }
+    out.push("jvm ${g.jvm[i]}\n")
+    out.push(g.code[i])
+    out.push("\nlibraries ${g.libs[i]}\n")
+    // Below API 24 D8 desugars against every library the app runs with.
+    if number(g.min) < 24 { out.push("runtime ${joined(g.runtime, ":")}\n") }
+    if kind == 0 {
+        lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
+        lines_under(g, generated(g, i, "R.java"), mut out)
+        lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
+    } else if kind == 1 {
+        lines_under(g, "${bs.sys.join(bs.sys.join(g.dir, "rstub"), bs.text.replace(g.spaces[i], ".", "/"))}/R.java", mut out)
+        lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
+    }
+    for e in 0..g.from.len() {
+        if g.from[e] == i {
+            let d = g.to[e]
+            out.push("module ${g.paths[d]} ${g.abi[d]}\n")
+            if kind == 1 && g.kinds[d] == 1 {
+                lines_under(g, "${bs.sys.join(bs.sys.join(g.dir, "rstub"), bs.text.replace(g.spaces[d], ".", "/"))}/R.java", mut out)
+            }
+        }
+    }
+    out
+}
+
+fn push_lines(mut out: str, label: str, list: [str]) {
+    for i in 0..list.len() {
+        out.push("$label=${list[i]}")
+        out.push("\n")
+    }
+}
+
+fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let kind = g.kinds[i]
+    let out = ""
+    out.push("kind=${digits(kind.to_u64())}\n")
+    out.push("min=${g.min}\n")
+    if kind == 3 {
+        push_lines(mut out, "java", r_files(g))
+        out.push("jvm=8\n")
+        return out
+    }
+    if kind == 4 {
+        push_lines(mut out, "jar", g.runtime)
+        push_lines(mut out, "dex", g.predex)
+        return out
+    }
+    let path = g.paths[i]
+    let last = path.len()
+    while last > 0 && path.byte(last - 1) != 58 { last -= 1 }
+    let simple = bs.text.sub(path, last, path.len())
+    out.push("module=$simple${if kind == 2 { "\n" } else { "_debug\n" }}")
+    out.push("jvm=${g.jvm[i]}\n")
+    push_lines(mut out, "kt", split(g.kt[i], "\n"))
+    push_lines(mut out, "java", split(g.java[i], "\n"))
+    if kind == 0 {
+        if bs.sys.is_file(generated(g, i, "R.java")) { out.push("java=${generated(g, i, "R.java")}\n") }
+        if bs.sys.is_dir(bs.sys.join(g.dir, "rfinal")) { out.push("root=${bs.sys.join(g.dir, "rfinal")}\n") }
+    }
+    if kind == 1 && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
+    if kind != 2 && bs.sys.is_file(generated(g, i, "BuildConfig.java")) {
+        out.push("java=${generated(g, i, "BuildConfig.java")}\n")
+    }
+    push_lines(mut out, "cp", split(g.libs[i], ":"))
+    push_lines(mut out, "dexcp", g.runtime)
+    for e in 0..g.from.len() {
+        if g.from[e] == i {
+            let classes = bs.sys.join(home(g, g.to[e]), "classes")
+            if bs.sys.is_dir(classes) {
+                out.push("cp=$classes\n")
+                out.push("dexcp=$classes\n")
+            }
+        }
+    }
+    out
+}
+
+// --- Scheduler ---------------------------------------------------------------
+
+fn label(g: Graph, i: u64) -> str {
+    if g.kinds[i] == 3 { return "R classes" }
+    if g.kinds[i] == 4 { return "Libraries" }
+    g.paths[i].clone()
+}
+
+fn ready(g: Graph, i: u64) -> bool {
+    for e in 0..g.from.len() {
+        if g.from[e] == i && g.state[g.to[e]] != 2 { return false }
+    }
+    true
+}
+
+fn changed_below(g: Graph, i: u64) -> bool {
+    for e in 0..g.from.len() {
+        if g.from[e] == i && g.built[g.to[e]] { return true }
+    }
+    false
+}
+
+// Runs every node that is out of date. States: 0 waiting, 1 running, 2 done.
+fn schedule(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let limit = cores()
+    let room = budget()
+    let running: u64 = 0
+    let used: u64 = 0
+    let most: u64 = 0
+    let compiled: u64 = 0
+    let kept: u64 = 0
+    let finished: u64 = 0
+    // After a failure nothing new starts. Nodes that are running finish, so
+    // their work is kept for the next build.
+    let failure = ""
+    let total = g.paths.len()
+    // Waiting nodes are looked at again only after something started or
+    // finished, so a long wait costs no memory.
+    let look = true
+    while finished < total {
+        let moved = false
+        let looking = look
+        look = false
+        let i: u64 = 0
+        while i < total {
+            if looking && g.state[i] == 0 && failure.is_empty() && ready(g, i) {
+                let dir = home(g, i)
+                let wanted = key(g, i)
+                let skip = (g.kinds[i] == 3 && r_files(g).len() == 0) || (g.kinds[i] == 4 && g.runtime.len() == 0)
+                if skip {
+                    bs.sys.remove(bs.sys.join(dir, "key"))
+                    bs.sys.remove(bs.sys.join(dir, "dex.zip"))
+                    bs.sys.remove(bs.sys.join(dir, "jres.zip"))
+                }
+                if skip || (bs.sys.read(bs.sys.join(dir, "key"), 268435456) == wanted && bs.sys.is_file(bs.sys.join(dir, "abi"))) {
+                    g.state[i] = 2
+                    g.abi[i] = bs.sys.read(bs.sys.join(dir, "abi"), 4096)
+                    if changed_below(g, i) { g.kept[i] = true; kept += 1 }
+                    finished += 1
+                    moved = true
+                } else if running == 0 || (running < limit && used + weight(g, i) <= room) {
+                    bs.sys.remove(bs.sys.join(dir, "result"))
+                    if !bs.sys.mkdirs(dir) || !bs.sys.write(bs.sys.join(dir, "key.new"), wanted) || !bs.sys.write(bs.sys.join(dir, "job"), job(g, i)) {
+                        failure = "Cannot stage ${label(g, i)}"
+                        break
+                    }
+                    let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "builder"), "module", dir.clone()]
+                    // The helper leaves before the first compiler, as in the single app build.
+                    if compiled == 0 && running == 0 { bs.forge_pack.rest() }
+                    let pid = bs.sys.child(args, dir, bs.sys.join(dir, "log"))
+                    if pid <= 0 { failure = "Cannot start a module worker"; break }
+                    g.pids[i] = pid
+                    g.state[i] = 1
+                    running += 1
+                    used += weight(g, i)
+                    if running > most { most = running }
+                    moved = true
+                }
+            } else if g.state[i] == 1 && !bs.sys.alive(g.pids[i]) {
+                let dir = home(g, i)
+                let result = bs.sys.read(bs.sys.join(dir, "result"), 1048576)
+                running -= 1
+                used -= weight(g, i)
+                if !result.starts_with("ok\n") {
+                    g.state[i] = 3
+                    let detail = if result.starts_with("error\n") { bs.text.sub(result, 6, result.len()) } else { bs.sys.tail(bs.sys.join(dir, "log"), 16384) }
+                    if failure.is_empty() { failure = "${label(g, i)} failed.\n$detail" }
+                    moved = true
+                    i += 1
+                    continue
+                }
+                log.push("${label(g, i)} · ${bs.text.sub(result, 3, result.len())}")
+                g.state[i] = 2
+                g.built[i] = true
+                g.abi[i] = bs.sys.read(bs.sys.join(dir, "abi"), 4096)
+                compiled += 1
+                finished += 1
+                moved = true
+            }
+            i += 1
+        }
+        if running == 0 && !failure.is_empty() { return failure }
+        if moved { look = true }
+        else {
+            if running == 0 { return "The module graph has a cycle" }
+            bs.sys.sleep_ms(2)
+        }
+    }
+    for i in 0..total {
+        if g.kept[i] { log.push("${label(g, i)} · not recompiled. The ABI of its dependencies is unchanged.\n") }
+    }
+    let note = "${digits(compiled)} of ${digits(total)} nodes built, ${digits(kept)} kept by an unchanged ABI, at most ${digits(most)}"
+    log.push("Module graph: $note at once (${digits(limit)} cores, ${digits(room)} MiB for jobs)")
+    bs.apk.timing(mut log, "", start)
+    ""
+}
+
+// --- Packaging ---------------------------------------------------------------
+
+fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) needs { bs.sys.Host } {
+    if bs.sys.is_file(file) { inputs.push(file.clone()); dex.push(code) }
+}
+
+fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.Host } {
+    let work = bs.apk.temp(g.dir)
+    if work.is_empty() { return bs.apk.fail("Cannot stage debug build") }
+    let start = bs.sys.now_ms()
+    let inputs: Vec<str> = []
+    let dex: Vec<bool> = []
+    add_zip(mut inputs, mut dex, bs.sys.join(g.dir, "res/resources.ap_"), false)
+    let i: u64 = 0
+    while i < g.paths.len() {
+        add_zip(mut inputs, mut dex, bs.sys.join(home(g, i), "dex.zip"), true)
+        i += 1
+    }
+    i = 0
+    while i < g.paths.len() {
+        add_zip(mut inputs, mut dex, bs.sys.join(home(g, i), "jres.zip"), false)
+        i += 1
+    }
+    let assets = split(bs.sys.read(bs.sys.join(g.dir, "assets.list"), 1048576), "\n")
+    i = 0
+    while i < assets.len() {
+        add_zip(mut inputs, mut dex, assets[i], false)
+        i += 1
+    }
+    let joined = bs.forge_zip.merge(inputs, dex, bs.sys.join(work, "aligned.apk"))
+    if !joined.is_empty() { bs.apk.cleanup(work); return bs.apk.fail(joined) }
+    bs.apk.timing(mut log, "Package and align", start)
+    let packed = bs.forge_pack.sign(work, mut log)
+    if !packed.error.is_empty() { bs.apk.cleanup(work); return bs.apk.fail(packed.error) }
+    let staged = bs.sys.join(work, "signed.apk")
+    let verify = bs.sys.now_ms()
+    let note = "Direct Android build of the module graph. Signed and verified debug APK."
+    let result = if packed.attested.len() == 64 { bs.apk.attested(staged, note, packed.attested) } else { bs.apk.verify(staged, note) }
+    bs.apk.timing(mut log, "Verify", verify)
+    if !bs.json.boolval(result, "ok") { bs.apk.cleanup(work); return result }
+    let digest = bs.json.get(result, "sha256")
+    if !bs.sys.mkdirs(bs.sys.parent(output)) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
+    bs.apk.cleanup(work)
+    let head = "{\"inputs\":${bs.json.quote(all)},\"apk\":${bs.json.quote(digest)},\"package\":"
+    let record = "$head${bs.json.quote(bs.json.get(result, "package"))},\"activity\":${bs.json.quote(bs.json.get(result, "activity"))}}"
+    put(bs.sys.join(g.dir, "record"), record)
+    result
+}
+
+fn state_dir(root: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let b = bs.mem.new(64)
+    bs.mem.hash(mut b, root)
+    let name = bs.mem.text(b)
+    bs.mem.release(mut b)
+    let dir = bs.sys.join(bs.sys.join(data, "forge-graph"), name)
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { return "" }
+    let owner = bs.sys.join(dir, "root")
+    let known = bs.sys.read(owner, 65536)
+    if known.is_empty() { bs.sys.write(owner, root) }
+    else if known != root { return "" }
+    dir
+}
+
+// Builds the project when its model describes an app the graph supports.
+// `reason` says why not, and the caller then uses Gradle.
+pub fn build(root: str, output: str) -> Outcome needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let rec = bs.model_store.read("{\"full\":true}")
+    let state = val(rec, "state")
+    if state != "native" && state != "imported" {
+        let why = val(rec, "summary")
+        return Outcome { result: "", reason: if !why.is_empty() { why } else { "The project model is unavailable." } }
+    }
+    let dir = state_dir(root)
+    if dir.is_empty() { return Outcome { result: "", reason: "No build state directory." } }
+    let g = graph(root, dir)
+    let mods = items(bs.json.field(rec, "modules"))
+    let unsupported = collect(mut g, mods)
+    if !unsupported.is_empty() { return Outcome { result: "", reason: unsupported } }
+    // A single app with its own scripts keeps its wrapper, as documented.
+    if g.paths.len() < 2 { return Outcome { result: "", reason: "" } }
+    if d8_jar().is_empty() || !bs.sys.is_file(d8_jar()) || bs.apk.tool("aapt").is_empty() || bs.forge_res.aapt2().is_empty() || !bs.sys.is_file(bs.apk.platform()) {
+        return Outcome { result: "", reason: "Install the Android SDK, build tools and D8 in Studio." }
+    }
+    if has_kotlin(g) && (!bs.sys.is_file(bs.sys.env("BS_KOTLIN_STDLIB")) || bs.sys.env("BS_KOTLIN_CP").is_empty()) {
+        return Outcome { result: "", reason: "Install Kotlin tools in Studio." }
+    }
+    let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
+    let log = ""
+    log.push("Module graph of ${digits(g.paths.len())} modules from the project model.\n")
+    let failed = resolve(mut g, val(rec, "hash"), mut log)
+    if !failed.is_empty() { bs.sys.unlock(lock); return Outcome { result: "", reason: failed } }
+    let key_error = bs.apk.ensure_key()
+    if !key_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail(key_error), reason: "" } }
+    g.tools = tools()
+    let broken = snapshot(mut g)
+    if !broken.is_empty() { bs.sys.unlock(lock); return Outcome { result: "", reason: broken } }
+    let text = ""
+    text.push(g.plan)
+    text.push(g.tools)
+    text.push(bs.forge_helper.stat_id(bs.apk.key_path()))
+    text.push(joined(g.code, "\n"))
+    text.push(g.res)
+    let all = bs.artifact_digest.hash(text)
+    let record = bs.sys.read(bs.sys.join(dir, "record"), 65536)
+    bs.apk.timing(mut log, "Check inputs and APK", start)
+    if all.len() == 64 && all == bs.json.get(record, "inputs") && bs.json.get(record, "apk").len() == 64 &&
+       bs.artifact_digest.content(output) == bs.json.get(record, "apk") {
+        bs.sys.unlock(lock)
+        return Outcome { result: bs.apk.success("APK cache hit. Verified signed APK unchanged.", output,
+            bs.json.get(record, "package"), bs.json.get(record, "activity"), bs.json.get(record, "apk")), reason: "" }
+    }
+    let res_error = resources(mut g, mut log)
+    if !res_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail("$log$res_error"), reason: "" } }
+    // Two more nodes: the R classes of modules and libraries, and the libraries themselves.
+    let extra: i32 = 3
+    while extra <= 4 {
+        g.paths.push(if extra == 3 { "R classes" } else { "Libraries" })
+        g.dirs.push("")
+        g.names.push(if extra == 3 { ".r" } else { ".libraries" })
+        g.models.push("")
+        g.kinds.push(extra)
+        g.kotlin.push(false)
+        g.spaces.push("")
+        g.jvm.push("8")
+        g.libs.push("")
+        g.kt.push("")
+        g.java.push("")
+        g.code.push("")
+        g.state.push(0)
+        g.pids.push(0)
+        g.abi.push("")
+        g.built.push(false)
+        g.kept.push(false)
+        extra += 1
+    }
+    let compile_error = schedule(mut g, mut log)
+    if !compile_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail("$log$compile_error"), reason: "" } }
+    // The compilers are done. The helper boots while the APK is put together.
+    // Its classes are compiled after the first build has signed, never here.
+    if bs.forge_helper.compiled(bs.forge_helper.id()) { bs.forge_helper.start() }
+    let result = package(g, output, all, mut log)
+    bs.sys.unlock(lock)
+    bs.apk.timing(mut log, "BloodForge total", start)
+    let full = "$log${bs.json.get(result, "log")}"
+    if !bs.json.boolval(result, "ok") { return Outcome { result: bs.apk.fail(full), reason: "" } }
+    Outcome { result: bs.apk.success(full, output, bs.json.get(result, "package"), bs.json.get(result, "activity"), bs.json.get(result, "sha256")), reason: "" }
+}
+
+// --- Worker: one node in its own process -------------------------------------
+
+fn all(job: [str], name: str) -> Vec<str> {
+    let prefix = "$name="
+    let out: Vec<str> = []
+    for i in 0..job.len() {
+        if job[i].starts_with(prefix) { out.push(bs.text.sub(job[i], prefix.len(), job[i].len())) }
+    }
+    out
+}
+
+fn one(job: [str], name: str) -> str {
+    let found = all(job, name)
+    if found.len() == 0 { return "" }
+    found[0].clone()
+}
+
+fn arg(mut out: str, text: str) {
+    out.push("\"")
+    out.push(bs.text.replace(bs.text.replace(text, "\\", "\\\\"), "\"", "\\\""))
+    out.push("\"\n")
+}
+
+fn args(mut out: str, list: [str]) {
+    for i in 0..list.len() {
+        arg(mut out, list[i])
+    }
+}
+
+fn spent(mut log: str, label: str, start: i64) {
+    log.push("$label ${bs.sys.now_ms() - start} ms. ")
+}
+
+// Class data sharing for the compiler JVMs. Each module starts its own
+// kotlinc, javac and D8, and most of a small module's time is the JVM
+// loading the tool. Setup leaves an archive of each tool's classes, which
+// these starts map: faster, and with less memory. Writing an archive takes
+// far more memory than a build, so a build never writes one. Without an
+// archive the tools run the same, only slower.
+fn archive_path(tool: str, cp: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    if bs.sys.env("BS_FORGE_ARCHIVE") == "0" || jdk() < 13 || !data.starts_with("/") { return "" }
+    let dir = bs.sys.join(bs.sys.join(data, "forge-graph"), "cds")
+    if bs.sys.is_link(dir) { return "" }
+    let ident = ""
+    ident.push(bs.forge_helper.stat_id(bs.sys.real(bs.sys.which("java"))))
+    let parts = split(cp, ":")
+    for i in 0..parts.len() {
+        ident.push("\n")
+        ident.push(bs.forge_helper.stat_id(parts[i]))
+    }
+    let b = bs.mem.new(64)
+    bs.mem.hash(mut b, ident)
+    let name = "$tool-${bs.mem.text(b)}.jsa"
+    bs.mem.release(mut b)
+    bs.sys.join(dir, name)
+}
+
+// JVM flags that map the tool's archive, when Setup has left one.
+fn share(tool: str, cp: str, prefix: str) -> Vec<str> needs { bs.sys.Host } {
+    let flags: Vec<str> = []
+    let path = archive_path(tool, cp)
+    if !path.is_empty() && bs.sys.is_file(path) {
+        flags.push("$prefix-XX:SharedArchiveFile=$path")
+        flags.push("$prefix-Xshare:auto")
+        flags.push("$prefix-Xlog:disable")
+    }
+    flags
+}
+
+// JVM flags that write the tool's archive as the JVM exits, and the file.
+fn train(tool: str, cp: str, prefix: str, mut fresh: Vec<str>) -> Vec<str> needs { bs.sys.Host } {
+    let flags: Vec<str> = []
+    let path = archive_path(tool, cp)
+    if path.is_empty() || bs.sys.is_file(path) || !bs.sys.mkdirs(bs.sys.parent(path)) { return flags }
+    // Archives of tools that were replaced are of no use.
+    let names = bs.sys.list(bs.sys.parent(path))
+    let start = "$tool-"
+    for k in 0..names.len() {
+        if names[k].starts_with(start) { bs.sys.remove(bs.sys.join(bs.sys.parent(path), names[k])) }
+    }
+    flags.push("$prefix-XX:ArchiveClassesAtExit=${path}.new")
+    flags.push("$prefix-Xlog:disable")
+    fresh.push(path)
+    flags
+}
+
+// Setup calls this through `builder forge-archive` when tools are installed
+// or updated. It compiles a small project with each tool once and keeps the
+// class archives. That takes about 550 MiB for a few seconds, so it is
+// skipped when under 2 GiB of memory is free.
+pub fn archive() -> str needs { bs.sys.Host } {
+    if bs.sys.env("BS_FORGE_ARCHIVE") == "0" { return "Class archives are turned off" }
+    if jdk() < 13 { return "Class archives need JDK 13 or newer" }
+    if memory(false) < 2048 { return "Under 2 GiB of memory is free" }
+    let data = bs.sys.env("BS_DATA")
+    let kotlin_cp = bs.sys.env("BS_KOTLIN_CP")
+    let boot = bs.apk.platform()
+    if !data.starts_with("/") || d8_jar().is_empty() || !bs.sys.is_file(boot) { return "Build tools are incomplete" }
+    let base = bs.sys.join(data, "forge-graph")
+    if bs.sys.is_link(base) || !bs.sys.mkdirs(base) { return "Cannot stage the training project" }
+    let lock = bs.sys.lock(bs.sys.join(base, "cds.lock"), true, false)
+    if lock < 0 { return "Class archives are being written already" }
+    let dir = bs.apk.temp(base)
+    let error = ""
+    if dir.is_empty() || !bs.sys.mkdirs(bs.sys.join(dir, "train")) || !bs.sys.mkdirs(bs.sys.join(dir, "classes")) || !bs.sys.mkdirs(bs.sys.join(dir, "dex")) ||
+       !bs.sys.write(bs.sys.join(dir, "train/Train.kt"), "package train\n\nimport android.app.Activity\nimport android.os.Bundle\nimport android.widget.TextView\n\ninterface Shape { val area: Double }\ndata class Box(val w: Double, val h: Double) : Shape { override val area get() = w * h }\nsealed class State { object Idle : State(); data class Running(val left: Int) : State() }\nenum class Mode(val label: String) { FOCUS(\"Focus\"), REST(\"Rest\") }\nfun <T : Comparable<T>> largest(items: List<T>): T? = items.maxOrNull()\nfun describe(state: State): String = when (state) { is State.Idle -> \"idle\"; is State.Running -> \"$${state.left} s\" }\nclass Main : Activity() {\n    private val boxes by lazy { (1..3).map { Box(it.toDouble(), 2.0) }.filter { it.area > 2 }.sortedBy { it.area } }\n    override fun onCreate(saved: Bundle?) {\n        super.onCreate(saved)\n        val label = TextView(this)\n        label.text = Util.pad(largest(listOf(1, 2, 3)) ?: 0) + describe(State.Running(boxes.size)) + Mode.FOCUS.label\n        setContentView(label)\n    }\n}\n") ||
+       !bs.sys.write(bs.sys.join(dir, "train/Util.java"), "package train;\n\npublic final class Util {\n    public static String pad(int n) { return String.format(\"%03d \", n); }\n}\n") {
+        error = "Cannot stage the training project"
+    }
+    let fresh: Vec<str> = []
+    if error.is_empty() && !kotlin_cp.is_empty() && bs.sys.is_file(bs.sys.env("BS_KOTLIN_STDLIB")) {
+        let flags = train("kotlinc", kotlin_cp, "", mut fresh)
+        if flags.len() > 0 {
+            let a = tool(kotlin_cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", flags)
+            bs.apk.extend(mut a, [
+                "-no-stdlib", "-no-reflect", "-no-jdk", "-cp", "$boot:${bs.sys.env("BS_KOTLIN_STDLIB")}", "-d", "classes",
+                "train/Train.kt", "train/Util.java"
+            ])
+            error = run(a, dir, 180000)
+        }
+    }
+    if error.is_empty() {
+        let flags = train("javac", "", "-J", mut fresh)
+        if flags.len() > 0 {
+            let a: Vec<str> = ["javac", "-J-XX:TieredStopAtLevel=1"]
+            bs.apk.extend(mut a, flags)
+            bs.apk.extend(mut a, ["-cp", boot.clone(), "-d", "classes", "train/Util.java"])
+            error = run(a, dir, 180000)
+        }
+    }
+    if error.is_empty() {
+        let flags = train("d8", d8_jar(), "", mut fresh)
+        if flags.len() > 0 {
+            let a = tool(d8_jar(), "com.android.tools.r8.D8", flags)
+            bs.apk.extend(mut a, ["--lib", boot, "--min-api", "24", "--output", "dex", "classes/train/Util.class"])
+            error = run(a, dir, 180000)
+        }
+    }
+    // An archive is kept only when every step before it worked.
+    for i in 0..fresh.len() {
+        let made = "${fresh[i]}.new"
+        if !error.is_empty() || !bs.sys.is_file(made) || !bs.sys.rename(made, fresh[i]) { bs.sys.remove(made) }
+    }
+    if !dir.is_empty() { bs.apk.cleanup(dir) }
+    bs.sys.unlock(lock)
+    error
+}
+
+// `java` for a tool, as `apk.java` starts it, with extra JVM flags.
+fn tool(cp: str, entry: str, flags: [str]) -> Vec<str> {
+    let a: Vec<str> = ["java", "-XX:TieredStopAtLevel=1", "-Xmx512m"]
+    bs.apk.extend(mut a, flags)
+    bs.apk.extend(mut a, ["-cp", cp.clone(), entry.clone()])
+    a
+}
+
+// Kotlin reads the Java sources, then javac reads the Kotlin classes. Stage 5
+// replaces these two launches with the warm compiler.
+fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
+    let kt = all(job, "kt")
+    let java = all(job, "java")
+    let roots = all(job, "root")
+    let classpath = joined(all(job, "cp"), ":")
+    let jvm = one(job, "jvm")
+    let platform = bs.apk.platform()
+    if kt.len() > 0 {
+        let start = bs.sys.now_ms()
+        let a = ""
+        arg(mut a, "-no-jdk")
+        arg(mut a, "-no-stdlib")
+        arg(mut a, "-no-reflect")
+        arg(mut a, "-jvm-target")
+        arg(mut a, if jvm == "8" { "1.8" } else { jvm })
+        arg(mut a, "-module-name")
+        arg(mut a, one(job, "module"))
+        arg(mut a, "-classpath")
+        arg(mut a, "$platform:$classpath")
+        arg(mut a, "-d")
+        arg(mut a, "classes")
+        args(mut a, kt)
+        args(mut a, java)
+        args(mut a, roots)
+        if !bs.sys.write(bs.sys.join(tmp, "kotlin.args"), a) { return "Cannot stage Kotlin arguments" }
+        let kotlin = tool(bs.sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", share("kotlinc", bs.sys.env("BS_KOTLIN_CP"), ""))
+        kotlin.push("@kotlin.args")
+        let error = run(kotlin, tmp, 900000)
+        if !error.is_empty() { return error }
+        spent(mut log, "Kotlin", start)
+    }
+    if java.len() > 0 {
+        let start = bs.sys.now_ms()
+        let a = ""
+        arg(mut a, "-encoding")
+        arg(mut a, "UTF-8")
+        arg(mut a, "-proc:none")
+        arg(mut a, "-Xlint:-options")
+        arg(mut a, "-source")
+        arg(mut a, jvm)
+        arg(mut a, "-target")
+        arg(mut a, jvm)
+        arg(mut a, "-classpath")
+        if jvm == "8" {
+            arg(mut a, "classes:$classpath")
+            arg(mut a, "-bootclasspath")
+            arg(mut a, platform)
+        } else {
+            arg(mut a, "classes:$platform:$classpath")
+        }
+        if roots.len() > 0 {
+            arg(mut a, "-sourcepath")
+            arg(mut a, joined(roots, ":"))
+            arg(mut a, "-implicit:none")
+        }
+        arg(mut a, "-d")
+        arg(mut a, "classes")
+        args(mut a, java)
+        if !bs.sys.write(bs.sys.join(tmp, "javac.args"), a) { return "Cannot stage Java arguments" }
+        let javac: Vec<str> = ["javac", "-J-XX:TieredStopAtLevel=1"]
+        bs.apk.extend(mut javac, share("javac", "", "-J"))
+        javac.push("@javac.args")
+        let error = run(javac, tmp, 900000)
+        if !error.is_empty() { return error }
+        spent(mut log, "Java", start)
+    }
+    ""
+}
+
+// The ABI signature of the classes: the public signature index plus what
+// native/forge_abi.blood adds. Without the index every class byte counts.
+fn signature(tmp: str, classes: [str], kt: [str]) -> str needs { bs.sys.Host } {
+    let dir = bs.sys.join(tmp, "classes")
+    let data = bs.mem.new(65536)
+    let inline: Vec<str> = []
+    let i: u64 = 0
+    while i < kt.len() {
+        if bs.mem.load(mut data, kt[i], 16777216) && bs.mem.find(data, 0, "inline ") < data.len() {
+            let at = kt[i].len()
+            while at > 0 && kt[i].byte(at - 1) != 47 { at -= 1 }
+            inline.push(bs.text.sub(kt[i], at, kt[i].len()))
+        }
+        i += 1
+    }
+    let stream = bs.sys.join(tmp, "stream")
+    let fd = bs.mem.create(stream)
+    if fd < 0 { return "" }
+    let s = bs.forge_abi.scan()
+    i = 0
+    while i < classes.len() {
+        if !bs.mem.load(mut data, bs.sys.join(dir, classes[i]), 268435456) || !bs.mem.flush(fd, data) {
+            bs.mem.close(fd)
+            return ""
+        }
+        bs.forge_abi.class(mut s, data, classes[i], inline)
+        i += 1
+    }
+    bs.mem.close(fd)
+    bs.mem.release(mut data)
+    let index = bs.sys.join(tmp, "abi.sig")
+    let tool: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), "index", stream.clone(), index.clone()]
+    let made = bs.sys.run(tool, tmp, "", 120000, 4096)
+    let hash = ""
+    if made.code == 0 && bs.sys.is_file(index) && bs.mem.append(index, s.out) {
+        hash = bs.artifact_digest.content(index)
+    }
+    if hash.len() != 64 { hash = bs.artifact_digest.content(stream) }
+    bs.sys.remove(stream)
+    hash
+}
+
+fn d8(tmp: str, job: [str], inputs: [str], dir: str) -> str needs { bs.sys.Host } {
+    let a = tool(d8_jar(), "com.android.tools.r8.D8", share("d8", d8_jar(), ""))
+    bs.apk.extend(mut a, ["--lib", bs.apk.platform(), "--min-api", one(job, "min")])
+    let cp = all(job, "dexcp")
+    for i in 0..cp.len() {
+        bs.apk.extend(mut a, ["--classpath", cp[i].clone()])
+    }
+    bs.apk.extend(mut a, ["--output", bs.sys.join(tmp, "dex")])
+    bs.apk.extend(mut a, inputs)
+    run(a, dir, 900000)
+}
+
+fn dex_zip(tmp: str) -> str needs { bs.sys.Host } {
+    let dir = bs.sys.join(tmp, "dex")
+    if !bs.sys.is_file(bs.sys.join(dir, "classes.dex")) { return "" }
+    let add: Vec<str> = [bs.apk.tool("aapt"), "add", bs.sys.join(tmp, "dex.zip"), "classes.dex"]
+    let i: i32 = 2
+    loop {
+        let extra = "classes${i}.dex"
+        if !bs.sys.is_file(bs.sys.join(dir, extra)) { break }
+        add.push(extra)
+        i += 1
+    }
+    run(add, dir, 120000)
+}
+
+// Moves the files of one unpacked JAR into the shared tree. The first copy
+// of a path wins, and service provider lists are joined, as Gradle does.
+fn absorb(from: str, rel: str, into: str) needs { bs.sys.Host } {
+    let names = bs.sys.list(bs.sys.join(from, rel))
+    for i in 0..names.len() {
+        let path = if rel.is_empty() { names[i].clone() } else { "$rel/${names[i]}" }
+        let src = bs.sys.join(from, path)
+        let dst = bs.sys.join(into, path)
+        // An archive can store modes that make its own files unreadable.
+        if bs.sys.is_link(src) { bs.sys.remove(src) }
+        else if bs.sys.is_dir(src) { bs.sys.chmod(src, 448); absorb(from, path, into) }
+        else if !bs.sys.chmod(src, 384) { }
+        else if !bs.sys.exists(dst) {
+            if bs.sys.mkdirs(bs.sys.parent(dst)) { bs.sys.rename(src, dst) }
+        } else if path.starts_with("META-INF/services/") {
+            bs.sys.write(dst, "${bs.sys.read(dst, 1048576)}\n${bs.sys.read(src, 1048576)}")
+        }
+    }
+}
+
+// Every library in one DEX archive, and the files Gradle packages as Java resources.
+fn libraries(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
+    let jars = all(job, "jar")
+    let dexes = all(job, "dex")
+    let start = bs.sys.now_ms()
+    let error = d8(tmp, job, if dexes.len() == jars.len() { dexes } else { jars }, tmp)
+    if !error.is_empty() { return error }
+    spent(mut log, "Merge library DEX", start)
+    let files = bs.sys.now_ms()
+    let tree = bs.sys.join(tmp, "jres")
+    for i in 0..jars.len() {
+        let stage = bs.sys.join(tmp, "x")
+        if !bs.sys.mkdirs(stage) { return "Cannot stage library files" }
+        let unzip: Vec<str> = [
+            "/usr/bin/unzip", "-q", "-n", jars[i].clone(), "-x", "*.class", "META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.DSA",
+            "META-INF/*.RSA", "META-INF/*.EC", "META-INF/maven/*", "META-INF/proguard/*", "META-INF/com.android.tools/*",
+            "META-INF/versions/*", "*.kotlin_metadata", "META-INF/*.kotlin_module", "module-info.class", "-d", stage.clone()
+        ]
+        let result = bs.sys.run(unzip, tmp, "", 120000, 65536)
+        if result.code != 0 && result.code != 1 && result.code != 11 { return "Cannot read ${jars[i]}" }
+        absorb(stage, "", tree)
+        bs.apk.cleanup(stage)
+    }
+    if bs.sys.is_dir(tree) {
+        let failed = zip_tree(tree, "", bs.sys.join(tmp, "jres.zip"))
+        if !failed.is_empty() { return failed }
+    }
+    spent(mut log, "Library files", files)
+    ""
+}
+
+fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
+    let kind = one(job, "kind")
+    let tmp = bs.sys.join(dir, "tmp")
+    bs.apk.cleanup(tmp)
+    if !bs.sys.mkdirs(bs.sys.join(tmp, "classes")) || !bs.sys.mkdirs(bs.sys.join(tmp, "dex")) { return "Cannot create the work directory" }
+    let abi = "-"
+    if kind == "4" {
+        let error = libraries(tmp, job, mut log)
+        if !error.is_empty() { return error }
+    } else {
+        let error = compile(tmp, job, mut log)
+        if !error.is_empty() { return error }
+        let classes = bs.sys.join(tmp, "classes")
+        let found: Vec<str> = []
+        if !bs.apk.gather(classes, ".class", mut found, 0) { return "Invalid class file path" }
+        let names: Vec<str> = []
+        for i in 0..found.len() {
+            names.push(bs.text.sub(found[i], classes.len() + 1, found[i].len()))
+        }
+        names.sort()
+        let ordered = names
+        if kind != "3" {
+            let start = bs.sys.now_ms()
+            abi = signature(tmp, ordered, all(job, "kt"))
+            if abi.len() != 64 { return "Cannot fingerprint the classes" }
+            spent(mut log, "ABI", start)
+            let failed = zip_tree(classes, "", bs.sys.join(tmp, "jres.zip"))
+            if !failed.is_empty() { return failed }
+        }
+        if ordered.len() > 0 {
+            let start = bs.sys.now_ms()
+            let failed = d8(tmp, job, ordered, classes)
+            if !failed.is_empty() { return failed }
+            spent(mut log, "DEX", start)
+        }
+    }
+    let zipped = dex_zip(tmp)
+    if !zipped.is_empty() { return zipped }
+    bs.sys.remove(bs.sys.join(dir, "key"))
+    bs.sys.remove(bs.sys.join(dir, "abi"))
+    bs.sys.remove(bs.sys.join(dir, "dex.zip"))
+    bs.sys.remove(bs.sys.join(dir, "jres.zip"))
+    bs.apk.cleanup(bs.sys.join(dir, "classes"))
+    if !bs.sys.rename(bs.sys.join(tmp, "classes"), bs.sys.join(dir, "classes")) { return "Cannot publish the classes" }
+    if bs.sys.is_file(bs.sys.join(tmp, "dex.zip")) && !bs.sys.rename(bs.sys.join(tmp, "dex.zip"), bs.sys.join(dir, "dex.zip")) { return "Cannot publish the DEX archive" }
+    if bs.sys.is_file(bs.sys.join(tmp, "jres.zip")) && !bs.sys.rename(bs.sys.join(tmp, "jres.zip"), bs.sys.join(dir, "jres.zip")) { return "Cannot publish the Java resources" }
+    bs.apk.cleanup(tmp)
+    if !bs.sys.write(bs.sys.join(dir, "abi"), abi) || !bs.sys.rename(bs.sys.join(dir, "key.new"), bs.sys.join(dir, "key")) { return "Cannot save the node state" }
+    ""
+}
+
+// `builder module DIR`: runs the job the scheduler wrote into DIR.
+pub fn work(dir: str) -> i32 needs { bs.sys.Host } {
+    if !dir.starts_with("/") || !bs.sys.is_file(bs.sys.join(dir, "job")) { return 2 }
+    let job = split(bs.sys.read(bs.sys.join(dir, "job"), 268435456), "\n")
+    let log = ""
+    let error = carry_out(dir, job, mut log)
+    if !error.is_empty() {
+        bs.sys.write(bs.sys.join(dir, "result"), "error\n$error")
+        return 1
+    }
+    bs.sys.write(bs.sys.join(dir, "result"), "ok\n$log\n")
+    0
+}
