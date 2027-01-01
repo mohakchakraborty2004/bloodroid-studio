@@ -1929,16 +1929,22 @@ fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
     let mut out = String.new();
     out.push_str(cat("[{\"configuration\":\"implementation\",\"kind\":\"project\",\"path\":", json.quote(val(m, "path")), "}"));
     let deps = items(json.field(m, "dependencies"));
-    let mut i: usize = 0;
-    while i < deps.len() {
-        let conf = val(deps[i], "configuration");
-        let role = test_role(conf, prefix, flavors);
-        if len(role) > 0 {
-            let named = cat("\"configuration\":", json.quote(conf), "");
-            out.push_str(",");
-            out.push_str(scaffold.replace(deps[i], named, cat("\"configuration\":", json.quote(role), "")));
+    // Two libraries can hold the same class, such as the Conscrypt of an app
+    // and that of Robolectric. As in Gradle, what the tests ask for comes first.
+    let mut round = 0;
+    while round < 2 {
+        let mut i: usize = 0;
+        while i < deps.len() {
+            let conf = val(deps[i], "configuration");
+            let role = if conf.starts_with(prefix) == (round == 0) { test_role(conf, prefix, flavors) } else { "" };
+            if len(role) > 0 {
+                let named = cat("\"configuration\":", json.quote(conf), "");
+                out.push_str(",");
+                out.push_str(scaffold.replace(deps[i], named, cat("\"configuration\":", json.quote(role), "")));
+            }
+            i += 1;
         }
-        i += 1;
+        round += 1;
     }
     out.push_str("]");
     out.as_str()
@@ -2157,9 +2163,16 @@ fn robolectric(g: &Graph) -> &str {
     apk.cleanup(merged);
     if !sys.mkdirs(merged) { return ""; }
     let zips = split(sys.read(sys.join(g.dir, "assets.list"), 1048576), "\n");
+    // Binary resources read assets from the resource archive itself.
+    let table = sys.join(g.dir, "tests.ap_");
+    sys.remove(table);
+    let mut inputs: Vec<&str> = Vec.new();
+    let mut dex: Vec<bool> = Vec.new();
+    add_zip(&mut inputs, &mut dex, sys.join(g.dir, "res/resources.ap_"), false);
     let mut i: usize = 0;
     while i < zips.len() {
         if sys.is_file(zips[i]) {
+            add_zip(&mut inputs, &mut dex, zips[i], false);
             // The first archive has the highest priority.
             let mut a = apk.command("/usr/bin/unzip");
             a.push("-q"); a.push("-n"); a.push(zips[i]); a.push("-d"); a.push(merged);
@@ -2167,11 +2180,12 @@ fn robolectric(g: &Graph) -> &str {
         }
         i += 1;
     }
+    if len(forge_zip.merge(&inputs, &dex, table)) > 0 { return ""; }
     let mut text = String.new();
     text.push_str(cat("android_merged_assets=", sys.join(merged, "assets"), "\n"));
     text.push_str(cat("android_merged_manifest=", sys.join(g.dir, "res/AndroidManifest.xml"), "\n"));
     text.push_str(cat("android_custom_package=", g.spaces[0], "\n"));
-    text.push_str(cat("android_resource_apk=", sys.join(g.dir, "res/resources.ap_"), "\n"));
+    text.push_str(cat("android_resource_apk=", table, "\n"));
     if !put(sys.join(dir, "com/android/tools/test_config.properties"), text.as_str()) { return ""; }
     dir
 }

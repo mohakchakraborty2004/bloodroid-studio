@@ -174,7 +174,7 @@ fn compiled(names: &Vec<&str>, cp: &str, flags: &Vec<&str>) -> &str {
     if !sys.mkdirs(dir) { trouble("Cannot create the test runner directory"); return ""; }
     let mut args = command(sys.join(sys.parent(java()), "javac"));
     args.push("-J-XX:TieredStopAtLevel=1"); args.push("-J-Xmx256m");
-    args.push("-nowarn"); args.push("-d"); args.push(dir);
+    args.push("-nowarn"); args.push("-encoding"); args.push("UTF-8"); args.push("-d"); args.push(dir);
     if len(cp) > 0 { args.push("-cp"); args.push(cp); }
     let mut i: usize = 0;
     while i < flags.len() { args.push(flags[i]); i += 1; }
@@ -263,7 +263,7 @@ fn local(req: &str, plan: &str) {
     let mut args = command(java());
     args.push(heap());
     args.push("-XX:MaxMetaspaceSize=512m"); args.push("-XX:+UseSerialGC"); args.push("-XX:TieredStopAtLevel=1");
-    args.push("-Xshare:auto"); args.push("-Djava.awt.headless=true"); args.push("-Dfile.encoding=UTF-8"); args.push("-ea");
+    args.push("-Xshare:auto"); args.push("--add-opens=java.base/java.io=ALL-UNNAMED"); args.push("-Djava.awt.headless=true"); args.push("-Dfile.encoding=UTF-8"); args.push("-ea");
     args.push("-cp"); args.push(path.as_str());
     args.push("ForgeTest"); args.push(session("tests.ask"));
     let start = sys.now_ms();
@@ -502,7 +502,8 @@ fn through_gradle(req: &str, m: &str, reason: &str) -> bool {
     let variant = upper_first(str_concat(flavors(android), if len(flavors(android)) > 0 { "Debug" } else { "debug" }));
     let device = str_eq(json.get(req, "set"), "androidTest");
     note(cat("Using Gradle for this module: ", reason, "."));
-    args.push("--console=plain");
+    // Nothing of a test run may stay in memory, so no Gradle daemon either.
+    args.push("--console=plain"); args.push("--no-daemon");
     if device {
         if plugin(m, "com.android.application") { args.push(task(m, str_concat("assemble", variant))); }
         args.push(task(m, cat("assemble", variant, "AndroidTest")));
@@ -639,7 +640,7 @@ fn state(req: &str) -> &str {
     let from = lint_run.number(json.field(req, "from")) as usize;
     let running = active() > 1;
     let fd = mem.source(sys.c(session("tests.events")));
-    if fd < 0 { return "{\"active\":false,\"next\":0,\"events\":[]}"; }
+    if fd < 0 { return "{\"active\":false,\"next\":0,\"more\":false,\"events\":[]}"; }
     let size = mem.size(fd);
     let mut text = mem.new(65536);
     let room: usize = 1048576;
