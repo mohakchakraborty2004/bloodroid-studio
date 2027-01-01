@@ -111,24 +111,29 @@ fn adopt(mut e: bs.gradle_model.Env) needs { bs.sys.Host } {
                 k += 1
             }
         }
-        if !bs.gradle_model.has(e.far, cat(build, "|", path)) {
-            bs.gradle_model.unique(mut e.global, cat("included build ", build, cat(" has no project ", path, "")))
-            continue
-        }
-        let whole = far_path(build, path)
-        if bs.gradle_model.has(e.paths, whole) { continue }
-        e.paths.push(whole)
-        e.dirs.push(bs.sys.join(build, bs.text.replace(bs.text.sub(path, 1, len(path)), ":", "/")))
-        e.files.push("")
-        e.home.push(build)
+        add_included(mut e, build, path)
     }
+}
+
+// Queue only projects reachable from a substitution. Deduplication also stops cycles.
+fn add_included(mut e: bs.gradle_model.Env, build: str, path: str) {
+    if !bs.gradle_model.has(e.far, cat(build, "|", path)) {
+        bs.gradle_model.unique(mut e.global, cat("included build ", build, cat(" has no project ", path, "")))
+        return
+    }
+    let whole = far_path(build, path)
+    if bs.gradle_model.has(e.paths, whole) { return }
+    e.paths.push(whole)
+    e.dirs.push(bs.sys.join(build, bs.text.replace(bs.text.sub(path, 1, len(path)), ":", "/")))
+    e.files.push("")
+    e.home.push(build.clone())
 }
 
 fn far_path(build: str, path: str) -> str { cat(":", bs.text.replace(build, "/", ":"), path) }
 
 // A project of an included build sees the names of its own build.
 fn evaluate_far(mut e: bs.gradle_model.Env, i: u64, file: str) -> bs.gradle_model.Mod needs { bs.sys.Host } {
-    let build = e.home[i]
+    let build = e.home[i].clone()
     let own = e.name.clone()
     let mine: Vec<str> = []
     let k: u64 = 0
@@ -161,9 +166,13 @@ fn evaluate_far(mut e: bs.gradle_model.Env, i: u64, file: str) -> bs.gradle_mode
     e.paths = paths
     m.path = whole
     k = 0
-    let lead = "\"kind\":\"project\",\"path\":\""
+    let lead = "\"kind\":\"project\",\"path\":"
     while k < m.djson.len() {
-        if m.djson[k].starts_with(lead) { m.djson[k] = cat(lead, far_path(build, ""), bs.text.sub(m.djson[k], len(lead), len(m.djson[k]))) }
+        if m.djson[k].starts_with(lead) {
+            let path = bs.json.unquote(bs.text.sub(m.djson[k], len(lead), len(m.djson[k])))
+            add_included(mut e, build, path)
+            m.djson[k] = bs.text.cat2(lead, bs.json.quote(far_path(build, path)))
+        }
         k += 1
     }
     m
@@ -746,6 +755,7 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
     let inputs = e.inputs.len()
     let global = e.global.len()
     let cached = e.xk.len()
+    let scheduled = e.paths.len()
     let b = branch()
     if b.pid < 0 { return false }
     if b.pid == 0 {
@@ -767,6 +777,15 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
             }
             i += 1
         }
+        // An included project can depend on another project of its own build.
+        // The parent owns the work queue. Send it the new paths after evaluation.
+        i = scheduled
+        while i < e.paths.len() {
+            field(mut out, "p")
+            field(mut out, e.home[i])
+            field(mut out, bs.text.sub(e.paths[i], len(far_path(e.home[i], "")), len(e.paths[i])))
+            i += 1
+        }
         i = inputs
         while i < e.inputs.len() { field(mut out, "i"); field(mut out, e.inputs[i]); i += 1 }
         i = global
@@ -783,6 +802,8 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
     let pos: Vec<u64> = []
     pos.push(0)
     let got: Vec<Row> = []
+    let builds: Vec<str> = []
+    let paths: Vec<str> = []
     let ins: Vec<str> = []
     let globals: Vec<str> = []
     let keys: Vec<str> = []
@@ -797,7 +818,8 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
             let own: Vec<str> = []
             while n > 0 && pos[0] <= len(data) { own.push(take(data, mut pos)); n -= 1 }
             got.push(Row { path: path, own: own, json: json })
-        } else if tag == "i" { ins.push(take(data, mut pos)) }
+        } else if tag == "p" { builds.push(take(data, mut pos)); paths.push(take(data, mut pos)) }
+        else if tag == "i" { ins.push(take(data, mut pos)) }
         else if tag == "g" { globals.push(take(data, mut pos)) }
         else if tag == "x" { keys.push(take(data, mut pos)); values.push(take(data, mut pos)) }
         else if tag == "e" { done = true }
@@ -805,6 +827,7 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
     }
     if !done || status != 0 || pos[0] != len(data) { return false }
     let i: u64 = 0
+    for k in 0..builds.len() { add_included(mut e, builds[k], paths[k]) }
     while i < got.len() { rows.push(Row { path: got[i].path.clone(), own: got[i].own.clone(), json: got[i].json.clone() }); i += 1 }
     i = 0
     while i < ins.len() { bs.gradle_model.noted(mut e, ins[i]); i += 1 }

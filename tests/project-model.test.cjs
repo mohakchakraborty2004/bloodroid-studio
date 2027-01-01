@@ -1065,6 +1065,28 @@ kotlin { jvm(); sourceSets { val shared by creating { dependsOn(commonMain.get()
   assert.notDeepEqual(f.module(f.call(), ':flags').reasons, [])
 })
 
+test('included project dependencies cross batches without pulling in unrelated siblings', t => {
+  const f = fixture(t)
+  f.write('settings.gradle.kts', settings([':app', ...Array.from({ length: 25 }, (_, i) => ':module' + i)]) + `
+includeBuild("parts") {
+    dependencySubstitution { substitute(module("x.parts:kit")).using(project(":kit")) }
+}
+`)
+  f.write('app/build.gradle.kts', 'dependencies { implementation("x.parts:kit:1.0") }')
+  f.write('parts/settings.gradle.kts', 'include(":kit", ":base", ":leaf", ":other")')
+  f.write('parts/kit/build.gradle.kts', 'dependencies { api(project(":base")) }')
+  f.write('parts/base/build.gradle.kts', 'dependencies { api(project(":leaf")) }')
+  f.write('parts/leaf/build.gradle.kts', 'dependencies { api(project(":base")) }')
+  f.write('parts/other/build.gradle.kts', 'plugins { id("unused.plugin") }')
+  const model = f.call()
+  assert.deepEqual(model.modules.filter(m => m.path.startsWith(':parts:')).map(m => m.path).sort(),
+    [':parts:base', ':parts:kit', ':parts:leaf'])
+  assert.equal(f.module(model, ':parts:base').dependencies[0].path, ':parts:leaf')
+  assert.equal(f.call().cached, true)
+  f.write('parts/base/build.gradle.kts', 'plugins { id("java") }')
+  assert.equal(f.module(f.call(), ':parts:leaf'), undefined)
+})
+
 test('control flow, functions and properties in build scripts', t => {
   const { write, call, module, root } = fixture(t)
   write('settings.gradle.kts', `rootProject.name = "Flow"
