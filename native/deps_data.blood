@@ -33,6 +33,7 @@ pub struct World {
     pub dir: &str,
     pub offline: bool,
     pub kotlin: bool,
+    // The libraries run on a desktop JVM, as build tools do, not on Android.
     pub jvm: bool,
     pub deadline: i64,
     // Dependency rows.

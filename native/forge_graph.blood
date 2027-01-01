@@ -51,6 +51,19 @@ pub struct Graph {
     pub libs: Vec<&str>,
     // The annotation processor path of a module, or "".
     pub procs: Vec<&str>,
+    // The symbol processor path of a module (KSP), or "".
+    pub ksp: Vec<&str>,
+    // Whether the Hilt plugin is applied to a module.
+    pub hilt: Vec<bool>,
+    // The Kotlin compiler plugins of a module by name, joined by spaces.
+    pub plugs: Vec<&str>,
+    // The Kotlin version the project asks for, the class path of that
+    // compiler, and one `name=jar` line per compiler plugin in use.
+    pub kver: &str,
+    pub kotlinc: &str,
+    pub kjars: &str,
+    // What the first node runs with, when Hilt builds the app's components from it.
+    pub own: Vec<&str>,
     pub kt: Vec<&str>,
     pub java: Vec<&str>,
     pub code: Vec<&str>,
@@ -83,7 +96,7 @@ pub struct Graph {
 
 fn graph(root: &str, dir: &str) -> Graph {
     Graph { root: root, dir: dir, tools: "", plan: "", min: "", paths: Vec.new(), dirs: Vec.new(), names: Vec.new(),
-        models: Vec.new(), kinds: Vec.new(), kotlin: Vec.new(), spaces: Vec.new(), flavors: Vec.new(), types: Vec.new(), variant: "", release: false, minify: false, proto: false, jvm: Vec.new(), libs: Vec.new(), procs: Vec.new(),
+        models: Vec.new(), kinds: Vec.new(), kotlin: Vec.new(), spaces: Vec.new(), flavors: Vec.new(), types: Vec.new(), variant: "", release: false, minify: false, proto: false, jvm: Vec.new(), libs: Vec.new(), procs: Vec.new(), ksp: Vec.new(), hilt: Vec.new(), plugs: Vec.new(), kver: "", kotlinc: "", kjars: "", own: Vec.new(),
         kt: Vec.new(), java: Vec.new(), code: Vec.new(), state: Vec.new(), pids: Vec.new(), abi: Vec.new(),
         built: Vec.new(), kept: Vec.new(), from: Vec.new(), to: Vec.new(), runtime: Vec.new(), predex: Vec.new(),
         res: "", sums: "", only: "", native: Vec.new(), test: "", top: 0, shared: "", homes: Vec.new(), given: Vec.new(), extra: Vec.new(), manifest: "" }
@@ -280,6 +293,8 @@ fn budget() -> usize {
 fn weight(g: &Graph, i: usize) -> usize {
     if g.kinds[i] == 4 && !plain(g) { return 640; }
     if g.kinds[i] == 3 || !g.kotlin[i] || len(g.kt[i]) == 0 { return 384; }
+    // Symbol processing loads the Kotlin analysis next to the processors.
+    if len(g.ksp[i]) > 0 { return 1280; }
     768
 }
 
@@ -303,7 +318,7 @@ fn kotlin_version() -> &str {
 fn tools() -> &str {
     let bin = sys.env("BS_BIN");
     let mut out = String.new();
-    out.push_str("forge-graph 1\n");
+    out.push_str("forge-graph 2\n");
     out.push_str(forge_helper.stat_id(apk.platform()));
     out.push_str("\n");
     out.push_str(forge_helper.stat_id(d8_jar()));
@@ -355,10 +370,46 @@ fn plugin_ok(id: &str) -> bool {
     str_eq(id, "com.android.application") || str_eq(id, "com.android.library") ||
     str_eq(id, "org.jetbrains.kotlin.android") || str_eq(id, "kotlin-android") ||
     str_eq(id, "org.jetbrains.kotlin.jvm") || str_eq(id, "kotlin") ||
-    str_eq(id, "java-library") || str_eq(id, "java") ||
-    // On a JVM module this plugin only adds lint's own tasks.
-    str_eq(id, "com.android.lint")
+    str_eq(id, "java-library") || str_eq(id, "java") || len(compiler_plugin(id)) > 0 ||
+    // Symbol processing, and the plugins that only configure it.
+    str_eq(id, "com.google.devtools.ksp") || str_eq(id, "androidx.room") || str_eq(id, "com.google.dagger.hilt.android") ||
+    // Sources written before the module compiles: see protos.
+    str_eq(id, "com.google.protobuf") ||
+    // These add resources to the app: see plugin_res.
+    str_eq(id, "com.google.gms.google-services") || str_eq(id, "com.google.firebase.crashlytics") ||
+    str_eq(id, "com.google.android.gms.oss-licenses-plugin") ||
+    // These shape no debug build, except that Firebase Performance times the
+    // network calls it rewrites. The build log says that this is left out.
+    str_eq(id, "com.google.firebase.firebase-perf") ||
+    str_eq(id, "com.android.lint") || str_eq(id, "androidx.baselineprofile")
 }
+
+// From version 9 the Android plugin compiles Kotlin itself, unless the
+// project turns that off or the module still applies the Kotlin plugin.
+fn built_in(root: &str, m: &str) -> bool {
+    let plugins = strings(json.field(m, "plugins"));
+    number(val(m, "agpVersion")) >= 9 && !has(&plugins, "org.jetbrains.kotlin.android") && !has(&plugins, "kotlin-android") &&
+        !sys.read(sys.join(root, "gradle.properties"), 1048576).contains("android.builtInKotlin=false")
+}
+
+fn built_in_kotlin(g: &Graph, i: usize) -> bool { g.kinds[i] != 2 && built_in(g.root, g.models[i]) }
+
+// The Kotlin compiler plugin a Gradle plugin stands for.
+fn compiler_plugin(id: &str) -> &str {
+    if str_eq(id, "org.jetbrains.kotlin.plugin.compose") { return "compose"; }
+    if str_eq(id, "org.jetbrains.kotlin.plugin.serialization") { return "serialization"; }
+    if str_eq(id, "org.jetbrains.kotlin.plugin.parcelize") || str_eq(id, "kotlin-parcelize") { return "parcelize"; }
+    ""
+}
+
+fn plugin_artifact(name: &str) -> &str {
+    if str_eq(name, "compose") { return "kotlin-compose-compiler-plugin-embeddable"; }
+    if str_eq(name, "serialization") { return "kotlin-serialization-compiler-plugin-embeddable"; }
+    "kotlin-parcelize-compiler"
+}
+
+// The Kotlin version modules are compiled with: the project's, else Studio's.
+fn kotlin_wanted(g: &Graph) -> &str { if len(g.kver) > 0 { g.kver } else { kotlin_version() } }
 
 fn test_conf(conf: &str) -> bool { conf.contains("test") || conf.contains("Test") || conf.starts_with("lint") }
 
@@ -428,6 +479,7 @@ fn admit(g: &mut Graph, m: &str) -> &str {
     let plugins = strings(json.field(m, "plugins"));
     let mut kind = 2;
     let mut kotlin = false;
+    let mut plugs = "";
     let mut i: usize = 0;
     while i < plugins.len() {
         let id = plugins[i];
@@ -435,8 +487,12 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         if str_eq(id, "com.android.application") { kind = 0; }
         if str_eq(id, "com.android.library") { kind = 1; }
         if id.contains("kotlin") { kotlin = true; }
+        if len(compiler_plugin(id)) > 0 { plugs = cat(plugs, if len(plugs) > 0 { " " } else { "" }, compiler_plugin(id)); }
         i += 1;
     }
+    if kind != 2 && built_in(g.root, m) { kotlin = true; }
+    if len(g.kver) == 0 { g.kver = val(m, "kotlinVersion"); }
+    if len(plugs) > 0 && number(kotlin_wanted(&*g)) < 2 { return str_concat(who, "Kotlin compiler plugins before Kotlin 2.0 need Gradle"); }
     if plugins.len() == 0 { return str_concat(who, "no supported plugin"); }
     let dir = sys.join(g.root, val(m, "dir"));
     let android = json.field(m, "android");
@@ -462,24 +518,31 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         let custom = items(json.field(android, "sourceSets"));
         let mut c: usize = 0;
         while c < custom.len() {
-            // Test source sets are not part of the app.
-            if !test_conf(val(custom[c], "name")) { return str_concat(who, "custom source sets need Gradle"); }
+            // Test source sets and those of other variants are not part of this build.
+            if !test_conf(val(custom[c], "name")) && has(&forge_variant.sets(kind, build_type, flavors), val(custom[c], "name")) { return str_concat(who, "custom source sets need Gradle"); }
             c += 1;
         }
         let features = json.field(android, "buildFeatures");
-        if json.boolval(features, "compose") || json.boolval(features, "dataBinding") ||
+        if json.boolval(features, "compose") && !has(&forge_variant.words(plugs), "compose") {
+            return str_concat(who, "Compose without the Kotlin Compose plugin needs Gradle");
+        }
+        if json.boolval(features, "dataBinding") ||
            json.boolval(features, "aidl") || json.boolval(features, "renderScript") || json.boolval(features, "mlModelBinding") {
-            return str_concat(who, "Compose, data binding and AIDL need Gradle");
+            return str_concat(who, "data binding and AIDL need Gradle");
         }
         // Only the app's packaging rules shape the APK. Excludes are applied; a
         // file two libraries share is taken from the first, as pickFirst asks.
         if kind == 0 && items(json.field(android, "merges")).len() > 0 {
             return str_concat(who, "packaging rules that merge files need Gradle");
         }
-        if json.boolval(json.field(android, "compileOptions"), "coreLibraryDesugaringEnabled") {
-            return str_concat(who, "core library desugaring needs Gradle");
-        }
         if sys.exists(sys.join(dir, "src/main/aidl")) { return str_concat(who, "AIDL needs Gradle"); }
+    }
+    if has(&plugins, "com.google.protobuf") {
+        let pb = json.field(m, "protobuf");
+        if json.boolval(pb, "plugins") { return str_concat(who, "Protobuf compiler plugins such as gRPC need Gradle"); }
+        if json.boolval(pb, "localCompiler") || split(val(pb, "protoc"), ":").len() != 3 {
+            return str_concat(who, "Protobuf needs its compiler named as protoc { artifact = \"com.google.protobuf:protoc:<version>\" }");
+        }
     }
     let deps = items(json.field(m, "dependencies"));
     i = 0;
@@ -489,14 +552,14 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         let conf = if test_conf(named) { "" } else { forge_variant.base(build_type, flavors, named) };
         if len(conf) > 0 {
             let kind_of = val(d, "kind");
-            if processor_conf(conf) && !str_eq(conf, "annotationProcessor") { return cat(who, named, " dependencies need Gradle"); }
+            if processor_conf(conf) && !str_eq(conf, "annotationProcessor") && !str_eq(conf, "ksp") && !str_eq(conf, "coreLibraryDesugaring") { return cat(who, named, " dependencies need Gradle"); }
             if str_eq(kind_of, "files") && items(json.field(d, "files")).len() > 0 { return str_concat(who, "file dependencies need Gradle"); }
             if len(val(d, "classifier")) > 0 || len(val(d, "ext")) > 0 || len(val(d, "targetConfiguration")) > 0 ||
                json.boolval(d, "testFixtures") { return str_concat(who, "classified dependencies need Gradle"); }
         }
         i += 1;
     }
-    place(g, m, dir, name, kind, kotlin, space, flavors, build_type);
+    place(g, m, dir, name, kind, kotlin, space, flavors, build_type, plugs);
     ""
 }
 
@@ -510,11 +573,11 @@ fn enlist(g: &mut Graph, m: &str) -> &str {
     let mut pick = forge_variant.choose(if kind == 2 { "" } else { android }, "");
     if kind != 2 && g.paths.len() > 0 && g.kinds[0] != 2 { pick = forge_variant.matching(json.field(g.models[0], "android"), g.types[0], g.flavors[0], android); }
     if pick.flavors.starts_with("!") { pick = forge_variant.choose(android, ""); }
-    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "", pick.flavors, pick.build_type);
+    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin") || (kind != 2 && built_in(g.root, m)), "", pick.flavors, pick.build_type, "");
     ""
 }
 
-fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str, flavors: &str, build_type: &str) {
+fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str, flavors: &str, build_type: &str, plugs: &str) {
     g.paths.push(val(m, "path"));
     g.dirs.push(dir);
     g.names.push(name);
@@ -527,6 +590,9 @@ fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool,
     g.jvm.push(jvm_level(m));
     g.libs.push("");
     g.procs.push("");
+    g.plugs.push(plugs);
+    g.ksp.push("");
+    g.hilt.push(has(&strings(json.field(m, "plugins")), "com.google.dagger.hilt.android"));
     g.kt.push("");
     g.java.push("");
     g.code.push("");
@@ -617,8 +683,9 @@ fn reach(g: &mut Graph, mods: &Vec<&str>) -> &str {
 // The dependencies of one module as the resolver reads them. With `processors`
 // these are its annotation processors, which resolve apart from the app's
 // classpath because they run in the compiler.
-fn wanted(g: &Graph, i: usize, processors: bool, out: &mut String) -> usize {
-    let stdlib = kotlin_version();
+fn wanted(g: &Graph, i: usize, which: &str, out: &mut String) -> usize {
+    let processors = len(which) > 0;
+    let stdlib = kotlin_wanted(g);
     let deps = items(json.field(g.models[i], "dependencies"));
     let mut count: usize = 0;
     if !processors && g.kotlin[i] && len(stdlib) > 0 {
@@ -632,7 +699,8 @@ fn wanted(g: &Graph, i: usize, processors: bool, out: &mut String) -> usize {
         let mut conf = if test_conf(named) { "" } else { forge_variant.base(g.types[i], g.flavors[i], named) };
         let kind = val(d, "kind");
         k += 1;
-        if len(conf) == 0 || str_eq(conf, "annotationProcessor") != processors || str_eq(kind, "files") { continue; }
+        let tool = str_eq(conf, "annotationProcessor") || str_eq(conf, "ksp") || str_eq(conf, "coreLibraryDesugaring");
+        if len(conf) == 0 || tool != processors || (processors && !str_eq(conf, which)) || str_eq(kind, "files") { continue; }
         if processors { conf = "implementation"; }
         if count > 0 { out.push_str(","); }
         count += 1;
@@ -676,30 +744,37 @@ fn request(g: &Graph) -> &str {
         if i > 0 { out.push_str(","); }
         out.push_str(json.quote(g.paths[i]));
         out.push_str(":{\"dependencies\":[");
-        wanted(g, i, false, &mut out);
+        wanted(g, i, "", &mut out);
         out.push_str("]}");
         i += 1;
     }
     out.as_str()
 }
 
-// The processor path of a module: the resolved processors when one of them
-// declares a processor. A dependency that only carries annotations gives "".
-fn processors(g: &Graph, i: usize) -> &str {
-    let mut deps = String.new();
-    if wanted(g, i, true, &mut deps) == 0 { return ""; }
-    let root = str_concat(g.paths[i], ":processors");
+// Resolves libraries that run at build time, apart from the app's classpath.
+// Returns their jars, or "\x01" and the reason.
+fn tool_path(g: &Graph, root: &str, deps: &str) -> &str {
     let mut req = String.new();
-    req.push_str(cat("{\"schema\":1,\"root\":", json.quote(root), ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]},\"kotlin\":false"));
-    req.push_str(cat(",\"modules\":{", json.quote(root), cat(":{\"dependencies\":[", deps.as_str(), "]}}}")));
+    req.push_str(cat("{\"schema\":1,\"root\":", json.quote(root), ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]},\"kotlin\":false,\"jvm\":true"));
+    req.push_str(cat(",\"modules\":{", json.quote(root), cat(":{\"dependencies\":[", deps, "]}}}")));
     let mut args = apk.command(sys.join(sys.env("BS_BIN"), "deps"));
     args.push("graph");
     let child = sys.run(&args, g.root, req.as_str(), 1200000, 33554432);
     if child.code != 0 || child.truncated || !json.boolval(child.out, "ok") {
         let why = val(child.out, "error");
-        return cat("\x01", if len(why) > 0 && len(why) < 4096 { why } else { "unsupported annotation processors" }, "");
+        return cat("\x01", if len(why) > 0 && len(why) < 4096 { why } else { "cannot resolve build tools" }, "");
     }
-    let jars = strings(json.field(child.out, "runtime"));
+    joined(&strings(json.field(child.out, "runtime")), ":")
+}
+
+// The processor path of a module: the resolved processors when one of them
+// declares a processor. A dependency that only carries annotations gives "".
+fn processors(g: &Graph, i: usize) -> &str {
+    let mut deps = String.new();
+    if wanted(g, i, "annotationProcessor", &mut deps) == 0 { return ""; }
+    let path = tool_path(g, str_concat(g.paths[i], ":processors"), deps.as_str());
+    if path.starts_with("\x01") { return path; }
+    let jars = split(path, ":");
     let mut found = false;
     let mut k: usize = 0;
     while !found && k < jars.len() {
@@ -708,7 +783,84 @@ fn processors(g: &Graph, i: usize) -> &str {
         found = sys.run(&look, g.root, "", 60000, 4096).code == 0;
         k += 1;
     }
-    if found { joined(&jars, ":") } else { "" }
+    if found { path } else { "" }
+}
+
+// The symbol processors of a module, which run in KSP before it compiles.
+fn symbol_processors(g: &Graph, i: usize) -> &str {
+    let mut deps = String.new();
+    if wanted(g, i, "ksp", &mut deps) == 0 { return ""; }
+    tool_path(g, str_concat(g.paths[i], ":ksp"), deps.as_str())
+}
+
+// The Kotlin compiler of the project's version and the compiler plugins its
+// modules use, as `kotlinc=` and `name=` lines. Studio's own compiler is used
+// when the versions agree, and it needs no download.
+fn wanted_ksp(g: &Graph, i: usize) -> &str {
+    let mut deps = String.new();
+    if wanted(g, i, "ksp", &mut deps) == 0 { return ""; }
+    deps.as_str()
+}
+
+// True when the app rewrites newer Java library calls for older devices.
+fn desugars(g: &Graph) -> bool {
+    json.boolval(json.field(json.field(g.models[0], "android"), "compileOptions"), "coreLibraryDesugaringEnabled")
+}
+
+// The desugared Java library and its rules, as a `desugar=` line.
+fn desugar_tools(g: &Graph) -> &str {
+    if !desugars(g) { return ""; }
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        let mut deps = String.new();
+        if wanted(g, i, "coreLibraryDesugaring", &mut deps) > 0 {
+            let path = tool_path(g, ":desugar", deps.as_str());
+            if path.starts_with("\x01") { return path; }
+            return cat("desugar=", path, "\n");
+        }
+        i += 1;
+    }
+    "\x01core library desugaring is on, but no coreLibraryDesugaring dependency is declared"
+}
+
+fn kotlin_tools(g: &Graph) -> &str {
+    let version = kotlin_wanted(g);
+    let mut out = String.new();
+    if !str_eq(version, kotlin_version()) {
+        let dep = cat("{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-compiler-embeddable:", version, "\"}");
+        let path = tool_path(g, ":kotlin-compiler", dep);
+        if path.starts_with("\x01") { return path; }
+        out.push_str(cat("kotlinc=", path, "\n"));
+    }
+    let mut i: usize = 0;
+    while i < g.paths.len() && len(wanted_ksp(g, i)) == 0 { i += 1; }
+    if i < g.paths.len() {
+        let ksp = val(g.models[i], "kspVersion");
+        if len(ksp) == 0 { return "\x01the version of KSP is not written in the build scripts"; }
+        let dep = cat("{\"configuration\":\"implementation\",\"module\":\"com.google.devtools.ksp:symbol-processing-aa-embeddable:", ksp, "\"}");
+        let path = tool_path(g, ":ksp", dep);
+        if path.starts_with("\x01") { return path; }
+        out.push_str(cat("ksp=", path, "\n"));
+    }
+    let mut seen: Vec<&str> = Vec.new();
+    i = 0;
+    while i < g.plugs.len() {
+        let names = forge_variant.words(g.plugs[i]);
+        let mut k: usize = 0;
+        while k < names.len() {
+            if !has(&seen, names[k]) {
+                seen.push(names[k]);
+                let id = cat("org.jetbrains.kotlin:", plugin_artifact(names[k]), cat(":", version, ""));
+                let dep = cat("{\"configuration\":\"implementation\",\"module\":", json.quote(id), ",\"transitive\":false}");
+                let path = tool_path(g, cat(":kotlin-", names[k], ""), dep);
+                if path.starts_with("\x01") { return path; }
+                out.push_str(cat(names[k], "=", str_concat(path, "\n")));
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    out.as_str()
 }
 
 pub fn answer(g: &Graph, i: usize) -> &str { sys.join(sys.join(g.dir, "deps"), str_concat(g.names[i], ".json")) }
@@ -721,7 +873,7 @@ fn whole(g: &Graph) -> bool { g.release || g.minify }
 // resolver or the Kotlin version changed and its answers are kept until then.
 fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
     let start = sys.now_ms();
-    let key = cat(cat("plan-2\n", hash, "\n"), cat(forge_helper.stat_id(sys.join(sys.env("BS_BIN"), "deps")), "\n", cat(kotlin_version(), "\n", g.min)), "");
+    let key = cat(cat("plan-5\n", hash, "\n"), cat(forge_helper.stat_id(sys.join(sys.env("BS_BIN"), "deps")), "\n", cat(kotlin_version(), "\n", g.min)), "");
     let mark = sys.join(g.dir, "plan.key");
     let mut fresh = str_eq(sys.read(mark, 65536), key);
     // Lint asks for the class path of one module. Only an APK needs DEX files.
@@ -745,13 +897,27 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
         sys.remove(mark);
         let modules = request(&*g);
         let kotlin = if has_kotlin(&*g) { "true" } else { "false" };
+        // The desugared Java library comes first: its rules decide how every
+        // library of the app is dexed.
+        let desugar = if dexed { desugar_tools(&*g) } else { "" };
+        if desugar.starts_with("\x01") { return sys.slice(desugar, 1, len(desugar)); }
+        let mut rules = "";
+        if len(desugar) > 0 {
+            let mut line: Vec<&str> = Vec.new();
+            line.push(scaffold.trim(desugar));
+            rules = desugar_rules(sys.join(g.dir, "deps"), &line);
+            if rules.starts_with("\x01") { return sys.slice(rules, 1, len(rules)); }
+        }
         i = 0;
         while i < count {
             let mut req = String.new();
             req.push_str(cat("{\"schema\":1,\"root\":", json.quote(g.paths[i]), if g.release { ",\"variant\":{\"buildType\":\"release\",\"flavors\":[]}" } else { ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}" }));
             req.push_str(cat(",\"kotlin\":", kotlin, ""));
             if !dexed && g.kinds[0] == 2 { req.push_str(",\"jvm\":true"); }
-            if i == 0 && dexed && !whole(&*g) { req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, "")); }
+            if i == 0 && dexed && !whole(&*g) {
+                req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, ""));
+                if len(rules) > 0 { req.push_str(cat(",\"desugarRules\":", json.quote(rules), "")); }
+            }
             req.push_str(cat(",\"modules\":{", modules, "}}"));
             let mut args = apk.command(sys.join(sys.env("BS_BIN"), "deps"));
             args.push("graph");
@@ -765,17 +931,27 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
             let path = if str_eq(g.test, "lint") { "" } else { processors(&*g, i) };
             if path.starts_with("\x01") { return cat(g.paths[i], ": ", sys.slice(path, 1, len(path))); }
             if !put(str_concat(answer(&*g, i), ".processors"), path) { return "cannot save the dependency plan"; }
+            let symbols = if str_eq(g.test, "lint") { "" } else { symbol_processors(&*g, i) };
+            if symbols.starts_with("\x01") { return cat(g.paths[i], ": ", sys.slice(symbols, 1, len(symbols))); }
+            if !put(str_concat(answer(&*g, i), ".ksp"), symbols) { return "cannot save the dependency plan"; }
             i += 1;
         }
+        let tools = if has_kotlin(&*g) && !str_eq(g.test, "lint") { kotlin_tools(&*g) } else { "" };
+        if tools.starts_with("\x01") { return cat("Kotlin ", kotlin_wanted(&*g), cat(": ", sys.slice(tools, 1, len(tools)), "")); }
+        if !put(sys.join(g.dir, "deps/kotlin.tools"), str_concat(tools, desugar)) { return "cannot save the dependency plan"; }
         if !put(mark, key) { return "cannot save the dependency plan"; }
         apk.timing(log, "Resolve dependencies of every module", start);
     }
     g.plan = key;
+    g.kjars = sys.read(sys.join(g.dir, "deps/kotlin.tools"), 4194304);
+    g.kotlinc = after(g.kjars, "kotlinc=");
+    if len(g.kotlinc) == 0 { g.kotlinc = sys.env("BS_KOTLIN_CP"); }
     i = 0;
     while i < count {
         let reply = sys.read(answer(&*g, i), 33554432);
         if i == 0 {
             g.runtime = strings(json.field(reply, "runtime"));
+            if hilt_app(&*g) { g.own = strings(json.field(reply, "runtime")); }
             let dex = items(json.field(reply, "dex"));
             let mut k: usize = 0;
             while k < dex.len() {
@@ -785,11 +961,15 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
         }
         g.libs[i] = joined(&strings(json.field(reply, "compile")), ":");
         g.procs[i] = sys.read(str_concat(answer(&*g, i), ".processors"), 1048576);
+        g.ksp[i] = sys.read(str_concat(answer(&*g, i), ".ksp"), 1048576);
         let projects = items(json.field(reply, "projects"));
         let mut k: usize = 0;
         while k < projects.len() {
             let path = val(projects[k], "path");
-            if json.boolval(projects[k], "compile") && !str_eq(path, g.paths[i]) {
+            // Hilt builds the components of the whole app in the app module, from
+            // what every module declares, so the app follows all it runs with.
+            let follows = json.boolval(projects[k], "compile") || (i == 0 && hilt_app(&*g) && json.boolval(projects[k], "runtime"));
+            if follows && !str_eq(path, g.paths[i]) {
                 let target = node(&*g, path);
                 if target == g.paths.len() { return cat("project ", path, " is outside the build"); }
                 g.from.push(i);
@@ -800,6 +980,14 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
         i += 1;
     }
     ""
+}
+
+fn hilt_app(g: &Graph) -> bool { g.kinds[0] == 0 && g.hilt[0] }
+
+// Studio's own Kotlin compiler is used when the project names the same version.
+fn lacks_kotlin(g: &Graph) -> bool {
+    has_kotlin(g) && str_eq(kotlin_wanted(g), kotlin_version()) &&
+        (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0)
 }
 
 fn has_kotlin(g: &Graph) -> bool {
@@ -813,7 +1001,8 @@ fn has_kotlin(g: &Graph) -> bool {
 
 // --- Inputs -----------------------------------------------------------------
 
-// The folders of files a module packages beside its classes, lowest priority first.
+// The folders of files a module packages beside its classes, lowest priority
+// first. The Protobuf plugin adds the .proto files.
 fn java_resources(g: &Graph, i: usize) -> Vec<&str> {
     let sets = forge_variant.sets(g.kinds[i], g.types[i], g.flavors[i]);
     let mut out: Vec<&str> = Vec.new();
@@ -823,6 +1012,7 @@ fn java_resources(g: &Graph, i: usize) -> Vec<&str> {
         if sys.is_dir(dir) { out.push(dir); }
         s += 1;
     }
+    if uses_proto(g, i) { apk.extend(&mut out, &set_dirs(g, i, "proto")); }
     out
 }
 
@@ -1121,6 +1311,7 @@ fn module_set(g: &Graph, i: usize, out: &mut String) {
         let overlay = sys.join(sets[s], "AndroidManifest.xml");
         if sys.is_file(overlay) { overlays.push(overlay); }
     }
+    if i == 0 && sys.is_dir(sys.join(g.dir, "plugres")) { res.push(sys.join(g.dir, "plugres")); }
     quoted_list(out, &res);
     let mut manifest = sys.join(sets[0], "AndroidManifest.xml");
     if i == 0 && len(g.manifest) > 0 {
@@ -1270,6 +1461,95 @@ fn values(list: &Vec<&str>) -> Vec<&str> {
     out
 }
 
+fn xml_text(s: &str) -> &str {
+    scaffold.replace(scaffold.replace(scaffold.replace(s, "&", "&amp;"), "<", "&lt;"), "'", "\\'")
+}
+
+fn string_res(out: &mut String, name: &str, value: &str) {
+    if len(value) == 0 { return; }
+    out.push_str(cat("    <string name=\"", name, "\" translatable=\"false\">"));
+    out.push_str(cat(xml_text(value), "</string>\n", ""));
+}
+
+// Where google-services.json is read from: the variant's source sets first,
+// then the module folder, as the Google Services plugin looks for it.
+fn services_file(g: &Graph) -> &str {
+    let sets = forge_variant.sets(0, g.types[0], g.flavors[0]);
+    let mut s = sets.len();
+    while s > 1 {
+        s -= 1;
+        let file = sys.join(sys.join(sys.join(g.dirs[0], "src"), sets[s]), "google-services.json");
+        if sys.is_file(file) { return file; }
+    }
+    sys.join(g.dirs[0], "google-services.json")
+}
+
+// The resources the app's plugins add, as one text: a line "file <path>"
+// then the file. Google Services turns google-services.json into strings,
+// Crashlytics adds the IDs its library reads at start, and the licence
+// plugin gives a debug build its placeholder list. An error starts with "!".
+fn plugin_res(g: &Graph) -> &str {
+    let plugins = strings(json.field(g.models[0], "plugins"));
+    let mut out = String.new();
+    if has(&plugins, "com.google.gms.google-services") {
+        let file = services_file(g);
+        let text = sys.read(file, 4194304);
+        if len(text) == 0 { return "!File google-services.json is missing. The Google Services plugin needs it in the app folder."; }
+        let clients = items(json.field(text, "client"));
+        let id = app_id(g);
+        let mut client = "";
+        let mut c: usize = 0;
+        while c < clients.len() {
+            if str_eq(val(json.field(json.field(clients[c], "client_info"), "android_client_info"), "package_name"), id) { client = clients[c]; break; }
+            c += 1;
+        }
+        if len(client) == 0 { return cat("!File google-services.json has no client for the package ", id, "."); }
+        let project = json.field(text, "project_info");
+        let key = val(json.at(json.field(client, "api_key"), 0), "current_key");
+        let mut web = "";
+        let grants = items(json.field(client, "oauth_client"));
+        c = 0;
+        while c < grants.len() {
+            if str_eq(val(grants[c], "client_type"), "3") { web = val(grants[c], "client_id"); break; }
+            c += 1;
+        }
+        out.push_str("file values/google-services.xml\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+        string_res(&mut out, "default_web_client_id", web);
+        string_res(&mut out, "firebase_database_url", val(project, "firebase_url"));
+        string_res(&mut out, "gcm_defaultSenderId", val(project, "project_number"));
+        string_res(&mut out, "google_api_key", key);
+        string_res(&mut out, "google_app_id", val(json.field(client, "client_info"), "mobilesdk_app_id"));
+        string_res(&mut out, "google_crash_reporting_api_key", key);
+        string_res(&mut out, "google_storage_bucket", val(project, "storage_bucket"));
+        string_res(&mut out, "project_id", val(project, "project_id"));
+        out.push_str("</resources>\n");
+    }
+    if has(&plugins, "com.google.firebase.crashlytics") {
+        // A build that is not shrunk has no mapping file, so its ID is zeros.
+        out.push_str("file values/crashlytics.xml\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources xmlns:tools=\"http://schemas.android.com/tools\">\n");
+        out.push_str("<string name=\"com.google.firebase.crashlytics.mapping_file_id\" tools:ignore=\"UnusedResources,TypographyDashes\" translatable=\"false\">00000000000000000000000000000000</string>\n");
+        out.push_str("<string name=\"com.google.firebase.crashlytics.version_control_info\">\"\"</string>\n</resources>\n");
+    }
+    if has(&plugins, "com.google.android.gms.oss-licenses-plugin") {
+        out.push_str("file raw/third_party_license_metadata\n0:125 Debug License Info\n");
+        out.push_str("file raw/third_party_licenses\nLicenses are only provided in build variants (e.g. release) where the Android Gradle Plugin generates an app dependency list.\n");
+    }
+    out.as_str()
+}
+
+fn write_plugin_res(g: &Graph, text: &str) -> bool {
+    let dir = sys.join(g.dir, "plugres");
+    apk.cleanup(dir);
+    let parts = split(text, "file ");
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let line = find(parts[i], 0, "\n");
+        if line < len(parts[i]) && !put(sys.join(dir, sys.slice(parts[i], 0, line)), sys.slice(parts[i], line + 1, len(parts[i]))) { return false; }
+        i += 1;
+    }
+    true
+}
+
 // The model native/forge_res.blood links: libraries lowest, then modules, then the app.
 fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
     let android = json.field(g.models[0], "android");
@@ -1381,9 +1661,21 @@ fn zip_tree(dir: &str, prefix: &str, zip: &str) -> &str {
         add.push(zip);
         let first = i;
         let mut size: usize = 0;
+        let mut wrapped: Vec<&str> = Vec.new();
         while i < files.len() && i - first < 1000 && size < 200000 {
-            if !files[i].ends_with(".class") && !files[i].ends_with(".kotlin_module") {
-                add.push(sys.slice(files[i], skip, len(files[i])));
+            let mut name = sys.slice(files[i], skip, len(files[i]));
+            // Shrinker rules are for the build, not for the APK.
+            if !files[i].ends_with(".class") && !files[i].ends_with(".kotlin_module") && !name.starts_with("META-INF/proguard/") {
+                // aapt unpacks a .gz file and drops the ending. Wrapped once
+                // more, the entry it writes is the file itself, name and bytes.
+                if name.ends_with(".gz") {
+                    let mut wrap = apk.command("/usr/bin/gzip");
+                    wrap.push("-n"); wrap.push("-k"); wrap.push("-f"); wrap.push(files[i]);
+                    if len(run(&wrap, dir, 120000)) > 0 { return cat("Cannot package ", name, ""); }
+                    name = str_concat(name, ".gz");
+                    wrapped.push(str_concat(files[i], ".gz"));
+                }
+                add.push(name);
                 size += len(files[i]);
             }
             i += 1;
@@ -1391,6 +1683,10 @@ fn zip_tree(dir: &str, prefix: &str, zip: &str) -> &str {
         if add.len() > 3 {
             let error = run(&add, dir, 120000);
             if len(error) > 0 { return error; }
+        }
+        while wrapped.len() > 0 {
+            sys.remove(wrapped[wrapped.len() - 1]);
+            wrapped.pop();
         }
     }
     ""
@@ -1448,7 +1744,9 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
     let out = sys.join(g.dir, "res");
     let mark = sys.join(g.dir, "res.key");
     let tool = forge_helper.stat_id(forge_res.aapt2());
-    let key = cat(cat(g.plan, cat("\nr4 ", forge_release.aapt_rules(&*g), "\n"), g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, cat(if g.proto { "\nproto\n" } else { "\n" }, g.manifest, sys.read(g.manifest, 65536))));
+    let added = plugin_res(&*g);
+    if added.starts_with("!") { return sys.slice(added, 1, len(added)); }
+    let key = cat(cat(g.plan, cat("\nr4 ", forge_release.aapt_rules(&*g), "\n"), g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, cat(if g.proto { "\nproto\n" } else { "\n" }, g.manifest, str_concat(sys.read(g.manifest, 65536), added))));
     if str_eq(sys.read(mark, 67108864), key) && sys.is_file(sys.join(out, "resources.ap_")) {
         g.sums = sys.read(sys.join(g.dir, "gen.sums"), 33554432);
         log.push_str("Resources unchanged. Kept the linked resources and R classes.\n");
@@ -1459,6 +1757,7 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
     apk.cleanup(sys.join(g.dir, "rstub"));
     apk.cleanup(sys.join(g.dir, "rfinal"));
     apk.cleanup(sys.join(g.dir, "assets"));
+    if !write_plugin_res(&*g, added) { return "Cannot write the plugin resources"; }
     let mut assets: Vec<&str> = Vec.new();
     let shaded = shaders(&*g);
     if len(shaded) > 0 { return shaded; }
@@ -1512,6 +1811,166 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
 
 // --- Keys and jobs -----------------------------------------------------------
 
+// --- Protobuf and Java resources ----------------------------------------------
+
+// Folders of one kind in the variant's source sets, such as `proto`.
+fn set_dirs(g: &Graph, i: usize, name: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let sets = forge_variant.sets(g.kinds[i], g.types[i], g.flavors[i]);
+    let mut s: usize = 0;
+    while s < sets.len() {
+        let dir = sys.join(sys.join(sys.join(g.dirs[i], "src"), sets[s]), name);
+        if sys.is_dir(dir) { out.push(dir); }
+        s += 1;
+    }
+    out
+}
+
+fn uses_proto(g: &Graph, i: usize) -> bool { has(&strings(json.field(g.models[i], "plugins")), "com.google.protobuf") }
+
+fn fetched(url: &str, file: &str, limit: &str) -> bool {
+    let mut args: Vec<&str> = Vec.new();
+    args.push("/usr/bin/curl");
+    args.push("-q"); args.push("-fsSL"); args.push("--proto"); args.push("=https");
+    args.push("--max-time"); args.push("600"); args.push("--max-filesize"); args.push(limit);
+    args.push("-o"); args.push(file); args.push(url);
+    let res = sys.run(&args, "", "", 610000, 65536);
+    res.code == 0 && !res.timed_out
+}
+
+// The Protobuf compiler of the version the project names, downloaded once
+// from Maven Central and checked against the checksum published next to it.
+// An error starts with "\x01".
+fn protoc(artifact: &str) -> &str {
+    let parts = split(artifact, ":");
+    let mut machine = apk.command("/usr/bin/uname");
+    machine.push("-m");
+    let cpu = scaffold.trim(sys.run(&machine, "", "", 10000, 256).out);
+    let arch = if str_eq(cpu, "arm64") || str_eq(cpu, "aarch64") { "aarch_64" } else { "x86_64" };
+    let name = cat(cat(parts[1], "-", parts[2]), if sys.mac() { "-osx-" } else { "-linux-" }, str_concat(arch, ".exe"));
+    let dir = sys.join(sys.env("BS_DATA"), "build-tools");
+    let file = sys.join(dir, name);
+    if sys.is_file(file) { return file; }
+    if !sys.mkdirs(dir) { return "\x01cannot create the folder for build tools"; }
+    let url = cat(cat("https://repo.maven.apache.org/maven2/", scaffold.replace(parts[0], ".", "/"), "/"), cat(parts[1], "/", parts[2]), str_concat("/", name));
+    let part = str_concat(file, ".part");
+    if !fetched(url, part, "268435456") || !fetched(str_concat(url, ".sha1"), str_concat(part, ".sha1"), "4096") {
+        return cat("\x01cannot download the Protobuf compiler ", artifact, " from Maven Central");
+    }
+    let mut sum = apk.command(if sys.mac() { "/usr/bin/shasum" } else { "/usr/bin/sha1sum" });
+    sum.push(part);
+    let got = sys.run(&sum, "", "", 60000, 4096).out;
+    let want = scaffold.trim(sys.read(str_concat(part, ".sha1"), 4096));
+    sys.remove(str_concat(part, ".sha1"));
+    if len(want) < 40 || !got.starts_with(sys.slice(want, 0, 40)) {
+        sys.remove(part);
+        return cat("\x01the downloaded Protobuf compiler ", artifact, " does not match its checksum");
+    }
+    if GraphOS.chmod(sys.c(part), 448) != 0 || !sys.rename(part, file) { return "\x01cannot save the Protobuf compiler"; }
+    file
+}
+
+fn proto_out(g: &Graph, i: usize) -> &str { sys.join(home(g, i), "proto") }
+
+// Writes the Java and Kotlin sources of a module's .proto files, as the
+// Protobuf plugin does before the module compiles. Imports are also looked
+// up in the module's libraries. Returns the input key, or an error after "\x01".
+fn protos(g: &Graph, i: usize, log: &mut String) -> &str {
+    let dirs = set_dirs(g, i, "proto");
+    let mut files: Vec<&str> = Vec.new();
+    let mut d: usize = 0;
+    while d < dirs.len() {
+        if !apk.gather(dirs[d], ".proto", &mut files, 0) { return "\x01invalid .proto file path"; }
+        d += 1;
+    }
+    let pb = json.field(g.models[i], "protobuf");
+    let mut text = String.new();
+    text.push_str(cat("proto-1 ", pb, "\n"));
+    text.push_str(cat(g.libs[i], "\n", ""));
+    d = 0;
+    while d < files.len() {
+        text.push_str(cat(forge_helper.stat_id(files[d]), "\n", ""));
+        d += 1;
+    }
+    let key = artifact_digest.hash(text.as_str());
+    let out = proto_out(g, i);
+    let mark = str_concat(out, ".key");
+    if str_eq(sys.read(mark, 4096), key) { return key; }
+    let start = sys.now_ms();
+    sys.remove(mark);
+    apk.cleanup(out);
+    if files.len() == 0 { return if put(mark, key) { key } else { "\x01cannot save the Protobuf state" }; }
+    let exe = protoc(val(pb, "protoc"));
+    if exe.starts_with("\x01") { return exe; }
+    let include = str_concat(out, "-include");
+    apk.cleanup(include);
+    let jars = split(g.libs[i], ":");
+    d = 0;
+    while d < jars.len() {
+        let mut unzip = apk.command("/usr/bin/unzip");
+        unzip.push("-q"); unzip.push("-n"); unzip.push(jars[d]); unzip.push("*.proto"); unzip.push("-d"); unzip.push(include);
+        if jars[d].ends_with(".jar") { sys.run(&unzip, g.root, "", 60000, 4096); }
+        d += 1;
+    }
+    let mut a = apk.command(exe);
+    d = 0;
+    while d < dirs.len() {
+        a.push(str_concat("-I", dirs[d]));
+        d += 1;
+    }
+    if sys.is_dir(include) { a.push(str_concat("-I", include)); }
+    // A plain Java or Kotlin module writes Java unless the build removes it.
+    let mut langs = strings(json.field(pb, "languages"));
+    let mut java = g.kinds[i] == 2;
+    d = 0;
+    while d < langs.len() {
+        if langs[d].starts_with("java:") || str_eq(langs[d], "-java") { java = false; }
+        d += 1;
+    }
+    if java { langs.push("java:"); }
+    let mut count: usize = 0;
+    d = 0;
+    while d < langs.len() {
+        let colon = find(langs[d], 0, ":");
+        if !langs[d].starts_with("-") && colon < len(langs[d]) {
+            let name = sys.slice(langs[d], 0, colon);
+            let options = sys.slice(langs[d], colon + 1, len(langs[d]));
+            let to = sys.join(out, name);
+            if !sys.mkdirs(to) { return "\x01cannot create the Protobuf output folder"; }
+            a.push(cat(cat("--", name, "_out="), if len(options) > 0 { str_concat(options, ":") } else { "" }, to));
+            count += 1;
+        }
+        d += 1;
+    }
+    if count == 0 { return if put(mark, key) { key } else { "\x01cannot save the Protobuf state" }; }
+    apk.extend(&mut a, &files);
+    let res = sys.run(&a, g.dirs[i], "", 600000, 1048576);
+    if res.code != 0 { return cat("\x01the Protobuf compiler failed:\n", res.out, ""); }
+    if !put(mark, key) { return "\x01cannot save the Protobuf state"; }
+    apk.timing(log, cat("Protobuf sources of ", g.paths[i], ""), start);
+    key
+}
+
+// Adds what the snapshot of sources does not see to each module's inputs:
+// the Compose stability files, and the Protobuf sources, which are written here.
+fn extras(g: &mut Graph, log: &mut String) -> &str {
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        let mut text = String.new();
+        let mut d: usize = 0;
+        let stable = stability(&*g, i);
+        while d < stable.len() { text.push_str(cat(forge_helper.stat_id(stable[d]), "\n", "")); d += 1; }
+        if uses_proto(&*g, i) {
+            let key = protos(&*g, i, log);
+            if key.starts_with("\x01") { return cat(g.paths[i], ": ", sys.slice(key, 1, len(key))); }
+            text.push_str(cat("proto ", key, "\n"));
+        }
+        if len(text.as_str()) > 0 { g.code[i] = cat(g.code[i], "\nextra ", artifact_digest.hash(text.as_str())); }
+        i += 1;
+    }
+    ""
+}
+
 fn generated(g: &Graph, i: usize, name: &str) -> &str {
     sys.join(sys.join(sys.join(g.dir, "res/gen"), scaffold.replace(g.spaces[i], ".", "/")), name)
 }
@@ -1544,7 +2003,7 @@ fn key(g: &Graph, i: usize) -> &str {
     if classes_only(g) { return str_concat("classes only\n", classes); }
     // Below API 24 D8 desugars against every library the app runs with.
     let kind = g.kinds[i];
-    cat(classes, cat("min ", g.min, "\n"), if kind < 3 && number(g.min) < 24 { cat("runtime ", joined(&g.runtime, ":"), "\n") } else { "" })
+    cat(classes, cat("min ", g.min, cat("\ndesugar ", after(g.kjars, "desugar="), "\n")), if kind < 3 && number(g.min) < 24 { cat("runtime ", joined(&g.runtime, ":"), "\n") } else { "" })
 }
 
 // Everything that decides the classes of a node.
@@ -1567,8 +2026,15 @@ fn class_key(g: &Graph, i: usize) -> &str {
     out.push_str(g.code[i]);
     out.push_str(cat("\nlibraries ", g.libs[i], "\n"));
     out.push_str(cat("processors ", g.procs[i], "\n"));
-    // Below API 24 D8 desugars against every library the app runs with.
-    if number(g.min) < 24 { out.push_str(cat("runtime ", joined(&g.runtime, ":"), "\n")); }
+    if g.kotlin[i] {
+        out.push_str(cat("kotlin ", g.kotlinc, cat("\n", plugin_jars(g, i), "\n")));
+        out.push_str(cat(joined(&kotlin_options(g, i), "\n"), "\n", val(json.field(g.models[i], "compilerOptions"), "moduleName")));
+    }
+    if len(g.ksp[i]) > 0 {
+        out.push_str(cat("ksp ", after(g.kjars, "ksp="), cat("\n", g.ksp[i], "\n")));
+        out.push_str(cat(joined(&ksp_options(g, i), "\n"), "\n", ""));
+        if i == 0 { out.push_str(cat("runtime ", joined(&g.own, ":"), "\n")); }
+    }
     if kind == 5 {
         // Tests see every R class and the internal Kotlin names of their module.
         lines_under(g, str_concat(sys.join(g.dir, "rfinal"), "/"), &mut out);
@@ -1608,12 +2074,92 @@ fn push_lines(out: &mut String, label: &str, list: &Vec<&str>) {
     }
 }
 
+// What the symbol processors of a module are told: the project's own
+// arguments, the Room schema folder and what the Hilt plugin passes.
+fn ksp_options(g: &Graph, i: usize) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    apk.extend(&mut out, &strings(json.field(g.models[i], "kspArgs")));
+    let schemas = val(g.models[i], "roomSchemaDirectory");
+    if len(schemas) > 0 {
+        out.push(str_concat("room.internal.schemaInput=", schemas));
+        out.push("room.internal.schemaOutput=ksp/schemas");
+    }
+    if g.hilt[i] {
+        out.push("dagger.fastInit=enabled");
+        out.push("dagger.hilt.android.internal.disableAndroidSuperclassValidation=true");
+        out.push(str_concat("dagger.hilt.android.internal.projectType=", if g.kinds[i] == 0 { "APP" } else { "LIBRARY" }));
+    }
+    out
+}
+
+// The jars of the compiler plugins of a module, one per line.
+// What the build script tells the Kotlin compiler and the Compose plugin.
+fn kotlin_options(g: &Graph, i: usize) -> Vec<&str> {
+    let m = g.models[i];
+    let mut out: Vec<&str> = Vec.new();
+    let more = json.field(m, "compilerOptions");
+    if len(val(more, "languageVersion")) > 0 { out.push("-language-version"); out.push(val(more, "languageVersion")); }
+    if len(val(more, "apiVersion")) > 0 { out.push("-api-version"); out.push(val(more, "apiVersion")); }
+    if str_eq(val(more, "progressiveMode"), "true") { out.push("-progressive"); }
+    if str_eq(val(more, "javaParameters"), "true") { out.push("-java-parameters"); }
+    let opt = strings(json.field(m, "optIn"));
+    let mut k: usize = 0;
+    while k < opt.len() { out.push(str_concat("-opt-in=", opt[k])); k += 1; }
+    apk.extend(&mut out, &strings(json.field(m, "compilerArgs")));
+    if has(&forge_variant.words(g.plugs[i]), "compose") {
+        let id = "plugin:androidx.compose.compiler.plugins.kotlin:";
+        let compose = json.field(m, "composeCompiler");
+        // What the Kotlin Gradle plugin asks for unless the build says otherwise.
+        let info = val(compose, "sourceInformation");
+        out.push("-P"); out.push(cat(id, "sourceInformation=", if len(info) > 0 { info } else { "true" }));
+        let mut names: Vec<&str> = Vec.new();
+        names.push("generateFunctionKeyMetaClasses"); names.push("traceMarkersEnabled");
+        k = 0;
+        while k < names.len() {
+            if len(val(compose, names[k])) > 0 { out.push("-P"); out.push(cat(id, names[k], str_concat("=", val(compose, names[k])))); }
+            k += 1;
+        }
+        let files = stability(g, i);
+        k = 0;
+        while k < files.len() { out.push("-P"); out.push(cat(id, "stabilityConfigurationPath=", files[k])); k += 1; }
+        let flags = strings(json.field(m, "composeFlags"));
+        k = 0;
+        while k < flags.len() { out.push("-P"); out.push(cat(id, "featureFlag=", flags[k])); k += 1; }
+    }
+    out
+}
+
+// The Compose stability files of a module. Gradle passes over one that is missing.
+fn stability(g: &Graph, i: usize) -> Vec<&str> {
+    let files = strings(json.field(g.models[i], "composeStability"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut k: usize = 0;
+    while k < files.len() {
+        let file = if files[k].starts_with("/") { files[k] } else { sys.join(g.dirs[i], files[k]) };
+        if sys.is_file(file) { out.push(file); }
+        k += 1;
+    }
+    out
+}
+
+fn plugin_jars(g: &Graph, i: usize) -> &str {
+    let names = forge_variant.words(g.plugs[i]);
+    let mut out = String.new();
+    let mut k: usize = 0;
+    while k < names.len() {
+        out.push_str(cat(after(g.kjars, str_concat(names[k], "=")), "\n", ""));
+        k += 1;
+    }
+    out.as_str()
+}
+
 fn job(g: &Graph, i: usize) -> &str {
     let kind = g.kinds[i];
     let mut out = String.new();
     out.push_str(cat("kind=", digits(kind as usize), "\n"));
     out.push_str(cat("min=", g.min, "\n"));
     if classes_only(g) { out.push_str("nodex=1\n"); }
+    else if len(after(g.kjars, "desugar=")) > 0 { out.push_str(cat("desugar=", after(g.kjars, "desugar="), "\n")); }
     if kind == 3 {
         push_lines(&mut out, "java", &r_files(g));
         out.push_str("jvm=8\n");
@@ -1631,7 +2177,11 @@ fn job(g: &Graph, i: usize) -> &str {
     let mut last = len(path);
     while last > 0 && path.as_bytes()[last - 1] != 58 { last -= 1; }
     let simple = sys.slice(path, last, len(path));
-    out.push_str(cat("module=", simple, if kind == 2 || kind == 5 { "\n" } else { cat("_", forge_variant.name(g.types[i], g.flavors[i]), "\n") }));
+    // The Kotlin plugin names an Android module after its variant. The Android
+    // plugin, which compiles Kotlin itself from version 9, uses the project name.
+    let named = val(json.field(g.models[i], "compilerOptions"), "moduleName");
+    if len(named) > 0 && kind != 5 { out.push_str(cat("module=", named, "\n")); }
+    out.push_str(cat("module=", simple, if kind == 2 || kind == 5 || built_in_kotlin(g, i) { "\n" } else { cat("_", forge_variant.name(g.types[i], g.flavors[i]), "\n") }));
     if kind == 5 { out.push_str(cat("friend=", sys.join(home(g, 0), "classes"), "\n")); }
     if i == 0 && str_eq(g.test, "android") { push_lines(&mut out, "friend", &g.extra); }
     out.push_str(cat("jvm=", g.jvm[i], "\n"));
@@ -1650,7 +2200,37 @@ fn job(g: &Graph, i: usize) -> &str {
         apk.gather(generated(g, i, "databinding"), ".java", &mut bound, 0);
         push_lines(&mut out, "java", &bound);
     }
+    if uses_proto(g, i) {
+        let mut made: Vec<&str> = Vec.new();
+        apk.gather(proto_out(g, i), ".java", &mut made, 0);
+        push_lines(&mut out, "java", &made);
+        let mut written: Vec<&str> = Vec.new();
+        apk.gather(proto_out(g, i), ".kt", &mut written, 0);
+        push_lines(&mut out, "kt", &written);
+    }
     push_lines(&mut out, "proc", &split(g.procs[i], ":"));
+    if len(g.ksp[i]) > 0 {
+        out.push_str(cat("ksp=", after(g.kjars, "ksp="), "\n"));
+        out.push_str(cat("kotlin-version=", kotlin_wanted(g), "\n"));
+        out.push_str(cat("base=", g.dirs[i], "\n"));
+        push_lines(&mut out, "kspproc", &split(g.ksp[i], ":"));
+        push_lines(&mut out, "kspopt", &ksp_options(g, i));
+        let sets = source_sets(g, i);
+        let mut s: usize = 0;
+        while s < sets.len() {
+            if sys.is_dir(sys.join(sets[s], "java")) { out.push_str(cat("srcdir=", sys.join(sets[s], "java"), "\n")); }
+            if sys.is_dir(sys.join(sets[s], "kotlin")) { out.push_str(cat("srcdir=", sys.join(sets[s], "kotlin"), "\n")); }
+            s += 1;
+        }
+        // The Hilt components of the app are made from every library it runs with.
+        if i == 0 { push_lines(&mut out, "kspcp", &g.own); }
+    }
+    if g.hilt[i] { out.push_str("hilt=1\n"); }
+    if g.kotlin[i] {
+        out.push_str(cat("kotlinc=", g.kotlinc, "\n"));
+        push_lines(&mut out, "kplugin", &split(plugin_jars(g, i), "\n"));
+        push_lines(&mut out, "kopt", &kotlin_options(g, i));
+    }
     push_lines(&mut out, "cp", &split(g.libs[i], ":"));
     push_lines(&mut out, "dexcp", &g.runtime);
     if i == 0 { push_lines(&mut out, "cp", &g.extra); push_lines(&mut out, "dexcp", &g.extra); }
@@ -1963,6 +2543,10 @@ fn variant_build(root: &str, signed: &str, plain: &str, named: &str, variant: &s
     let android = json.field(g.models[0], "android");
     let unclear = clear_options(&g);
     if len(unclear) > 0 { return done("", unclear); }
+    if (whole(&g) || bundle) && desugars(&g) { return done("", ":app: core library desugaring in a release or an App Bundle needs Gradle"); }
+    if g.release && has(&strings(json.field(g.models[0], "plugins")), "com.google.android.gms.oss-licenses-plugin") {
+        return done("", ":app: the licence list of a release (oss-licenses-plugin) needs Gradle");
+    }
     // Every variant but the default has a state of its own, so switching
     // back and forth compiles nothing again.
     let first = forge_variant.choose(android, "");
@@ -1975,7 +2559,7 @@ fn variant_build(root: &str, signed: &str, plain: &str, named: &str, variant: &s
     if len(d8_jar()) == 0 || !sys.is_file(d8_jar()) || len(apk.tool("aapt")) == 0 || len(forge_res.aapt2()) == 0 || !sys.is_file(apk.platform()) {
         return done("", "Install the Android SDK, build tools and D8 in Studio.");
     }
-    if has_kotlin(&g) && (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0) {
+    if lacks_kotlin(&g) {
         return done("", "Install Kotlin tools in Studio.");
     }
     make(&mut g, output, if len(plain) > 0 { plain } else { output }, bundle, val(rec, "hash"), start)
@@ -1990,6 +2574,13 @@ fn make(g: &mut Graph, signed: &str, plain: &str, bundle: bool, hash: &str, star
     let lock = sys.lock(sys.join(dir, "lock"), true, true);
     let mut log = String.new();
     log.push_str(cat("Module graph of ", digits(g.paths.len()), " modules from the project model.\n"));
+    let plugins = strings(json.field(g.models[0], "plugins"));
+    if has(&plugins, "com.google.firebase.firebase-perf") {
+        log.push_str("Not in this build: the network and @AddTrace timing that Firebase Performance's Gradle plugin adds to classes. The app runs the same.\n");
+    }
+    if g.minify && has(&plugins, "com.google.firebase.crashlytics") {
+        log.push_str("Not uploaded: the mapping file, which Crashlytics needs to read the stack traces of this build.\n");
+    }
     if at_end { log.push_str(cat("Variant ", g.variant, if bundle { " as an App Bundle.\n" } else { ".\n" })); }
     if g.release {
         log.push_str("Not run: lintVital, the lint checks Gradle adds to a release.\n");
@@ -2020,6 +2611,8 @@ fn make(g: &mut Graph, signed: &str, plain: &str, bundle: bool, hash: &str, star
     if len(unbuilt) > 0 { sys.unlock(lock); return done(apk.fail(str_concat(log.as_str(), unbuilt)), ""); }
     let broken = snapshot(g);
     if len(broken) > 0 { sys.unlock(lock); return done("", broken); }
+    let extra_error = extras(g, &mut log);
+    if len(extra_error) > 0 { sys.unlock(lock); return done(apk.fail(str_concat(log.as_str(), extra_error)), ""); }
     let mut text = String.new();
     text.push_str(g.plan);
     text.push_str(g.tools);
@@ -2055,6 +2648,9 @@ fn make(g: &mut Graph, signed: &str, plain: &str, bundle: bool, hash: &str, star
         g.jvm.push("8");
         g.libs.push("");
         g.procs.push("");
+        g.plugs.push("");
+        g.ksp.push("");
+        g.hilt.push(false);
         g.kt.push("");
         g.java.push("");
         g.code.push("");
@@ -2169,6 +2765,31 @@ fn odd_tests(m: &str, deps: &str) -> &str {
     ""
 }
 
+// The Kotlin compiler plugins of a module, as more entries of a list.
+fn compiler_plugins(m: &str) -> &str {
+    let ids = strings(json.field(m, "plugins"));
+    let mut out = String.new();
+    let mut i: usize = 0;
+    while i < ids.len() {
+        if len(compiler_plugin(ids[i])) > 0 { out.push_str(str_concat(",", json.quote(ids[i]))); }
+        i += 1;
+    }
+    out.as_str()
+}
+
+// What the Kotlin compiler is told for a module holds for its tests too.
+fn compiler_settings(m: &str) -> &str {
+    let names = split("kotlinVersion agpVersion compilerArgs optIn compilerOptions composeStability composeFlags composeCompiler", " ");
+    let mut out = String.new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let value = json.field(m, names[i]);
+        if len(value) > 0 { out.push_str(cat(cat(",\"", names[i], "\":"), value, "")); }
+        i += 1;
+    }
+    out.as_str()
+}
+
 fn find_module(mods: &Vec<&str>, path: &str) -> &str {
     let mut i: usize = 0;
     while i < mods.len() {
@@ -2268,7 +2889,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
         needs = cat(sys.slice(needs, 0, len(needs) - 1), ",{\"configuration\":\"runtimeOnly\",\"kind\":\"module\",\"group\":\"org.junit.platform\",\"name\":\"junit-platform-launcher\",\"version\":",
             cat(json.quote(known), "}]", ""));
     }
-    let model = cat(cat("{\"path\":", json.quote(here), ",\"dependencies\":"), needs, "}");
+    let model = cat(cat("{\"path\":", json.quote(here), ",\"dependencies\":"), needs, str_concat(compiler_settings(t.model), "}"));
     g.paths.push(here);
     g.dirs.push(g.dirs[0]);
     g.names.push(str_concat(g.names[0], "--unitTest"));
@@ -2277,6 +2898,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     g.kotlin.push(g.kotlin[0]);
     g.spaces.push("");
     g.jvm.push(g.jvm[0]);
+    g.plugs.push(g.plugs[0]); g.ksp.push(""); g.hilt.push(false);
     g.flavors.push(g.flavors[0]); g.types.push(g.types[0]); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
     g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false);
     let far = reach(&mut g, &t.mods);
@@ -2288,7 +2910,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
         if g.kinds[i] < 2 { android = true; }
         i += 1;
     }
-    if has_kotlin(&g) && (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0) { return refused("Install Kotlin tools in Studio."); }
+    if lacks_kotlin(&g) { return refused("Install Kotlin tools in Studio."); }
     if !sys.is_file(apk.platform()) || (android && len(forge_res.aapt2()) == 0) { return refused("Install the Android SDK and build tools in Studio."); }
     let lock = sys.lock(sys.join(dir, "lock"), true, true);
     let mut log = String.new();
@@ -2308,6 +2930,8 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     g.tools = tools();
     let broken = snapshot(&mut g);
     if len(broken) > 0 { sys.unlock(lock); return refused(broken); }
+    let unmade = extras(&mut g, &mut log);
+    if len(unmade) > 0 { sys.unlock(lock); return broke(log.as_str(), unmade); }
     if g.kinds[0] < 2 {
         let error = resources(&mut g, &mut log);
         if len(error) > 0 { sys.unlock(lock); return broke(log.as_str(), error); }
@@ -2315,6 +2939,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let count = g.paths.len();
     if g.kinds[0] < 2 {
         g.paths.push("R classes"); g.dirs.push(""); g.names.push(".r"); g.models.push(""); g.kinds.push(3); g.kotlin.push(false);
+        g.plugs.push(""); g.ksp.push(""); g.hilt.push(false);
         g.spaces.push(""); g.jvm.push("8"); g.flavors.push(""); g.types.push(""); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
         g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.homes.push("");
         g.from.push(1);
@@ -2462,7 +3087,8 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let min = forge_variant.setting(android, picked.flavors, "minSdk");
     let mut model = String.new();
     model.push_str(cat("{\"status\":\"native\",\"path\":", json.quote(str_concat(path, ":androidTest")), ",\"dir\":"));
-    model.push_str(cat(json.quote(val(t.model, "dir")), ",\"plugins\":[\"com.android.application\"", if json.field(t.model, "plugins").contains("kotlin") { ",\"org.jetbrains.kotlin.android\"]" } else { "]" }));
+    model.push_str(cat(json.quote(val(t.model, "dir")), ",\"plugins\":[\"com.android.application\"", if json.field(t.model, "plugins").contains("kotlin") { cat(",\"org.jetbrains.kotlin.android\"", compiler_plugins(t.model), "]") } else { "]" }));
+    model.push_str(compiler_settings(t.model));
     model.push_str(cat(",\"java\":", or_null(json.field(t.model, "java")), cat(",\"kotlin\":", or_null(json.field(t.model, "kotlin")), ",\"jvmToolchain\":")));
     model.push_str(or_null(json.field(t.model, "jvmToolchain")));
     model.push_str(cat(",\"android\":{\"namespace\":", json.quote(test_space), cat(",\"applicationId\":", json.quote(id), ",\"minSdk\":")));
@@ -2769,13 +3395,127 @@ fn tool(cp: &str, entry: &str, flags: &Vec<&str>) -> Vec<&str> {
 
 // Kotlin reads the Java sources, then javac reads the Kotlin classes. Stage 5
 // replaces these two launches with the warm compiler.
+// Runs the symbol processors of a module. The Kotlin and Java sources they
+// write join the module's own; classes and resources go next to its classes.
+fn symbols(tmp: &str, job: &Vec<&str>, roots: &Vec<&str>, classpath: &str, kt: &mut Vec<&str>, java: &mut Vec<&str>) -> &str {
+    let out = sys.join(tmp, "ksp");
+    if !sys.mkdirs(sys.join(out, "caches")) || !sys.mkdirs(sys.join(out, "schemas")) { return "Cannot stage symbol processing"; }
+    let jvm = one(job, "jvm");
+    let version = one(job, "kotlin-version");
+    let dot = find(version, find(version, 0, ".") + 1, ".");
+    let language = sys.slice(version, 0, dot);
+    let dirs = all(job, "srcdir");
+    let mut javas: Vec<&str> = Vec.new();
+    apk.extend(&mut javas, &dirs);
+    apk.extend(&mut javas, roots);
+    // Generated classes of this module that are no part of a root: BuildConfig, bindings.
+    let mut k: usize = 0;
+    while k < java.len() {
+        let mut inside = false;
+        let mut d: usize = 0;
+        while d < javas.len() {
+            if java[k].starts_with(str_concat(javas[d], "/")) { inside = true; }
+            d += 1;
+        }
+        if !inside { javas.push(java[k]); }
+        k += 1;
+    }
+    let mut libs = classpath;
+    let wide = all(job, "kspcp");
+    if wide.len() > 0 { libs = cat(libs, ":", joined(&wide, ":")); }
+    let home = sys.real(sys.which("java"));
+    let none: Vec<&str> = Vec.new();
+    let mut a = tool(one(job, "ksp"), "com.google.devtools.ksp.cmdline.KSPJvmMain", &none);
+    a[2] = "-Xmx1024m";
+    a.push(str_concat("-jvm-target=", if str_eq(jvm, "8") { "1.8" } else { jvm }));
+    a.push(str_concat("-module-name=", one(job, "module")));
+    a.push(str_concat("-source-roots=", joined(&dirs, ":")));
+    a.push(str_concat("-java-source-roots=", joined(&javas, ":")));
+    a.push(str_concat("-libraries=", libs));
+    if home.ends_with("/bin/java") { a.push(str_concat("-jdk-home=", sys.slice(home, 0, len(home) - 9))); }
+    a.push(str_concat("-project-base-dir=", one(job, "base")));
+    a.push(str_concat("-output-base-dir=", out));
+    a.push(str_concat("-caches-dir=", sys.join(out, "caches")));
+    a.push(str_concat("-class-output-dir=", sys.join(out, "classes")));
+    a.push(str_concat("-kotlin-output-dir=", sys.join(out, "kotlin")));
+    a.push(str_concat("-java-output-dir=", sys.join(out, "java")));
+    a.push(str_concat("-resource-output-dir=", sys.join(out, "resources")));
+    a.push(str_concat("-language-version=", language));
+    a.push(str_concat("-api-version=", language));
+    a.push("-incremental=false");
+    let options = all(job, "kspopt");
+    if options.len() > 0 { a.push(str_concat("-processor-options=", joined(&options, ":"))); }
+    a.push(joined(&all(job, "kspproc"), ":"));
+    let error = run(&a, tmp, 900000);
+    if len(error) > 0 { return error; }
+    if !apk.gather(sys.join(out, "kotlin"), ".kt", kt, 0) || !apk.gather(sys.join(out, "java"), ".java", java, 0) { return "Invalid generated sources"; }
+    // Classes and resources the processors wrote are part of the module.
+    let mut parts: Vec<&str> = Vec.new();
+    parts.push("classes");
+    parts.push("resources");
+    k = 0;
+    while k < parts.len() {
+        let from = sys.join(out, parts[k]);
+        if sys.list(from).len() > 0 {
+            let mut copy = apk.command("/bin/cp");
+            copy.push("-R"); copy.push(str_concat(from, "/.")); copy.push(sys.join(tmp, "classes"));
+            if len(run(&copy, tmp, 120000)) > 0 { return "Cannot stage generated classes"; }
+        }
+        k += 1;
+    }
+    ""
+}
+
+// What the Hilt plugin does after compiling: every class with a generated
+// `Hilt_` base class becomes a subclass of it.
+fn hilt_parents(tmp: &str) -> &str {
+    let mut made: Vec<&str> = Vec.new();
+    let mut r: usize = 0;
+    while r < 2 {
+        let root = sys.join(tmp, if r == 0 { "ksp/java" } else { "generated" });
+        r += 1;
+        made.clear();
+        if !apk.gather(root, ".java", &mut made, 0) { return "Invalid generated sources"; }
+        let mut k: usize = 0;
+        while k < made.len() {
+            let file = made[k];
+            k += 1;
+            let mut slash = len(file);
+            while slash > 0 && file.as_bytes()[slash - 1] != 47 { slash -= 1; }
+            let name = sys.slice(file, slash, len(file) - 5);
+            if !name.starts_with("Hilt_") { continue; }
+            let text = sys.read(file, 4194304);
+            if find(text, 0, "extends BroadcastReceiver") < len(text) { return "Hilt broadcast receivers need Gradle"; }
+            let package = sys.slice(file, len(root) + 1, slash);
+            // `Hilt_Outer_Inner` is the base of the nested class `Outer.Inner`.
+            let mut target = sys.slice(name, 5, len(name));
+            let mut class = sys.join(sys.join(tmp, "classes"), cat(package, target, ".class"));
+            while !sys.is_file(class) && find(target, 0, "_") < len(target) {
+                let at = find(target, 0, "_");
+                target = cat(sys.slice(target, 0, at), "$", sys.slice(target, at + 1, len(target)));
+                class = sys.join(sys.join(tmp, "classes"), cat(package, target, ".class"));
+            }
+            if !sys.is_file(class) { return cat("No class for the Hilt base class ", name, ""); }
+            let error = forge_class.reparent(class, str_concat(package, name));
+            if len(error) > 0 { return error; }
+        }
+    }
+    ""
+}
+
 fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
-    let kt = all(job, "kt");
-    let java = all(job, "java");
+    let mut kt = all(job, "kt");
+    let mut java = all(job, "java");
     let roots = all(job, "root");
     let classpath = joined(&all(job, "cp"), ":");
     let jvm = one(job, "jvm");
     let platform = apk.platform();
+    if all(job, "kspproc").len() > 0 {
+        let start = sys.now_ms();
+        let error = symbols(tmp, job, &roots, cat(platform, ":", classpath), &mut kt, &mut java);
+        if len(error) > 0 { return error; }
+        spent(log, "KSP", start);
+    }
     if kt.len() > 0 {
         let start = sys.now_ms();
         let mut a = String.new();
@@ -2792,11 +3532,19 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         arg(&mut a, cat(platform, ":", classpath));
         arg(&mut a, "-d");
         arg(&mut a, "classes");
+        let plugins = all(job, "kplugin");
+        let mut p: usize = 0;
+        while p < plugins.len() {
+            arg(&mut a, str_concat("-Xplugin=", plugins[p]));
+            p += 1;
+        }
+        args(&mut a, &all(job, "kopt"));
         args(&mut a, &kt);
         args(&mut a, &java);
         args(&mut a, &roots);
         if !sys.write(sys.join(tmp, "kotlin.args"), a.as_str()) { return "Cannot stage Kotlin arguments"; }
-        let mut kotlin = tool(sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", &share("kotlinc", sys.env("BS_KOTLIN_CP"), ""));
+        let kotlinc = one(job, "kotlinc");
+        let mut kotlin = tool(kotlinc, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", &share("kotlinc", kotlinc, ""));
         kotlin.push("@kotlin.args");
         let error = run(&kotlin, tmp, 900000);
         if len(error) > 0 { return error; }
@@ -2827,12 +3575,15 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         arg(&mut a, "-target");
         arg(&mut a, jvm);
         arg(&mut a, "-classpath");
+        // The Hilt components of the app name classes of every library it runs with.
+        let wide = all(job, "kspcp");
+        let seen = if wide.len() > 0 { cat(classpath, ":", joined(&wide, ":")) } else { classpath };
         if str_eq(jvm, "8") {
-            arg(&mut a, cat("classes", ":", classpath));
+            arg(&mut a, cat("classes", ":", seen));
             arg(&mut a, "-bootclasspath");
             arg(&mut a, apk.boot());
         } else {
-            arg(&mut a, cat("classes:", platform, str_concat(":", classpath)));
+            arg(&mut a, cat("classes:", platform, str_concat(":", seen)));
         }
         if roots.len() > 0 {
             arg(&mut a, "-sourcepath");
@@ -2850,6 +3601,10 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         let error = run(&javac, tmp, 900000);
         if len(error) > 0 { return error; }
         spent(log, "Java", start);
+    }
+    if len(one(job, "hilt")) > 0 {
+        let error = hilt_parents(tmp);
+        if len(error) > 0 { return error; }
     }
     ""
 }
@@ -2935,12 +3690,101 @@ fn signature(tmp: &str, classes: &Vec<&str>, kt: &Vec<&str>) -> &str {
     hash
 }
 
-fn d8(tmp: &str, job: &Vec<&str>, inputs: &Vec<&str>, dir: &str) -> &str {
+// The rules D8 follows to send newer Java library calls to the desugared
+// library, unpacked from its configuration archive. "" when the app has none.
+fn desugar_rules(tmp: &str, job: &Vec<&str>) -> &str {
+    let jars = split(one(job, "desugar"), ":");
+    if jars.len() == 0 { return ""; }
+    let inside = "META-INF/desugar/d8/desugar.json";
+    let out = sys.join(tmp, "desugar");
+    if sys.is_file(sys.join(out, inside)) { return sys.join(out, inside); }
+    if !sys.mkdirs(out) { return "\x01Cannot stage the rules of the desugared library"; }
+    let mut i: usize = 0;
+    while i < jars.len() {
+        let mut unzip = apk.command("/usr/bin/unzip");
+        unzip.push("-q"); unzip.push("-o"); unzip.push(jars[i]); unzip.push(inside); unzip.push("-d"); unzip.push(out);
+        if sys.run(&unzip, tmp, "", 60000, 4096).code == 0 && sys.is_file(sys.join(out, inside)) { return sys.join(out, inside); }
+        i += 1;
+    }
+    "\x01The desugared library has no rules for D8"
+}
+
+// The desugared Java library itself as one more DEX file, as Gradle's L8
+// step makes it for a build that is not shrunk.
+fn desugared_library(tmp: &str, job: &Vec<&str>) -> &str {
+    let jars = split(one(job, "desugar"), ":");
+    if jars.len() == 0 { return ""; }
+    let rules = desugar_rules(tmp, job);
+    if rules.starts_with("\x01") { return sys.slice(rules, 1, len(rules)); }
+    let out = sys.join(tmp, "l8");
+    if !sys.mkdirs(out) { return "Cannot stage the desugared library"; }
+    let mut a = tool(d8_jar(), "com.android.tools.r8.L8", &share("d8", d8_jar(), ""));
+    a.push("--lib"); a.push(apk.platform());
+    a.push("--min-api"); a.push(one(job, "min"));
+    a.push("--desugared-lib"); a.push(rules);
+    a.push("--output"); a.push(out);
+    apk.extend(&mut a, &jars);
+    let failed = run(&a, tmp, 900000);
+    if len(failed) > 0 { return failed; }
+    let dir = sys.join(tmp, "dex");
+    let mut n = 2;
+    while sys.is_file(sys.join(dir, cat("classes", int_to_string(n), ".dex"))) { n += 1; }
+    if !sys.is_file(sys.join(dir, "classes.dex")) || !sys.rename(sys.join(out, "classes.dex"), sys.join(dir, cat("classes", int_to_string(n), ".dex"))) {
+        return "Cannot add the desugared library";
+    }
+    ""
+}
+
+fn d8(tmp: &str, job: &Vec<&str>, inputs: &Vec<&str>, dir: &str) -> &str { d8_to(tmp, job, inputs, dir, sys.join(tmp, "dex")) }
+
+// Joins the DEX archives of the libraries a few megabytes at a time, so a
+// large app needs no more memory than a small one. Every run adds its files
+// to `tmp/dex` under the next free names.
+fn merge(tmp: &str, job: &Vec<&str>, archives: &Vec<&str>) -> &str {
+    let mut count = apk.command("/usr/bin/wc");
+    count.push("-c");
+    apk.extend(&mut count, archives);
+    let sizes = split(sys.run(&count, tmp, "", 60000, 4194304).out, "\n");
+    let mut next = 1;
+    let mut i: usize = 0;
+    let mut round = 0;
+    while i < archives.len() {
+        let mut group: Vec<&str> = Vec.new();
+        let mut total: usize = 0;
+        while i < archives.len() && (group.len() == 0 || total < 6291456) {
+            group.push(archives[i]);
+            total += if i < sizes.len() { number(scaffold.trim(sizes[i])) } else { 6291456 };
+            i += 1;
+        }
+        let out = sys.join(tmp, cat("merge", int_to_string(round), ""));
+        if !sys.mkdirs(out) { return "Cannot stage the library DEX"; }
+        let failed = d8_to(tmp, job, &group, tmp, out);
+        if len(failed) > 0 { return failed; }
+        let mut n = 1;
+        loop {
+            let made = sys.join(out, if n == 1 { "classes.dex" } else { cat("classes", int_to_string(n), ".dex") });
+            if !sys.is_file(made) { break; }
+            let kept = sys.join(sys.join(tmp, "dex"), if next == 1 { "classes.dex" } else { cat("classes", int_to_string(next), ".dex") });
+            if !sys.rename(made, kept) { return "Cannot stage the library DEX"; }
+            n += 1;
+            next += 1;
+        }
+        round += 1;
+    }
+    ""
+}
+
+fn d8_to(tmp: &str, job: &Vec<&str>, inputs: &Vec<&str>, dir: &str, out: &str) -> &str {
     let mut a = tool(d8_jar(), "com.android.tools.r8.D8", &share("d8", d8_jar(), ""));
     a.push("--lib");
     a.push(apk.platform());
     a.push("--min-api");
     a.push(one(job, "min"));
+    // Libraries arrive already rewritten; classes are rewritten here.
+    let merge = inputs.len() > 0 && inputs[0].ends_with(".zip");
+    let rules = if merge { "" } else { desugar_rules(tmp, job) };
+    if rules.starts_with("\x01") { return sys.slice(rules, 1, len(rules)); }
+    if len(rules) > 0 { a.push("--desugared-lib"); a.push(rules); }
     let cp = all(job, "dexcp");
     let mut i: usize = 0;
     while i < cp.len() {
@@ -2949,7 +3793,7 @@ fn d8(tmp: &str, job: &Vec<&str>, inputs: &Vec<&str>, dir: &str) -> &str {
         i += 1;
     }
     a.push("--output");
-    a.push(sys.join(tmp, "dex"));
+    a.push(out);
     apk.extend(&mut a, inputs);
     run(&a, dir, 900000)
 }
@@ -2999,9 +3843,14 @@ fn libraries(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
     let dexes = all(job, "dex");
     let excluded = all(job, "exclude");
     let start = sys.now_ms();
-    let error = if len(one(job, "nodex")) > 0 { "" } else { d8(tmp, job, if dexes.len() == jars.len() { &dexes } else { &jars }, tmp) };
+    let dexing = len(one(job, "nodex")) == 0;
+    let error = if !dexing { "" } else if dexes.len() == jars.len() { merge(tmp, job, &dexes) } else { d8(tmp, job, &jars, tmp) };
     if len(error) > 0 { return error; }
-    if len(one(job, "nodex")) == 0 { spent(log, "Merge library DEX", start); }
+    if dexing { spent(log, "Merge library DEX", start); }
+    let l8 = sys.now_ms();
+    let failed = desugared_library(tmp, job);
+    if len(failed) > 0 { return failed; }
+    if len(one(job, "desugar")) > 0 { spent(log, "Desugared library", l8); }
     let files = sys.now_ms();
     let tree = sys.join(tmp, "jres");
     let mut i: usize = 0;

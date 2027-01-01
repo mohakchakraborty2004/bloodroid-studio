@@ -129,7 +129,9 @@ pub fn base(build_type: &str, flavors: &str, conf: &str) -> &str {
 // the same name of an earlier one.
 pub fn scoped(array: &str, build_type: &str, flavors: &str) -> &str {
     let all = items(array);
-    let order = scopes(build_type, flavors);
+    let mut order = scopes(build_type, flavors);
+    // What a variant callback adds comes last and wins.
+    order.push("variants");
     let mut names: Vec<&str> = Vec.new();
     let mut kept: Vec<&str> = Vec.new();
     let mut o: usize = 0;

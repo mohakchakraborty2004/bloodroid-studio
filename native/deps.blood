@@ -623,7 +623,7 @@ fn graph(request: &str) -> &str {
     mem.put(&mut a.out,"]");
     let mut dexing: i64 = 0;
     if options.predex && fetch {
-        if !deps_dex.run(&mut w,&mut dexed,options.min_sdk) { return refused(&mut w); }
+        if !deps_dex.run(&mut w,&mut dexed,options.min_sdk,json.get(request,"desugarRules")) { return refused(&mut w); }
         dexing = sys.now_ms() - unpacking;
         mem.put(&mut a.out,",\n\"dex\":[");
         let mut d: usize = 0;

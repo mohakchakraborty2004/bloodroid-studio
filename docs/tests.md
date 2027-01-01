@@ -52,8 +52,8 @@ uninstalled, because that deletes its data: the panel says so and stops.
 
 ### Modules that need Gradle
 
-A module that Studio cannot compile itself, for example one with Compose or
-KSP, runs the same selection through the Gradle build of the project. The
+A module that Studio cannot compile itself, for example one with kapt or with
+symbol processors for its tests (`kspTest`), runs the same selection through the Gradle build of the project. The
 panel starts with the reason, and the results look the same. Gradle runs
 without a daemon, so none of it stays in memory after the run. This is much
 slower.

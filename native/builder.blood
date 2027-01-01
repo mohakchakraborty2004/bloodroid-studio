@@ -19,6 +19,7 @@ mod forge_zip;
 mod forge_manifest;
 mod forge_res;
 mod forge_binding;
+mod forge_class;
 mod forge_pack;
 mod forge_abi;
 mod ndk_tools;

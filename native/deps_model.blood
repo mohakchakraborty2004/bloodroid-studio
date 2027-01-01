@@ -5,6 +5,7 @@
 //  "variant":{"buildType":"debug","flavors":["demo"]},
 //  "catalog":"gradle/libs.versions.toml",
 //  "force":["group:name:version"],
+//  "jvm":true,                    the libraries run on a desktop JVM (build tools)
 //  "kotlin":true,                 the root applies the Kotlin plugin (default)
 //  "consistentResolution":true,   compile versions follow runtime (default,
 //                                 as the Android plugin did before 9.0)

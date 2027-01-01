@@ -1036,15 +1036,21 @@ fn plugin_entry(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) 
     if id.kind == 11 {
         let colon = find(id.s, 0, ":");
         if id.s.starts_with("com.android.") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02agp", sub(id.s, colon + 1, len(id.s))); }
+        if id.s.starts_with("org.jetbrains.kotlin.") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02kgp", sub(id.s, colon + 1, len(id.s))); }
+        if id.s.starts_with("com.google.devtools.ksp:") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02ksp", sub(id.s, colon + 1, len(id.s))); }
         id = val(1, sub(id.s, 0, colon));
     }
     if !scalar(&id) {
         blame(m, sc, st, "plugin", &id);
         return;
     }
-    if scalar(&id) && id.s.starts_with("com.android.") && version != 0 {
+    if scalar(&id) && (id.s.starts_with("com.android.") || id.s.starts_with("org.jetbrains.kotlin.")) && version != 0 {
         let v = eval(sc, version, m, e);
-        if scalar(&v) { set(&mut e.xk, &mut e.xv, "\x02agp", v.s); }
+        if scalar(&v) { set(&mut e.xk, &mut e.xv, if id.s.starts_with("com.android.") { "\x02agp" } else { "\x02kgp" }, v.s); }
+    }
+    if scalar(&id) && str_eq(id.s, "com.google.devtools.ksp") && version != 0 {
+        let v = eval(sc, version, m, e);
+        if scalar(&v) { set(&mut e.xk, &mut e.xv, "\x02ksp", v.s); }
     }
     if apply { apply_plugin(m, e, sc, st, id.s); }
 }
@@ -1575,7 +1581,20 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
     else if scope == 9 {
         let p = prop(h);
         if str_eq(p, "jvmTarget") { java_level(sc, st, m, e, "kt.jvmTarget", "Kotlin jvmTarget"); }
-        else if !word(" freeCompilerArgs allWarningsAsErrors languageVersion apiVersion optIn suppressWarnings progressiveMode javaParameters moduleName extraWarnings ", p) {
+        else if str_eq(p, "freeCompilerArgs") || str_eq(p, "optIn") { text_list(sc, st, str_concat("kt.", p), str_concat("Kotlin ", p), m, e); }
+        else if word(" progressiveMode javaParameters moduleName ", p) { store(sc, st, m, e, str_concat("kt.", p), str_concat("Kotlin ", p)); }
+        else if str_eq(p, "languageVersion") || str_eq(p, "apiVersion") {
+            // `KotlinVersion.KOTLIN_2_1`, or "2.1" in the older options.
+            let t = quoted(sc, st);
+            let at = find(t, 0, "KOTLIN_") + 7;
+            if at < len(t) {
+                let mut end = at;
+                while end < len(t) && (byte(t, end) == 95 || (byte(t, end) >= 48 && byte(t, end) <= 57)) { end += 1; }
+                set(&mut m.keys, &mut m.vals, str_concat("kt.", p), scaffold.replace(sub(t, at, end), "_", "."));
+            } else { store(sc, st, m, e, str_concat("kt.", p), str_concat("Kotlin ", p)); }
+        }
+        // These only decide which warnings are shown or stop the build.
+        else if !word(" allWarningsAsErrors suppressWarnings extraWarnings verbose ", p) {
             why(m, sc, st, cat("Kotlin option ", h, " is not understood"));
         }
     }
@@ -1664,6 +1683,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         }
     }
     else if scope == 43 { components(sc, st, h, m, e); }
+    else if scope == 80 || scope == 81 { processing(sc, st, scope, h, m, e); }
     else if scope == 48 { variant_put(sc, st, name, h, m, e); }
     else if scope == 46 || scope == 45 || scope == 47 { }
     else if scope == 50 {
@@ -1733,9 +1753,84 @@ fn configure(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
         else if str_eq(by, "java") { run(sc, inner, 15, "", m, e); }
         return;
     }
+    if str_eq(tail(type_name(sc, a)), "ComposeCompilerGradlePluginExtension") { compose_options(sc, inner, m, e); return; }
     let target = by_type(type_name(sc, a), m);
     if target.kind != 20 { return; }
     run(sc, inner, target.flag, target.s, m, e);
+}
+
+fn lines_into(text: &str, out: &mut Vec<&str>) {
+    let mut at: usize = 0;
+    while at < len(text) {
+        let end = find(text, at, "\n");
+        if end > at { out.push(sub(text, at, end)); }
+        at = end + 1;
+    }
+}
+
+// A list setting as lines under `key`: `x = listOf(..)`, `x += ".."`,
+// `x.add(..)` and `x.addAll(..)`.
+fn text_list(sc: &gradle_syntax.Script, st: usize, key: &str, label: &str, m: &mut Mod, e: &mut Env) {
+    let assigned = kind(sc, st) == 10;
+    let called = tail(head(sc, st));
+    let fresh = (assigned && sc.nodes[st].flag == 0) || str_eq(called, "set") || str_eq(called, "setAll");
+    let mut list = String.new();
+    if !fresh { list.push_str(get(&m.keys, &m.vals, key)); }
+    let mut c = child(sc, st, 1);
+    while c != 0 {
+        let v = eval(sc, c, m, e);
+        if scalar(&v) { list.push_str(cat(v.s, "\n", "")); }
+        else if v.kind == 5 {
+            let mut i: usize = 0;
+            while i < v.items.len() {
+                let item = unpack(v.items[i]);
+                if !scalar(&item) { blame(m, sc, st, label, &item); return; }
+                list.push_str(cat(item.s, "\n", ""));
+                i += 1;
+            }
+        } else if v.kind != 4 { blame(m, sc, st, label, &v); return; }
+        c = if assigned { 0 } else { sc.nodes[c].next };
+    }
+    set(&mut m.keys, &mut m.vals, key, list.as_str());
+}
+
+// The Compose compiler: what changes the code it writes is kept as options of
+// its plugin. Reports, metrics and helpers around them are passed over.
+fn compose_options(sc: &gradle_syntax.Script, block: usize, m: &mut Mod, e: &mut Env) {
+    let mut s = sc.nodes[block].first;
+    while s != 0 {
+        let h = head(sc, s);
+        let p = prop(h);
+        if str_eq(p, "stabilityConfigurationFile") || str_eq(p, "stabilityConfigurationFiles") {
+            text_list(sc, s, "cc.stability", "the Compose stability configuration", m, e);
+        }
+        else if word(" includeSourceInformation generateFunctionKeyMetaClasses includeTraceMarkers ", p) { store(sc, s, m, e, str_concat("cc.", p), str_concat("composeCompiler.", p)); }
+        else if str_eq(p, "featureFlags") || str_eq(p, "enableStrongSkippingMode") {
+            let t = sub(sc.s, sc.nodes[s].a, extent(sc, s));
+            if str_eq(p, "enableStrongSkippingMode") { why(m, sc, s, "composeCompiler.enableStrongSkippingMode is not understood"); }
+            let mut at = find(t, 0, "ComposeFeatureFlag.");
+            if at >= len(t) && str_eq(p, "featureFlags") { why(m, sc, s, cat("Compose feature flags are computed by ", quoted(sc, s), "")); }
+            let mut flags = String.new();
+            flags.push_str(get(&m.keys, &m.vals, "cc.flags"));
+            while at < len(t) {
+                let start = at + 19;
+                let mut end = start;
+                while end < len(t) && (upper(byte(t, end)) || (byte(t, end) >= 97 && byte(t, end) <= 122)) { end += 1; }
+                let off = sub(t, end, len(t)).starts_with(".disabled");
+                flags.push_str(cat(if off { "-" } else { "" }, sub(t, start, end), "\n"));
+                at = find(t, end, "ComposeFeatureFlag.");
+            }
+            set(&mut m.keys, &mut m.vals, "cc.flags", flags.as_str());
+        }
+        else {
+            // Something around a setting, such as a condition, would hide it.
+            let t = sub(sc.s, sc.nodes[s].a, extent(sc, s));
+            if t.contains("stabilityConfiguration") || t.contains("featureFlags") || t.contains("includeSourceInformation") {
+                why(m, sc, s, cat("the Compose compiler is configured by code: ", quoted(sc, s), ""));
+            }
+        }
+        s = sc.nodes[s].next;
+    }
 }
 
 // Variant callbacks cannot run natively. They are safe to skip unless they
@@ -1764,6 +1859,7 @@ fn components(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
     }
     // What is left can only add BuildConfig fields, for every variant.
     if str_eq(h, "onVariants") && t.contains("buildConfigFields") {
+        if arg(sc, st, 0) != 0 { why(m, sc, st, cat("a variant callback adds BuildConfig fields to some variants only: ", quoted(sc, st), "")); return; }
         let item = recv(46, "");
         enter(sc, inner, &item, h, 46, "", m, e);
     }
@@ -1783,7 +1879,7 @@ fn variant_put(sc: &gradle_syntax.Script, st: usize, what: &str, h: &str, m: &mu
         return;
     }
     m.fscope.push("variants");
-    m.fkind.push("buildConfig");
+    m.fkind.push("buildConfigField");
     m.ftype.push(ty.s);
     m.fname.push(key.s);
     m.fvalue.push(value.s);
@@ -1802,9 +1898,7 @@ fn statement_at(sc: &gradle_syntax.Script, st: usize, scope: i32, h: &str, m: &m
         if str_eq(p, "sourceCompatibility") || str_eq(p, "targetCompatibility") { java_level(sc, st, m, e, str_concat("co.", p), str_concat("compileOptions.", p)); }
         else if str_eq(p, "coreLibraryDesugaringEnabled") { store(sc, st, m, e, "co.desugar", "compileOptions.coreLibraryDesugaringEnabled"); }
     }
-    else if scope == 9 {
-        if str_eq(prop(h), "jvmTarget") { java_level(sc, st, m, e, "kt.jvmTarget", "Kotlin jvmTarget"); }
-    }
+    else if scope == 9 { dispatch(sc, st, 9, "", h, m, e); }
 }
 
 fn container(sc: &gradle_syntax.Script, st: usize, scope: i32, item: &str, m: &mut Mod, e: &mut Env) {
@@ -1839,6 +1933,69 @@ fn dimensions(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
 fn queue_filter(sc: &gradle_syntax.Script, block: usize, selector: usize, m: &mut Mod) {
     if !has(&m.plugins, "com.android.application") || sc.id < 0 { return; }
     m.vf_s.push(sc.id); m.vf_n.push(block); m.vf_sel.push(selector); m.vf_env.push(capture(m));
+}
+
+// `ksp { arg(name, value) }` and `room { schemaDirectory(path) }`: options of
+// the symbol processors. Other settings of these blocks change no output.
+fn processing(sc: &gradle_syntax.Script, st: usize, scope: i32, h: &str, m: &mut Mod, e: &mut Env) {
+    if scope == 80 && str_eq(h, "arg") {
+        let k = eval(sc, arg(sc, st, 0), m, e);
+        let v = eval(sc, arg(sc, st, 1), m, e);
+        if !scalar(&k) || !scalar(&v) { why(m, sc, st, cat("a KSP argument is computed by ", quoted(sc, st), "")); return; }
+        set(&mut m.keys, &mut m.vals, str_concat("ksp.", k.s), v.s);
+    }
+    if scope == 81 && str_eq(prop(h), "generateKotlin") { store(sc, st, m, e, "ksp.room.generateKotlin", "room.generateKotlin"); }
+    if scope == 81 && str_eq(h, "schemaDirectory") {
+        let v = eval(sc, arg(sc, st, 0), m, e);
+        if !scalar(&v) || arg(sc, st, 1) != 0 { why(m, sc, st, cat("the Room schema directory is computed by ", quoted(sc, st), "")); return; }
+        set(&mut m.keys, &mut m.vals, "room.schema", v.s);
+    }
+}
+
+// The Protobuf plugin: the compiler it downloads (`pb.protoc`), the languages
+// it writes (`pb.lang.<name>`: "+" and the options, or "-" when removed) and
+// whether it runs compiler plugins. `ctx` is 0 in the block, 1 in `protoc`
+// and 2 in `builtins`, wherever the build script nests them.
+fn proto(sc: &gradle_syntax.Script, block: usize, ctx: i32, m: &mut Mod, e: &mut Env) {
+    let mut s = sc.nodes[block].first;
+    while s != 0 {
+        let h = tail(head(sc, s));
+        let inner = body(sc, s);
+        if ctx == 0 && str_eq(h, "protoc") && inner != 0 { proto(sc, inner, 1, m, e); }
+        else if ctx == 1 {
+            if str_eq(prop(h), "artifact") {
+                let v = eval(sc, value_node(sc, s), m, e);
+                if v.kind == 7 || scalar(&v) { set(&mut m.keys, &mut m.vals, "pb.protoc", v.s); }
+                else { blame(m, sc, s, "protobuf.protoc.artifact", &v); }
+            }
+            else if str_eq(prop(h), "path") { set(&mut m.keys, &mut m.vals, "pb.local", "true"); }
+        }
+        else if ctx != 2 && str_eq(h, "plugins") && inner != 0 {
+            if sc.nodes[inner].first != 0 { set(&mut m.keys, &mut m.vals, "pb.plugins", "true"); }
+        }
+        else if ctx != 2 && str_eq(h, "builtins") && inner != 0 { proto(sc, inner, 2, m, e); }
+        else if ctx == 2 && len(h) > 0 {
+            let mut name = h;
+            if word(" named register create id getByName maybeCreate remove ", h) {
+                let v = eval(sc, arg(sc, s, 0), m, e);
+                if !scalar(&v) { why(m, sc, s, cat("a Protobuf language is computed by ", quoted(sc, s), "")); return; }
+                name = v.s;
+            }
+            let mut options = if str_eq(h, "remove") { "-" } else { "+" };
+            let mut o = if inner != 0 { sc.nodes[inner].first } else { 0 };
+            while o != 0 {
+                if str_eq(tail(head(sc, o)), "option") {
+                    let v = eval(sc, arg(sc, o, 0), m, e);
+                    if !scalar(&v) { why(m, sc, o, cat("a Protobuf option is computed by ", quoted(sc, o), "")); return; }
+                    options = cat(options, if len(options) > 1 { "," } else { "" }, v.s);
+                }
+                o = sc.nodes[o].next;
+            }
+            set(&mut m.keys, &mut m.vals, str_concat("pb.lang.", name), options);
+        }
+        else if inner != 0 { proto(sc, inner, ctx, m, e); }
+        s = sc.nodes[s].next;
+    }
 }
 
 // Packaging rules: the files of libraries that stay out of the APK, that are
@@ -2325,6 +2482,7 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
                     if kind(sc, s3) == 6 && str_eq(head(sc, s3), "classpath") && arg(sc, s3, 0) != 0 {
                         let v = eval(sc, arg(sc, s3, 0), m, e);
                         if (v.kind == 1 || v.kind == 7) && v.s.starts_with("com.android.tools.build:gradle:") { set(&mut e.xk, &mut e.xv, "\x02agp", sub(v.s, 31, len(v.s))); }
+                        if (v.kind == 1 || v.kind == 7) && v.s.starts_with("org.jetbrains.kotlin:kotlin-gradle-plugin:") { set(&mut e.xk, &mut e.xv, "\x02kgp", sub(v.s, 42, len(v.s))); }
                     }
                     s3 = sc.nodes[s3].next;
                 }
@@ -2349,6 +2507,11 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
     }
     if k == 6 && word(" check require repositories ", h) { return; }
     if inner != 0 && count(sc, st) == 2 && len(h) > 0 && !h.contains(".") {
+        // What the symbol processors are told decides the code they write.
+        if str_eq(h, "ksp") { run(sc, inner, 80, "", m, e); }
+        if str_eq(h, "room") { run(sc, inner, 81, "", m, e); }
+        if str_eq(h, "protobuf") { proto(sc, inner, 0, m, e); }
+        if str_eq(h, "composeCompiler") { compose_options(sc, inner, m, e); }
         // A block that belongs to a plugin. Checked once all plugins are known.
         m.blocks.push(h);
         m.block_why.push(cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), cat(": block '", h, "' "), "does not belong to a supported plugin"));
@@ -2661,6 +2824,32 @@ fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut 
         i += 1;
     }
     if !any { why(m, sc, st, cat("dependency is not understood: ", quoted(sc, st), "")); }
+}
+
+// The version of the Kotlin Gradle plugin, which is the Kotlin compiler the
+// project is built with. "" when the build scripts do not write it.
+pub fn kotlin_version(e: &Env) -> &str { tool_version(e, "\x02kgp", "org.jetbrains.kotlin.") }
+
+// The version of KSP, which also names its Kotlin analysis.
+pub fn ksp_version(e: &Env) -> &str { tool_version(e, "\x02ksp", "com.google.devtools.ksp:") }
+
+fn tool_version(e: &Env, slot: &str, prefix: &str) -> &str {
+    let known = get(&e.xk, &e.xv, slot);
+    if len(known) > 0 { return known; }
+    let mut c: usize = 0;
+    while c < e.cats.len() {
+        let mut j: usize = 0;
+        while j < e.cats[c].pk.len() {
+            let p = gradle_toml.plugin(&e.cats[c], e.cats[c].pk[j]);
+            if p.starts_with(prefix) {
+                let v = sub(p, find(p, 0, ":") + 1, len(p));
+                if len(v) > 0 { return v; }
+            }
+            j += 1;
+        }
+        c += 1;
+    }
+    ""
 }
 
 pub fn agp_version(e: &Env) -> &str {
@@ -3234,6 +3423,8 @@ fn type_scope(ty: &str) -> i32 {
     if str_eq(t, "ProviderFactory") { return 41; }
     if str_eq(t, "ProjectLayout") { return 47; }
     if str_eq(t, "PluginManager") { return 40; }
+    if str_eq(t, "KspExtension") { return 80; }
+    if str_eq(t, "RoomExtension") { return 81; }
     -1
 }
 
@@ -3411,6 +3602,11 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
     }
     if scope == 9 {
         if str_eq(name, "jvmTarget") { return key_value(m, "kt.jvmTarget"); }
+        if str_eq(name, "freeCompilerArgs") || str_eq(name, "optIn") {
+            let mut out = val(5, "");
+            lines_into(get(&m.keys, &m.vals, str_concat("kt.", name)), &mut out.items);
+            return out;
+        }
         return sink();
     }
     if scope == 50 {
@@ -4413,6 +4609,8 @@ fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut M
     }
     if base.kind == 7 || base.kind == 11 || base.kind == 6 {
         if word(" copy get asProvider ", name) { return copy(base); }
+        // A library written out is its coordinates.
+        if base.kind == 7 && str_eq(name, "toString") { return val(1, base.s); }
     }
     if base.kind == 26 {
         if word(" use withCloseable withStream withReader ", name) {
@@ -4965,6 +5163,11 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
     if str_eq(cname, "load") && kind(sc, rnode) == 4 && arg(sc, st, 0) != 0 && load_into(sc, text(sc, rnode), arg(sc, st, 0), m, e) { return true; }
     let scoped = block != 0 && word(" apply run also let configureEach all forEach each whenObjectAdded ", cname) && count(sc, st) == 2;
     if !scoped && !rooted(first, scope, m, e) { return false; }
+    // `options.freeCompilerArgs.add(..)` changes the list of its owner.
+    if kind(sc, rnode) == 5 && word(" freeCompilerArgs optIn ", text(sc, rnode)) && word(" add addAll set ", cname) {
+        let owner = eval(sc, child(sc, rnode, 0), m, e);
+        if owner.kind == 20 && owner.flag == 9 { text_list(sc, st, str_concat("kt.", text(sc, rnode)), str_concat("Kotlin ", text(sc, rnode)), m, e); return true; }
+    }
     let base = eval(sc, rnode, m, e);
     if base.kind == 22 { return true; }
     if scoped {

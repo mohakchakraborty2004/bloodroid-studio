@@ -33,6 +33,22 @@ external libraries.
 - Native code with CMake and `ndk-build`, prefab packages, ABI filters,
   prebuilt libraries and those of Android libraries. See [Native
   code](native-builds.md).
+- Kotlin with the compiler version the project names, its compiler options
+  (`freeCompilerArgs`, `optIn`, language version) and the Compose,
+  serialization and parcelize compiler plugins. The Compose stability file
+  and feature flags are followed.
+- Symbol processors (`ksp`), such as Room, Moshi and Hilt. They run in KSP's
+  own process with at most 1 GiB of heap, before the module compiles. With
+  the Hilt plugin, each entry point then gets its generated base class, as
+  Gradle's transform does.
+- Core library desugaring. Each library is rewritten once and kept, and the
+  desugared Java library is one more DEX file.
+- Protobuf sources, Java and Kotlin, with the `protoc` version the project
+  names. It is downloaded once from Maven Central and checked against the
+  published checksum.
+- The resources that the Google Services, Crashlytics and OSS licences
+  plugins add to a debug build.
+- Files in `src/main/resources`.
 - Maven dependencies of every module, including Android libraries, through
   the [native resolver](dependencies.md). Resources and manifests go through
   [aapt2 and the manifest merger](android-resources.md).
@@ -43,12 +59,13 @@ The same graph compiles the [tests](tests.md) of a module.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
-source sets, Compose, data binding, AIDL, Kotlin annotation processors
-(kapt, KSP), core library desugaring, packaging rules that merge files, file
-dependencies, a Java level above Studio's JDK, plugins the graph does not
-know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
-debug builds](android-build.md), and a single app with custom scripts keeps
-its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
+source sets of the variant that is built, data binding, AIDL, kapt,
+Protobuf compiler plugins such as gRPC, core library desugaring in a release
+or an App Bundle, packaging rules that merge files, file dependencies, a Java
+level above Studio's JDK, plugins the graph does not know, and a module the
+project model could not read. A generated single app keeps the direct build
+described in [Android debug builds](android-build.md), and a single app with
+custom scripts keeps its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
 with modules.
 
 ## What runs again
@@ -93,7 +110,8 @@ one after the other. The scheduler starts another node only when both hold:
 - fewer nodes run than this process has cores (`taskset` and container
   limits count), and
 - the jobs fit in the memory for jobs. A Kotlin module counts as 768 MiB,
-  a Java module or the `R` classes as 384 MiB, the libraries as 640 MiB.
+  one with symbol processors as 1280 MiB, a Java module or the `R` classes as
+  384 MiB, the libraries as 640 MiB.
 
 The memory for jobs is what the system reports as available, inside every
 cgroup limit that applies, less 512 MiB for the editor and the system. On a
@@ -237,6 +255,38 @@ module `R` classes carry the symbols of their own dependencies, as Gradle's
 do. DEX files are per module (45 against 23). Both APKs install and
 start on an Android 15 emulator and show the same first screen.
 
+### A Kotlin and Compose app: Now in Android
+
+Now in Android (Kotlin, Compose, Hilt, Room, Protobuf, serialization, KSP2,
+core library desugaring, Google services, AGP 9 with its built-in Kotlin)
+builds its `demoDebug` variant with no Gradle run: 29 build steps, 195
+libraries.
+
+| Build | Time | Conditions |
+| --- | --- | --- |
+| Clean, libraries already converted to DEX | 145 to 153 s | 4 cores, no memory cap |
+| First ever, libraries included | 662 s, 342 s of it the one-time conversion of libraries | 5 GB cap, other work on the machine |
+
+Gradle's own first build took 414 s in other conditions, so these numbers do
+not compare the two. The slow first conversion starts one D8 process per
+library.
+
+The APK against Gradle's: no class that Gradle lacks, and 4 missing, all of
+them the empty `R` of one library. Resources have 0 differences, the manifest
+has the same 52 elements with the ones from libraries in another order, and
+only `app-metadata.properties` and two JaCoCo files are missing. All 36,094
+shared classes have the same superclass. Members differ by name in 12 library
+classes, and Gradle has 234 more static initializers. Not compared: 170 classes
+of the JaCoCo agent, 827 platform stubs and 80 desugaring helpers. Gradle's APK
+carries coverage instrumentation, which is most of why it is larger (36.0 MB
+against 24.4 MB).
+
+Both APKs start on an Android 15 emulator without a crash and show the same
+"For you" and "Interests" screens. The median of three cold starts is 2.2 s
+here and 2.4 s for Gradle's.
+
+![Now in Android, For you and Interests, each built here (left) and by Gradle (right)](images/nowinandroid-native-build.png)
+
 ## Limits
 
 - Kotlin and Java compile with the command-line compilers here. The warm
@@ -248,6 +298,12 @@ start on an Android 15 emulator and show the same first screen.
 - D8 runs per module without a merge. A class that D8 synthesizes for the
   whole program, such as a `java.lang.Record` stub below API 34, can appear
   in two DEX files.
+- Two plugins change classes in Gradle's debug build and do nothing here:
+  Firebase Performance (automatic network and `@AddTrace` timing; the build
+  log says so) and test coverage (the JaCoCo agent of
+  `enableAndroidTestCoverage`).
+- The Room plugin's schema files are not written to the project.
+- `allWarningsAsErrors` is not applied: warnings never stop a build here.
 - A project with more than 90 modules uses Gradle: it would need a DEX merge
   step, which is not there.
 - Libraries are merged into the manifest in the order the resolver lists

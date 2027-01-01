@@ -35,7 +35,20 @@ function report(label, left, right) {
   different += left.length + right.length
 }
 console.log(`DEX files: ours ${ours.dex}, Gradle ${gradle.dex}. Classes: ours ${ours.classes.size}, Gradle ${gradle.classes.size}`)
-report('Classes', minus(ours.classes, gradle.classes).filter(n => !synthetic(n)), minus(gradle.classes, ours.classes).filter(n => !synthetic(n)))
+// Classes that are no part of the app or its libraries: the coverage agent of
+// a build with test coverage on, the platform stubs D8 adds for new APIs when
+// Gradle merges, and the numbered helpers of the desugared Java library.
+const aside = [
+  ['test coverage agent', n => /^L(org\/jacoco|com\/vladium\/emma)\//.test(n)],
+  ['platform stubs', n => /^L(android|dalvik)\//.test(n)],
+  ['desugaring helpers', n => /^Lj\$\/.*\$\d+;$/.test(n) || /^L(j\$\/)?com\/android\/tools\/r8\//.test(n)],
+]
+const real = n => !synthetic(n) && !aside.some(([, test]) => test(n))
+for (const [label, test] of aside) {
+  const left = minus(ours.classes, gradle.classes).filter(test).length, right = minus(gradle.classes, ours.classes).filter(test).length
+  if (left || right) console.log(`Not compared, ${label}: ${left} only in ours, ${right} only in Gradle's`)
+}
+report('Classes', minus(ours.classes, gradle.classes).filter(real), minus(gradle.classes, ours.classes).filter(real))
 report('Packaged files', minus(ours.files, gradle.files), minus(gradle.files, ours.files))
 report('Resources', minus(new Set(ours.table), new Set(gradle.table)), minus(new Set(gradle.table), new Set(ours.table)))
 // The elements of a manifest, each with everything below it. Libraries are

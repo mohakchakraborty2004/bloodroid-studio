@@ -136,8 +136,9 @@ window, at about 250 MiB, an app of this size does not.
 ## When Gradle still builds
 
 The [limits of the module graph](module-builds.md) hold for every variant.
-Compose, KSP, kapt, Hilt, data binding, core library desugaring and Kotlin
-Multiplatform modules need Gradle. Studio then runs `assemble<Variant>` or
+kapt, data binding and Kotlin Multiplatform modules need Gradle, and in a
+release or an App Bundle also core library desugaring and the licence list
+of the OSS licences plugin. Studio then runs `assemble<Variant>` or
 `bundle<Variant>` and the log starts with the reason.
 
 Left out of the outputs, without effect on the app:
