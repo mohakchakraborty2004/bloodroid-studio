@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Apoya el proyecto** · **[Buy Me a Coffee][coffee]** · **[Únete a nuestro Discord][discord]**
+
 **Español** · [English][en] · **[Los 21 idiomas][languages]**
 
 Bloodroid Studio es un IDE de escritorio para desarrollar aplicaciones Android. La interfaz de Electron se ejecuta en un entorno aislado y se conecta a un backend nativo escrito en Blood.
 
 Puedes editar Java, Kotlin y XML, buscar en los cambios sin guardar, consultar diagnósticos y previsualizar diseños sin conexión, incluso sin el SDK de Android.
 
-**Apoya el proyecto** · [Buy Me a Coffee][coffee] · [Únete a nuestro Discord][discord]
-
 ## Descargas
 
 | Plataforma | Descarga | Instalación |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Abre el paquete en [App Center][install]. Ubuntu instala las herramientas para compilar sin conexión el proyecto de ejemplo en Java. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Abre el paquete en [App Center][install]. Ubuntu instala las herramientas para compilar sin conexión el proyecto de ejemplo en Java.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Descomprime el archivo y arrastra **Bloodroid Studio.app** a la carpeta Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Descomprime el archivo y arrastra **Bloodroid Studio.app** a la carpeta Applications. |
 | Windows · x64 · Portable · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Descomprime todo el archivo en una ruta local corta que solo contenga caracteres ASCII, como `C:\Bloodroid`. Las rutas de los proyectos también deben contener solo caracteres ASCII. Ejecuta `Bloodroid Studio.exe`. |
@@ -27,7 +27,7 @@ Actualiza manualmente desde [GitHub Releases][releases]. La versión 0.3.2 para 
 
 ![Edición del diseño XML de Orbit junto a su vista previa en tiempo real][workspace]
 
-## Compilaciones más rápidas · Bloodroid Studio 0.3.2
+## Compilaciones más rápidas · [Bloodroid Studio 0.3.2][release-032]
 
 Las apps de Kotlin y Java se compilan más rápido en 0.3.2. Kotlin se compila de forma incremental en un asistente de compilación de corta duración que se cierra al terminar, los recursos se enlazan con aapt2, los archivos de compilación de Gradle se leen de forma nativa y las apps con varios módulos se compilan sin Gradle.
 
@@ -60,6 +60,8 @@ Las mismas compilaciones limitadas a 2 núcleos de CPU y 4 GiB de memoria:
 | Herramientas de compilación que quedan en memoria tras compilar | Ninguna | Ninguna |
 
 Medias de cinco rondas intercaladas en una VM Linux de cuatro núcleos, con apps de ejemplo generadas. Windows 0.2.0 no incluye estos cambios. [Método y resultados][perf] · 2027-01-01
+
+Tras actualizar Studio, el JDK o Kotlin, el archivo de clases del compilador vuelve a estar disponible cuando la configuración instala un componente. Sin el archivo, la primera compilación de un proyecto Kotlin nuevo tarda más. Las mediciones corresponden a pequeñas apps de ejemplo en Linux.
 
 También es nuevo: un panel de Logcat en vivo, un depurador nativo para Kotlin y Java, y un despliegue que comprueba lo que está instalado e instala una sola vez.
 
@@ -142,6 +144,7 @@ Bloodroid Studio se distribuye bajo la [Apache License 2.0][license]. Los paquet
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

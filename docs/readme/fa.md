@@ -2,6 +2,8 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**از پروژه حمایت کنید** · **[Buy Me a Coffee][coffee]** · **[در Discord به ما بپیوندید][discord]**
+
 <div dir="rtl">
 
 **فارسی** · [English][en] · **[همهٔ 21 زبان][languages]**
@@ -10,13 +12,11 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 حتی بدون Android SDK هم می‌توانید به‌صورت آفلاین فایل‌های Java، Kotlin و XML را ویرایش کنید، در تغییرات ذخیره‌نشده جست‌وجو کنید، خطاها و هشدارها را بررسی کنید و پیش‌نمایش چیدمان‌ها را ببینید.
 
-**از پروژه حمایت کنید** · [Buy Me a Coffee][coffee] · [در Discord به ما بپیوندید][discord]
-
 ## دانلودها
 
 | پلتفرم | دانلود | نصب |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | بسته را در [App Center][install] باز کنید. اوبونتو ابزارهای لازم برای ساخت آفلاین پروژهٔ نمونهٔ Java را نصب می‌کند. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | بسته را در [App Center][install] باز کنید. اوبونتو ابزارهای لازم برای ساخت آفلاین پروژهٔ نمونهٔ Java را نصب می‌کند.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
 | Windows · x64 · قابل حمل · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | همهٔ فایل‌ها را در یک مسیر محلی کوتاه مانند `C:\Bloodroid` از حالت فشرده خارج کنید. در این مسیر و مسیر پروژه‌ها فقط از نویسه‌های ASCII استفاده کنید. سپس `Bloodroid Studio.exe` را اجرا کنید. |
@@ -29,7 +29,7 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 ![ویرایش چیدمان XML برنامهٔ Orbit در کنار پیش‌نمایش زندهٔ آن][workspace]
 
-## بیلدهای سریع‌تر · Bloodroid Studio 0.3.2
+## بیلدهای سریع‌تر · [Bloodroid Studio 0.3.2][release-032]
 
 برنامه‌های Kotlin و Java در نسخهٔ 0.3.2 سریع‌تر ساخته می‌شوند. Kotlin به‌صورت افزایشی در یک دستیار ساختِ کوتاه‌عمر کامپایل می‌شود که با پایان ساخت بسته می‌شود، منابع با aapt2 پیوند می‌خورند، فایل‌های ساخت Gradle به‌طور بومی خوانده می‌شوند و برنامه‌های چندماژوله بدون Gradle ساخته می‌شوند.
 
@@ -62,6 +62,8 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 | ابزارهای ساختی که پس از ساخت در حافظه می‌مانند | هیچ | هیچ |
 
 میانگین پنج دورِ یک‌درمیان روی یک ماشین مجازی Linux با چهار هسته، با برنامه‌های نمونهٔ تولیدشده. نسخهٔ 0.2.0 برای Windows این تغییرات را ندارد. [روش آزمون و نتایج][perf] · 2027-01-01
+
+پس از به‌روزرسانی Studio، JDK یا Kotlin، آرشیو کلاس‌های کامپایلر زمانی دوباره در دسترس است که بخش راه‌اندازی یک مؤلفه نصب کند. بدون آرشیو، نخستین ساخت پروژهٔ جدید Kotlin کندتر است. اندازه‌گیری‌ها با برنامه‌های نمونهٔ کوچک در Linux انجام شدند.
 
 همچنین تازه: پنل زندهٔ Logcat، دیباگر بومی برای Kotlin و Java، و استقراری که نسخهٔ نصب‌شده را بررسی می‌کند و فقط یک بار نصب می‌کند.
 
@@ -158,6 +160,7 @@ Bloodroid Studio تحت [Apache License 2.0][license] منتشر می‌شود. 
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

@@ -98,6 +98,7 @@ test('every README page credits the tooling and links support channels', () => {
     const lines = read(file).split('\n')
     assert.match(lines[0], /^# .*Bloodroid Studio$/, file)
     assert.equal(lines[2], 'Built with [orchestrator.inc](https://orchestrator.inc)', file)
+    assert.match(lines[4], /\*\*\[Buy Me a Coffee\]\[coffee\]\*\*.*\*\*\[[^\]]+\]\[discord\]\*\*/, file)
     const targets = links(file)
     assert.equal(targets.get('coffee'), 'https://buymeacoffee.com/cmohak2004z', file)
     assert.equal(targets.get('discord'), 'https://discord.gg/nXWTCq6Fkk', file)

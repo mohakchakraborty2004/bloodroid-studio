@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Projeyi destekleyin** · **[Buy Me a Coffee][coffee]** · **[Discord’da bize katılın][discord]**
+
 **Türkçe** · [English][en] · **[Tüm diller (21)][languages]**
 
 Bloodroid Studio, Android uygulamaları geliştirmek için kullanılan bir masaüstü IDE’sidir. Korumalı alanda çalışan Electron arayüzü, Blood ile yazılmış yerel arka uçla iletişim kurar.
 
 İnternet bağlantısı veya Android SDK olmadan da Java, Kotlin ve XML kodunu düzenleyebilir, kaydedilmemiş değişikliklerde arama yapabilir, tanılama iletilerini inceleyebilir ve ekran düzenlerini önizleyebilirsiniz.
 
-**Projeyi destekleyin** · [Buy Me a Coffee][coffee] · [Discord’da bize katılın][discord]
-
 ## İndirmeler
 
 | Platform | İndirme | Kurulum |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Paketi [App Center][install] ile açın. Ubuntu, örnek Java projesini çevrimdışı derlemek için gereken araçları kurar. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Paketi [App Center][install] ile açın. Ubuntu, örnek Java projesini çevrimdışı derlemek için gereken araçları kurar.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
 | Windows · x64 · Taşınabilir · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Arşivin tamamını `C:\Bloodroid` gibi kısa ve yalnızca ASCII karakterlerinden oluşan bir yerel yola çıkarın. Proje yollarında da yalnızca ASCII karakterleri kullanın. `Bloodroid Studio.exe` dosyasını çalıştırın. |
@@ -27,7 +27,7 @@ Güncellemeleri [GitHub Releases][releases] üzerinden elle yükleyin. Ubuntu ve
 
 ![Orbit’in ekran düzenine ait XML kodu ve hemen yanında değişikliklerin canlı önizlemesi][workspace]
 
-## Daha hızlı derlemeler · Bloodroid Studio 0.3.2
+## Daha hızlı derlemeler · [Bloodroid Studio 0.3.2][release-032]
 
 Kotlin ve Java uygulamaları 0.3.2 sürümünde daha hızlı derlenir. Kotlin, derleme bitince kapanan kısa ömürlü bir derleme yardımcısında artımlı olarak derlenir, kaynaklar aapt2 ile bağlanır, Gradle derleme dosyaları yerel olarak okunur ve birden çok modüllü uygulamalar Gradle olmadan derlenir.
 
@@ -60,6 +60,8 @@ Aynı derlemeler, 2 CPU çekirdeği ve 4 GiB bellek sınırıyla:
 | Derlemeden sonra bellekte kalan derleme araçları | Yok | Yok |
 
 Dört çekirdekli tek bir Linux sanal makinesinde, oluşturulan örnek uygulamalarla, sırayla çalıştırılan beş turun ortalamaları. Windows 0.2.0 bu değişiklikleri içermez. [Yöntem ve sonuçlar][perf] · 2027-01-01
+
+Studio, JDK veya Kotlin güncellendikten sonra derleyicinin sınıf arşivi, kurulum aracı bir bileşen yüklediğinde yeniden kullanılabilir. Arşiv olmadan yeni bir Kotlin projesinin ilk derlemesi daha uzun sürer. Ölçümler Linux üzerinde küçük örnek uygulamalarla yapıldı.
 
 Diğer yenilikler: canlı Logcat paneli, Kotlin ve Java için yerel hata ayıklayıcı ve yüklü olanı denetleyip yalnızca bir kez yükleyen dağıtım.
 
@@ -142,6 +144,7 @@ Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

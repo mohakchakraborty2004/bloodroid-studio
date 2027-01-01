@@ -2,6 +2,8 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**ادعم المشروع** · **[Buy Me a Coffee][coffee]** · **[انضم إلينا على Discord][discord]**
+
 <div dir="rtl">
 
 **العربية** · [English][en] · **[جميع اللغات الـ21][languages]**
@@ -10,13 +12,11 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 يمكنك تحرير ملفات Java وKotlin وXML والبحث في التغييرات التي لم تحفظها بعد، ومراجعة رسائل التشخيص ومعاينة التخطيطات دون اتصال بالإنترنت، حتى في غياب Android SDK.
 
-**ادعم المشروع** · [Buy Me a Coffee][coffee] · [انضم إلينا على Discord][discord]
-
 ## التنزيلات
 
 | المنصة | التنزيل | التثبيت |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | افتح الحزمة في [App Center][install]. يثبّت Ubuntu الأدوات اللازمة لبناء مشروع Java المبدئي دون اتصال بالإنترنت. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | افتح الحزمة في [App Center][install]. يثبّت Ubuntu الأدوات اللازمة لبناء مشروع Java المبدئي دون اتصال بالإنترنت.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | فكّ ضغط الأرشيف واسحب **Bloodroid Studio.app** إلى مجلد Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | فكّ ضغط الأرشيف واسحب **Bloodroid Studio.app** إلى مجلد Applications. |
 | Windows · x64 · نسخة محمولة · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | استخرج محتويات الأرشيف كاملة إلى مسار محلي قصير يقتصر على محارف ASCII مثل `C:\Bloodroid`. استخدم محارف ASCII فقط في مسارات المشاريع أيضًا. شغّل `Bloodroid Studio.exe`. |
@@ -29,7 +29,7 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 ![تحرير تخطيط تطبيق Orbit بصيغة XML وإلى جانبه معاينة مباشرة للتخطيط][workspace]
 
-## بناء أسرع · Bloodroid Studio 0.3.2
+## بناء أسرع · [Bloodroid Studio 0.3.2][release-032]
 
 تُبنى تطبيقات Kotlin وJava بسرعة أكبر في الإصدار 0.3.2. يُترجَم Kotlin تزايديًا في مساعد بناء قصير العمر ينتهي بانتهاء البناء، وتُربط الموارد باستخدام aapt2، وتُقرأ ملفات بناء Gradle مباشرةً، وتُبنى التطبيقات المكوّنة من عدة وحدات دون Gradle.
 
@@ -62,6 +62,8 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 | أدوات البناء الباقية في الذاكرة بعد البناء | لا شيء | لا شيء |
 
 متوسطات خمس جولات متناوبة على جهاز Linux افتراضي واحد بأربعة أنوية، باستخدام تطبيقات نموذجية مولَّدة. لا يتضمن إصدار Windows 0.2.0 هذه التغييرات. [المنهجية والنتائج][perf] · 2027-01-01
+
+بعد تحديث Studio أو JDK أو Kotlin، يصبح أرشيف فئات المترجم متاحًا مجددًا عند تثبيت مكوّن عبر الإعداد. وبدونه يكون البناء الأول لمشروع Kotlin جديد أبطأ. اختُبرت هذه النتائج على تطبيقات نموذجية صغيرة تحت Linux.
 
 الجديد أيضًا: لوحة Logcat مباشرة، ومصحِّح أخطاء أصلي لـKotlin وJava، ونشر يتحقق مما هو مثبَّت ويثبِّت مرة واحدة فقط.
 
@@ -158,6 +160,7 @@ Bloodroid Studio مرخَّص بموجب [Apache License 2.0][license]. تتضم
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

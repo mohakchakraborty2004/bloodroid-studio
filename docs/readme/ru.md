@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Поддержите проект** · **[Buy Me a Coffee][coffee]** · **[Присоединяйтесь к нам в Discord][discord]**
+
 **Русский** · [English][en] · **[Все языки (21)][languages]**
 
 Bloodroid Studio — настольная среда разработки приложений для Android. Интерфейс на Electron работает в песочнице и взаимодействует с нативной частью IDE, написанной на Blood.
 
 Даже без подключения к интернету и без Android SDK можно редактировать код на Java, Kotlin и XML, искать текст в несохранённых изменениях, изучать сообщения диагностики и просматривать макеты.
 
-**Поддержите проект** · [Buy Me a Coffee][coffee] · [Присоединяйтесь к нам в Discord][discord]
-
 ## Загрузки
 
 | Платформа | Скачать | Установка |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Откройте пакет в [App Center][install]. Ubuntu установит инструменты для сборки стартового проекта на Java без подключения к интернету. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Откройте пакет в [App Center][install]. Ubuntu установит инструменты для сборки стартового проекта на Java без подключения к интернету.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
 | Windows · x64 · Портативная версия · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Распакуйте весь архив в локальную папку с коротким путём из символов ASCII, например `C:\Bloodroid`. В путях к проектам тоже используйте только символы ASCII. Запустите `Bloodroid Studio.exe`. |
@@ -27,7 +27,7 @@ Bloodroid Studio — настольная среда разработки при
 
 ![Редактирование XML-макета Orbit с предварительным просмотром изменений в реальном времени на соседней панели][workspace]
 
-## Более быстрые сборки · Bloodroid Studio 0.3.2
+## Более быстрые сборки · [Bloodroid Studio 0.3.2][release-032]
 
 В версии 0.3.2 приложения на Kotlin и Java собираются быстрее. Kotlin компилируется инкрементально в короткоживущем помощнике сборки, который завершается вместе со сборкой, ресурсы связываются с помощью aapt2, файлы сборки Gradle читаются нативно, а приложения из нескольких модулей собираются без Gradle.
 
@@ -60,6 +60,8 @@ Bloodroid Studio — настольная среда разработки при
 | Инструменты сборки, остающиеся в памяти после сборки | Нет | Нет |
 
 Средние значения по пяти чередующимся раундам на одной четырёхъядерной виртуальной машине Linux, на сгенерированных примерах приложений. Windows 0.2.0 не содержит этих изменений. [Методика и результаты][perf] · 2027-01-01
+
+После обновления Studio, JDK или Kotlin архив классов компилятора снова становится доступен, когда мастер настройки установит компонент. Без архива первая сборка нового проекта Kotlin занимает больше времени. Замеры проводились на небольших примерах приложений в Linux.
 
 Также новое: панель Logcat в реальном времени, нативный отладчик для Kotlin и Java и развёртывание, которое проверяет, что установлено, и устанавливает только один раз.
 
@@ -142,6 +144,7 @@ Bloodroid Studio распространяется по лицензии [Apache 
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

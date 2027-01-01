@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Ủng hộ dự án** · **[Buy Me a Coffee][coffee]** · **[Tham gia Discord của chúng tôi][discord]**
+
 **Tiếng Việt** · [English][en] · **[Tất cả 21 ngôn ngữ][languages]**
 
 Bloodroid Studio là môi trường phát triển tích hợp (IDE) trên máy tính để bàn dành cho Android. Giao diện Electron chạy trong môi trường cách ly và kết nối với backend viết bằng Blood được biên dịch thành mã máy.
 
 Ngay cả khi không có Android SDK, bạn vẫn có thể làm việc ngoại tuyến để chỉnh sửa tệp Java, Kotlin và XML, tìm kiếm trong cả những thay đổi chưa lưu, xem thông báo chẩn đoán và xem trước bố cục.
 
-**Ủng hộ dự án** · [Buy Me a Coffee][coffee] · [Tham gia Discord của chúng tôi][discord]
-
 ## Tải xuống
 
 | Nền tảng | Tải xuống | Cài đặt |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Mở gói bằng [App Center][install]. Ubuntu sẽ cài các công cụ cần thiết để bạn có thể biên dịch và đóng gói dự án Java mẫu khi ngoại tuyến. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Mở gói bằng [App Center][install]. Ubuntu sẽ cài các công cụ cần thiết để bạn có thể biên dịch và đóng gói dự án Java mẫu khi ngoại tuyến.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
 | Windows · x64 · Bản di động · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Giải nén toàn bộ tệp nén vào một đường dẫn ngắn trên máy, chỉ gồm các ký tự ASCII, chẳng hạn như `C:\Bloodroid`. Đường dẫn dự án cũng chỉ được chứa ký tự ASCII. Chạy `Bloodroid Studio.exe`. |
@@ -27,7 +27,7 @@ Cập nhật thủ công qua [GitHub Releases][releases]. Phiên bản 0.3.2 cho
 
 ![Chỉnh sửa bố cục XML của Orbit với bản xem trước cập nhật trực tiếp ở bên cạnh][workspace]
 
-## Build nhanh hơn · Bloodroid Studio 0.3.2
+## Build nhanh hơn · [Bloodroid Studio 0.3.2][release-032]
 
 Ở bản 0.3.2, ứng dụng Kotlin và Java được build nhanh hơn. Kotlin được biên dịch tăng dần trong một trình trợ giúp build tồn tại ngắn, tự thoát khi build xong; tài nguyên được liên kết bằng aapt2, các tệp build của Gradle được đọc trực tiếp và ứng dụng nhiều mô-đun được build mà không cần Gradle.
 
@@ -60,6 +60,8 @@ Các lần build tương tự khi giới hạn ở 2 nhân CPU và 4 GiB bộ nh
 | Công cụ build còn lại trong bộ nhớ sau khi build | Không có | Không có |
 
 Giá trị trung bình của năm lượt chạy xen kẽ trên một máy ảo Linux bốn nhân, dùng các ứng dụng mẫu được tạo tự động. Windows 0.2.0 không có những thay đổi này. [Phương pháp và kết quả][perf] · 2027-01-01
+
+Sau khi cập nhật Studio, JDK hoặc Kotlin, kho lưu trữ lớp của trình biên dịch sẽ dùng được trở lại khi trình thiết lập cài đặt một thành phần. Khi thiếu kho này, lần dựng đầu tiên của dự án Kotlin mới sẽ lâu hơn. Số liệu được đo trên các ứng dụng mẫu nhỏ chạy trên Linux.
 
 Cũng mới: bảng Logcat trực tiếp, trình gỡ lỗi gốc cho Kotlin và Java, và việc triển khai kiểm tra bản đã cài rồi chỉ cài một lần.
 
@@ -142,6 +144,7 @@ Bloodroid Studio được cấp phép theo [Apache License 2.0][license]. Các g
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

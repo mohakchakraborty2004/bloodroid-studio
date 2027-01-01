@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**プロジェクトを支援する** · **[Buy Me a Coffee][coffee]** · **[Discord に参加する][discord]**
+
 **日本語** · [English][en] · **[全 21 言語][languages]**
 
 Bloodroid Studio は Android 開発用のデスクトップ IDE です。サンドボックス内で動作する Electron の UI が、Blood で書かれたネイティブバックエンドに接続します。
 
 Android SDK がなくても、オフラインで Java、Kotlin、XML の編集、未保存の変更を含む検索、診断結果の確認、レイアウトのプレビューができます。
 
-**プロジェクトを支援する** · [Buy Me a Coffee][coffee] · [Discord に参加する][discord]
-
 ## ダウンロード
 
 | プラットフォーム | ダウンロード | インストール方法 |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | [App Center][install] でパッケージを開きます。Java のサンプルプロジェクトをオフラインでビルドするために必要なツールは Ubuntu がインストールします。 |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | [App Center][install] でパッケージを開きます。Java のサンプルプロジェクトをオフラインでビルドするために必要なツールは Ubuntu がインストールします。<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
 | Windows · x64 · ポータブル版 · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | `C:\Bloodroid` など、ASCII 文字だけで構成された短いローカルパスにアーカイブ全体を展開します。プロジェクトのパスにも ASCII 文字のみを使用してください。`Bloodroid Studio.exe` を起動します。 |
@@ -27,7 +27,7 @@ Android SDK がなくても、オフラインで Java、Kotlin、XML の編集�
 
 ![Orbit の XML レイアウトを編集中の画面。右側にライブプレビューが表示されている][workspace]
 
-## より高速なビルド · Bloodroid Studio 0.3.2
+## より高速なビルド · [Bloodroid Studio 0.3.2][release-032]
 
 0.3.2 では Kotlin アプリと Java アプリのビルドが速くなりました。Kotlin は、ビルドが終わると終了する短命のビルドヘルパー内でインクリメンタルにコンパイルされます。リソースは aapt2 でリンクされ、Gradle のビルドファイルはネイティブに読み込まれ、複数モジュールのアプリは Gradle なしでビルドできます。
 
@@ -60,6 +60,8 @@ Android SDK がなくても、オフラインで Java、Kotlin、XML の編集�
 | ビルド後にメモリに残るビルドツール | なし | なし |
 
 4 コアの Linux VM 1 台で、生成したサンプルアプリを使い、交互に実行した 5 ラウンドの平均です。Windows 版 0.2.0 にはこれらの変更は含まれません。[測定方法と結果][perf] · 2027-01-01
+
+Studio、JDK、Kotlin のいずれかを更新すると、セットアップで次にコンポーネントをインストールするまで、コンパイラのクラスアーカイブは利用できません。アーカイブがない場合、新しい Kotlin プロジェクトの初回ビルドは遅くなります。測定には Linux 上で小規模なサンプルアプリを使いました。
 
 そのほかの新機能: ライブ Logcat パネル、Kotlin と Java に対応したネイティブデバッガー、インストール済みの内容を確認して 1 回だけインストールするデプロイ。
 
@@ -142,6 +144,7 @@ Bloodroid Studio は [Apache License 2.0][license] の下で提供されてい�
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

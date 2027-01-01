@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Dukung proyek ini** · **[Buy Me a Coffee][coffee]** · **[Bergabunglah di Discord][discord]**
+
 **Bahasa Indonesia** · [English][en] · **[Semua 21 bahasa][languages]**
 
 Bloodroid Studio adalah IDE desktop untuk pengembangan aplikasi Android. Antarmuka Electron berjalan di dalam sandbox dan terhubung ke backend native yang ditulis dalam bahasa Blood.
 
 Tanpa Android SDK sekalipun, Anda dapat menyunting berkas Java, Kotlin, dan XML, menelusuri perubahan yang belum disimpan, memeriksa hasil diagnostik, dan melihat pratinjau tata letak secara luring.
 
-**Dukung proyek ini** · [Buy Me a Coffee][coffee] · [Bergabunglah di Discord][discord]
-
 ## Unduhan
 
 | Platform | Unduhan | Cara memasang |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Buka paket di [App Center][install]. Ubuntu akan memasang alat yang diperlukan untuk melakukan build proyek contoh Java secara luring. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Buka paket di [App Center][install]. Ubuntu akan memasang alat yang diperlukan untuk melakukan build proyek contoh Java secara luring.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Ekstrak arsip, lalu seret **Bloodroid Studio.app** ke folder Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Ekstrak arsip, lalu seret **Bloodroid Studio.app** ke folder Applications. |
 | Windows · x64 · Portabel · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Ekstrak seluruh isi arsip ke folder lokal dengan jalur pendek yang hanya berisi karakter ASCII, misalnya `C:\Bloodroid`. Jalur proyek juga harus menggunakan karakter ASCII saja. Jalankan `Bloodroid Studio.exe`. |
@@ -27,7 +27,7 @@ Perbarui secara manual melalui [GitHub Releases][releases]. Versi 0.3.2 untuk Ub
 
 ![Penyuntingan tata letak XML Orbit dengan pratinjau langsung di sebelah kanan][workspace]
 
-## Build lebih cepat · Bloodroid Studio 0.3.2
+## Build lebih cepat · [Bloodroid Studio 0.3.2][release-032]
 
 Aplikasi Kotlin dan Java dibangun lebih cepat di 0.3.2. Kotlin dikompilasi secara inkremental dalam pembantu build berumur pendek yang keluar saat build selesai, resource ditautkan dengan aapt2, file build Gradle dibaca secara native, dan aplikasi dengan beberapa modul dibangun tanpa Gradle.
 
@@ -60,6 +60,8 @@ Build yang sama dengan batas 2 core CPU dan memori 4 GiB:
 | Alat build yang tersisa di memori setelah build | Tidak ada | Tidak ada |
 
 Rata-rata lima putaran berselang-seling pada satu VM Linux empat core, dengan aplikasi contoh yang dibuat otomatis. Windows 0.2.0 tidak menyertakan perubahan ini. [Metode dan hasil][perf] · 2027-01-01
+
+Setelah memperbarui Studio, JDK, atau Kotlin, arsip kelas kompiler tersedia kembali saat Setup memasang komponen. Tanpa arsip itu, build pertama proyek Kotlin baru lebih lambat. Pengukuran dilakukan pada aplikasi contoh kecil di Linux.
 
 Juga baru: panel Logcat langsung, debugger native untuk Kotlin dan Java, serta deployment yang memeriksa apa yang terpasang dan hanya memasang sekali.
 
@@ -142,6 +144,7 @@ Bloodroid Studio dilisensikan di bawah [Apache License 2.0][license]. Paket meny
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

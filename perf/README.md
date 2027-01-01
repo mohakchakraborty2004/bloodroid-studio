@@ -44,61 +44,57 @@ The 11 standalone Blood executables totaled 1,440,848 bytes. The 219,896-byte an
 
 ## Builds in 0.3.2
 
-Measured on 2027-01-01 on one shared Ubuntu 24.04 VM (four AMD EPYC 9V74 vCPUs, 31.3 GiB RAM), comparing the code of 0.3.1 (main at bfd1709, which also has apply on save and Wi-Fi pairing) with 0.3.2 (main at 1903178). Both checkouts were driven through the router the way the app drives a build, on Studio's generated Kotlin and Java sample apps. The two sides alternated round by round, one run at a time, each inside a 4 GiB memory cgroup with swap off. A warm-up round was discarded and five rounds were kept. Cells show the mean, the range over the five rounds, and the mean peak memory of the build tools (the summed PSS of all build processes, sampled every 100 ms). No run was killed for memory.
+These are the published means from five interleaved rounds on a shared Ubuntu 24.04 VM with four AMD EPYC 9V74 vCPUs and 31 GiB of RAM, measured on 2027-01-01. Each run had a 4 GiB memory cap. The workloads were Studio's generated Kotlin and Java sample apps. The 0.3.1 baseline includes apply-on-save and QR pairing. [Published release notes](https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2).
 
-Four cores, 4 GiB memory limit:
+### Four CPU cores
 
-| Build | 0.3.1 | 0.3.2 | 0.3.2 without the class archive |
-| --- | ---: | ---: | ---: |
-| Kotlin: rebuild after a code edit | 5.43 s (5.35 s–5.51 s), 270 MiB | 4.03 s (3.95 s–4.24 s), 246 MiB | 4.93 s (4.91 s–4.95 s), 236 MiB |
-| Kotlin: clean build (outputs deleted, library DEX kept) | 5.41 s (5.38 s–5.42 s), 267 MiB | 4.32 s (4.28 s–4.35 s), 248 MiB | 5.38 s (5.33 s–5.51 s), 254 MiB |
-| Kotlin: first build of a new project | 9.21 s (9.19 s–9.25 s), 294 MiB | 8.39 s (8.36 s–8.47 s), 270 MiB | 9.89 s (9.69 s–10.09 s), 278 MiB |
-| Kotlin: rebuild after an XML edit | 914 ms (903 ms–950 ms), 56 MiB | 403 ms (401 ms–407 ms), 45 MiB | 402 ms (401 ms–403 ms), 45 MiB |
-| Kotlin: nothing changed | 99 ms (98 ms–99 ms) | 13 ms (13 ms–14 ms) | 13 ms (13 ms–13 ms) |
-| Java: rebuild after a code edit | 1.37 s (1.35 s–1.41 s), 99 MiB | 1.16 s (1.16 s–1.17 s), 100 MiB | 1.19 s (1.17 s–1.21 s), 100 MiB |
-| Java: clean build | 1.41 s (1.40 s–1.41 s), 100 MiB | 1.38 s (1.38 s–1.39 s), 100 MiB | 1.39 s (1.37 s–1.40 s), 100 MiB |
-| Java: first build of a new project | 1.41 s (1.40 s–1.41 s), 101 MiB | 1.39 s (1.38 s–1.41 s), 101 MiB | 1.39 s (1.39 s–1.40 s), 99 MiB |
-| Java: rebuild after an XML edit | 572 ms (568 ms–578 ms), 51 MiB | 327 ms (327 ms–329 ms), 44 MiB | 328 ms (327 ms–329 ms), 43 MiB |
-| Java: nothing changed | 55 ms (54 ms–56 ms) | 12 ms (12 ms–13 ms) | 12 ms (12 ms–13 ms) |
-| Highest build-tool memory in a session | 294 MiB | 269 MiB | 276 MiB |
-| Build tools in memory 1 s after a build | 0 MiB | 0 MiB | 0 MiB |
-
-Two cores (`taskset -c 0,1`), 4 GiB memory limit:
-
-| Build | 0.3.1 | 0.3.2 | 0.3.2 without the class archive |
-| --- | ---: | ---: | ---: |
-| Kotlin: rebuild after a code edit | 5.72 s (5.70 s–5.73 s), 284 MiB | 4.03 s (4.00 s–4.06 s), 245 MiB | 4.97 s (4.95 s–4.99 s), 236 MiB |
-| Kotlin: clean build (outputs deleted, library DEX kept) | 5.78 s (5.75 s–5.81 s), 284 MiB | 4.38 s (4.36 s–4.40 s), 247 MiB | 5.42 s (5.39 s–5.45 s), 252 MiB |
-| Kotlin: first build of a new project | 10.40 s (10.33 s–10.47 s), 317 MiB | 9.20 s (9.12 s–9.27 s), 268 MiB | 10.59 s (10.36 s–10.81 s), 277 MiB |
-| Kotlin: rebuild after an XML edit | 904 ms (899 ms–912 ms), 52 MiB | 405 ms (401 ms–408 ms), 45 MiB | 408 ms (405 ms–410 ms), 45 MiB |
-| Kotlin: nothing changed | 97 ms (97 ms–98 ms) | 13 ms (13 ms–13 ms) | 13 ms (13 ms–13 ms) |
-| Java: rebuild after a code edit | 1.42 s (1.41 s–1.43 s), 106 MiB | 1.23 s (1.23 s–1.24 s), 106 MiB | 1.23 s (1.23 s–1.23 s), 108 MiB |
-| Java: clean build | 1.48 s (1.47 s–1.50 s), 102 MiB | 1.46 s (1.45 s–1.47 s), 105 MiB | 1.46 s (1.45 s–1.47 s), 102 MiB |
-| Java: first build of a new project | 1.48 s (1.47 s–1.49 s), 107 MiB | 1.47 s (1.46 s–1.49 s), 107 MiB | 1.46 s (1.46 s–1.48 s), 111 MiB |
-| Java: rebuild after an XML edit | 576 ms (572 ms–580 ms), 48 MiB | 326 ms (320 ms–330 ms), 43 MiB | 326 ms (320 ms–331 ms), 44 MiB |
-| Java: nothing changed | 55 ms (54 ms–55 ms) | 12 ms (12 ms–13 ms) | 12 ms (12 ms–12 ms) |
-| Highest build-tool memory in a session | 306 MiB | 269 MiB | 277 MiB |
-| Build tools in memory 1 s after a build | 0 MiB | 0 MiB | 0 MiB |
-
-**Reading the table.**
-
-- The last column is 0.3.2 without the class archive of the Kotlin compiler (`BS_FORGE_ARCHIVE=0`). Setup writes that archive once, which took 17.9 to 19.3 s and 669 to 677 MiB here. It is skipped when less than 2 GiB of memory is free, and it is out of date after a JDK or Kotlin update until Setup runs again. A build never writes it.
-- **The first build of a new Kotlin project without the archive is slower than 0.3.1**: 9.89 s against 9.21 s on four cores and 10.59 s against 10.40 s on two. It happens once per project. Every later build without the archive is faster than 0.3.1.
-- The 0.3.2 build helper exits when the build ends. One second after every build in every round, no build process was left and the memory of build tools was 0 MiB, as in 0.3.1.
-- Java peak memory did not change. The differences of 1 to 3 MiB are inside the range of the five rounds on both sides.
-- An opt-in mode (`BS_FORGE_WARM=1`) keeps the helper alive between builds. In two rounds it rebuilt after a Kotlin edit in 0.91 s and kept about 286 MiB resident until Studio closed. It is off by default and is not part of the comparison.
-
-Idle memory is the proportional set size (PSS) of the whole Electron process tree, 22 s after the window reports Ready with the Kotlin sample open. Start-up is the time from process start to that Ready status. Both alternate between the two checkouts.
-
-| Whole app | 0.3.1 | 0.3.2 |
+| Build | 0.3.1 | 0.3.2 |
 | --- | ---: | ---: |
-| Idle memory, four cores, 13 launches each | 238.5 MiB (237.0–240.2) | 238.7 MiB (235.8–240.4) |
-| Idle memory, two cores, 13 launches each | 238.9 MiB (237.3–240.2) | 239.5 MiB (238.2–240.7) |
-| Start to Ready, four cores, 10 launches each | 268 ms (230–366) | 269 ms (235–375) |
+| Kotlin app: rebuild after a code edit | 5.43 s | 4.03 s |
+| Kotlin app: clean build | 5.41 s | 4.32 s |
+| Kotlin app: first build of a new project | 9.21 s | 8.39 s |
+| Kotlin app: rebuild after an XML edit | 914 ms | 403 ms |
+| Kotlin app: nothing changed | 99 ms | 13 ms |
+| Java app: rebuild after a code edit | 1.37 s | 1.16 s |
+| Java app: clean build | 1.41 s | 1.38 s |
+| Java app: rebuild after an XML edit | 572 ms | 327 ms |
+| Java app: nothing changed | 55 ms | 12 ms |
+| Peak memory of the build tools, Kotlin edit | 270 MiB | 246 MiB |
+| Peak memory of the build tools, Java edit | 99 MiB | 100 MiB |
+| Build tools left in memory after a build | 0 MiB | 0 MiB |
+| Idle memory of the app with a project open | 238.5 MiB | 238.7 MiB |
 
-The idle means differ by 0.2 and 0.6 MiB, less than 0.3%, while single launches of either version range over about 3 MiB. The private memory of each process was also compared: it matches within 0.1 MiB per process once the Logcat bridge is loaded on first use rather than at start-up, which this release does.
+### Two CPU cores
 
-On an Android 15 (API 35) x86-64 emulator, 0.3.2 built the Kotlin sample, installed and launched it, rebuilt after a code edit and showed the changed text. No physical phone was used.
+| Build | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin app: rebuild after a code edit | 5.72 s | 4.03 s |
+| Kotlin app: clean build | 5.78 s | 4.38 s |
+| Kotlin app: first build of a new project | 10.40 s | 9.20 s |
+| Kotlin app: rebuild after an XML edit | 904 ms | 405 ms |
+| Kotlin app: nothing changed | 97 ms | 13 ms |
+| Java app: rebuild after a code edit | 1.42 s | 1.23 s |
+| Java app: clean build | 1.48 s | 1.46 s |
+| Java app: rebuild after an XML edit | 576 ms | 326 ms |
+| Java app: nothing changed | 55 ms | 12 ms |
+| Peak memory of the build tools, Kotlin edit | 284 MiB | 245 MiB |
+| Peak memory of the build tools, Java edit | 106 MiB | 106 MiB |
+| Build tools left in memory after a build | 0 MiB | 0 MiB |
+| Idle memory of the app with a project open | 238.9 MiB | 239.5 MiB |
+
+### Kotlin compiler class archive
+
+Setup prepares the archive after installing a component. This took about 18 s and 670 MiB once. Setup skips archive creation when less than 2 GiB is free. After an update to Studio, the JDK or Kotlin, the archive is unavailable until Setup installs another component. Builds continue to work during that interval.
+
+| Kotlin app, four cores | 0.3.1 | 0.3.2 with the archive | 0.3.2 without it |
+| --- | ---: | ---: | ---: |
+| First build of a new project | 9.21 s | 8.39 s | **9.89 s** |
+| Clean build | 5.41 s | 4.32 s | 5.38 s |
+| Rebuild after a code edit | 5.43 s | 4.03 s | 4.93 s |
+
+On two cores, the first build of a new Kotlin project without the archive took 10.59 s, compared with 10.40 s in 0.3.1. The delay affects the first build of each new project while the archive is unavailable.
+
+Java build-tool peak memory stayed within run-to-run variation. Idle memory was measured over 13 alternating launches per version. The differences of 0.2 MiB on four cores and 0.6 MiB on two cores were within the roughly 3 MiB spread of individual launches. Startup to a ready window took 268 ms in 0.3.1 and 269 ms in 0.3.2. These measurements describe sample apps on one VM. [Release verification and limitations](../docs/verification.md#032).
 
 ## Large projects
 

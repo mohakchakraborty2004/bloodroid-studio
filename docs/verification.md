@@ -23,7 +23,7 @@ All four files and `SHA256SUMS` were downloaded from the release page without cr
 
 ### Speed and memory against 0.3.1
 
-The [benchmark report](../perf/README.md#builds-in-032) has the method, every range and the two-core table. Means of five interleaved rounds, each run inside a 4 GiB memory limit:
+The [benchmark report](../perf/README.md#builds-in-032) has the method and the two-core table. Means of five interleaved rounds, each run inside a 4 GiB memory limit:
 
 | Measurement | 0.3.1 | 0.3.2 |
 | --- | ---: | ---: |
@@ -33,16 +33,16 @@ The [benchmark report](../perf/README.md#builds-in-032) has the method, every ra
 | Kotlin app: first build without the compiler class archive | 9.21 s | 9.89 s |
 | Java app: rebuild after a code edit | 1.37 s | 1.16 s |
 | Kotlin app: rebuild after an XML edit | 914 ms | 403 ms |
-| Build with nothing changed | 99 ms | 13 ms |
+| Kotlin app with nothing changed | 99 ms | 13 ms |
 | Peak memory of the build tools (Kotlin edit) | 270 MiB | 246 MiB |
 | Idle memory with a project open | 238.5 MiB | 238.7 MiB |
 | Build tools left in memory after a build | 0 MiB | 0 MiB |
 
-**Not met: the first build without the class archive.** Setup writes a class archive of the Kotlin compiler after it installs a component. It is missing when less than 2 GiB of memory was free then, and after Studio, the JDK or Kotlin is updated until Setup next installs something. Without it the first build of a new Kotlin project took 9.89 s against 9.21 s in 0.3.1 (10.59 s against 10.40 s on two cores). That happens once per project. Rebuilds without the archive took 4.93 s after a code edit, still faster than 0.3.1.
+**The first Kotlin build can be slower without the class archive.** Setup writes a class archive of the Kotlin compiler after it installs a component. It is missing when less than 2 GiB of memory was free then, and after Studio, the JDK or Kotlin is updated until Setup next installs something. Without it the first build of a new Kotlin project took 9.89 s against 9.21 s in 0.3.1 (10.59 s against 10.40 s on two cores). That happens once per project. Rebuilds without the archive took 4.93 s after a code edit, still faster than 0.3.1.
 
 Idle memory and start-up did not change measurably: the idle means differ by 0.2 MiB on four cores and 0.6 MiB on two, inside the 3 MiB range of single launches, and start-up to a ready window took 268 ms and 269 ms. Java peak memory is the same within the range of the rounds.
 
-@@STUDIO@@
+On this VM the build results apply to generated sample apps. Projects with custom build logic may still need Gradle. The debugger, Logcat and new build stages were tested on Linux. [Published release notes](https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2).
 
 ## 0.2.0, the earlier Windows-capable release
 

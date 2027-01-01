@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**প্রোজেক্টটিকে সহায়তা করুন** · **[Buy Me a Coffee][coffee]** · **[Discord-এ আমাদের সঙ্গে যোগ দিন][discord]**
+
 **বাংলা** · [English][en] · **[সব 21টি ভাষা][languages]**
 
 Bloodroid Studio হলো Android অ্যাপ তৈরির একটি ডেস্কটপ IDE। এর Electron ইন্টারফেস স্যান্ডবক্সে চলে এবং Blood ভাষায় লেখা নেটিভ ব্যাকএন্ডের সঙ্গে সংযোগ স্থাপন করে।
 
 Android SDK ছাড়াও অফলাইনে Java, Kotlin ও XML ফাইল সম্পাদনা করুন, সেভ না করা পরিবর্তনের মধ্যেও খুঁজুন, ত্রুটি ও সতর্কবার্তা পরীক্ষা করুন এবং লেআউটের প্রিভিউ দেখুন।
 
-**প্রোজেক্টটিকে সহায়তা করুন** · [Buy Me a Coffee][coffee] · [Discord-এ আমাদের সঙ্গে যোগ দিন][discord]
-
 ## ডাউনলোড
 
 | প্ল্যাটফর্ম | ডাউনলোড | ইনস্টলেশন |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | ফাইলটি [App Center][install] দিয়ে খুলুন। প্রাথমিক Java প্রোজেক্টটি অফলাইনে বিল্ড করার জন্য প্রয়োজনীয় টুলগুলো Ubuntu ইনস্টল করে দেয়। |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | ফাইলটি [App Center][install] দিয়ে খুলুন। প্রাথমিক Java প্রোজেক্টটি অফলাইনে বিল্ড করার জন্য প্রয়োজনীয় টুলগুলো Ubuntu ইনস্টল করে দেয়।<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
 | Windows · x64 · পোর্টেবল · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | পুরো আর্কাইভটি `C:\Bloodroid`-এর মতো ছোট কোনো স্থানীয় পাথে এক্সট্র্যাক্ট করুন যেখানে শুধু ASCII অক্ষর রয়েছে। প্রোজেক্টের পাথেও শুধু ASCII অক্ষর ব্যবহার করুন। `Bloodroid Studio.exe` চালু করুন। |
@@ -27,7 +27,7 @@ Android SDK ছাড়াও অফলাইনে Java, Kotlin ও XML ফা
 
 ![Orbit-এর XML লেআউট সম্পাদনার সময় পাশেই দেখা যাচ্ছে লাইভ প্রিভিউ][workspace]
 
-## আরও দ্রুত বিল্ড · Bloodroid Studio 0.3.2
+## আরও দ্রুত বিল্ড · [Bloodroid Studio 0.3.2][release-032]
 
 0.3.2 সংস্করণে Kotlin ও Java অ্যাপ আরও দ্রুত বিল্ড হয়। Kotlin একটি স্বল্পস্থায়ী বিল্ড হেল্পারে ইনক্রিমেন্টালভাবে কম্পাইল হয়, যা বিল্ড শেষ হলেই বন্ধ হয়ে যায়। রিসোর্স aapt2 দিয়ে লিংক হয়, Gradle বিল্ড ফাইল সরাসরি পড়া হয় এবং একাধিক মডিউলের অ্যাপ Gradle ছাড়াই বিল্ড হয়।
 
@@ -60,6 +60,8 @@ Android SDK ছাড়াও অফলাইনে Java, Kotlin ও XML ফা
 | বিল্ডের পর মেমরিতে থেকে যাওয়া বিল্ড টুল | কিছুই না | কিছুই না |
 
 চার কোরের একটি Linux VM-এ, তৈরি করা নমুনা অ্যাপ দিয়ে, পালাক্রমে চালানো পাঁচ রাউন্ডের গড়। Windows 0.2.0-এ এই পরিবর্তনগুলো নেই। [পরীক্ষার পদ্ধতি ও ফলাফল][perf] · 2027-01-01
+
+Studio, JDK বা Kotlin আপডেটের পর সেটআপ কোনো কম্পোনেন্ট ইনস্টল করলে কম্পাইলারের ক্লাস আর্কাইভ আবার তৈরি হয়। আর্কাইভ ছাড়া নতুন Kotlin প্রকল্পের প্রথম বিল্ড ধীর হয়। ফলাফলগুলি Linux-এ ছোট নমুনা অ্যাপের জন্য।
 
 আরও নতুন: লাইভ Logcat প্যানেল, Kotlin ও Java-র জন্য নেটিভ ডিবাগার, এবং এমন ডিপ্লয়মেন্ট যা ইনস্টল থাকা সংস্করণ যাচাই করে ও একবারই ইনস্টল করে।
 
@@ -142,6 +144,7 @@ Bloodroid Studio [Apache License 2.0][license]-এর অধীনে লাই�
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md

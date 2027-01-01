@@ -2,32 +2,32 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**Support the project** · **[Buy Me a Coffee][coffee]** · **[Join us on Discord][discord]**
+
 **English** · [简体中文][zh] · [日本語][ja] · [Español][es] · [Português][pt] · [हिन्दी][hi] · **[All 21 languages][languages]**
 
 Bloodroid Studio is a desktop IDE for Android. A sandboxed Electron interface connects to a native backend written in Blood.
 
 Edit Java, Kotlin and XML, search unsaved changes, check diagnostics and preview layouts offline, even without the Android SDK.
 
-**Support the project** · [Buy Me a Coffee][coffee] · [Join us on Discord][discord]
-
 ## Downloads
 
 | Platform | Download | Installation |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Open in [App Center][install]. Ubuntu installs the tools for offline Java starter builds. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Install with APT. Ubuntu also installs the recommended tools for offline Java starter builds. On Debian, use Studio Setup to get those tools. [Installation guide][install] |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Extract and drag **Bloodroid Studio.app** to Applications. |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Extract and drag **Bloodroid Studio.app** to Applications. |
 | Windows · x64 · Portable · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Extract the entire archive to a short local ASCII path such as `C:\Bloodroid`. Use ASCII project paths too. Launch `Bloodroid Studio.exe`. |
 
 [SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Source code (0.3.2 tar.gz)][source]
 
-Update manually via [GitHub Releases][releases]. The 0.3.2 preview for Ubuntu and macOS reuses verified build stages and improves deployment. You can mirror devices, navigate code, preview supported Compose layouts and commit changes locally with Git. The Bash terminal is Linux-only. Windows stays on 0.2.0 until its build supports the new large-project engine.
+Update manually via [GitHub Releases][releases]. The 0.3.2 preview for Ubuntu and macOS reuses verified build stages and improves deployment. You can mirror devices, navigate code, preview supported Compose layouts and commit changes locally with Git. The Bash terminal is Linux-only. Windows stays on 0.2.0 because newer native workers depend on POSIX process and socket APIs.
 
-**Preview builds.** The [macOS apps][mac] are signed ad hoc and lack Apple notarization. Gatekeeper may block them. The Windows build is unsigned and has only been tested under Wine. Only open builds you trust.
+**Preview builds.** The [macOS apps][mac] are signed ad hoc and lack Apple notarization. Both packages were checked on Linux. Testing on Mac hardware is pending, and Gatekeeper may block launch. The Windows build is unsigned and has only been tested under Wine. Only open builds you trust.
 
 ![Editing the Orbit XML layout alongside its live preview][workspace]
 
-## Faster builds · Bloodroid Studio 0.3.2
+## Faster builds · [Bloodroid Studio 0.3.2][release-032]
 
 Kotlin and Java apps build faster in 0.3.2. Kotlin compiles incrementally in a short-lived build helper that exits when the build ends, resources link with aapt2, Gradle build files are read natively, and apps with several modules build without Gradle.
 
@@ -59,7 +59,11 @@ The same builds limited to 2 CPU cores and 4 GiB of memory:
 | Idle memory with a project open | 238.9 MiB | 239.5 MiB |
 | Build tools left in memory after a build | None | None |
 
-Means of five interleaved rounds on one four-core Linux VM, using generated sample apps. Windows 0.2.0 does not include these changes. [Method and results][perf] · 2027-01-01
+The results are means of five interleaved rounds on one shared four-core Ubuntu 24.04 VM, with a 4 GiB cap per run and generated sample apps. The 0.3.1 baseline includes apply-on-save and QR pairing. Java peak memory and whole-app idle memory stayed within run-to-run variation. Results can vary on other hardware and larger projects. [Method and results][perf] · 2027-01-01
+
+Setup prepares the Kotlin compiler class archive when it installs a component and at least 2 GiB of memory is free. After a Studio, JDK or Kotlin upgrade, the archive is unavailable until Setup next installs a component. The first build of a new Kotlin project took longer without the archive in both CPU configurations shown above.
+
+Linux testing covered the new build stages, debugger and Logcat. Deployment was tested on an Android 15 emulator. Physical phones were outside the release test coverage. Projects with custom Gradle logic may still need Gradle. [Verification and limitations][verification]
 
 Also new: a live Logcat panel, a native debugger for Kotlin and Java, and deployment that checks what is installed and installs only once.
 
@@ -146,6 +150,7 @@ Bloodroid Studio is licensed under the [Apache License 2.0][license]. Packages i
 [mac]: packaging/macos/README.md
 [workspace]: docs/workspace.png
 [indexing]: docs/images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: perf/README.md
 [data]: perf/orbit.json
 [verification]: docs/verification.md

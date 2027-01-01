@@ -2,19 +2,19 @@
 
 Built with [orchestrator.inc](https://orchestrator.inc)
 
+**支持本專案** · **[Buy Me a Coffee][coffee]** · **[加入我們的 Discord][discord]**
+
 **繁體中文** · [English][en] · **[全部 21 種語言][languages]**
 
 Bloodroid Studio 是一款用於開發 Android 應用程式的桌面 IDE。Electron 介面在沙箱中執行，並連接至以 Blood 撰寫的原生後端。
 
 即使未安裝 Android SDK，也能離線編輯 Java、Kotlin 和 XML 檔案、搜尋尚未儲存的內容、查看診斷資訊及預覽版面配置。
 
-**支持本專案** · [Buy Me a Coffee][coffee] · [加入我們的 Discord][discord]
-
 ## 下載
 
 | 平台 | 下載 | 安裝方式 |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | 使用 [App Center][install] 開啟安裝套件。Ubuntu 會安裝離線建置 Java 範例專案所需的工具。 |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | 使用 [App Center][install] 開啟安裝套件。Ubuntu 會安裝離線建置 Java 範例專案所需的工具。<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
 | macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | 解壓縮後，將 **Bloodroid Studio.app** 拖曳至 Applications 資料夾。 |
 | macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | 解壓縮後，將 **Bloodroid Studio.app** 拖曳至 Applications 資料夾。 |
 | Windows · x64 · 免安裝版 · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | 將整個壓縮檔解壓縮至本機，選用較短且僅含 ASCII 字元的路徑，例如 `C:\Bloodroid`。專案路徑也只能包含 ASCII 字元。執行 `Bloodroid Studio.exe`。 |
@@ -27,7 +27,7 @@ Bloodroid Studio 是一款用於開發 Android 應用程式的桌面 IDE。Elect
 
 ![編輯 Orbit 的 XML 版面配置時，右側顯示即時預覽][workspace]
 
-## 更快的建置 · Bloodroid Studio 0.3.2
+## 更快的建置 · [Bloodroid Studio 0.3.2][release-032]
 
 在 0.3.2 中，Kotlin 與 Java 應用程式的建置更快。Kotlin 會在一個短暫存在的建置輔助程序中增量編譯，建置結束後該程序即結束；資源以 aapt2 連結，Gradle 建置檔由原生程式碼直接讀取，多模組應用程式不需要 Gradle 即可建置。
 
@@ -60,6 +60,8 @@ Bloodroid Studio 是一款用於開發 Android 應用程式的桌面 IDE。Elect
 | 建置後仍留在記憶體中的建置工具 | 無 | 無 |
 
 數據為在一台四核心 Linux 虛擬機器上使用產生的範例應用程式交替執行五輪的平均值。Windows 版 0.2.0 不包含這些變更。[測試方法與結果][perf] · 2027-01-01
+
+更新 Studio、JDK 或 Kotlin 後，要等到設定工具下次安裝元件時，才能再次使用編譯器類別封存檔。缺少封存檔時，新 Kotlin 專案的首次建置耗時較長。這些數據來自 Linux 上的小型範例應用程式。
 
 其他新功能：即時 Logcat 面板、支援 Kotlin 與 Java 的原生偵錯工具，以及會檢查已安裝內容且只安裝一次的部署。
 
@@ -142,6 +144,7 @@ Bloodroid Studio 採用 [Apache License 2.0][license] 授權。安裝套件中�
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
