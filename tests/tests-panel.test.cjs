@@ -86,6 +86,8 @@ browserSuite('Tests panel', browserTest => {
     assert.deepEqual(await marks(page), {'app/src/test/java/fx/SumTest.java':'',SumTest:'failed',adds:'passed',fails:'failed',each:'passed','↳ each[1]':'passed','↳ each[2]':'failed'})
     assert.match(await page.textContent('.tp-state'), /^2 failed · 2 passed/)
     assert.match(await page.textContent('.tp-detail'), /expected 4/)
+    // Only frames of the project are links.
+    assert.deepEqual(await page.$$eval('.tp-frame',links => links.map(a => a.textContent)),['SumTest.java:6'])
     await page.click('.tp-frame:has-text("SumTest.java:6")')
     await page.waitForFunction(() => document.querySelector('#position').textContent.startsWith('6 :'))
   })

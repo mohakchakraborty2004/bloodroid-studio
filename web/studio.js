@@ -806,6 +806,7 @@ let logcat, logcatLoading
 // the next check of their module or an edit of the file.
 let tests, testsLoading, lintFound = new Map()
 let stackNames, stackListed
+const canOpenFrame = (file,type) => !!project && (project.partial || stackFiles(file,type).length>0)
 function stackFiles(file, type) {
   // Source files by name, rebuilt when the project listing changes.
   if (stackListed !== project.files) {
@@ -840,8 +841,7 @@ async function mountLogcat(output) {
       document.head.append(style)
       const {createLogcat} = await import('./logcat.js')
       logcat = createLogcat({api,node,button,warn,getProject:()=>project,getSerial:()=>$('device').value,
-        getDevices:()=>inventory.devices,openFrame:openStackFrame,
-        canOpen:(file,type)=>!!project && (project.partial || stackFiles(file,type).length>0)})
+        getDevices:()=>inventory.devices,openFrame:openStackFrame,canOpen:canOpenFrame})
     })()
     await logcatLoading
   }
@@ -857,7 +857,7 @@ async function mountTests(output) {
       const {createTests} = await import('./tests.js')
       tests = createTests({api,node,button,icon,warn,status,getProject:()=>project,getSerial:()=>$('device').value,
         trust:go=>trusted ? go() : trustBuild('Trust & run',go),save:()=>saveAll(),openFile,openFrame:openStackFrame,
-        onIssues:lintReport})
+        canOpen:canOpenFrame,onIssues:lintReport})
     })()
     await testsLoading
   }

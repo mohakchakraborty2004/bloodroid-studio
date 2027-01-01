@@ -7,7 +7,7 @@ const frame = /^(\s*at (?:[\w.@/ -]+\/)?)([\w.$]+)\.([\w$<>-]+)\(([\w$]+\.(?:jav
 // "each[1]" is one run of the method `each`.
 const method = name => name.replace(/(?!^)\[.*$/s,'')
 
-export function createTests({api,node,button,icon,warn,status,getProject,getSerial,trust,save,openFile,openFrame,onIssues}) {
+export function createTests({api,node,button,icon,warn,status,getProject,getSerial,trust,save,openFile,openFrame,canOpen = () => true,onIssues}) {
   const view = node('div','','tests')
   const bar = node('div','','tp-bar'), state = node('span','','tp-state')
   const list = node('div','','tp-list'), detail = node('pre','','tp-detail')
@@ -195,7 +195,7 @@ export function createTests({api,node,button,icon,warn,status,getProject,getSeri
     detail.replaceChildren()
     for (const line of text.split('\n')) {
       const hit = frame.exec(line)
-      if (!hit) { detail.append(line+'\n'); continue }
+      if (!hit || !canOpen(hit[4],hit[2])) { detail.append(line+'\n'); continue }
       const link = node('span',hit[4]+':'+hit[5],'tp-frame')
       link.onclick = () => openFrame(hit[4],hit[2],Number(hit[5]))
       const open = hit[0].length-hit[4].length-hit[5].length-2

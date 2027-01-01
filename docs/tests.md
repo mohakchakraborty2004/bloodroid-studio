@@ -22,6 +22,8 @@ executes code of the project, so the project must be trusted first.
 
 ### Unit tests
 
+![The tests of an AntennaPod module, compiled and run without Gradle](images/tests/antennapod.png)
+
 JUnit 3 and 4, JUnit 5 and other engines of the JUnit platform, and
 Robolectric work for Android and JVM modules. Studio compiles the module, its
 tests and the modules below it through the [module graph](module-builds.md):
@@ -57,6 +59,8 @@ without a daemon, so none of it stays in memory after the run. This is much
 slower.
 
 ## Android Lint
+
+![Android Lint findings in the editor and under Problems](images/tests/lint.png)
 
 **Run Android Lint** checks the selected module with the lint version that
 belongs to its Android plugin. The first run downloads lint through the
