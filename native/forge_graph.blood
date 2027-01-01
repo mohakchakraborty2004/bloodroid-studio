@@ -1614,6 +1614,18 @@ pub fn build(root: str, output: str, variant: str, bundle: bool) -> Outcome need
     Outcome { result: made.result, reason: made.reason, task: task, target: target, plain: plain }
 }
 
+// A signed APK may travel with an external v4 signature. A minified build
+// also promises a mapping for crash reports, even on a cache hit.
+fn auxiliary_outputs(g: Graph, bundle: bool, output: str, signer: Option<bs.forge_sign.Key>, record: str) -> bool needs { bs.sys.Host } {
+    if g.minify && !bs.sys.is_file(bs.sys.join(g.dirs[0], "build/outputs/mapping/${g.variant}/mapping.txt")) { return false }
+    if bundle { return true }
+    if signer is .Some(key) && key.v4 == "true" {
+        let digest = bs.json.get(record, "signature")
+        return digest.len() == 64 && bs.artifact_digest.content("$output.idsig") == digest
+    }
+    true
+}
+
 fn variant_build(root: str, signed: str, plain: str, variant: str, bundle: bool, rec: str, mods: [str]) -> Outcome needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let state = val(rec, "state")
@@ -1698,9 +1710,9 @@ fn variant_build(root: str, signed: str, plain: str, variant: str, bundle: bool,
     let record = bs.sys.read(bs.sys.join(dir, if bundle { "record.aab" } else { "record" }), 65536)
     bs.apk.timing(mut log, "Check inputs and APK", start)
     if all.len() == 64 && all == bs.json.get(record, "inputs") && bs.json.get(record, "apk").len() == 64 &&
-       bs.artifact_digest.content(output) == bs.json.get(record, "apk") {
+       bs.artifact_digest.content(output) == bs.json.get(record, "apk") && auxiliary_outputs(g, bundle, output, signer, record) {
         bs.sys.unlock(lock)
-        return done(bs.apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified signed APK unchanged." }, output,
+        return done(bs.apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified APK unchanged." }, output,
             bs.json.get(record, "package"), bs.json.get(record, "activity"), bs.json.get(record, "apk")), "")
     }
     let res_error = resources(mut g, mut log)

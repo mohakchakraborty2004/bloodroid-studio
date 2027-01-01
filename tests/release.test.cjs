@@ -201,6 +201,14 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   assert.equal(fourth.ok, true, fourth.log)
   assert.ok(fs.statSync(fourth.apk + '.idsig').size > 0)
 
+  const map = out('mapping/paidDirectRelease/mapping.txt')
+  fs.unlinkSync(map)
+  fs.unlinkSync(fourth.apk + '.idsig')
+  const restored = build('paidDirectRelease')
+  assert.equal(restored.ok, true, restored.log)
+  assert.ok(fs.statSync(map).size > 0)
+  assert.ok(fs.statSync(restored.apk + '.idsig').size > 0)
+
   // Without a signing configuration the output is named as Gradle names it.
   edit('app/build.gradle', 'signingConfig signingConfigs.upload', '')
   const bare = build('paidDirectRelease')
