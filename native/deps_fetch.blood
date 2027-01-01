@@ -1,4 +1,6 @@
-// Verified artifact cache with two fixed HTTPS repositories. Nothing here
+// Verified artifact cache with a fixed list of HTTPS repositories: two that
+// are always asked, and a few well-known ones that are asked last and only
+// when the project names them in its own build files. Nothing here
 // takes a repository URL, a redirect or a path from project or POM data:
 // every URL is a fixed origin followed by validated coordinate segments.
 // A repository may itself hand a large file to another host, as Maven
@@ -7,15 +9,19 @@
 //
 // $BS_DATA/maven-v2/<group path>/<name>/<version>/<file>          content
 //                                            .../<file>.sha256   local pin
-//                                            .../<file>.origin   google or central
+//                                            .../<file>.origin   name of the repository
 //                                            .../<file>.absent   known missing
 pub fn origin(repo: usize) -> &str {
     if repo == 0 { return "https://dl.google.com/dl/android/maven2/"; }
+    if repo == 2 { return "https://jitpack.io/"; }
+    if repo == 3 { return "https://maven.mozilla.org/maven2/"; }
     "https://repo.maven.apache.org/maven2/"
 }
 
 pub fn origin_name(repo: usize) -> &str {
     if repo == 0 { return "google"; }
+    if repo == 2 { return "jitpack"; }
+    if repo == 3 { return "mozilla"; }
     "central"
 }
 
@@ -33,7 +39,26 @@ fn google_first(group: usize) -> bool {
     mem.starts(p, n, "org.chromium.net") || mem.is(p, n, "androidx")
 }
 
+// Whether the project names repository 2 or 3.
+fn named(w: &deps_data.World, repo: usize) -> bool {
+    (repo == 2 && (w.extra == 1 || w.extra == 3)) || (repo == 3 && w.extra > 1)
+}
+
+// "not found in ..." with the repositories that were asked.
+pub fn nowhere(w: &deps_data.World, lead: &str) -> &str {
+    let mut out = str_concat(lead, if w.extra == 0 { "Google Maven or Maven Central" } else { "Google Maven, Maven Central" });
+    if named(w, 2) { out = str_concat(out, if w.extra == 1 { " or JitPack" } else { ", JitPack" }); }
+    if named(w, 3) { out = str_concat(out, " or Mozilla Maven"); }
+    out
+}
+
+// What is missing depends on the repositories that were asked.
+fn absent(w: &deps_data.World) -> &str {
+    if w.extra == 0 { ".absent" } else { str_concat(".absent-", int_to_string(w.extra as i32)) }
+}
+
 fn repo_for(group: usize, attempt: usize) -> usize {
+    if attempt > 1 { return attempt; }
     let first: usize = if google_first(group) { 0 } else { 1 };
     if attempt == 0 { return first; }
     1 - first
@@ -103,7 +128,7 @@ fn key(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
     deps_pool.pair(&mut w.pool, dir, 47, file)
 }
 
-// 1 cached, 0 not cached, 2 known to be missing from both repositories.
+// 1 cached, 0 not cached, 2 known to be missing from every repository.
 pub fn have(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
     let path = local(w, dir, file, "");
     let pin = local(w, dir, file, ".sha256");
@@ -119,7 +144,8 @@ pub fn have(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
         }
         return 1;
     }
-    if sys.exists(local(w, dir, file, ".absent")) { return 2; }
+    let gone = absent(&*w);
+    if sys.exists(local(w, dir, file, gone)) { return 2; }
     0
 }
 
@@ -374,7 +400,7 @@ fn describe(w: &mut deps_data.World, q: usize) -> &str {
     json.cat(deps_pool.text(w.qdir[q]), "/", deps_pool.text(w.qfile[q]))
 }
 
-// Download every queued file. A file missing from both repositories is not
+// Download every queued file. A file missing from every repository is not
 // an error here: the caller decides whether it was optional.
 pub fn wave(w: &mut deps_data.World) -> bool {
     if deps_data.failed(w) { return false; }
@@ -394,7 +420,8 @@ pub fn wave(w: &mut deps_data.World) -> bool {
     if str_len(work) == 0 { deps_data.fail(w, "unsafe or unavailable dependency cache", ""); return false; }
     let mut config = mem.new(65536);
     let mut attempt: usize = 0;
-    while attempt < 2 && !deps_data.failed(w) {
+    while attempt < 4 && !deps_data.failed(w) {
+        if attempt > 1 && !named(&*w, attempt) { attempt += 1; continue; }
         let mut files: Vec<usize> = Vec.new();
         let mut sums: Vec<usize> = Vec.new();
         let mut olds: Vec<usize> = Vec.new();
@@ -452,7 +479,7 @@ pub fn wave(w: &mut deps_data.World) -> bool {
                             deps_data.fail(w, "repository checksum unavailable for ", describe(w, item));
                         }
                     }
-                } else if files[i] != 404 {
+                } else if files[i] != 404 && !(attempt > 1 && files[i] >= 400 && files[i] < 500) {
                     deps_data.fail(w, "download failed for ", json.cat(describe(w, item), " with HTTP status ", int_to_string(files[i] as i32)));
                 }
             }
@@ -505,7 +532,8 @@ pub fn wave(w: &mut deps_data.World) -> bool {
                 let pom = deps_pool.intern(&mut w.pool, src, size);
                 if sys.exists(local(w, w.qdir[item], pom, "")) {
                     w.qstate[item] = 2;
-                    let marker = local(w, w.qdir[item], name, ".absent");
+                    let gone = absent(&*w);
+                    let marker = local(w, w.qdir[item], name, gone);
                     if sys.mkdirs(sys.parent(marker)) { sys.write(marker, ""); }
                 }
             }
@@ -513,13 +541,14 @@ pub fn wave(w: &mut deps_data.World) -> bool {
         }
         attempt += 1;
     }
-    // Remember what neither repository has, so a warm run stays offline.
+    // Remember what no repository has, so a warm run stays offline.
     q = 0;
     while q < todo.len() && !deps_data.failed(w) {
         let item = todo[q];
         if w.qstate[item] == 0 {
             w.qstate[item] = 2;
-            let marker = local(w, w.qdir[item], w.qfile[item], ".absent");
+            let gone = absent(&*w);
+            let marker = local(w, w.qdir[item], w.qfile[item], gone);
             if sys.mkdirs(sys.parent(marker)) { sys.write(marker, ""); }
         }
         q += 1;

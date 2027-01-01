@@ -636,6 +636,50 @@ fn task_setting(sc: &gradle_syntax.Script, st: usize, name: &str, h: &str, m: &m
 }
 
 // Works out the tasks whose output the build compiles or packages.
+// What the build logic that holds `file` compiles against, as a JSON list of
+// "group:name:version". Only libraries written out or taken from the version
+// catalog: Gradle plugins are no use outside Gradle.
+fn logic_libraries(e: &mut Env, file: &str) -> &str {
+    let at = find(file, 0, "/src/");
+    let mut out = String.new();
+    out.push_str("[");
+    let mut names: Vec<&str> = Vec.new();
+    names.push("build.gradle.kts");
+    names.push("build.gradle");
+    let mut n: usize = 0;
+    while n < names.len() && at < len(file) {
+        let s = read(e, sys.join(sub(file, 0, at), names[n]));
+        let mut toks: Vec<gradle_syntax.Tok> = Vec.new();
+        gradle_syntax.lex(s, &mut toks);
+        let mut i: usize = 0;
+        while i < toks.len() {
+            let word_at = sub(s, toks[i].start, toks[i].end);
+            i += 1;
+            if !str_eq(word_at, "implementation") && !str_eq(word_at, "api") { continue; }
+            if i < toks.len() && str_eq(sub(s, toks[i].start, toks[i].end), "(") { i += 1; }
+            if i >= toks.len() { break; }
+            let mut id = "";
+            if toks[i].kind == 2 { id = sub(s, toks[i].start, toks[i].end); }
+            if toks[i].kind == 1 {
+                let mut path = String.new();
+                while i < toks.len() && (toks[i].kind == 1 || str_eq(sub(s, toks[i].start, toks[i].end), ".")) {
+                    path.push_str(sub(s, toks[i].start, toks[i].end));
+                    i += 1;
+                }
+                let mut c: usize = 0;
+                while c < e.cats.len() {
+                    if str_eq(lead(path.as_str()), e.cats[c].name) && len(rest(path.as_str())) > 0 { id = gradle_toml.library(&e.cats[c], rest(path.as_str())); }
+                    c += 1;
+                }
+            }
+            if id.contains(":") { out.push_str(cat(if len(out.as_str()) > 1 { "," } else { "" }, json.quote(id), "")); }
+        }
+        n += 1;
+    }
+    out.push_str("]");
+    out.as_str()
+}
+
 fn finish_tasks(m: &mut Mod, e: &mut Env) {
     let mut i: usize = 0;
     while i < m.made_by.len() && i < 32 {
@@ -649,7 +693,9 @@ fn finish_tasks(m: &mut Mod, e: &mut Env) {
         let o = ob_index(e, ty);
         set(&mut m.keys, &mut m.vals, cat("made.", id, ".type"), ty);
         set(&mut m.keys, &mut m.vals, cat("made.", id, ".out"), rest_bar(rest_bar(v.s)));
-        set(&mut m.keys, &mut m.vals, cat("made.", id, ".file"), e.scripts[e.obs[o] as usize].file);
+        let file = e.scripts[e.obs[o] as usize].file;
+        set(&mut m.keys, &mut m.vals, cat("made.", id, ".file"), file);
+        set(&mut m.keys, &mut m.vals, cat("made.", id, ".libs"), logic_libraries(e, file));
         let tsc = e.scripts[sid as usize];
         run_captured(&tsc, node, 90, if v.items.len() > 0 { v.items[0] } else { "" }, id, m, e);
         i += 1;

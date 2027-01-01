@@ -440,7 +440,7 @@ pub fn check(w: &mut deps_data.World, g: &mut Graph) -> bool {
             let c = selected(w, g, i);
             if deps_fetch.have(w, w.cfdir[c], w.cfile[c]) != 1 {
                 if !deps_data.failed(w) {
-                    deps_data.fail(w, deps_data.coordinate(w, c), " – artifact not found in Google Maven or Maven Central");
+                    deps_data.fail(w, deps_data.coordinate(w, c), deps_fetch.nowhere(w, " – artifact not found in "));
                 }
                 return false;
             }

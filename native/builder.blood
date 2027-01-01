@@ -26,6 +26,8 @@ mod ndk_tools;
 mod forge_ndk;
 mod forge_variant;
 mod forge_release;
+mod device_text; mod forge_compose;
+mod forge_task;
 mod forge_graph;
 mod forge_code;
 

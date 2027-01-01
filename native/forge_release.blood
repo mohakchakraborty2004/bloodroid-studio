@@ -509,6 +509,7 @@ fn request(g: &forge_graph.Graph, work: &str, report: &str, t: &Tools, shrink: b
     if forge_graph.number(g.min) >= 28 { add(&mut lines, "storedex", "1"); }
     let mut i: usize = 0;
     while i < g.paths.len() {
+        if g.side[i] { i += 1; continue; }
         let dir = sys.join(forge_graph.home(g, i), "classes");
         if sys.is_dir(dir) { add(&mut lines, "program", dir); }
         add(&mut lines, "data", sys.join(forge_graph.home(g, i), "jres.zip"));

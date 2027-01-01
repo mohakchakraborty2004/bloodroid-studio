@@ -1149,6 +1149,8 @@ fn made(out: &mut String, m: &gradle_model.Mod) {
         item(out, m, "file", str_concat(id, "file"));
         out.push_str(",");
         item(out, m, "output", str_concat(id, "out"));
+        let libs = gradle_model.index(&m.keys, str_concat(id, "libs"));
+        if libs < m.keys.len() { out.push_str(str_concat(",\"libraries\":", m.vals[libs])); }
         out.push_str(",\"properties\":{");
         let mut k: usize = 0;
         let mut first = true;

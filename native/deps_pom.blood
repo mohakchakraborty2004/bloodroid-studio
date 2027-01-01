@@ -493,7 +493,7 @@ pub fn load(w: &mut deps_data.World, ps: &mut Poms, c: usize) -> bool {
             let dir = deps_fetch.rel_dir(w, group, name, version);
             let file = deps_fetch.file_name(w, name, version, ".pom");
             if deps_fetch.have(w, dir, file) == 1 { deps_data.component_error(w, c, "invalid POM"); }
-            else { deps_data.component_error(w, c, "not found in Google Maven or Maven Central"); }
+            else { deps_data.component_error(w, c, deps_fetch.nowhere(w, "not found in ")); }
         }
         else { deps_data.component_error(w, c, "parent POM is missing or invalid"); }
         return true;
