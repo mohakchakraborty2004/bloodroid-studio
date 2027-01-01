@@ -61,6 +61,137 @@ fn add_module(e: &mut gradle_model.Env, given: &str) {
     e.paths.push(path);
     e.dirs.push(scaffold.replace(sys.slice(path, 1, len(path)), ":", "/"));
     e.files.push("");
+    e.home.push("");
+}
+
+// Text written in one call of a settings script, such as `include(":a", ":b")`.
+fn plain_calls(sc: &gradle_syntax.Script, name: &str, kind: i32, out: &mut Vec<&str>) -> bool {
+    let mut clear = true;
+    let mut st = sc.nodes[1].first;
+    while st != 0 {
+        if sc.nodes[st].kind == kind && str_eq(gradle_model.head(sc, st), name) {
+            let mark = out.len();
+            strings(sc, st, out);
+            if out.len() == mark { clear = false; }
+        } else if sc.nodes[st].kind == 16 || sc.nodes[st].kind == 23 { clear = false; }
+        st = sc.nodes[st].next;
+    }
+    clear
+}
+
+// Projects of included builds that stand in for published modules. Each is
+// one more project, `:<build>:<path>`, as Gradle names it.
+fn adopt(e: &mut gradle_model.Env) {
+    let mut i: usize = 0;
+    let mut seen: Vec<&str> = Vec.new();
+    while i < e.subs.len() {
+        let bar = scaffold.find(e.subs[i], 0, "|");
+        let last = scaffold.find(e.subs[i], bar + 1, "|");
+        let build = sys.slice(e.subs[i], 0, bar);
+        let path = sys.slice(e.subs[i], last + 1, len(e.subs[i]));
+        i += 1;
+        if !gradle_model.has(&seen, build) {
+            seen.push(build);
+            let mut file = sys.join(build, "settings.gradle.kts");
+            let mut text = gradle_model.read(e, file);
+            if len(text) == 0 { file = sys.join(build, "settings.gradle"); text = gradle_model.read(e, file); }
+            let sc = gradle_syntax.parse(text, file);
+            let mut paths: Vec<&str> = Vec.new();
+            if len(text) == 0 || !plain_calls(&sc, "include", 6, &mut paths) {
+                gradle_model.unique(&mut e.global, str_concat(file, ": the projects of this included build are computed"));
+            }
+            if sys.exists(sys.join(e.root, sys.join(build, "gradle/libs.versions.toml"))) {
+                gradle_model.unique(&mut e.global, cat("included build ", build, " has its own version catalog, which is not supported"));
+            }
+            let mut k: usize = 0;
+            while k < paths.len() {
+                e.far.push(cat(build, "|", if paths[k].starts_with(":") { paths[k] } else { str_concat(":", paths[k]) }));
+                k += 1;
+            }
+        }
+        if !gradle_model.has(&e.far, cat(build, "|", path)) {
+            gradle_model.unique(&mut e.global, cat("included build ", build, cat(" has no project ", path, "")));
+            continue;
+        }
+        let whole = far_path(build, path);
+        if gradle_model.has(&e.paths, whole) { continue; }
+        e.paths.push(whole);
+        e.dirs.push(sys.join(build, scaffold.replace(sys.slice(path, 1, len(path)), ":", "/")));
+        e.files.push("");
+        e.home.push(build);
+    }
+}
+
+fn far_path(build: &str, path: &str) -> &str { cat(":", scaffold.replace(build, "/", ":"), path) }
+
+// A project of an included build sees the names of its own build.
+fn evaluate_far(e: &mut gradle_model.Env, i: usize, file: &str) -> gradle_model.Mod {
+    let build = e.home[i];
+    let own = e.name;
+    let mut mine: Vec<&str> = Vec.new();
+    let mut k: usize = 0;
+    while k < e.far.len() {
+        if e.far[k].starts_with(str_concat(build, "|")) { mine.push(sys.slice(e.far[k], len(build) + 1, len(e.far[k]))); }
+        k += 1;
+    }
+    let paths = e.paths;
+    let whole = paths[i];
+    let mut names: Vec<&str> = Vec.new();
+    let mut set_file = sys.join(build, "settings.gradle.kts");
+    if !sys.exists(sys.join(e.root, set_file)) { set_file = sys.join(build, "settings.gradle"); }
+    let sc = gradle_syntax.parse(gradle_model.read(e, set_file), set_file);
+    plain_calls(&sc, "rootProject.name", 10, &mut names);
+    e.name = if names.len() > 0 { names[0] } else { sys.slice(build, last_slash(build), len(build)) };
+    e.paths = mine;
+    let mut m = gradle_model.new_module(sys.slice(whole, len(far_path(build, "")), len(whole)), e.dirs[i], file);
+    let top_file = build_file(e, build, "");
+    if len(top_file) > 0 {
+        let top_text = gradle_model.read(e, top_file);
+        let id = gradle_model.register(e, top_text, top_file);
+        let top = e.scripts[id];
+        shared(&top, true, &mut m, e);
+    }
+    let sid = gradle_model.register(e, gradle_model.read(e, file), file);
+    let body = e.scripts[sid];
+    gradle_model.run_script(&body, &mut m, e);
+    gradle_model.finish(&mut m, e);
+    e.name = own;
+    e.paths = paths;
+    m.path = whole;
+    k = 0;
+    let lead = "\"kind\":\"project\",\"path\":\"";
+    while k < m.djson.len() {
+        if m.djson[k].starts_with(lead) { m.djson[k] = cat(lead, far_path(build, ""), sys.slice(m.djson[k], len(lead), len(m.djson[k]))); }
+        k += 1;
+    }
+    m
+}
+
+fn last_slash(s: &str) -> usize {
+    let mut i = len(s);
+    while i > 0 && byte(s, i - 1) != 47 { i -= 1; }
+    i
+}
+
+// A dependency on a module that an included build replaces is one on its project.
+fn substitute(m: &mut gradle_model.Mod, e: &gradle_model.Env) {
+    let mut s: usize = 0;
+    while s < e.subs.len() {
+        let bar = scaffold.find(e.subs[s], 0, "|");
+        let last = scaffold.find(e.subs[s], bar + 1, "|");
+        let coord = sys.slice(e.subs[s], bar + 1, last);
+        let path = sys.slice(e.subs[s], last + 1, len(e.subs[s]));
+        let build = sys.slice(e.subs[s], 0, bar);
+        s += 1;
+        let colon = scaffold.find(coord, 0, ":");
+        let second = scaffold.find(coord, colon + 1, ":");
+        let lead = cat(cat("\"kind\":\"module\",\"group\":", json.quote(sys.slice(coord, 0, colon)), ",\"name\":"), json.quote(sys.slice(coord, colon + 1, second)), ",");
+        let mut k: usize = 0;
+        while k < m.djson.len() {
+            if m.djson[k].starts_with(lead) { m.djson[k] = cat("\"kind\":\"project\",\"path\":", json.quote(far_path(build, path)), ""); }
+            k += 1;
+        }
+    }
 }
 
 fn catalog(e: &mut gradle_model.Env, name: &str, rel: &str) {
@@ -422,7 +553,7 @@ pub fn load(root: &str, live: bool) -> Project {
         conv_from: Vec.new(), inputs: Vec.new(), texts: Vec.new(), global: Vec.new(), name: "", scripts: Vec.new(),
         fnn: Vec.new(), fns: Vec.new(), fnd: Vec.new(), fno: Vec.new(), obn: Vec.new(), obs: Vec.new(), obd: Vec.new(),
         gvn: Vec.new(), gvs: Vec.new(), gvd: Vec.new(), plid: Vec.new(), pls: Vec.new(), pld: Vec.new(),
-        exts: Vec.new(), subs: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new(), live: live };
+        exts: Vec.new(), subs: Vec.new(), home: Vec.new(), far: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new(), live: live };
     let mut mods: Vec<gradle_model.Mod> = Vec.new();
     let mut rows: Vec<Row> = Vec.new();
     properties(&mut e);
@@ -451,6 +582,7 @@ pub fn load(root: &str, live: bool) -> Project {
         b += 1;
     }
     gradle_logic.link(&mut e, &ids, &classes);
+    adopt(&mut e);
     if budget[0] == 0 { gradle_model.unique(&mut e.global, "build logic has more than 4000 files"); }
 
     // The root project comes first: its `ext` values and shared blocks reach every project.
@@ -501,6 +633,11 @@ pub fn load(root: &str, live: bool) -> Project {
 }
 
 fn evaluate(e: &mut gradle_model.Env, root_script: &gradle_syntax.Script, i: usize, file: &str) -> gradle_model.Mod {
+    if len(e.home[i]) > 0 {
+        let mut own = evaluate_far(e, i, file);
+        substitute(&mut own, e);
+        return own;
+    }
     let text = gradle_model.read(e, file);
     let mut m = gradle_model.new_module(e.paths[i], e.dirs[i], file);
     shared(root_script, true, &mut m, e);
@@ -509,6 +646,7 @@ fn evaluate(e: &mut gradle_model.Env, root_script: &gradle_syntax.Script, i: usi
     let sc = e.scripts[sid];
     gradle_model.run_script(&sc, &mut m, e);
     gradle_model.finish(&mut m, e);
+    substitute(&mut m, e);
     m
 }
 
@@ -997,6 +1135,59 @@ pub fn option_rows(out: &mut String, m: &gradle_model.Mod) {
     out.push_str("]");
 }
 
+// The source sets that one target of a multiplatform module compiles, the
+// common one first, and the settings of its Compose resources.
+fn multiplatform(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
+    let android = gradle_model.targets_android(m);
+    let groups = gradle_model.get(&m.keys, &m.vals, if android { "kmp.groups" } else { "kmp.jgroups" });
+    out.push_str(cat(",\"multiplatform\":{\"target\":", if android { "\"android\"" } else { "\"jvm\"" }, ",\"sourceSets\":[\"commonMain\""));
+    let mut from: usize = 0;
+    while from < len(groups) {
+        let to = scaffold.find(groups, from, " ");
+        out.push_str(cat(",", json.quote(str_concat(sys.slice(groups, from, to), "Main")), ""));
+        from = to + 1;
+    }
+    out.push_str(if android { ",\"androidMain\"]" } else { ",\"jvmMain\"]" });
+    if gradle_model.has(&m.plugins, "org.jetbrains.compose") {
+        let mut space = gradle_model.get(&m.keys, &m.vals, "cr.packageOfResClass");
+        if len(space) == 0 { space = resource_package(m, e); }
+        let class = gradle_model.get(&m.keys, &m.vals, "cr.nameOfResClass");
+        out.push_str(cat(",\"resources\":{\"package\":", json.quote(space), cat(",\"class\":", json.quote(if len(class) > 0 { class } else { "Res" }), ",")));
+        flag(out, m, "public", "cr.publicResClass", false);
+        out.push_str(",");
+        item(out, m, "generate", "cr.generateResClass");
+        out.push_str("}");
+    }
+    out.push_str("}");
+}
+
+// The package the Compose plugin picks: group and project name.
+fn resource_package(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
+    let at = last_colon(m.path);
+    let mut group = gradle_model.get(&m.keys, &m.vals, "group");
+    if len(group) == 0 {
+        let root = if len(e.name) > 0 { e.name } else { sys.slice(e.root, last_slash(e.root), len(e.root)) };
+        group = if at > 1 { cat(root, ".", scaffold.replace(sys.slice(m.path, 1, at - 1), ":", ".")) } else { root };
+    }
+    let whole = cat(group, ".", sys.slice(m.path, at, len(m.path)));
+    let mut out = String.new();
+    let mut i: usize = 0;
+    while i < len(whole) {
+        let c = byte(whole, i);
+        let letter = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46;
+        if !letter { out.push(95 as char); } else if c >= 65 && c <= 90 { out.push((c + 32) as char); } else { out.push(c as char); }
+        i += 1;
+    }
+    out.push_str(".generated.resources");
+    out.as_str()
+}
+
+fn last_colon(s: &str) -> usize {
+    let mut i = len(s);
+    while i > 0 && byte(s, i - 1) != 58 { i -= 1; }
+    i
+}
+
 // One project, in the same shape the Gradle importer writes.
 pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     let mut out = String.new();
@@ -1020,7 +1211,7 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
         i += 1;
     }
     out.push_str("],\"android\":");
-    if gradle_model.is_android(m) { android(&mut out, m, e); } else { out.push_str("null"); }
+    if gradle_model.targets_android(m) { android(&mut out, m, e); } else { out.push_str("null"); }
     out.push_str(",\"java\":");
     if gradle_model.has(&m.plugins, "java") {
         out.push_str("{");
@@ -1030,7 +1221,7 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
         out.push_str("}");
     } else { out.push_str("null"); }
     out.push_str(",\"kotlin\":");
-    if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.android") || gradle_model.has(&m.plugins, "org.jetbrains.kotlin.jvm") {
+    if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.android") || gradle_model.has(&m.plugins, "org.jetbrains.kotlin.jvm") || gradle_model.has(&m.plugins, "org.jetbrains.kotlin.multiplatform") {
         out.push_str("{");
         item(&mut out, m, "jvmTarget", "kt.jvmTarget");
         if gradle_model.index(&m.keys, "kt.taskJvmTarget") < m.keys.len() {
@@ -1070,6 +1261,7 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
         if len(gradle_model.get(&m.keys, &m.vals, "pb.local")) > 0 { out.push_str(",\"localCompiler\":true"); }
         out.push_str("}");
     }
+    if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.multiplatform") { multiplatform(&mut out, m, e); }
     // What the Kotlin compiler and its Compose plugin are told.
     rules(&mut out, m, "compilerArgs", "kt.freeCompilerArgs");
     rules(&mut out, m, "optIn", "kt.optIn");
@@ -1092,7 +1284,7 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     if gradle_model.has(&m.plugins, "com.google.devtools.ksp") && len(gradle_model.ksp_version(e)) > 0 {
         out.push_str(cat(",\"kspVersion\":", json.quote(gradle_model.ksp_version(e)), ""));
     }
-    if gradle_model.is_android(m) && len(gradle_model.agp_version(e)) > 0 {
+    if gradle_model.targets_android(m) && len(gradle_model.agp_version(e)) > 0 {
         out.push_str(cat(",\"agpVersion\":", json.quote(gradle_model.agp_version(e)), ""));
         if str_eq(gradle_model.get(&m.keys, &m.vals, "enableKotlin"), "false") { out.push_str(",\"enableKotlin\":false"); }
     }

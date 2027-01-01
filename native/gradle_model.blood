@@ -32,6 +32,9 @@ pub struct Env {
     pub plid: Vec<&str>, pub pls: Vec<i32>, pub pld: Vec<usize>,
     // Extensions that build logic creates, and substituted modules.
     pub exts: Vec<&str>, pub subs: Vec<&str>,
+    // The included build each project belongs to, or "", and every project
+    // path of those builds as "build|:path".
+    pub home: Vec<&str>, pub far: Vec<&str>,
     // Parsed "${...}" templates: "script:node" and the script that holds it.
     pub tpk: Vec<&str>, pub tps: Vec<i32>,
     // subprojects/allprojects blocks that plugins of the root project add.
@@ -1508,6 +1511,27 @@ fn source_set(sc: &gradle_syntax.Script, block: usize, m: &mut Mod, e: &mut Env,
     }
 }
 
+// applyDefaultHierarchyTemplate { common { group("x") { withAndroid(); withJvm() } } }
+// `kmp.groups` lists the groups around the Android target and `kmp.jgroups`
+// those around the JVM target, outermost first.
+fn hierarchy(sc: &gradle_syntax.Script, block: usize, trail: &str, m: &mut Mod, e: &mut Env) {
+    let mut st = sc.nodes[block].first;
+    while st != 0 {
+        let h = head(sc, st);
+        let inner = body(sc, st);
+        if word(" withAndroid withAndroidTarget ", h) { set(&mut m.keys, &mut m.vals, "kmp.groups", trail); }
+        else if str_eq(h, "withJvm") { set(&mut m.keys, &mut m.vals, "kmp.jgroups", trail); }
+        else if str_eq(h, "common") && inner != 0 { hierarchy(sc, inner, trail, m, e); }
+        else if str_eq(h, "group") && inner != 0 {
+            let v = eval(sc, arg(sc, st, 0), m, e);
+            if !scalar(&v) { why(m, sc, st, cat("the source set hierarchy is computed: ", quoted(sc, st), "")); return; }
+            hierarchy(sc, inner, if len(trail) > 0 { cat(trail, " ", v.s) } else { v.s }, m, e);
+        }
+        else if !h.starts_with("with") { why(m, sc, st, cat("the source set hierarchy has logic: ", quoted(sc, st), "")); }
+        st = sc.nodes[st].next;
+    }
+}
+
 fn java_level(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env, key: &str, label: &str) {
     let v = eval(sc, value_node(sc, st), m, e);
     if !scalar(&v) { blame(m, sc, st, label, &v); return; }
@@ -1610,6 +1634,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         else if str_eq(h, "sourceSets") { run(sc, body(sc, st), 30, "", m, e); }
         else if h.starts_with("sourceSets.") { dispatch(sc, st, 30, "", rest(h), m, e); }
         else if word(" android androidTarget androidLibrary ", h) && body(sc, st) != 0 { run(sc, body(sc, st), 33, "", m, e); }
+        else if str_eq(h, "applyDefaultHierarchyTemplate") && body(sc, st) != 0 { hierarchy(sc, body(sc, st), "", m, e); }
         else if word(" androidTarget jvm ", h) && kind(sc, st) == 6 && count(sc, st) <= 2 && body(sc, st) == 0 { }
         else if !word(" explicitApi explicitApiWarning jvm iosX64 iosArm64 iosSimulatorArm64 js wasmJs macosX64 macosArm64 linuxX64 mingwX64 applyDefaultHierarchyTemplate withSourcesJar targets target metadata ", lead(h)) {
             why(m, sc, st, cat("kotlin.", h, cat(" is not understood: ", quoted(sc, st), "")));
@@ -1647,6 +1672,9 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         if str_eq(rest(h), "dependencies") && inner != 0 { run(sc, inner, 32, lead(h), m, e); }
         else if len(item) > 0 { container(sc, st, scope, item, m, e); }
     }
+    else if scope == 31 && str_eq(h, "dependsOn") {
+        if !name.ends_with("Test") { why(m, sc, st, cat("sourceSets.", name, " is placed in the source set tree by dependsOn, which is not supported")); }
+    }
     else if scope == 31 {
         if str_eq(h, "dependencies") && body(sc, st) != 0 { run(sc, body(sc, st), 32, name, m, e); }
         else if source_kind(lead(h)) && len(rest(h)) > 0 { source_dir(sc, st, rest(h), m, e, name, lead(h)); }
@@ -1656,6 +1684,17 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         if word(" namespace compileSdk minSdk ", p) && !h.contains(".") { store(sc, st, m, e, str_concat("kmp.", p), str_concat("kotlin.android.", p)); }
         else if str_eq(h, "compilerOptions") { run(sc, body(sc, st), 9, "", m, e); }
         else if h.starts_with("compilerOptions.") { statement_at(sc, st, 9, rest(h), m, e); }
+        else if str_eq(h, "androidResources") && body(sc, st) != 0 { run(sc, body(sc, st), 34, "", m, e); }
+        else if str_eq(lead(h), "androidResources") { statement_at(sc, st, 34, rest(h), m, e); }
+        else if str_eq(p, "enableCoreLibraryDesugaring") { store(sc, st, m, e, "co.desugar", "kotlin.android.enableCoreLibraryDesugaring"); }
+        else if str_eq(h, "withJava") { set(&mut m.keys, &mut m.vals, "kmp.java", "true"); }
+        else if !word(" withHostTest withHostTestBuilder withDeviceTest withDeviceTestBuilder withAndroidTest lint testOptions publishLibraryVariants publishAllLibraryVariants instrumentedTestVariant unitTestVariant aarMetadata buildToolsVersion testNamespace ", lead(h)) {
+            why(m, sc, st, cat("kotlin.android.", h, cat(" is not understood: ", quoted(sc, st), "")));
+        }
+    }
+    else if scope == 34 {
+        if str_eq(prop(h), "enable") { store(sc, st, m, e, "kmp.resources", "kotlin.android.androidResources.enable"); }
+        else if !word(" resourcePrefix ", prop(h)) { why(m, sc, st, cat("kotlin.android.androidResources.", h, " is not understood")); }
     }
     else if scope == 40 {
         let a = arg(sc, st, 0);
@@ -1684,6 +1723,12 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
     }
     else if scope == 43 { components(sc, st, h, m, e); }
     else if scope == 80 || scope == 81 { processing(sc, st, scope, h, m, e); }
+    else if scope == 82 {
+        // Compose resources: the class that names them.
+        let p = prop(h);
+        if word(" publicResClass packageOfResClass nameOfResClass generateResClass ", p) { store(sc, st, m, e, str_concat("cr.", p), str_concat("compose.resources.", p)); }
+        else { why(m, sc, st, cat("compose.resources.", h, " is not understood")); }
+    }
     else if scope == 48 { variant_put(sc, st, name, h, m, e); }
     else if scope == 46 || scope == 45 || scope == 47 { }
     else if scope == 50 {
@@ -1898,7 +1943,7 @@ fn statement_at(sc: &gradle_syntax.Script, st: usize, scope: i32, h: &str, m: &m
         if str_eq(p, "sourceCompatibility") || str_eq(p, "targetCompatibility") { java_level(sc, st, m, e, str_concat("co.", p), str_concat("compileOptions.", p)); }
         else if str_eq(p, "coreLibraryDesugaringEnabled") { store(sc, st, m, e, "co.desugar", "compileOptions.coreLibraryDesugaringEnabled"); }
     }
-    else if scope == 9 { dispatch(sc, st, 9, "", h, m, e); }
+    else if scope == 9 || scope == 34 { dispatch(sc, st, scope, "", h, m, e); }
 }
 
 fn container(sc: &gradle_syntax.Script, st: usize, scope: i32, item: &str, m: &mut Mod, e: &mut Env) {
@@ -2495,7 +2540,13 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
         }
         return;
     }
-    if k == 10 && word(" group version description ", h) { return; }
+    if k == 10 && str_eq(h, "group") {
+        let v = eval(sc, child(sc, st, 1), m, e);
+        if scalar(&v) { set(&mut m.keys, &mut m.vals, "group", v.s); }
+        return;
+    }
+    if k == 10 && word(" version description ", h) { return; }
+    if str_eq(h, "compose.resources") && inner != 0 { run(sc, inner, 82, "", m, e); return; }
     if str_eq(h, "allprojects") || str_eq(h, "subprojects") {
         // The project reader replays these blocks in every project.
         if !str_eq(m.path, ":") { why(m, sc, st, cat(h, " block outside the root project", "")); }
@@ -2514,6 +2565,13 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
         if str_eq(h, "room") { run(sc, inner, 81, "", m, e); }
         if str_eq(h, "protobuf") { proto(sc, inner, 0, m, e); }
         if str_eq(h, "composeCompiler") { compose_options(sc, inner, m, e); }
+        if str_eq(h, "compose") {
+            let mut s2 = sc.nodes[inner].first;
+            while s2 != 0 {
+                if str_eq(head(sc, s2), "resources") && body(sc, s2) != 0 { run(sc, body(sc, s2), 82, "", m, e); }
+                s2 = sc.nodes[s2].next;
+            }
+        }
         // A block that belongs to a plugin. Checked once all plugins are known.
         m.blocks.push(h);
         m.block_why.push(cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), cat(": block '", h, "' "), "does not belong to a supported plugin"));
@@ -2772,6 +2830,35 @@ fn dependency_options(sc: &gradle_syntax.Script, block: usize, m: &mut Mod, e: &
     out.as_str()
 }
 
+// A helper of the build logic that adds a dependency with options:
+//   fun X.implementationWithExcludes(dependency, configure) {
+//       val copy = dependency.get().copy(); copy.configure(); implementation(copy) }
+// Returns the configuration it adds to, or "" when it does anything else.
+fn helper_conf(e: &Env, name: &str) -> &str {
+    let f = index(&e.fnn, name);
+    if f == e.fnn.len() { return ""; }
+    let fsc = e.scripts[e.fns[f] as usize];
+    let list = child(&fsc, e.fnd[f], 0);
+    let first = fsc.nodes[list].first;
+    if first == 0 { return ""; }
+    let second = fsc.nodes[first].next;
+    if second == 0 || fsc.nodes[second].next != 0 { return ""; }
+    let mut copy = "";
+    let mut conf = "";
+    let mut set = false;
+    let mut st = fsc.nodes[child(&fsc, e.fnd[f], 1)].first;
+    while st != 0 {
+        let h = head(&fsc, st);
+        if kind(&fsc, st) == 26 { }
+        else if kind(&fsc, st) == 11 && len(copy) == 0 && quoted(&fsc, st).contains(cat(" = ", text(&fsc, first), ".get().copy()")) { copy = text(&fsc, st); }
+        else if len(copy) > 0 && str_eq(h, cat(copy, ".", text(&fsc, second))) { set = true; }
+        else if set && len(conf) == 0 && configuration(h) && str_eq(path(&fsc, arg(&fsc, st, 0)), copy) && arg(&fsc, st, 1) == 0 { conf = h; }
+        else { return ""; }
+        st = fsc.nodes[st].next;
+    }
+    conf
+}
+
 fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut Mod, e: &mut Env) {
     if kind(sc, st) != 6 {
         why(m, sc, st, cat("dependencies block has logic: ", quoted(sc, st), ""));
@@ -2792,6 +2879,10 @@ fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut 
     if (has(&m.confs, conf) && !configuration(conf)) || (str_eq(conf, "baselineProfile") && has(&m.plugins, "androidx.baselineprofile")) { return; }
     // Configurations of tools that check the code and add nothing to the app.
     if word(" detektPlugins detekt ktlint ktlintRuleset spotbugsPlugins spotbugs checkstyle pmd errorprone jacocoAgent jacocoAnt dokkaPlugin dokkaHtmlPlugin dokkaGfmPlugin lintChecks ", conf) { return; }
+    if !configuration(conf) {
+        let inner = helper_conf(e, conf);
+        if len(inner) > 0 && arg(sc, st, 0) != 0 { conf = inner; }
+    }
     if !configuration(conf) {
         why(m, sc, st, cat("dependency configuration '", conf, cat("' is not understood: ", quoted(sc, st), "")));
         return;
@@ -2964,6 +3055,13 @@ pub fn finish(m: &mut Mod, e: &mut Env) {
         a += 1;
     }
     if has(&m.plugins, "androidx.baselineprofile") { baseline_profile(m); }
+    if has(&m.plugins, "com.android.kotlin.multiplatform.library") {
+        // Its Android target is a library with one variant, described in `kotlin { android { } }`.
+        set(&mut m.keys, &mut m.vals, "namespace", get(&m.keys, &m.vals, "kmp.namespace"));
+        set(&mut m.keys, &mut m.vals, "compileSdk", get(&m.keys, &m.vals, "kmp.compileSdk"));
+        set(&mut m.keys, &mut m.vals, "dc.minSdk", get(&m.keys, &m.vals, "kmp.minSdk"));
+        if !str_eq(get(&m.keys, &m.vals, "kmp.resources"), "true") { set(&mut m.keys, &mut m.vals, "bf.androidResources", "false"); }
+    }
     filter_variants(m, e);
     if is_android(m) && str_eq(get(&m.keys, &m.vals, "bf.viewBinding"), "true") {
         // The generated binding classes extend a class of this library.
@@ -3228,6 +3326,10 @@ pub fn replay(m: &mut Mod, e: &mut Env) {
         i += 1;
     }
 }
+
+// What the model describes with an `android` object: Android modules and the
+// Android target of a multiplatform module.
+pub fn targets_android(m: &Mod) -> bool { is_android(m) || has(&m.plugins, "com.android.kotlin.multiplatform.library") }
 
 pub fn is_android(m: &Mod) -> bool {
     has(&m.plugins, "com.android.application") || has(&m.plugins, "com.android.library") ||
@@ -3959,8 +4061,8 @@ fn name_value(sc: &gradle_syntax.Script, n: usize, t: &str, m: &mut Mod, e: &mut
     if f < e.fnn.len() { return invoke_fn(sc, 0, f, &val(0, ""), m, e, true); }
     if ob_index(e, t) < e.obn.len() { return val(14, t); }
     if str_eq(t, "signingConfigs") { return recv(60, ""); }
-    // Option blocks know any name, so the project's own names come first.
-    let open = m.scope == 65 || m.scope == 61;
+    // Option blocks and containers know any name, so the project's own names come first.
+    let open = m.scope == 65 || m.scope == 61 || m.scope == 30 || m.scope == 3 || m.scope == 5 || m.scope == 10;
     if !(open && word(" project rootProject providers layout rootDir projectDir isolated ", t)) {
         let mine = here(m);
         let v = member(&mine, t, m, e);
