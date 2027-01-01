@@ -667,7 +667,7 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
 // The bytes that decide whether a cached model is still valid.
 pub fn fingerprint(root: str, inputs: Vec<str>) -> str needs { bs.sys.Host } {
     let out = ""
-    out.push("bloodroid-project-model-2\n")
+    out.push("bloodroid-project-model-3\n")
     let i: u64 = 0
     while i < inputs.len() {
         let rel = inputs[i]
@@ -967,6 +967,23 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
     flag(mut out, m, "coreLibraryDesugaringEnabled", "co.desugar", false)
     out.push("},\"sourceSets\":")
     source_sets(mut out, m, e)
+    // Native code, packaging and tests. Left out when a project sets none of it.
+    i = 0
+    while i < m.nkey.len() {
+        out.push(if i == 0 { ",\"settings\":[{" } else { ",{" })
+        text(mut out, "scope", m.nscope[i], true)
+        out.push(",")
+        text(mut out, "key", m.nkey[i], true)
+        out.push(",")
+        text(mut out, "value", m.nval[i], true)
+        out.push("}")
+        i += 1
+    }
+    if m.nkey.len() > 0 {
+        out.push("],")
+        // The plugin version decides which NDK is the default.
+        text(mut out, "agp", bs.gradle_model.agp_version(e), true)
+    }
     out.push("}")
 }
 

@@ -1,5 +1,6 @@
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
+const {spawn, spawnSync} = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const {session} = require('./session.cjs')
@@ -118,4 +119,38 @@ test('offline setup status, no implicit download or ambiguous consent', t => {
     denied('install', {component, network:true, review:'unknown', acceptDownload:'true'})
   }
   assert.equal(call('progress').active, false)
+})
+
+test('a build and a test run never compile at the same time', t => {
+  const {create, denied, env} = session(t)
+  create()
+  // A job that is still going: a live process that has not written its last line.
+  const job = spawn('sleep', ['60'])
+  t.after(() => job.kill())
+  fs.writeFileSync(path.join(env.BS_SESSION, 'tests.pid'), String(job.pid))
+  fs.writeFileSync(path.join(env.BS_SESSION, 'tests.events'), '{"t":"log","text":"Running tests"}\n')
+  assert.match(denied('execute', {action:'build', trust:true}), /Wait for the tests to finish or stop them/)
+  const lock = spawn('flock', [path.join(env.BS_SESSION, 'busy.lock'), 'sleep', '60'], {detached:true})
+  t.after(() => process.kill(-lock.pid))
+  for (const end = Date.now() + 5000; spawnSync('flock', ['-n', path.join(env.BS_SESSION, 'busy.lock'), 'true']).status === 0 && Date.now() < end;) ;
+  assert.match(denied('testRun', {set:'test', module:':app', trust:true}), /Wait for the current task to finish/)
+})
+
+test('Setup offers the NDK and CMake of the open project', t => {
+  const {create, call, write} = session(t)
+  const plan = () => call('tools').nativePlan
+  assert.match(plan(), /^NDK 27\.0\.12077973, CMake 3\.22\.1/)
+  create()
+  write('app/build.gradle', `plugins { id 'com.android.application' version '8.7.3' }
+android { namespace 'a.b'; compileSdk 35; ndkVersion '29.0.14206865'
+  externalNativeBuild { cmake { path 'CMakeLists.txt'; version '4.1.0' } } }
+`)
+  assert.match(plan(), /^NDK 29\.0\.14206865, CMake 4\.1\.0/)
+  // Shaders need the NDK alone, and ndkPath brings its own.
+  const plain = more => `plugins { id 'com.android.application' version '8.7.3' }\nandroid { namespace 'a.b'; compileSdk 35; ndkVersion '29.0.14206865'; ${more} }\n`
+  write('app/build.gradle', plain(''))
+  write('app/src/main/shaders/a.frag', '')
+  assert.match(plan(), /^NDK 29\.0\.14206865(?!, CMake)/)
+  write('app/build.gradle', plain("ndkPath '/opt/ndk'; externalNativeBuild { cmake { path 'CMakeLists.txt'; version '4.1.0' } }"))
+  assert.match(plan(), /^CMake 4\.1\.0/)
 })

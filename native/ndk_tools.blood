@@ -1,0 +1,109 @@
+/// Where NDK and CMake are, and which versions a project asks for. Shared by Setup, which
+/// installs them, and by the builder, which runs them.
+namespace bs.ndk_tools
+
+fn sdks() -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    let data = bs.sys.env("BS_DATA")
+    if data.starts_with("/") { out.push(bs.sys.join(data, "android-sdk")) }
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        let dir = bs.sys.env(name)
+        if dir.starts_with("/") { out.push(dir) }
+    }
+    out.push(bs.sys.join(bs.sys.env("HOME"), if bs.sys.mac() { "Library/Android/sdk" } else { "Android/Sdk" }))
+    out
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// The number at byte `at` of `text`, or 0.
+fn number(text: str, at: u64) -> u32 {
+    let n: u32 = 0
+    for i in at..std.num.min(text.len(), at + 9) {
+        if !digit(text.byte(i)) { break }
+        n = n * 10 + (text.byte(i) - '0').to_u32()
+    }
+    n
+}
+
+/// A version names a directory, so it holds digits and dots only.
+pub fn version_ok(text: str) -> bool {
+    if text.is_empty() || text.len() > 32 || text.starts_with(".") || text.ends_with(".") || text.contains("..") { return false }
+    for i in 0..text.len() { if !digit(text.byte(i)) && text.byte(i) != '.' { return false } }
+    true
+}
+
+fn next_part(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '.' { i += 1 }
+    i + 1
+}
+
+pub fn newer(a: str, b: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let p = if i < a.len() { number(a, i) } else { 0 }
+        let q = if j < b.len() { number(b, j) } else { 0 }
+        if p != q { return p > q }
+        i = next_part(a, i)
+        j = next_part(b, j)
+    }
+    false
+}
+
+/// The NDK each Android Gradle Plugin takes when a project names none
+/// (SdkConstants.NDK_DEFAULT_VERSION).
+pub fn default_ndk(agp: str) -> str {
+    if agp.is_empty() { return "27.0.12077973" }
+    if newer(agp, "8.99") { return "28.2.13676358" }
+    if newer(agp, "8.6.99") { return "27.0.12077973" }
+    if newer(agp, "8.3.99") { return "26.1.10909125" }
+    "25.1.8937393"
+}
+
+pub fn default_cmake() -> str { "3.22.1" }
+
+fn is_ndk(dir: str) -> bool needs { bs.sys.Host } { bs.sys.is_file(bs.sys.join(dir, "build/cmake/android.toolchain.cmake")) }
+
+/// The folder of an NDK, or "". `version` is a version, or the absolute directory of an
+/// `ndkPath`.
+pub fn ndk(version: str) -> str needs { bs.sys.Host } {
+    if version.starts_with("/") { return if is_ndk(version) { bs.sys.real(version) } else { "" } }
+    if !version_ok(version) { return "" }
+    for root in sdks() {
+        let dir = bs.sys.join(root, "ndk/$version")
+        if is_ndk(dir) { return bs.sys.real(dir) }
+    }
+    ""
+}
+
+/// The lowest CMake version that satisfies a request.
+pub fn least_cmake(wanted: str) -> str {
+    if wanted.is_empty() { return default_cmake() }
+    if wanted.ends_with("+") { return wanted[..wanted.len() - 1].clone() }
+    wanted.clone()
+}
+
+/// The CMake that satisfies a request, or "". "3.22.1+" takes the newest one at or above it
+/// when that exact version is missing, as the Android plugin does.
+pub fn cmake(wanted: str) -> str needs { bs.sys.Host } {
+    let least = least_cmake(wanted)
+    if !version_ok(least) { return "" }
+    let best = ""
+    let best_version = ""
+    for root in sdks() {
+        let home = bs.sys.join(root, "cmake")
+        let exact = bs.sys.join(home, least)
+        if bs.sys.is_file(bs.sys.join(exact, "bin/cmake")) { return bs.sys.real(exact) }
+        if !wanted.ends_with("+") { continue }
+        for name in bs.sys.list(home) {
+            let dir = bs.sys.join(home, name)
+            if version_ok(name) && newer(name, least) && (best.is_empty() || newer(name, best_version)) && bs.sys.is_file(bs.sys.join(dir, "bin/cmake")) {
+                best = bs.sys.real(dir)
+                best_version = name.clone()
+            }
+        }
+    }
+    best
+}

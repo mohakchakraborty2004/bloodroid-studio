@@ -485,7 +485,7 @@ ${android}codegen { schema = file("api.json") }
 `)
   const result = call()
   assert.equal(result.state, 'partial')
-  assert.deepEqual([result.native, result.unread], [3, 5])
+  assert.deepEqual([result.native, result.unread], [4, 4])
   const reasons = name => module(result, name).reasons
   assert.deepEqual(reasons(':plain'), [])
   assert.equal(module(result, ':plain').status, 'native')
@@ -500,11 +500,74 @@ ${android}codegen { schema = file("api.json") }
   ])
   assert.match(reasons(':computed')[0], /line 6: defaultConfig\.versionCode cannot be read: /)
   assert.ok(reasons(':computed').some(r => /line 8: .*the version catalog has no library 'missing\.library'/.test(r)), reasons(':computed').join('\n'))
-  assert.deepEqual(reasons(':native'), ['native/build.gradle.kts line 5: native code is built with CMake or ndk-build'])
+  // Native code is described, and the builder compiles it.
+  assert.deepEqual(reasons(':native'), [])
+  const [cmake] = module(result, ':native').android.settings.filter(s => s.key === 'cmake.path')
+  assert.match(cmake.value, /CMakeLists\.txt$/)
   // An unknown plugin is named. Its block is never skipped to produce some build.
   assert.equal(reasons(':unknown')[0], "unknown/build.gradle.kts line 3: plugin 'org.example.codegen' is not supported: Bloodroid has no native build for it")
-  assert.match(result.summary, /^5 projects cannot be built\. :convention: convention\/build\.gradle\.kts line 2: convention plugin/)
-  assert.deepEqual(result.projects.find(p => p.path === ':native'), { path: ':native', status: 'unread', reason: 'native/build.gradle.kts line 5: native code is built with CMake or ndk-build' })
+  assert.match(result.summary, /^4 projects cannot be built\. :convention: convention\/build\.gradle\.kts line 2: convention plugin/)
+  assert.deepEqual(result.projects.find(p => p.path === ':convention'), { path: ':convention', status: 'unread', reason: "convention/build.gradle.kts line 2: convention plugin 'sample.android.library' from build-logic has no source Bloodroid can read" })
+})
+
+test('native code, packaging and test settings in both languages', t => {
+  const { write, call, module } = fixture(t)
+  write('settings.gradle', "include ':a', ':b'\n")
+  write('a/build.gradle', `plugins { id 'com.android.application' version '8.13.0' }
+android {
+  namespace 'org.example.a'
+  compileSdk 35
+  ndkVersion '27.0.12077973'
+  defaultConfig {
+    testInstrumentationRunner 'org.example.Runner'
+    testInstrumentationRunnerArguments clearPackageData: 'true'
+    testInstrumentationRunnerArgument 'shards', System.getenv('CI_SHARDS').trim()
+    ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    externalNativeBuild { cmake { arguments '-DA=1', '-DB=2'; cppFlags '-Wall' } }
+  }
+  buildTypes { debug { ndk { abiFilters.clear(); abiFilters 'x86' } } }
+  externalNativeBuild { ndkBuild { path 'jni/Android.mk' } }
+  packagingOptions { jniLibs { useLegacyPackaging true; testOnly += ['**/libt.so']; pickFirsts += ['**/libc++_shared.so'] } }
+  testOptions { unitTests { includeAndroidResources = true; returnDefaultValues true } }
+  lint { disable 'HardcodedText', 'NewApi' }
+}
+`)
+  write('b/build.gradle.kts', `plugins { id("com.android.library") }
+android {
+    namespace = "org.example.b"
+    compileSdk = 35
+    defaultConfig {
+        testInstrumentationRunnerArguments["size"] = "small"
+        ndk { abiFilters += listOf("arm64-v8a") }
+    }
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    buildFeatures { prefabPublishing = true }
+    prefab { create("b") { headers = "include" } }
+    testOptions { unitTests.isReturnDefaultValues = true }
+    lint { checkOnly += "NewApi" }
+}
+`)
+  const result = call()
+  assert.equal(result.state, 'native', result.summary)
+  const rows = name => module(result, name).android.settings.map(s => [s.scope, s.key, s.value].join(' ').trim()
+    .replace(/ \/.*\/([ab]\/)/, ' $1')).sort()
+  assert.deepEqual(rows(':a'), [
+    'buildType:debug ndk.abiFilters x86',
+    'defaultConfig cmake.arguments -DA=1', 'defaultConfig cmake.arguments -DB=2', 'defaultConfig cmake.cppFlags -Wall',
+    'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig ndk.abiFilters x86_64',
+    'defaultConfig testArgument.clearPackageData true', 'defaultConfig testInstrumentationRunner org.example.Runner',
+    'jniLibs.pickFirsts **/libc++_shared.so', 'jniLibs.testOnly **/libt.so', 'jniLibs.useLegacyPackaging true',
+    'lint.disable HardcodedText', 'lint.disable NewApi', 'ndkBuild.path jni/Android.mk', 'ndkVersion 27.0.12077973',
+    // Only a test run needs this one, so only a test run is refused for it.
+    'tests.unread a/build.gradle line 9: testInstrumentationRunnerArgument cannot be read: environment variables are not read',
+    'unitTests.includeAndroidResources true', 'unitTests.returnDefaultValues true',
+  ])
+  assert.deepEqual(rows(':b'), [
+    'cmake.path b/src/main/cpp/CMakeLists.txt', 'cmake.version 3.22.1',
+    'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig testArgument.size small',
+    'lint.checkOnly NewApi', 'prefab b', 'prefab:b.headers include', 'unitTests.returnDefaultValues true',
+  ])
+  assert.equal(module(result, ':a').android.agp, '8.13.0')
 })
 
 test('convention plugins, precompiled scripts and buildSrc are evaluated like Gradle does', t => {

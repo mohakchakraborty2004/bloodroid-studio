@@ -1,0 +1,182 @@
+/// Reads the XML reports of Gradle test tasks and of Android Lint. Only the flat shape those
+/// two tools write is understood.
+namespace bs.test_xml
+
+priv const MAX_REPORT: u64 = 67108864
+
+/// One `<testcase>` of a report.
+pub struct Case {
+    pub class: str
+    pub name: str
+    pub status: str
+    pub ms: i64
+    pub trace: str
+}
+
+/// `d[a..b]` with both ends held inside `d`.
+pub fn part(d: [u8], a: u64, b: u64) -> [u8] from { d } {
+    let end = std.num.min(b, d.len())
+    d[std.num.min(a, end)..end]
+}
+
+fn digits(text: [u8], base: u32) -> u32 {
+    let n: u32 = 0
+    for c in text {
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { 99 }
+        if v.to_u32() >= base { return 0 }
+        n = n * base + v.to_u32()
+        if n > 1114111 { return 0 }
+    }
+    n
+}
+
+// The scalar a character reference names, or 0.
+fn reference(name: [u8]) -> u32 {
+    if std.bytes.eq(name, "lt") { return '<' }
+    if std.bytes.eq(name, "gt") { return '>' }
+    if std.bytes.eq(name, "amp") { return '&' }
+    if std.bytes.eq(name, "quot") { return '"' }
+    if std.bytes.eq(name, "apos") { return '\'' }
+    if name.starts_with("#x") { return digits(name[2..], 16) }
+    if name.starts_with("#") { return digits(name[1..], 10) }
+    0
+}
+
+/// Appends `text` with its character references resolved.
+pub fn plain(text: [u8], mut out: std.bytes.Bytes) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let amp = text.find_byte(i, n, '&')
+        out.push_bytes(text[i..amp])
+        if amp == n { break }
+        let end = text.find_byte(amp, n, ';')
+        let code: u32 = if end < n && end - amp < 12 { reference(text[amp + 1..end]) } else { 0 }
+        if code > 0 {
+            out.push_scalar(code)
+            i = end + 1
+        } else {
+            out.push_byte('&')
+            i = amp + 1
+        }
+    }
+}
+
+fn text_of(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    plain(d, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The value of an attribute inside one opening tag, or "".
+pub fn attribute(tag: [u8], name: str) -> str {
+    let wanted = "$name=\""
+    let n = tag.len()
+    let at = tag.find(0, n, wanted)
+    while at < n && at > 0 && tag[at - 1] > ' ' { at = tag.find(at + 1, n, wanted) }
+    if at >= n { return "" }
+    let start = at + wanted.len()
+    text_of(tag[start..tag.find_byte(start, n, '"')])
+}
+
+/// The end of an opening tag. `>` can stand inside an attribute.
+pub fn tag_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    let quote = false
+    while i < text.len() && (quote || text[i] != '>') {
+        if text[i] == '"' { quote = !quote }
+        i += 1
+    }
+    i
+}
+
+// Seconds as Gradle writes them, "1.234", in milliseconds.
+fn millis(text: [u8]) -> i64 {
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let places: i64 = -1
+    for c in text {
+        if c == '.' { places = 0 }
+        else if c >= '0' && c <= '9' {
+            if places < 0 { whole = whole * 10 + (c - '0').to_i64() }
+            else if places < 3 {
+                frac = frac * 10 + (c - '0').to_i64()
+                places += 1
+            }
+        }
+    }
+    while places >= 0 && places < 3 {
+        frac *= 10
+        places += 1
+    }
+    whole * 1000 + frac
+}
+
+/// Appends the test cases of one report.
+pub fn report(text: [u8], mut out: Vec<Case>) {
+    let n = text.len()
+    let at = text.find(0, n, "<testcase ")
+    while at < n {
+        let close = tag_end(text, at)
+        let tag = text[at..close]
+        let name = attribute(tag, "name")
+        if name.ends_with("()") { name = name[..name.len() - 2].clone() }
+        let status = "passed"
+        let trace = ""
+        let next = close
+        if !tag.ends_with("/") {
+            next = text.find(close, n, "</testcase>")
+            let body = part(text, close + 1, next)
+            let m = body.len()
+            if body.find(0, m, "<skipped") < m { status = "skipped" }
+            let bad = body.find(0, m, "<failure")
+            if bad < m {
+                status = "failed"
+                let open = tag_end(body, bad)
+                let inner = part(body, open + 1, body.find(open, m, "</failure>"))
+                trace = if inner.starts_with("<![CDATA[") {
+                    std.text.from_utf8_lossy(inner[9..inner.find(9, inner.len(), "]]>")])
+                } else { text_of(inner) }
+            }
+        }
+        out.push(Case { class: attribute(tag, "classname"), name: move name, status, ms: millis(attribute(tag, "time")), trace: move trace })
+        at = text.find(next, n, "<testcase ")
+    }
+}
+
+/// Test cases of every `TEST-*.xml` in `dir` that changed after the file `mark`.
+pub fn results(dir: str, mark: str) -> Vec<Case> needs { bs.sys.Host } {
+    let out: Vec<Case> = []
+    let since = std.sys.Fs.stat(mark) catch { std.sys.IoError { .. } => return out }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("TEST-") && e.name.ends_with(".xml") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if st.modified.ns <= since.modified.ns { continue }
+        let data = std.sys.Fs.read_regular_bounded(path, MAX_REPORT) catch { std.sys.IoError { .. } => continue }
+        report(data, mut out)
+    }
+    out
+}
+
+/// The number a text starts with, or 0 when it has none or it does not fit 31 bits.
+pub fn number(text: [u8]) -> i32 {
+    let n: i64 = 0
+    for i in 0..std.num.min(text.len(), 10) {
+        let c = text[i]
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    if n > 2147483647 { 0 } else { n.to_i32() }
+}
+
+/// Whether `needle` occurs in `d`.
+pub fn has(d: [u8], needle: str) -> bool { d.find(0, d.len(), needle) < d.len() }
