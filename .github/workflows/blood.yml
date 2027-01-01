@@ -26,6 +26,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Verify the signed upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release verify v0.0.30 --repo anomalyco/blood
       # The pinned checksums must be the ones the official release publishes.
       - name: Compare the pin with the official release
         run: packaging/toolchain.sh release
