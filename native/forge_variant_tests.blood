@@ -1,0 +1,109 @@
+/// The fixture is what the model worker reads from `tests/variant-fixture.cjs`: two flavor
+/// dimensions, a variant filter, a build type with a fallback and a library with a dimension
+/// of its own.
+namespace bs.forge_variant
+
+priv const APP: str = r#"{"namespace":"com.example.variants","agp":"8.7.3","compileSdk":"36","minSdk":"23","targetSdk":"35","applicationId":"com.example.variants","versionCode":7,"versionName":"1.2","buildTypes":[{"name":"debug","debuggable":true,"minifyEnabled":false,"shrinkResources":false,"applicationIdSuffix":".debug","versionNameSuffix":null},{"name":"release","debuggable":false,"minifyEnabled":true,"shrinkResources":true,"applicationIdSuffix":null,"versionNameSuffix":null},{"name":"staging","debuggable":false,"minifyEnabled":false,"shrinkResources":false,"applicationIdSuffix":".staging","versionNameSuffix":null}],"flavorDimensions":["tier","store"],"productFlavors":[{"name":"direct","dimension":"store","applicationId":null,"applicationIdSuffix":null,"versionNameSuffix":null,"minSdk":"28","targetSdk":null,"versionCode":null,"versionName":null},{"name":"free","dimension":"tier","applicationId":null,"applicationIdSuffix":".free","versionNameSuffix":"-free","minSdk":null,"targetSdk":null,"versionCode":null,"versionName":null},{"name":"paid","dimension":"tier","applicationId":null,"applicationIdSuffix":null,"versionNameSuffix":null,"minSdk":null,"targetSdk":null,"versionCode":1007,"versionName":null},{"name":"play","dimension":"store","applicationId":null,"applicationIdSuffix":null,"versionNameSuffix":"-play","minSdk":null,"targetSdk":null,"versionCode":null,"versionName":null}],"buildConfigFields":[{"scope":"buildType:release","name":"SERVER","type":"String","value":"\"https://release.example.com\""},{"scope":"defaultConfig","name":"SERVER","type":"String","value":"\"https://example.com\""},{"scope":"flavor:free","name":"LIMIT","type":"int","value":"3"},{"scope":"flavor:paid","name":"LIMIT","type":"int","value":"100"},{"scope":"flavor:play","name":"LIMIT","type":"int","value":"50"}],"resValues":[{"scope":"flavor:free","name":"tier_label","type":"string","value":"Free tier"},{"scope":"flavor:paid","name":"tier_label","type":"string","value":"Paid tier"}],"buildFeatures":{"buildConfig":true,"resValues":true},"compileOptions":{"sourceCompatibility":"17","targetCompatibility":"17","coreLibraryDesugaringEnabled":false},"sourceSets":[],"options":[{"scope":"defaultConfig","name":"manifestPlaceholders","op":"=","value":""},{"scope":"defaultConfig","name":"manifestPlaceholders","op":"+","key":"host","value":"example.com"},{"scope":"defaultConfig","name":"manifestPlaceholders","op":"+","key":"mode","value":"plain"},{"scope":"defaultConfig","name":"missingDimensionStrategy","op":"+","key":"density","value":"dense"},{"scope":"defaultConfig","name":"ndk.abiFilters","op":"+","value":"arm64-v8a"},{"scope":"flavor:play","name":"manifestPlaceholders","op":"=","value":""},{"scope":"flavor:play","name":"manifestPlaceholders","op":"+","key":"mode","value":"play"},{"scope":"buildType:release","name":"crunchPngs","op":"+","value":"false"},{"scope":"buildType:release","name":"proguardFiles","op":"+","value":"default:proguard-android-optimize.txt"},{"scope":"buildType:release","name":"proguardFiles","op":"+","value":"rules.pro"},{"scope":"buildType:staging","name":"matchingFallbacks","op":"=","value":""},{"scope":"buildType:staging","name":"matchingFallbacks","op":"+","value":"release"},{"scope":"variants","name":"disabled","op":"+","value":"freeDirectDebug"},{"scope":"variants","name":"disabled","op":"+","value":"freeDirectRelease"},{"scope":"variants","name":"disabled","op":"+","value":"freeDirectStaging"}],"settings":[{"scope":"defaultConfig","key":"ndk.abiFilters","value":"arm64-v8a"}]}"#
+
+priv const KIT: str = r#"{"namespace":"com.example.kit","agp":"8.7.3","compileSdk":"36","minSdk":"23","targetSdk":null,"applicationId":null,"versionCode":null,"versionName":null,"buildTypes":[{"name":"debug","debuggable":true,"minifyEnabled":false,"shrinkResources":false,"applicationIdSuffix":null,"versionNameSuffix":null},{"name":"release","debuggable":false,"minifyEnabled":false,"shrinkResources":false,"applicationIdSuffix":null,"versionNameSuffix":null}],"flavorDimensions":["density"],"productFlavors":[{"name":"dense","dimension":"density","applicationId":null,"applicationIdSuffix":null,"versionNameSuffix":null,"minSdk":null,"targetSdk":null,"versionCode":null,"versionName":null},{"name":"sparse","dimension":"density","applicationId":null,"applicationIdSuffix":null,"versionNameSuffix":null,"minSdk":null,"targetSdk":null,"versionCode":null,"versionName":null}],"buildConfigFields":[],"resValues":[],"buildFeatures":{},"compileOptions":{"sourceCompatibility":"17","targetCompatibility":"17","coreLibraryDesugaringEnabled":false},"sourceSets":[],"options":[{"scope":"defaultConfig","name":"consumerProguardFiles","op":"+","value":"consumer.pro"}]}"#
+
+priv fn called(list: Vec<Choice>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in list { out.push(name(c.build_type, c.flavors)) }
+    out
+}
+
+test "names of variants and source sets" {
+    assert name("debug", "") == "debug"
+    assert name("release", "paid play") == "paidPlayRelease"
+    assert combined("free store") == "freeStore"
+    assert first_case("", true) == ""
+    assert first_case("Api", false) == "api"
+    assert sets(false, "release", "paid play") == ["main", "play", "paid", "paidPlay", "release", "paidPlayRelease"]
+    assert sets(false, "debug", "") == ["main", "debug"]
+    assert sets(true, "release", "paid play") == ["main"]
+}
+
+test "a configuration belongs to the variant or to none" {
+    assert base("release", "paid play", "implementation") == "implementation"
+    assert base("release", "paid play", "paidImplementation") == "implementation"
+    assert base("release", "paid play", "paidPlayReleaseApi") == "api"
+    assert base("release", "paid play", "releaseRuntimeOnly") == "runtimeOnly"
+    assert base("release", "paid play", "freeImplementation") == ""
+    assert base("release", "paid play", "testImplementation") == ""
+    assert base("release", "paid play", "paid") == ""
+}
+
+test "the filter removes a variant and the default is the first debug one" {
+    let app = Android.parse(APP)
+    assert called(app.all()) == [
+        "freePlayDebug", "freePlayRelease", "freePlayStaging", "paidDirectDebug", "paidDirectRelease",
+        "paidDirectStaging", "paidPlayDebug", "paidPlayRelease", "paidPlayStaging",
+    ]
+    let first = app.choose("")
+    assert name(first.build_type, first.flavors) == "freePlayDebug"
+    let picked = app.choose("paidPlayRelease")
+    assert picked.build_type == "release"
+    assert picked.flavors == "paid play"
+    assert app.choose("freeDirectRelease").build_type == ""
+    assert app.choose("nope").build_type == ""
+    assert bs.forge_doc.flag(std.json.Doc.parse(app.type_of("release"))?.root(), "minifyEnabled")
+    assert app.type_of("nope") == ""
+}
+
+test "settings come from the first flavor that has them and suffixes add up" {
+    let app = Android.parse(APP)
+    assert app.setting("paid play", "versionCode") == "1007"
+    assert app.setting("free play", "versionCode") == "7"
+    assert app.setting("paid direct", "minSdk") == "28"
+    assert app.setting("paid play", "minSdk") == "23"
+    assert app.suffix("release", "paid play", "versionNameSuffix") == "-play"
+    assert app.suffix("debug", "free play", "versionNameSuffix") == "-free-play"
+    assert app.suffix("debug", "free play", "applicationIdSuffix") == ".free.debug"
+    assert app.suffix("release", "paid play", "applicationIdSuffix") == ""
+}
+
+test "options of later scopes replace and add" {
+    let app = Android.parse(APP)
+    let placeholders = app.option("release", "paid play", "manifestPlaceholders")
+    assert placeholders.len() == 2
+    assert placeholders[0].key == "host" && placeholders[0].value == "example.com"
+    assert placeholders[1].key == "mode" && placeholders[1].value == "play"
+    let plain = app.option("release", "paid direct", "manifestPlaceholders")
+    assert plain[1].value == "plain"
+    let rules = app.option("release", "paid play", "proguardFiles")
+    assert rules.len() == 2 && rules[1].value == "rules.pro"
+    assert app.option("debug", "paid play", "proguardFiles").is_empty()
+    assert unread(rules) == ""
+    assert unread([Entry { scope: "android", name: "splits", key: "", op: "?", value: "line 4" }]) == "line 4"
+    assert app.overall("nothing").is_empty()
+}
+
+test "scoped lists keep the entry of the highest scope" {
+    let app = Android.parse(APP)
+    let fields = scoped(val(APP, "buildConfigFields"), "release", "paid play")
+    assert fields.contains("https://release.example.com")
+    assert !fields.contains("https://example.com")
+    assert fields.contains("\"100\"") && !fields.contains("\"50\"") && !fields.contains("\"3\"")
+    // The first dimension wins over the second.
+    assert scoped(val(APP, "buildConfigFields"), "debug", "free play").contains("\"3\"")
+    assert scoped(val(APP, "resValues"), "debug", "paid play").contains("Paid tier")
+    assert scoped("null", "debug", "") == "[]"
+    assert app.raw.len() == APP.len()
+}
+
+test "a library gets the fallback build type and the flavor of the strategy" {
+    let app = Android.parse(APP)
+    let kit = Android.parse(KIT)
+    let staged = app.matching("staging", "free play", kit)
+    assert staged.build_type == "release"
+    assert staged.flavors == "dense"
+    let same = app.matching("debug", "paid direct", kit)
+    assert same.build_type == "debug" && same.flavors == "dense"
+    // Without the strategy nothing decides between dense and sparse.
+    let bare = Android.parse(APP.replace("missingDimensionStrategy", "other"))
+    assert bare.matching("debug", "paid play", kit).flavors.starts_with("!no flavor of dimension density")
+    let plain = Android.parse("null")
+    assert plain.all().is_empty()
+    assert kit.matching("profile", "", plain).flavors == "!no build type matches profile"
+}

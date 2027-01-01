@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**Apoie o projeto** · **[Buy Me a Coffee][coffee]** · **[Participe do nosso Discord][discord]**
+
 **Português do Brasil** · [English][en] · **[Todos os 21 idiomas][languages]**
 
 O Bloodroid Studio é um IDE de desktop para desenvolver aplicativos Android. A interface do Electron é executada em um ambiente isolado e se conecta a um backend nativo escrito em Blood.
@@ -10,18 +14,56 @@ Mesmo sem o SDK do Android, você pode editar Java, Kotlin e XML, pesquisar em a
 
 | Plataforma | Download | Instalação |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | Abra o pacote no [App Center][install]. O Ubuntu instala as ferramentas para compilar o projeto de exemplo em Java offline. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | Extraia o arquivo e arraste **Bloodroid Studio.app** para a pasta Applications. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | Extraia o arquivo e arraste **Bloodroid Studio.app** para a pasta Applications. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Abra o pacote no [App Center][install]. O Ubuntu instala as ferramentas para compilar o projeto de exemplo em Java offline.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Extraia o arquivo e arraste **Bloodroid Studio.app** para a pasta Applications. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Extraia o arquivo e arraste **Bloodroid Studio.app** para a pasta Applications. |
 | Windows · x64 · Portátil · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Extraia todo o conteúdo do arquivo em um caminho local curto que contenha apenas caracteres ASCII, como `C:\Bloodroid`. Os caminhos dos projetos também devem conter apenas caracteres ASCII. Execute `Bloodroid Studio.exe`. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Código-fonte (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Código-fonte (0.3.2 tar.gz)][source]
 
-Atualize manualmente pelo [GitHub Releases][releases]. A versão 0.3.1 para Ubuntu e macOS traz reutilização de etapas de compilação verificadas, espelhamento da tela do dispositivo, melhorias na implantação, navegação pelo código, prévias do Compose e commits locais no Git. O terminal Bash só está disponível no Linux. O Windows continua na versão 0.2.0 até que sua compilação seja compatível com o novo mecanismo para projetos grandes.
+Atualize manualmente pelo [GitHub Releases][releases]. A versão 0.3.2 para Ubuntu e macOS traz reutilização de etapas de compilação verificadas, espelhamento da tela do dispositivo, melhorias na implantação, navegação pelo código, prévias do Compose e commits locais no Git. O terminal Bash só está disponível no Linux. O Windows continua na versão 0.2.0 até que sua compilação seja compatível com o novo mecanismo para projetos grandes.
 
 **Versões preliminares.** Os [aplicativos para macOS][mac] têm assinatura ad hoc e não passaram pela notarização da Apple. O Gatekeeper pode bloqueá-los. A versão para Windows não é assinada e só foi testada no Wine. Abra apenas versões em que você confia.
 
 ![Edição do layout XML do Orbit ao lado da prévia em tempo real][workspace]
+
+## Builds mais rápidos · [Bloodroid Studio 0.3.2][release-032]
+
+Apps em Kotlin e Java compilam mais rápido na 0.3.2. O Kotlin é compilado de forma incremental em um auxiliar de build de curta duração que encerra quando o build termina, os recursos são vinculados com o aapt2, os arquivos de build do Gradle são lidos de forma nativa e apps com vários módulos são compilados sem o Gradle.
+
+| Medição | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| App Kotlin: rebuild após editar o código | 5.43 s | 4.03 s |
+| App Kotlin: build limpo | 5.41 s | 4.32 s |
+| App Kotlin: primeira compilação | 9.21 s | 8.39 s |
+| App Kotlin: primeira compilação sem o arquivo de classes do compilador | 9.21 s | 9.89 s |
+| App Java: rebuild após editar o código | 1.37 s | 1.16 s |
+| App Kotlin: rebuild após editar um XML | 914 ms | 403 ms |
+| Build sem alterações | 99 ms | 13 ms |
+| Pico de memória das ferramentas de build (edição em Kotlin) | 270 MiB | 246 MiB |
+| Memória em repouso com um projeto aberto | 238.5 MiB | 238.7 MiB |
+| Ferramentas de build que ficam na memória após um build | Nenhuma | Nenhuma |
+
+Os mesmos builds limitados a 2 núcleos de CPU e 4 GiB de memória:
+
+| Medição | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| App Kotlin: rebuild após editar o código | 5.72 s | 4.03 s |
+| App Kotlin: build limpo | 5.78 s | 4.38 s |
+| App Kotlin: primeira compilação | 10.40 s | 9.20 s |
+| App Kotlin: primeira compilação sem o arquivo de classes do compilador | 10.40 s | 10.59 s |
+| App Java: rebuild após editar o código | 1.42 s | 1.23 s |
+| App Kotlin: rebuild após editar um XML | 904 ms | 405 ms |
+| Build sem alterações | 97 ms | 13 ms |
+| Pico de memória das ferramentas de build (edição em Kotlin) | 284 MiB | 245 MiB |
+| Memória em repouso com um projeto aberto | 238.9 MiB | 239.5 MiB |
+| Ferramentas de build que ficam na memória após um build | Nenhuma | Nenhuma |
+
+Médias de cinco rodadas intercaladas em uma VM Linux de quatro núcleos, com apps de exemplo gerados. O Windows 0.2.0 não inclui essas mudanças. [Método e resultados][perf] · 2027-01-01
+
+Após atualizar o Studio, o JDK ou o Kotlin, o arquivo de classes do compilador volta a ficar disponível quando a configuração instala um componente. Sem esse arquivo, a primeira compilação de um novo projeto Kotlin demora mais. As medições usaram pequenos apps de exemplo no Linux.
+
+Também é novidade: um painel do Logcat ao vivo, um depurador nativo para Kotlin e Java e uma implantação que verifica o que está instalado e instala apenas uma vez.
 
 ## Projetos grandes · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [Pré-requisitos para os testes][tests] · [Arquitetura e empacotamento do aplicativo de desktop][desktop] · [Roteador nativo][router]
 
+## Licença
+
+O Bloodroid Studio é licenciado sob a [Apache License 2.0][license]. Os pacotes incluem [avisos de terceiros][notices]. Quer ajudar? Leia o [guia de contribuição][contributing].
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

@@ -1,0 +1,34 @@
+/// Reading the project model. A missing field reads as empty text, as the model
+/// leaves out what the build files do not say.
+namespace bs.forge_doc
+
+/// The text of a value: a string without its quotes, nothing for null, and
+/// the JSON itself for anything else.
+pub fn text(n: std.json.DocNode) -> str {
+    if n.is_null() { return "" }
+    if n.as_str() is .Some(s) { return s }
+    raw(n)
+}
+
+pub fn raw(n: std.json.DocNode) -> str {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? ""
+}
+
+pub fn field(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { text(v) } else { "" }
+}
+
+pub fn flag(n: std.json.DocNode, key: str) -> bool {
+    if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+test "values read as text" {
+    let doc = std.json.Doc.parse("{\"a\":\"x\\ny\",\"b\":null,\"c\":[1, 2],\"d\":true}")?
+    let root = doc.root()
+    assert field(root, "a") == "x\ny"
+    assert field(root, "b") == ""
+    assert field(root, "c") == "[1, 2]"
+    assert field(root, "missing") == ""
+    assert flag(root, "d")
+    assert !flag(root, "a")
+}
