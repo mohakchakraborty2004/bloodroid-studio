@@ -85,7 +85,7 @@ fn sdk_terms() -> str needs { bs.sys.Host } {
     "1. Android SDK download\n$url\n\n$download\n\n2. Android SDK packages (Platform 35, Build Tools 34.0.0, NDK and CMake)\n$index\n\n$sdk"
 }
 
-fn supported(component: str) -> bool { component == "native" || component == "java" || component == "kotlin" || component == "gradle" || component == "adb" }
+fn supported(component: str) -> bool { component == "native" || component == "processors" || component == "java" || component == "kotlin" || component == "gradle" || component == "adb" }
 
 fn agreements(component: str) -> str needs { bs.sys.Host } { if component == "adb" { platform_terms() } else { sdk_terms() } }
 

@@ -5,6 +5,7 @@
 //  "variant":{"buildType":"debug","flavors":["demo"]},
 //  "catalog":"gradle/libs.versions.toml",
 //  "force":["group:name:version"],
+//  "jvm":true,                    these libraries run on the build tools JVM
 //  "kotlin":true,                 the root applies the Kotlin plugin (default)
 //  "consistentResolution":true,   compile versions follow runtime (default,
 //                                 as the Android plugin did before 9.0)
@@ -173,7 +174,6 @@ pub fn read(mut w: bs.deps_data.World, doc: str, project_root: str) -> Options n
     if starts(b, bs.deps_module.top(b, top, "predex"), 't') { o.predex = true }
     if starts(b, bs.deps_module.top(b, top, "signatures"), 't') { o.signatures = true }
     if starts(b, bs.deps_module.top(b, top, "offline"), 't') { w.offline = true }
-    // Plain JVM consumers such as Android Lint prefer standard JVM artifacts.
     if starts(b, bs.deps_module.top(b, top, "jvm"), 't') { w.jvm = true }
     if starts(b, bs.deps_module.top(b, top, "kotlin"), 'f') { w.kotlin = false }
     if starts(b, bs.deps_module.top(b, top, "consistentResolution"), 'f') { o.consistent = false }

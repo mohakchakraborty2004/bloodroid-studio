@@ -1,0 +1,7 @@
+namespace bs.terms
+
+test "the SDK review recognizes native tools and processors" {
+    assert supported("native")
+    assert supported("processors")
+    assert !supported("unknown")
+}
