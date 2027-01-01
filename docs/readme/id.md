@@ -117,11 +117,12 @@ Untuk pengujian cold start, kami menyetel ulang profil atau cache IDE dan memper
 
 ## Menjalankan build dan pengujian Studio
 
-Di Linux x86-64, pasang Git, Node.js 22.12+, npm, Clang dan LLVM versi 18, GNU coreutils, awk, linker, serta alat build standar. Gunakan lingkungan desktop grafis yang dilengkapi pustaka Electron dan mendukung sandbox Chromium. Proses build akan mengambil [toolchain Blood dengan versi yang telah ditentukan][blood], kecuali jika `BLOOD_ROOT` sudah mengarah ke salinan lokal versi tersebut.
+Di Linux x86-64, pasang Git, Node.js 22.12+, npm, Clang dan LLVM versi 18, GNU coreutils, awk, linker, serta alat build standar. Gunakan lingkungan desktop grafis yang dilengkapi pustaka Electron dan mendukung sandbox Chromium. Proses build akan mengambil [toolchain Anomaly Blood 0.0.30 dengan versi yang telah ditentukan][blood], kecuali jika `ANOMALY_BLOOD_ROOT` sudah mengarah ke salinan lokal versi tersebut.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio dilisensikan di bawah [Apache License 2.0][license]. Paket meny
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

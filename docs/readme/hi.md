@@ -117,11 +117,12 @@ Studio, JDK या Kotlin को अपडेट करने के बाद �
 
 ## Studio को बिल्ड और टेस्ट करें
 
-Linux x86-64 पर Git, Node.js 22.12+, npm, Clang और LLVM 18, GNU coreutils, awk, एक लिंकर और मानक बिल्ड टूल इंस्टॉल करें। ऐसे ग्राफ़िकल डेस्कटॉप का इस्तेमाल करें जिसमें Electron की लाइब्रेरी हों और जो Chromium सैंडबॉक्स का समर्थन करता हो। बिल्ड के दौरान [Blood टूलचेन का तय संस्करण][blood] डाउनलोड होता है। अगर `BLOOD_ROOT` उसी संस्करण के चेकआउट की ओर इशारा करता है, तो बिल्ड उसका इस्तेमाल करता है।
+Linux x86-64 पर Git, Node.js 22.12+, npm, Clang और LLVM 18, GNU coreutils, awk, एक लिंकर और मानक बिल्ड टूल इंस्टॉल करें। ऐसे ग्राफ़िकल डेस्कटॉप का इस्तेमाल करें जिसमें Electron की लाइब्रेरी हों और जो Chromium सैंडबॉक्स का समर्थन करता हो। बिल्ड के दौरान [Anomaly Blood 0.0.30 टूलचेन का तय संस्करण][blood] डाउनलोड होता है। अगर `ANOMALY_BLOOD_ROOT` उसी संस्करण के अनपैक किए गए रिलीज़ फ़ोल्डर की ओर इशारा करता है, तो बिल्ड उसका इस्तेमाल करता है।
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio [Apache License 2.0][license] के अंतर्गत ल�
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

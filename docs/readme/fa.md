@@ -123,13 +123,14 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 ## ساخت و آزمایش Studio
 
-روی Linux x86-64 ابزارهای Git، <span dir="ltr">Node.js 22.12+</span>، npm، Clang و LLVM 18، GNU coreutils، awk، یک پیونددهنده و ابزارهای استاندارد ساخت را نصب کنید. از محیط دسکتاپ گرافیکی مجهز به کتابخانه‌های Electron و پشتیبانی از محیط ایزولهٔ Chromium استفاده کنید. هنگام ساخت، [نسخهٔ مشخص‌شدهٔ زنجیره‌ابزار Blood][blood] دانلود می‌شود، مگر اینکه `BLOOD_ROOT` به نسخهٔ محلی همان کد اشاره کند.
+روی Linux x86-64 ابزارهای Git، <span dir="ltr">Node.js 22.12+</span>، npm، Clang و LLVM 18، GNU coreutils، awk، یک پیونددهنده و ابزارهای استاندارد ساخت را نصب کنید. از محیط دسکتاپ گرافیکی مجهز به کتابخانه‌های Electron و پشتیبانی از محیط ایزولهٔ Chromium استفاده کنید. هنگام ساخت، [نسخهٔ مشخص‌شدهٔ زنجیره‌ابزار Anomaly Blood 0.0.30][blood] دانلود می‌شود، مگر اینکه `ANOMALY_BLOOD_ROOT` به نسخهٔ استخراج‌شدهٔ همان انتشار اشاره کند.
 
 <div dir="ltr">
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -171,7 +172,7 @@ Bloodroid Studio تحت [Apache License 2.0][license] منتشر می‌شود. 
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
