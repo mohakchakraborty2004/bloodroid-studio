@@ -1,0 +1,232 @@
+/// Strict request codec with the rules of `native/json.blood`: the same depth and key limits,
+/// no duplicate keys, and no NUL, because values reach POSIX paths and processes.
+/// Positions are byte offsets. An end of 0 means the value is not valid.
+namespace bs.diagnostics.json
+
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_KEYS: u64 = 32
+
+// 0 past the end. No rule below accepts a NUL byte.
+fn byte(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+fn space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while byte(s, i) is ' ' | '\n' | '\r' | '\t' { i += 1 }
+    i
+}
+
+fn hex4(s: [u8], start: u64) -> Option<u32> {
+    let n: u32 = 0
+    for i in start..start + 4 {
+        let c = byte(s, i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else { return .None }
+        n = n * 16 + digit.to_u32()
+    }
+    .Some(n)
+}
+
+// The code point of the four digits at `i`, or of a whole surrogate pair.
+fn codepoint(s: [u8], i: u64) -> Option<u32> {
+    let .Some(high) = hex4(s, i) else { return .None }
+    if high == 0 { return .None }
+    if high < 55296 || high > 57343 { return .Some(high) }
+    if high >= 56320 || byte(s, i + 4) != '\\' || byte(s, i + 5) != 'u' { return .None }
+    let .Some(low) = hex4(s, i + 6) else { return .None }
+    if low < 56320 || low > 57343 { return .None }
+    .Some(65536 + (high - 55296) * 1024 + low - 56320)
+}
+
+fn escape(c: u8) -> u8 {
+    match c {
+        '"' | '/' | '\\' => c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => 8,
+        'f' => 12,
+        _ => 0,
+    }
+}
+
+fn string_end(s: [u8], start: u64) -> u64 {
+    if byte(s, start) != '"' { return 0 }
+    let i = start + 1
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' { return i + 1 }
+        if c < ' ' { return 0 }
+        if c == '\\' {
+            i += 1
+            if byte(s, i) == 'u' {
+                let .Some(cp) = codepoint(s, i + 1) else { return 0 }
+                i += if cp > 65535 { 10 } else { 4 }
+            } else if escape(byte(s, i)) == 0 { return 0 }
+        }
+        i += 1
+    }
+    0
+}
+
+fn digits(s: [u8], start: u64) -> u64 {
+    let i = start
+    while byte(s, i) >= '0' && byte(s, i) <= '9' { i += 1 }
+    i
+}
+
+fn scalar(s: [u8], start: u64) -> u64 {
+    let rest = s[start..]
+    if rest.starts_with(b"true") || rest.starts_with(b"null") { return start + 4 }
+    if rest.starts_with(b"false") { return start + 5 }
+    let i = start
+    if byte(s, i) == '-' { i += 1 }
+    let end = digits(s, i)
+    if end == i || (end > i + 1 && s[i] == '0') { return 0 }
+    i = end
+    if byte(s, i) == '.' {
+        let fraction = digits(s, i + 1)
+        if fraction == i + 1 { return 0 }
+        i = fraction
+    }
+    if byte(s, i) is 'e' | 'E' {
+        i += 1
+        if byte(s, i) is '+' | '-' { i += 1 }
+        let exponent = digits(s, i)
+        if exponent == i { return 0 }
+        i = exponent
+    }
+    i
+}
+
+fn value_end(s: [u8], start: u64, depth: u64) -> u64 {
+    if depth > MAX_DEPTH || start >= s.len() { return 0 }
+    let c = s[start]
+    if c == '"' { return string_end(s, start) }
+    if c != '{' && c != '[' { return scalar(s, start) }
+    let close = c + 2
+    let i = space(s, start + 1)
+    if byte(s, i) == close { return i + 1 }
+    while true {
+        if c == '{' {
+            let key = string_end(s, i)
+            if key == 0 { return 0 }
+            i = space(s, key)
+            if byte(s, i) != ':' { return 0 }
+            i = space(s, i + 1)
+        }
+        let end = value_end(s, i, depth + 1)
+        if end == 0 { return 0 }
+        i = space(s, end)
+        if byte(s, i) == close { return i + 1 }
+        if byte(s, i) != ',' { return 0 }
+        i = space(s, i + 1)
+    }
+    0
+}
+
+/// The text of the string literal `s`. Any other value is returned as written.
+pub fn unquote(s: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if byte(s, 0) != '"' {
+        out.push_bytes(s)
+        return out
+    }
+    let i: u64 = 1
+    while i < s.len() && s[i] != '"' {
+        if s[i] != '\\' {
+            out.push(s[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if byte(s, i) == 'u' {
+            let .Some(cp) = codepoint(s, i + 1) else { return Vec.new<u8>() }
+            utf8(mut out, cp)
+            i += if cp > 65535 { 11 } else { 5 }
+        } else {
+            out.push(escape(byte(s, i)))
+            i += 1
+        }
+    }
+    out
+}
+
+fn utf8(mut out: Vec<u8>, cp: u32) {
+    if cp < 128 { out.push(cp.to_u8()); return }
+    if cp < 2048 { out.push((192 | (cp >> 6)).to_u8()) }
+    else {
+        if cp < 65536 { out.push((224 | (cp >> 12)).to_u8()) }
+        else {
+            out.push((240 | (cp >> 18)).to_u8())
+            out.push((128 | ((cp >> 12) & 63)).to_u8())
+        }
+        out.push((128 | ((cp >> 6) & 63)).to_u8())
+    }
+    out.push((128 | (cp & 63)).to_u8())
+}
+
+/// A flat message whose keys are unique after decoding, so that every worker agrees on the
+/// identity and consent fields. `.None` when `data` is not one.
+pub struct Request { priv data: Vec<u8>, priv fields: Vec<Field> }
+struct Field { name: Vec<u8>, start: u64, end: u64 }
+
+pub fn Request.parse(move data: Vec<u8>) -> Option<Request> {
+    let fields = Vec.new<Field>()
+    let start = space(data, 0)
+    let end = value_end(data, start, 0)
+    if byte(data, start) != '{' || end == 0 || space(data, end) != data.len() { return .None }
+    let i = space(data, start + 1)
+    while byte(data, i) == '"' {
+        let key = string_end(data, i)
+        let name = unquote(data[i..key])
+        for f in fields { if f.name == name { return .None } }
+        if fields.len() == MAX_KEYS { return .None }
+        let value = space(data, space(data, key) + 1)
+        let stop = value_end(data, value, 0)
+        fields.push(Field { name: move name, start: value, end: stop })
+        i = space(data, stop)
+        if byte(data, i) == ',' { i = space(data, i + 1) }
+    }
+    .Some(Request { data: move data, fields: move fields })
+}
+
+/// The bytes of a value as written, or nothing.
+pub fn Request.raw(r: Request, name: str) -> [u8] {
+    for f in r.fields {
+        if std.bytes.eq(f.name, name) { return r.data[f.start..f.end] }
+    }
+    r.data[0..0]
+}
+
+/// A string value, or `.None` for a missing field and every other type.
+pub fn Request.text(r: Request, name: str) -> Option<Vec<u8>> {
+    let raw = r.raw(name)
+    if byte(raw, 0) != '"' { return .None }
+    .Some(unquote(raw))
+}
+
+pub fn quote(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for c in s {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c < ' ' {
+            let hex = b"0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex[(c / 16).to_u64()])
+            out.push_byte(hex[(c % 16).to_u64()])
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+pub fn error(message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    quote(mut out, message)
+    out.push_byte('}')
+    out
+}

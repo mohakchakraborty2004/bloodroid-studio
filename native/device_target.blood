@@ -1,120 +1,107 @@
 // Shared ADB discovery and selection for native workers.
-fn cat(a: &str, b: &str, c: &str) -> &str { json.cat(a,b,c) }
-fn q(s: &str) -> &str { json.quote(s) }
-pub fn tool(name: &str) -> &str {
-    let key = if name == "adb" { "BS_ADB" } else { "BS_EMULATOR" };
-    let configured = sys.env(key);
-    if configured.starts_with("/") && !sys.which(configured).is_empty() { return configured; }
+namespace bs.device_target
+
+pub fn tool(name: str) -> str needs { bs.sys.Host } {
+    let configured = bs.sys.env(if name == "adb" { "BS_ADB" } else { "BS_EMULATOR" })
+    if configured.starts_with("/") && bs.sys.which(configured).len() > 0 { return configured }
     // tools env also prepends its selected platform tools and separate emulator.
-    sys.which(name)
+    bs.sys.which(name)
 }
 
-pub fn argv(program: &str, serial: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = Vec.new();
-    v.push(program);
-    if !serial.is_empty() { v.push("-s"); v.push(serial); }
-    v
+pub fn argv(program: str, serial: str) -> Vec<str> {
+    if serial.len() == 0 { return ["$program"] }
+    ["$program", "-s", "$serial"]
 }
 
-pub fn joined(a: &str, b: &str) -> &str {
-    if a.is_empty() { return b; }
-    if b.is_empty() { return a; }
-    cat(a, "\n", b)
+pub fn joined(a: str, b: str) -> str {
+    if a.len() == 0 { return "$b" }
+    if b.len() == 0 { return "$a" }
+    "$a\n$b"
 }
 
-pub fn problem(r: &sys.Output, name: &str) -> &str {
-    if r.timed_out { return str_concat(name, " timed out."); }
-    if r.truncated { return str_concat(name, " output exceeded the limit."); }
-    if r.code == 0 { return ""; }
-    let detail = joined(device_text.trim(r.out), device_text.trim(r.err));
-    if !detail.is_empty() { return detail; }
-    cat(name, " exited with status ", int_to_string(r.code))
+pub fn problem(r: bs.sys.Output, name: str) -> str {
+    if r.timed_out { return "$name timed out." }
+    if r.truncated { return "$name output exceeded the limit." }
+    if r.code == 0 { return "" }
+    let detail = joined(bs.device_text.trim(r.out), bs.device_text.trim(r.err))
+    if detail.len() > 0 { return detail }
+    "$name exited with status ${r.code}"
 }
 
 pub struct Scan {
-    pub rows: &str,
-    pub error: &str,
+    pub rows: str
+    pub error: str
 }
 
-fn scan_error(message: &str) -> Scan { Scan { rows: "[]", error: message } }
+fn scan_error(move message: str) -> Scan { Scan { rows: "[]", error: message } }
 
-pub fn scan(adb: &str, cwd: &str, wanted: &str) -> Scan {
-    if adb.is_empty() { return scan_error("adb not found. Install Platform Tools to connect a phone."); }
-    let mut args = argv(adb, "");
-    args.push("devices"); args.push("-l");
-    let r = sys.run(&args, cwd, "", 5000, 262144);
-    let err = problem(&r, "adb");
-    if !err.is_empty() { return scan_error(err); }
-    let lines = device_text.split(r.out, true);
+pub fn scan(adb: str, cwd: str, wanted: str) -> Scan needs { bs.sys.Host } {
+    if adb.len() == 0 { return scan_error("adb not found. Install Platform Tools to connect a phone.") }
+    let r = bs.sys.run(["$adb", "devices", "-l"], cwd, "", 5000, 262144)
+    let err = problem(r, "adb")
+    if err.len() > 0 { return scan_error(err) }
+    let lines = bs.device_text.split(r.out, true)
     if lines.len() == 0 || lines[0] != "List of devices attached" {
-        return scan_error(str_concat("Unexpected adb devices response: ", r.out));
+        return scan_error("Unexpected adb devices response: ${r.out}")
     }
-    let mut rows = String.new();
-    rows.push_str("[");
-    let deadline = sys.now_ms() + 2500;
-    let mut found = 0;
-    let mut status = "";
+    let rows = "["
+    let deadline = bs.sys.now_ms() + 2500
+    let found: u64 = 0
+    let status = ""
     for i in 1..lines.len() {
-        let fields = device_text.split(lines[i], false);
-        if fields.len() < 2 { continue; }
-        let serial = fields[0];
-        let mut state = fields[1];
-        if state == "no" && fields.len() > 2 && fields[2] == "permissions" { state = "no permissions"; }
-        if serial == wanted { found += 1; status = state; }
-        if !wanted.is_empty() { continue; }
-        let mut model = "";
-        for j in 2..fields.len() {
-            let f = fields[j];
-            if f.starts_with("model:") { model = json.slice(f, 6, f.as_bytes().len()); break; }
+        let fields = bs.device_text.split(lines[i], false)
+        if fields.len() < 2 { continue }
+        let serial = fields[0].clone()
+        let state = if fields[1] == "no" && fields.len() > 2 && fields[2] == "permissions" { "no permissions" } else { fields[1].clone() }
+        if serial == wanted {
+            found += 1
+            status = state.clone()
         }
-        if rows.len() > 1 { rows.push_str(","); }
-        rows.push_str(cat("{\"serial\":", q(serial), ",\"state\":"));
-        rows.push_str(cat(q(state), ",\"model\":", q(model)));
-        if state == "device" && avd.console(serial) && sys.now_ms() < deadline {
-            let name = avd.name(adb,serial);
-            if !name.is_empty() { rows.push_str(str_concat(",\"avd\":",q(name))); }
+        if wanted.len() > 0 { continue }
+        let model = ""
+        for f in fields {
+            if f.starts_with("model:") {
+                model = f[6..].clone()
+                break
+            }
         }
-        rows.push_str("}");
+        if rows.len() > 1 { rows.push(",") }
+        rows.push("{\"serial\":${bs.json.quote(serial)},\"state\":${bs.json.quote(state)},\"model\":${bs.json.quote(model)}")
+        if state == "device" && bs.avd.console(serial) && bs.sys.now_ms() < deadline {
+            let name = bs.avd.name(adb, serial)
+            if name.len() > 0 { rows.push(",\"avd\":${bs.json.quote(name)}") }
+        }
+        rows.push("}")
     }
-    if !wanted.is_empty() {
-        if found != 1 { return scan_error(cat("Device ", wanted, " is missing or ambiguous.")); }
-        if status != "device" { return scan_error(cat("Device ", wanted, str_concat(" is ", status))); }
+    if wanted.len() > 0 {
+        if found != 1 { return scan_error("Device $wanted is missing or ambiguous.") }
+        if status != "device" { return scan_error("Device $wanted is $status") }
     }
-    rows.push_str("]");
-    Scan { rows: rows.as_str(), error: "" }
+    rows.push("]")
+    Scan { rows, error: "" }
 }
 
 // The router checks guest readiness. This worker independently requires its
 // private socket and never contacts the physical server for @studio.
 pub struct Target {
-    pub adb: &str,
-    pub serial: &str,
-    pub cwd: &str,
-    pub error: &str,
+    pub adb: str
+    pub serial: str
+    pub cwd: str
+    pub error: str
 }
 
-pub fn select_target(id: &str) -> Target { resolve(id,true) }
+pub fn select_target(id: str) -> Target needs { bs.sys.Host } { resolve(id, true) }
 
-pub fn resolve(id: &str, verify: bool) -> Target {
-    let adb = tool("adb");
-    let mut serial = id;
-    let mut cwd = "";
-    let mut error = "";
+pub fn resolve(id: str, verify: bool) -> Target needs { bs.sys.Host } {
+    let t = Target { adb: tool("adb"), serial: "$id", cwd: "", error: "" }
     if id == "@studio" {
-        let root = sys.env("BS_DATA");
-        cwd = sys.join(root, "guest");
-        serial = "127.0.0.1:15555";
-        if !root.starts_with("/") || !sys.is_socket(sys.join(cwd, "guest-adb.sock")) ||
-           !sys.setenv("HOME", cwd) || !sys.setenv("ADB_SERVER_SOCKET", "localfilesystem:./guest-adb.sock") ||
-           !sys.setenv("ADB_MDNS_AUTO_CONNECT", "0") || !sys.setenv("ADB_LOCAL_TRANSPORT_MAX_PORT", "5554") {
-            error = "Virtual device disconnected";
+        let root = bs.sys.env("BS_DATA")
+        t.cwd = bs.sys.join(root, "guest")
+        t.serial = "127.0.0.1:15555"
+        if !root.starts_with("/") || !bs.sys.is_socket(bs.sys.join(t.cwd, "guest-adb.sock")) || !bs.sys.setenv("HOME", t.cwd) || !bs.sys.setenv("ADB_SERVER_SOCKET", "localfilesystem:./guest-adb.sock") || !bs.sys.setenv("ADB_MDNS_AUTO_CONNECT", "0") || !bs.sys.setenv("ADB_LOCAL_TRANSPORT_MAX_PORT", "5554") {
+            t.error = "Virtual device disconnected"
         }
-    } else if !device_text.serial(id) {
-        error = "Select a device by serial first.";
-    }
-    if error.is_empty() && verify {
-        let check = scan(adb, cwd, serial);
-        error = check.error;
-    }
-    Target { adb: adb, serial: serial, cwd: cwd, error: error }
+    } else if !bs.device_text.serial(id) { t.error = "Select a device by serial first." }
+    if t.error.len() == 0 && verify { t.error = scan(t.adb, t.cwd, t.serial).error }
+    t
 }
