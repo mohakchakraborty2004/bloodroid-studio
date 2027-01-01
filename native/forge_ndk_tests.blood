@@ -1,0 +1,124 @@
+namespace bs.forge_ndk
+
+fn words(text: str) -> Vec<str> { if text.is_empty() { [] } else { std.text.split(text, " ") } }
+
+priv const SETTINGS: str = "[{\"key\":\"cmake.path\",\"value\":\"src/CMakeLists.txt\"},{\"key\":\"cmake.cppFlags\",\"scope\":\"buildType:debug\",\"value\":\"-DT\"},{\"key\":\"cmake.cppFlags\",\"scope\":\"flavor:free\",\"value\":\"-DF\"},{\"key\":\"cmake.cppFlags\",\"scope\":\"defaultConfig\",\"value\":\"-DD\"},{\"key\":\"cmake.cppFlags\",\"scope\":\"buildType:release\",\"value\":\"-DR\"},{\"key\":\"ndk.abiFilters\",\"scope\":\"defaultConfig\",\"value\":\"x86_64\"},{\"key\":\"cmake.abiFilters\",\"scope\":\"defaultConfig\",\"value\":\"arm64-v8a\"},{\"key\":\"ndk.abiFilters\",\"scope\":\"flavor:free\",\"value\":\"arm64-v8a\"},{\"key\":\"ndkVersion\",\"value\":\"26.1.1\"},{\"key\":\"prefab\",\"value\":\"core\"},{\"key\":\"prefab:core.headers\",\"value\":\"include\"}]"
+
+test "settings merge as the Android plugin merges them" {
+    assert joined(list(SETTINGS, "cmake.cppFlags", "debug", words("free")), " ") == "-DD -DF -DT"
+    assert joined(list(SETTINGS, "cmake.cppFlags", "release", words("")), " ") == "-DD -DR"
+    assert one(SETTINGS, "cmake.cppFlags", "debug", words("free")) == "-DT" && one(SETTINGS, "cmake.version", "debug", words("")) == ""
+    assert named_ndk(SETTINGS, "debug", words("")) == "26.1.1"
+    assert named_ndk("[{\"key\":\"ndkVersion\",\"value\":\"1\"},{\"key\":\"ndkPath\",\"value\":\"/n\"}]", "debug", words("")) == "/n"
+    assert uses(SETTINGS) && uses("[{\"key\":\"ndkBuild.path\",\"value\":\"a\"}]") && !uses("[{\"key\":\"cmake.version\",\"value\":\"a\"}]")
+}
+
+test "a plan holds what the module asks for" {
+    let android = "{\"agp\":\"8.13.0\",\"buildFeatures\":{\"prefab\":true,\"prefabPublishing\":true},\"buildTypes\":[{\"name\":\"release\",\"debuggable\":false},{\"name\":\"staging\",\"debuggable\":true}],\"settings\":${SETTINGS}}"
+    let p = plan(":lib", "/p/lib", "/s/lib", android, "24", "debug", words("free"))
+    assert p.system == "cmake" && p.script == "/p/lib/src/CMakeLists.txt" && !p.release && p.prefab && p.ndk == "26.1.1"
+    assert joined(p.abis, " ") == "arm64-v8a x86_64" && joined(p.publish, " ") == "core"
+    assert plan(":l", "/p", "/s", android, "24", "release", words("")).release && !plan(":l", "/p", "/s", android, "24", "staging", words("")).release
+    let bare = plan(":l", "/p", "/s", "{\"agp\":\"8.4.0\"}", "24", "debug", words(""))
+    assert bare.system == "" && bare.ndk == "26.1.10909125" && !bare.prefab && bare.publish.is_empty()
+    let make = plan(":l", "/p", "/s", "{\"settings\":[{\"key\":\"ndkBuild.path\",\"value\":\"/x/Android.mk\"},{\"key\":\"ndkBuild.arguments\",\"value\":\"V=1\"}]}", "24", "debug", words(""))
+    assert make.system == "ndkBuild" && make.script == "/x/Android.mk" && joined(make.args, " ") == "V=1"
+}
+
+test "C++ runtimes that can share a process" {
+    assert fits("", "none", true) && fits("none", "c++_static", true) && fits("system", "c++_shared", true)
+    assert fits("c++_shared", "c++_shared", true) && !fits("c++_shared", "c++_static", true) && fits("c++_static", "c++_shared", false)
+    assert !fits("gnustl_shared", "c++_shared", false) && fits("gnustl_shared", "gnustl_shared", true)
+    assert app_stl("APP_ABI := all\nAPP_STL := c++_shared\nX=1") == "c++_shared" && app_stl("APP_STL=c++_static") == "c++_static" && app_stl("APP_STL") == "" && app_stl("") == ""
+    assert stl(Plan { path: "", dir: "", state: "", build: "", system: "cmake", args: words("-DA=1 -DANDROID_STL=c++_shared") }) == "c++_shared"
+    assert stl(Plan { path: "", dir: "", state: "", build: "", system: "ndkBuild", args: words("APP_STL:=c++_static") }) == "c++_static"
+}
+
+test "exported libraries become targets" {
+    assert target("a", ":b") == "a::b" && target("a", "//c:d") == "c::d" && target("a", "//c") == "c::c" && target("a", "-landroid") == "-landroid"
+}
+
+test "packaging patterns" {
+    assert glob("**/*.so", "lib/x86/liba.so") && glob("**/liba.so", "liba.so") && glob("/lib/*/liba.so", "lib/x86/liba.so")
+    assert glob("lib/x86/lib?.so", "lib/x86/liba.so") && !glob("lib/x86/lib?.so", "lib/x86/libab.so") && !glob("lib?x86", "lib/x86")
+    assert !glob("*.so", "lib/x86/liba.so") && glob("**", "lib/x86/liba.so") && !glob("", "a") && glob("", "")
+    assert glob("*/arm64-v8a/*.so", "lib/arm64-v8a/liba.so") && !glob("*/arm64-v8a/*.so", "lib/x86/liba.so")
+}
+
+test "the ABIs an NDK builds by itself" {
+    assert joined(default_abis("{\"arm64-v8a\":{\"default\":true},\"riscv64\":{\"default\":false},\"x86\":{\"default\":true,\"deprecated\":true},\"mips\":{\"default\":true}}"), " ") == "arm64-v8a"
+    assert joined(default_abis(""), " ") == "armeabi-v7a arm64-v8a x86 x86_64"
+    assert revision("Pkg.Desc = Android NDK\nPkg.Revision = 27.0.12077973\n") == "27.0.12077973" && revision("") == ""
+}
+
+test "CMake targets are read from the file API" {
+    let p = Plan { path: ":a", dir: "/p", state: "/s", build: "debug", system: "cmake" }
+    let out = Built {}
+    let link = "\"link\":{\"commandFragments\":[{\"role\":\"flags\",\"fragment\":\"/x/skip.so\"},{\"role\":\"libraries\",\"fragment\":\"/aar/libz.so\"},{\"role\":\"libraries\",\"fragment\":\"/ndk/libc.so\"},{\"role\":\"libraries\",\"fragment\":\"/s/obj/x86/libown.so\"},{\"role\":\"libraries\",\"fragment\":\"-llog\"}]}"
+    describe(mut out, p, "{\"type\":\"SHARED_LIBRARY\",\"name\":\"a\",\"artifacts\":[{\"path\":\"/s/obj/x86/liba.so\"}],$link}", "/s/cxx/x86", "/s/obj/x86", "/ndk")
+    describe(mut out, p, "{\"type\":\"STATIC_LIBRARY\",\"name\":\"b\",\"artifacts\":[{\"path\":\"b/libb.a\"}]}", "/s/cxx/x86", "/s/obj/x86", "/ndk")
+    describe(mut out, p, "{\"type\":\"UTILITY\",\"name\":\"c\",\"artifacts\":[{\"path\":\"c\"}]}", "/s/cxx/x86", "/s/obj/x86", "/ndk")
+    describe(mut out, p, "{\"type\":\"OBJECT_LIBRARY\",\"name\":\"d\"}", "/s/cxx/x86", "/s/obj/x86", "/ndk")
+    assert joined(out.libs, " ") == "/s/obj/x86/liba.so" && joined(out.archives, " ") == "/s/cxx/x86/b/libb.a" && joined(out.targets, " ") == "a" && joined(out.extra, " ") == "/aar/libz.so"
+}
+
+test "libraries are collected in the order that wins" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forge-ndk")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        for file in ["app/x86/liba.so", "app/x86/notes.txt", "app/mips/libm.so", "app/arm64-v8a/liba.so", "app/x86/wrap.sh", "lib/x86/liba.so", "lib/x86/libb.so", "lib/x86/libtest.so", "two/x86/libb.so", "two/x86/libc++_shared.so", "lib/x86/libc++_shared.so"] {
+            assert bs.sys.mkdirs(bs.sys.parent("$d/$file")) && bs.sys.write("$d/$file", if file.contains("libc++") { "same" } else { file })
+        }
+        let none: Vec<str> = []
+        let android = "{\"settings\":[{\"key\":\"jniLibs.testOnly\",\"value\":\"**/libtest.so\"},{\"key\":\"jniLibs.keepDebugSymbols\",\"value\":\"**/libb.so\"}]}"
+        let k = packing(android, "24", "debug", none)
+        assert !k.legacy && packing("{}", "21", "debug", none).legacy
+        let f = found()
+        from_dir(mut f, k, "x86", "$d/app", 0)
+        from_dir(mut f, k, "x86", "$d/lib", 1)
+        assert joined(f.names, " ") == "lib/x86/liba.so lib/x86/wrap.sh lib/x86/libb.so lib/x86/libc++_shared.so" && f.files[0] == "$d/app/x86/liba.so" && f.error == ""
+        assert identity(f, k).starts_with("stored\nlib/x86/liba.so strip $d/app/x86/liba.so:") && identity(f, k).contains("\nlib/x86/libb.so keep ")
+        assert bs.sys.write("$d/libs.list", "x86\t$d/two/x86/libc++_shared.so\nx86\t$d/lib/x86/libtest.so\n")
+        from_list(mut f, k, "", "$d/libs.list", 1)
+        assert f.names.len() == 4 && f.error == ""
+        from_dir(mut f, k, "x86", "$d/two", 1)
+        assert f.error == "Two libraries provide lib/x86/libb.so:\n  $d/lib/x86/libb.so\n  $d/two/x86/libb.so\nAdd it to packaging.jniLibs.pickFirsts to keep the first."
+        let tests = found()
+        for_tests(mut tests, android, "debug", none, "", "$d/libs.list")
+        assert joined(tests.names, " ") == "lib/x86/libtest.so"
+    }
+}
+
+test "prefab packages are written for CMake and ndk-build" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forge-ndk")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        let m = "$d/aar/prefab/modules"
+        for row in [("aar/prefab/prefab.json", "{\"name\":\"curl\",\"version\":\"7.79.1\",\"dependencies\":[\"openssl\"]}"),
+            ("aar/prefab/modules/curl/module.json", "{\"export_libraries\":[\"//openssl:ssl\",\":util\",\"-lz\"],\"library_name\":null,\"android\":{}}"),
+            ("aar/prefab/modules/curl/include/curl.h", ""),
+            ("aar/prefab/modules/curl/libs/android.21/abi.json", "{\"abi\":\"x86_64\",\"api\":21,\"ndk\":21,\"stl\":\"none\"}"), ("aar/prefab/modules/curl/libs/android.21/libcurl.so", ""),
+            ("aar/prefab/modules/curl/libs/android.30/abi.json", "{\"abi\":\"x86_64\",\"api\":30,\"ndk\":21,\"stl\":\"none\"}"), ("aar/prefab/modules/curl/libs/android.30/libcurl.so", ""),
+            ("aar/prefab/modules/heads/module.json", "{\"export_libraries\":[]}"), ("aar/prefab/modules/heads/include/h.h", ""),
+            ("aar/prefab/modules/old/module.json", "{\"export_libraries\":[]}"), ("aar/prefab/modules/old/libs/a/abi.json", "{\"abi\":\"x86\",\"api\":16}"), ("aar/prefab/modules/old/libs/a/libold.a", "")] {
+            assert bs.sys.mkdirs(bs.sys.parent("$d/${row.0}")) && bs.sys.write("$d/${row.0}", row.1)
+        }
+        let p = Plan { path: ":a", dir: d.clone(), state: "$d/state", build: "debug", system: "cmake", min: "24" }
+        p.aars.push("$d/aar")
+        let notes = ""
+        assert prefabs(p, "$d/out", "x86_64", mut notes) == ""
+        assert notes == "Prefab curl/old (x86_64): no library for x86_64.\n"
+        let at = "$d/out/lib/x86_64-linux-android/cmake/curl"
+        assert bs.sys.read("$at/curlConfig.cmake", 65536) == "find_package(openssl REQUIRED CONFIG)\nif(NOT TARGET curl::curl)\nadd_library(curl::curl SHARED IMPORTED)\nset_target_properties(curl::curl PROPERTIES\n    IMPORTED_LOCATION \"$m/curl/libs/android.21/libcurl.so\"\n    INTERFACE_INCLUDE_DIRECTORIES \"$m/curl/include\"\n    INTERFACE_LINK_LIBRARIES \"openssl::ssl;curl::util;-lz\"\n)\nendif()\n\nif(NOT TARGET curl::heads)\nadd_library(curl::heads INTERFACE IMPORTED)\nset_target_properties(curl::heads PROPERTIES\n    INTERFACE_INCLUDE_DIRECTORIES \"$m/heads/include\"\n    INTERFACE_LINK_LIBRARIES \"\"\n)\nendif()\n\n"
+        assert bs.sys.read("$at/curlConfigVersion.cmake", 65536).starts_with("set(PACKAGE_VERSION 7.79.1)\nif(\"$${PACKAGE_VERSION}\" VERSION_LESS \"$${PACKAGE_FIND_VERSION}\")\n")
+        p.system = "ndkBuild"
+        p.script = "$d/Android.mk"
+        assert prefabs(p, "$d/mk", "x86_64", mut notes) == ""
+        assert bs.sys.read("$d/mk/prefab/curl/Android.mk", 65536).starts_with("$(call import-module,prefab/openssl)\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := curl\nLOCAL_SRC_FILES := $m/curl/libs/android.21/libcurl.so\nLOCAL_EXPORT_C_INCLUDES := $m/curl/include\nLOCAL_EXPORT_LDLIBS := openssl_ssl curl_util -lz\ninclude $(PREBUILT_SHARED_LIBRARY)\n\n")
+        p.min = "19"
+        assert choose("$m/curl", "x86_64", "libcurl", 30, "none").file == "$m/curl/libs/android.30/libcurl.so"
+        assert choose("$m/old", "x86", "libold", 15, "none").error == "needs a minimum SDK of 16"
+    }
+}

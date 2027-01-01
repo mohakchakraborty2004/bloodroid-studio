@@ -204,6 +204,12 @@ fn dispatch(op: str, req: str) -> str needs { bs.sys.Host } {
     match op {
         "wireless" => bs.wireless.handle(req, bs.device_target.tool("adb"))
         "execute" => execute(req)
+        "abi" => {
+            let t = bs.device_target.select_target(text(req, "serial"))
+            if !t.error.is_empty() { return bs.json.error(t.error) }
+            let r = adb(t, "shell getprop ro.product.cpu.abilist")
+            "{\"abis\":${bs.json.quote(bs.device_text.trim(r.out))}}"
+        }
         "devices" => inventory()
         "screen" => screen(req)
         _ => bs.json.error("Unknown device operation")
