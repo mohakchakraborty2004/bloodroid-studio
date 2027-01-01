@@ -1,121 +1,92 @@
+// Text rules for ADB output and for arguments that reach adb shell.
+namespace bs.device_text
 
-pub fn trim(s: &str) -> &str {
-    let b = s.as_bytes();
-    let mut start: usize = 0;
-    let mut end = b.len();
-    while start < end && b[start] <= 32 { start += 1; }
-    while start < end && b[end - 1] <= 32 { end -= 1; }
-    sys.slice(s, start, end)
+pub fn trim(s: str) -> view str {
+    let b: [u8] = s
+    let start: u64 = 0
+    let end = b.len()
+    while start < end && b[start] <= ' ' { start += 1 }
+    while start < end && b[end - 1] <= ' ' { end -= 1 }
+    s[start..end]
 }
 
 // ADB uses spaces and tabs in columns, CRLF or LF between rows.
-pub fn split(s: &str, lines: bool) -> Vec<&str> {
-    let b = s.as_bytes();
-    let mut fields: Vec<&str> = Vec.new();
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    while i <= b.len() {
-        if i == b.len() || b[i] == 10 || (!lines && b[i] <= 32) {
-            if i > start {
-                let field = trim(sys.slice(s, start, i));
-                if !field.is_empty() { fields.push(field); }
-            }
-            start = i + 1;
+pub fn split(s: str, lines: bool) -> Vec<str> {
+    let fields: Vec<str> = []
+    let b: [u8] = s
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == '\n' || (!lines && b[i] <= ' ') {
+            let field = trim(s[start..i])
+            if field.len() > 0 { fields.push(field.to_owned()) }
+            start = i + 1
         }
-        i += 1;
     }
     fields
 }
 
-fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
-fn alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
-fn word(c: u8) -> bool { alpha(c) || digit(c) || c == 95 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn alpha(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+fn word(c: u8) -> bool { alpha(c) || digit(c) || c == '_' }
 
-pub fn number(s: &str, max: i64, allow_zero: bool) -> bool {
-    let b = s.as_bytes();
-    if b.len() == 0 || b.len() > 10 { return false; }
-    if b[0] == 48 { return allow_zero && b.len() == 1; }
-    let mut n: i64 = 0;
-    for i in 0..b.len() {
-        if !digit(b[i]) { return false; }
-        n = n * 10 + b[i] as i64 - 48;
+pub fn number(s: str, max: i64, allow_zero: bool) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 10 { return false }
+    if b[0] == '0' { return allow_zero && b.len() == 1 }
+    let n: i64 = 0
+    for c in b {
+        if !digit(c) { return false }
+        n = n * 10 + (c - '0').to_i64()
     }
     n <= max
 }
 
-pub fn serial(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() == 0 || b.len() > 512 || b[0] == 45 { return false; }
-    for i in 0..b.len() {
-        let c = b[i];
-        if !word(c) && c != 46 && c != 45 && c != 58 && c != 91 && c != 93 && c != 37 { return false; }
+pub fn serial(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 512 || b[0] == '-' { return false }
+    for c in b {
+        if !word(c) && c != '.' && c != '-' && c != ':' && c != '[' && c != ']' && c != '%' { return false }
     }
     true
 }
 
-pub fn avd(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() == 0 || !word(b[0]) { return false; }
-    for i in 1..b.len() {
-        if !word(b[i]) && b[i] != 46 && b[i] != 45 { return false; }
-    }
+pub fn avd(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || !word(b[0]) { return false }
+    for c in b { if !word(c) && c != '.' && c != '-' { return false } }
     true
 }
 
 // adb shell joins its arguments. Validate even though the host uses exec.
-pub fn java_name(s: &str, package: bool) -> bool {
-    let b = s.as_bytes();
-    if b.len() == 0 || (package && !alpha(b[0])) { return false; }
-    let mut first = true;
-    let mut dotted = false;
-    for i in 0..b.len() {
-        let c = b[i];
-        if c == 46 {
-            if first { return false; }
-            first = true;
-            dotted = true;
+pub fn java_name(s: str, package: bool) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || (package && !alpha(b[0])) { return false }
+    let first = true
+    let dotted = false
+    for c in b {
+        if c == '.' {
+            if first { return false }
+            first = true
+            dotted = true
         } else {
-            if !word(c) || (first && digit(c)) { return false; }
-            first = false;
+            if !word(c) || (first && digit(c)) { return false }
+            first = false
         }
     }
     !first && (!package || dotted)
 }
 
-pub fn component(package: &str, activity: &str) -> &str {
-    let prefix = str_concat(package, "/");
-    let mut name = activity;
-    if name.starts_with(prefix) { name = sys.slice(name, str_len(prefix) as usize, str_len(name) as usize); }
-    let rel = name.starts_with(".");
-    let class = if rel { sys.slice(name, 1, str_len(name) as usize) } else { name };
-    if !java_name(class, false) { return ""; }
-    if !name.contains(".") { name = str_concat(".", name); }
-    str_concat(prefix, name)
+pub fn component(package: str, activity: str) -> str {
+    let prefix = "$package/"
+    let name: view str = if activity.starts_with(prefix) { activity[prefix.len()..] } else { activity[0..] }
+    let class: view str = if name.starts_with(".") { name[1..] } else { name }
+    if !java_name(class, false) { return "" }
+    if name.contains(".") { "$prefix$name" } else { "$prefix.$name" }
 }
 
 // The screenshot travels as one binary stdout stream. Never write it to disk.
-pub fn png(data: &str) -> bool {
-    let b = data.as_bytes();
-    b.len() >= 8 && b.len() <= 16777216 && b[0] == 137 && b[1] == 80 && b[2] == 78 &&
-        b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10
+pub fn png(data: [u8]) -> bool {
+    data.len() >= 8 && data.len() <= 16777216 && std.bytes.starts_with(data, b"\x89PNG\r\n\x1a\n")
 }
 
-pub fn base64(data: &str) -> &str {
-    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
-    let b = data.as_bytes();
-    let mut out = String.new();
-    let mut i: usize = 0;
-    while i < b.len() {
-        let x = b[i] as usize;
-        let y = if i + 1 < b.len() { b[i + 1] as usize } else { 0 };
-        let z = if i + 2 < b.len() { b[i + 2] as usize } else { 0 };
-        out.push(chars[x / 4] as char);
-        out.push(chars[(x % 4) * 16 + y / 16] as char);
-        if i + 1 < b.len() { out.push(chars[(y % 16) * 4 + z / 64] as char); }
-        else { out.push(61 as char); }
-        if i + 2 < b.len() { out.push(chars[z % 64] as char); }
-        else { out.push(61 as char); }
-        i += 3;
-    }
-    out.as_str()
-}
+pub fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }

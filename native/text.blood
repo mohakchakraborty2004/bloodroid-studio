@@ -1,0 +1,65 @@
+/// Text by byte offsets, with the rules the Gradle readers rely on: a position past the end
+/// reads as -1, and a range that does not fit is empty.
+namespace bs.text
+
+/// Byte `i` of `s`, or -1 past the end.
+pub fn byte(s: str, i: u64) -> i32 {
+    if i >= s.len() { return -1 }
+    s.byte(i).to_i32()
+}
+
+fn edge(s: str, i: u64) -> bool { i >= s.len() || s.byte(i) & 192 != 128 }
+
+/// Bytes `a..b` of `s`. Empty when the range is empty or ends past the text.
+pub fn sub(s: str, a: u64, b: u64) -> str {
+    if a >= b || b > s.len() { return "" }
+    if edge(s, a) && edge(s, b) { return s[a..b].clone() }
+    let raw: [u8] = s
+    std.text.from_utf8_lossy(raw[a..b])
+}
+
+pub fn cat2(a: str, b: str) -> str { std.text.concat(a, b) }
+
+/// Appends the character with code `c`.
+pub fn put(mut s: str, c: i32) {
+    if c >= 0 && c < 128 { s.push_byte(c.to_u8()) } else if c >= 128 { std.text.push_scalar(mut s, c.to_u32()) }
+}
+
+/// Appends the character of `from` that starts at byte `i`, whole. Nothing for a byte inside a
+/// character, so a loop over every byte copies the text unchanged.
+pub fn put_at(mut s: str, from: str, i: u64) {
+    if i >= from.len() { return }
+    let c = from.byte(i)
+    if c < 128 { s.push_byte(c); return }
+    if c & 192 == 128 { return }
+    let j = i + 1
+    while j < from.len() && from.byte(j) & 192 == 128 { j += 1 }
+    s.push(from[i..j])
+}
+
+/// First position of `needle` at or after `at`, or the length of `s`.
+pub fn find(s: str, at: u64, needle: str) -> u64 {
+    if at > s.len() { return s.len() }
+    std.text.find_from(s, needle, at) catch { NotFound => s.len() }
+}
+
+pub fn replace(s: str, old: str, new: str) -> str {
+    if old.len() == 0 { return s.clone() }
+    std.text.replace(s, old, new)
+}
+
+/// Without leading and trailing bytes up to the space.
+pub fn trim(s: str) -> str {
+    let i: u64 = 0
+    let j = s.len()
+    while i < j && s.byte(i) <= 32 { i += 1 }
+    while j > i && s.byte(j - 1) <= 32 { j -= 1 }
+    s[i..j].clone()
+}
+
+pub fn int(n: i32) -> str { "$n" }
+
+/// The decimal number `s` holds, or 0.
+pub fn num(s: str) -> i32 {
+    (std.text.parse_i64(s) catch { _ => 0 }).to_i32()
+}

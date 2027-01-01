@@ -1,298 +1,302 @@
+namespace bs.gradle_toml
+
 // Gradle version catalog (libs.versions.toml). Aliases are stored the way
 // scripts name them: dashes and underscores become dots.
 pub struct Catalog {
-    pub name: &str,
-    pub vk: Vec<&str>, pub vv: Vec<&str>,
-    pub lk: Vec<&str>, pub lm: Vec<&str>, pub lv: Vec<&str>,
-    pub bk: Vec<&str>, pub bv: Vec<&str>,
-    pub pk: Vec<&str>, pub pi: Vec<&str>, pub pv: Vec<&str>,
-    pub bad: &str,
+    pub name: str,
+    pub vk: Vec<str>, pub vv: Vec<str>,
+    pub lk: Vec<str>, pub lm: Vec<str>, pub lv: Vec<str>,
+    pub bk: Vec<str>, pub bv: Vec<str>,
+    pub pk: Vec<str>, pub pi: Vec<str>, pub pv: Vec<str>,
+    pub bad: str,
 }
 
-fn byte(s: &str, i: usize) -> i32 { gradle_syntax.byte(s, i) }
+fn byte(s: str, i: u64) -> i32 { bs.text.byte(s, i) }
 
-pub fn alias(s: &str) -> &str {
-    if !s.contains("-") && !s.contains("_") { return s; }
-    let mut out = String.new();
-    let mut i: usize = 0;
-    while i < str_len(s) as usize {
-        let c = byte(s, i);
-        if c == 45 || c == 95 { out.push(46 as char); } else { out.push(c as char); }
-        i += 1;
+pub fn alias(s: str) -> str {
+    if !s.contains("-") && !s.contains("_") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = byte(s, i)
+        if c == 45 || c == 95 { bs.text.put(mut out, 46) } else { bs.text.put(mut out, c) }
+        i += 1
     }
-    out.as_str()
+    out
 }
 
-fn blank(s: &str, start: usize, lines: bool) -> usize {
-    let mut i = start;
-    loop {
-        let c = byte(s, i);
-        if c == 32 || c == 9 || c == 13 || (lines && c == 10) { i += 1; continue; }
+fn blank(s: str, start: u64, lines: bool) -> u64 {
+    let i = start
+    while true {
+        let c = byte(s, i)
+        if c == 32 || c == 9 || c == 13 || (lines && c == 10) { i += 1; continue }
         if c == 35 && lines {
-            while byte(s, i) != 10 && byte(s, i) != -1 { i += 1; }
-            continue;
+            while byte(s, i) != 10 && byte(s, i) != -1 { i += 1 }
+            continue
         }
-        break;
+        break
     }
     i
 }
 
-fn key_end(s: &str, start: usize) -> usize {
-    let mut i = start;
-    let q = byte(s, i);
+fn key_end(s: str, start: u64) -> u64 {
+    let i = start
+    let q = byte(s, i)
     if q == 34 || q == 39 {
-        i += 1;
-        while byte(s, i) != q && byte(s, i) != 10 && byte(s, i) != -1 { i += 1; }
-        return i + 1;
+        i += 1
+        while byte(s, i) != q && byte(s, i) != 10 && byte(s, i) != -1 { i += 1 }
+        return i + 1
     }
-    loop {
-        let c = byte(s, i);
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 { i += 1; }
-        else { break; }
+    while true {
+        let c = byte(s, i)
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 { i += 1 }
+        else { break }
     }
     i
 }
 
-fn unquote(s: &str) -> &str {
-    let n = str_len(s) as usize;
-    if n >= 2 && (byte(s, 0) == 34 || byte(s, 0) == 39) { return sys.slice(s, 1, n - 1); }
-    s
+@overflow(wrap)
+fn unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2 && (byte(s, 0) == 34 || byte(s, 0) == 39) { return bs.text.sub(s, 1, n - 1) }
+    s.clone()
 }
 
-fn string_end(s: &str, start: usize) -> usize {
-    let q = byte(s, start);
-    let mut i = start + 1;
+fn string_end(s: str, start: u64) -> u64 {
+    let q = byte(s, start)
+    let i = start + 1
     while byte(s, i) != q && byte(s, i) != 10 && byte(s, i) != -1 {
-        if byte(s, i) == 92 && q == 34 { i += 1; }
-        i += 1;
+        if byte(s, i) == 92 && q == 34 { i += 1 }
+        i += 1
     }
     i + 1
 }
 
 // Flatten one value into (path, text) pairs. Returns the end or 0.
-fn value(s: &str, start: usize, path: &str, keys: &mut Vec<&str>, vals: &mut Vec<&str>, depth: i32) -> usize {
-    let c = byte(s, start);
-    if depth > 6 { return 0; }
+@overflow(wrap)
+fn value(s: str, start: u64, path: str, mut keys: Vec<str>, mut vals: Vec<str>, depth: i32) -> u64 {
+    let c = byte(s, start)
+    if depth > 6 { return 0 }
     if c == 34 || c == 39 {
-        let end = string_end(s, start);
-        keys.push(path);
-        vals.push(sys.slice(s, start + 1, end - 1));
-        return end;
+        let end = string_end(s, start)
+        keys.push(path.clone())
+        vals.push(bs.text.sub(s, start + 1, end - 1))
+        return end
     }
     if c == 123 {
-        let mut i = blank(s, start + 1, true);
-        if byte(s, i) == 125 { return i + 1; }
-        loop {
-            let stop = key_end(s, i);
-            if stop == i { return 0; }
-            let name = unquote(sys.slice(s, i, stop));
-            i = blank(s, stop, false);
-            if byte(s, i) != 61 { return 0; }
-            i = blank(s, i + 1, false);
-            let inner = if str_len(path) == 0 { name } else { json.cat(path, ".", name) };
-            i = value(s, i, inner, keys, vals, depth + 1);
-            if i == 0 { return 0; }
-            i = blank(s, i, true);
-            if byte(s, i) == 44 { i = blank(s, i + 1, true); }
-            if byte(s, i) == 125 { return i + 1; }
-            if byte(s, i) == -1 { return 0; }
+        let i = blank(s, start + 1, true)
+        if byte(s, i) == 125 { return i + 1 }
+        while true {
+            let stop = key_end(s, i)
+            if stop == i { return 0 }
+            let name = unquote(bs.text.sub(s, i, stop))
+            i = blank(s, stop, false)
+            if byte(s, i) != 61 { return 0 }
+            i = blank(s, i + 1, false)
+            let inner = if path.len() == 0 { name } else { bs.json.cat(path, ".", name) }
+            i = value(s, i, inner, mut keys, mut vals, depth + 1)
+            if i == 0 { return 0 }
+            i = blank(s, i, true)
+            if byte(s, i) == 44 { i = blank(s, i + 1, true) }
+            if byte(s, i) == 125 { return i + 1 }
+            if byte(s, i) == -1 { return 0 }
         }
     }
     if c == 91 {
-        let mut i = blank(s, start + 1, true);
-        let mut list = String.new();
-        loop {
-            if byte(s, i) == 93 { break; }
-            if byte(s, i) != 34 && byte(s, i) != 39 { return 0; }
-            let end = string_end(s, i);
-            if list.len() > 0 { list.push(44 as char); }
-            list.push_str(sys.slice(s, i + 1, end - 1));
-            i = blank(s, end, true);
-            if byte(s, i) == 44 { i = blank(s, i + 1, true); }
+        let i = blank(s, start + 1, true)
+        let list = ""
+        while true {
+            if byte(s, i) == 93 { break }
+            if byte(s, i) != 34 && byte(s, i) != 39 { return 0 }
+            let end = string_end(s, i)
+            if list.len() > 0 { bs.text.put(mut list, 44) }
+            list.push(bs.text.sub(s, i + 1, end - 1))
+            i = blank(s, end, true)
+            if byte(s, i) == 44 { i = blank(s, i + 1, true) }
         }
-        keys.push(path);
-        vals.push(list.as_str());
-        return i + 1;
+        keys.push(path.clone())
+        vals.push(list)
+        return i + 1
     }
     // Bare numbers and booleans are not valid catalog values, but keep the text.
-    let mut i = start;
-    while byte(s, i) != 10 && byte(s, i) != -1 && byte(s, i) != 35 && byte(s, i) != 44 && byte(s, i) != 125 { i += 1; }
-    keys.push(path);
-    vals.push(scaffold.trim(sys.slice(s, start, i)));
+    let i = start
+    while byte(s, i) != 10 && byte(s, i) != -1 && byte(s, i) != 35 && byte(s, i) != 44 && byte(s, i) != 125 { i += 1 }
+    keys.push(path.clone())
+    vals.push(bs.text.trim(bs.text.sub(s, start, i)))
     i
 }
 
-fn pick(keys: &Vec<&str>, vals: &Vec<&str>, name: &str) -> &str {
-    let mut i: usize = 0;
+fn pick(keys: Vec<str>, vals: Vec<str>, name: str) -> str {
+    let i: u64 = 0
     while i < keys.len() {
-        if str_eq(keys[i], name) { return vals[i]; }
-        i += 1;
+        if keys[i] == name { return vals[i].clone() }
+        i += 1
     }
     ""
 }
 
-fn present(keys: &Vec<&str>, name: &str) -> bool {
-    let mut i: usize = 0;
+fn present(keys: Vec<str>, name: str) -> bool {
+    let i: u64 = 0
     while i < keys.len() {
-        if str_eq(keys[i], name) { return true; }
-        i += 1;
+        if keys[i] == name { return true }
+        i += 1
     }
     false
 }
 
 // Gradle reports the required version, or the strict one when only that is set.
-fn version_of(keys: &Vec<&str>, vals: &Vec<&str>, prefix: &str) -> &str {
-    let reference = pick(keys, vals, str_concat(prefix, ".ref"));
-    if str_len(reference) > 0 { return str_concat("@", alias(reference)); }
-    if present(keys, prefix) { return pick(keys, vals, prefix); }
-    let required = pick(keys, vals, str_concat(prefix, ".require"));
-    if str_len(required) > 0 { return required; }
-    pick(keys, vals, str_concat(prefix, ".strictly"))
+fn version_of(keys: Vec<str>, vals: Vec<str>, prefix: str) -> str {
+    let reference = pick(keys, vals, bs.text.cat2(prefix, ".ref"))
+    if reference.len() > 0 { return bs.text.cat2("@", alias(reference)) }
+    if present(keys, prefix) { return pick(keys, vals, prefix) }
+    let required = pick(keys, vals, bs.text.cat2(prefix, ".require"))
+    if required.len() > 0 { return required }
+    pick(keys, vals, bs.text.cat2(prefix, ".strictly"))
 }
 
-pub fn version(c: &Catalog, name: &str) -> &str {
-    let wanted = alias(name);
-    let mut i: usize = 0;
+pub fn version(c: Catalog, name: str) -> str {
+    let wanted = alias(name)
+    let i: u64 = 0
     while i < c.vk.len() {
-        if str_eq(c.vk[i], wanted) { return c.vv[i]; }
-        i += 1;
+        if c.vk[i] == wanted { return c.vv[i].clone() }
+        i += 1
     }
     "<missing>"
 }
 
-fn resolve(c: &Catalog, v: &str) -> &str {
-    if !v.starts_with("@") { return v; }
-    version(c, sys.slice(v, 1, str_len(v) as usize))
+fn resolve(c: Catalog, v: str) -> str {
+    if !v.starts_with("@") { return v.clone() }
+    version(c, bs.text.sub(v, 1, v.len()))
 }
 
-pub fn parse(text: &str, name: &str) -> Catalog {
-    let mut c = Catalog { name: name, vk: Vec.new(), vv: Vec.new(), lk: Vec.new(), lm: Vec.new(), lv: Vec.new(),
-        bk: Vec.new(), bv: Vec.new(), pk: Vec.new(), pi: Vec.new(), pv: Vec.new(), bad: "" };
-    let n = str_len(text) as usize;
-    let mut section = 0;
-    let mut i = blank(text, 0, true);
+pub fn parse(text: str, name: str) -> Catalog {
+    let c = Catalog { name: name.clone(), vk: [], vv: [], lk: [], lm: [], lv: [],
+        bk: [], bv: [], pk: [], pi: [], pv: [], bad: "" }
+    let n = text.len()
+    let section: i32 = 0
+    let i = blank(text, 0, true)
     while i < n {
         if byte(text, i) == 91 {
-            let mut end = i;
-            while byte(text, end) != 93 && byte(text, end) != 10 && byte(text, end) != -1 { end += 1; }
-            let title = scaffold.trim(sys.slice(text, i + 1, end));
-            section = if str_eq(title, "versions") { 1 } else if str_eq(title, "libraries") { 2 }
-                else if str_eq(title, "bundles") { 3 } else if str_eq(title, "plugins") { 4 } else { 5 };
-            i = blank(text, end + 1, true);
-            continue;
+            let end = i
+            while byte(text, end) != 93 && byte(text, end) != 10 && byte(text, end) != -1 { end += 1 }
+            let title = bs.text.trim(bs.text.sub(text, i + 1, end))
+            section = if title == "versions" { 1 } else if title == "libraries" { 2 }
+                else if title == "bundles" { 3 } else if title == "plugins" { 4 } else { 5 }
+            i = blank(text, end + 1, true)
+            continue
         }
-        let stop = key_end(text, i);
-        if stop == i { c.bad = "unreadable version catalog entry"; return c; }
-        let given = unquote(sys.slice(text, i, stop));
-        i = blank(text, stop, false);
-        if byte(text, i) != 61 { c.bad = "unreadable version catalog entry"; return c; }
-        i = blank(text, i + 1, false);
-        let mut keys: Vec<&str> = Vec.new();
-        let mut vals: Vec<&str> = Vec.new();
+        let stop = key_end(text, i)
+        if stop == i { c.bad = "unreadable version catalog entry"; return c }
+        let given = unquote(bs.text.sub(text, i, stop))
+        i = blank(text, stop, false)
+        if byte(text, i) != 61 { c.bad = "unreadable version catalog entry"; return c }
+        i = blank(text, i + 1, false)
+        let keys: Vec<str> = []
+        let vals: Vec<str> = []
         // `androidx-core = { ... }` and `androidx-core.version.ref = ...` both occur.
-        let mut entry = given;
-        let mut path = "";
+        let entry = given.clone()
+        let path = ""
         if section == 2 || section == 4 {
-            let at_version = scaffold.find(given, 0, ".version");
-            if at_version < str_len(given) as usize && byte(text, i) != 123 {
-                entry = sys.slice(given, 0, at_version);
-                path = sys.slice(given, at_version + 1, str_len(given) as usize);
+            let at_version = bs.text.find(given, 0, ".version")
+            if at_version < given.len() && byte(text, i) != 123 {
+                entry = bs.text.sub(given, 0, at_version)
+                path = bs.text.sub(given, at_version + 1, given.len())
             }
         }
-        i = value(text, i, path, &mut keys, &mut vals, 0);
-        if i == 0 { c.bad = json.cat("unreadable version catalog entry '", given, "'"); return c; }
-        let key = alias(entry);
+        i = value(text, i, path, mut keys, mut vals, 0)
+        if i == 0 { c.bad = bs.json.cat("unreadable version catalog entry '", given, "'"); return c }
+        let key = alias(entry)
         if section == 1 {
-            let mut v = pick(&keys, &vals, "");
-            if !present(&keys, "") {
-                v = pick(&keys, &vals, "require");
-                if str_len(v) == 0 { v = pick(&keys, &vals, "strictly"); }
+            let v = pick(keys, vals, "")
+            if !present(keys, "") {
+                v = pick(keys, vals, "require")
+                if v.len() == 0 { v = pick(keys, vals, "strictly") }
             }
-            c.vk.push(key);
-            c.vv.push(v);
+            c.vk.push(key)
+            c.vv.push(v)
         } else if section == 2 {
-            let mut coord = pick(&keys, &vals, "module");
-            let mut ver = version_of(&keys, &vals, "version");
-            if present(&keys, "") {
+            let coord = pick(keys, vals, "module")
+            let ver = version_of(keys, vals, "version")
+            if present(keys, "") {
                 // "group:name:version" shorthand.
-                let whole = pick(&keys, &vals, "");
-                let a = scaffold.find(whole, 0, ":");
-                let b = scaffold.find(whole, a + 1, ":");
-                coord = sys.slice(whole, 0, b);
-                ver = if b < str_len(whole) as usize { sys.slice(whole, b + 1, str_len(whole) as usize) } else { "" };
-            } else if str_len(coord) == 0 {
-                coord = json.cat(pick(&keys, &vals, "group"), ":", pick(&keys, &vals, "name"));
+                let whole = pick(keys, vals, "")
+                let a = bs.text.find(whole, 0, ":")
+                let b = bs.text.find(whole, a + 1, ":")
+                coord = bs.text.sub(whole, 0, b)
+                ver = if b < whole.len() { bs.text.sub(whole, b + 1, whole.len()) } else { "" }
+            } else if coord.len() == 0 {
+                coord = bs.json.cat(pick(keys, vals, "group"), ":", pick(keys, vals, "name"))
             }
-            c.lk.push(key);
-            c.lm.push(coord);
-            c.lv.push(ver);
+            c.lk.push(key)
+            c.lm.push(coord)
+            c.lv.push(ver)
         } else if section == 3 {
-            c.bk.push(key);
-            c.bv.push(pick(&keys, &vals, ""));
+            c.bk.push(key)
+            c.bv.push(pick(keys, vals, ""))
         } else if section == 4 {
-            let mut id = pick(&keys, &vals, "id");
-            let mut ver = version_of(&keys, &vals, "version");
-            if present(&keys, "") {
-                let whole = pick(&keys, &vals, "");
-                let a = scaffold.find(whole, 0, ":");
-                id = sys.slice(whole, 0, a);
-                ver = if a < str_len(whole) as usize { sys.slice(whole, a + 1, str_len(whole) as usize) } else { "" };
+            let id = pick(keys, vals, "id")
+            let ver = version_of(keys, vals, "version")
+            if present(keys, "") {
+                let whole = pick(keys, vals, "")
+                let a = bs.text.find(whole, 0, ":")
+                id = bs.text.sub(whole, 0, a)
+                ver = if a < whole.len() { bs.text.sub(whole, a + 1, whole.len()) } else { "" }
             }
-            c.pk.push(key);
-            c.pi.push(id);
-            c.pv.push(ver);
+            c.pk.push(key)
+            c.pi.push(id)
+            c.pv.push(ver)
         }
-        i = blank(text, i, true);
+        i = blank(text, i, true)
     }
-    let mut j: usize = 0;
+    let j: u64 = 0
     while j < c.lv.len() {
-        let v = resolve(&c, c.lv[j]);
-        c.lv[j] = if str_eq(v, "<missing>") { "" } else { v };
-        j += 1;
+        let v = resolve(c, c.lv[j])
+        c.lv[j] = if v == "<missing>" { "" } else { v }
+        j += 1
     }
-    j = 0;
+    j = 0
     while j < c.pv.len() {
-        let v = resolve(&c, c.pv[j]);
-        c.pv[j] = if str_eq(v, "<missing>") { "" } else { v };
-        j += 1;
+        let v = resolve(c, c.pv[j])
+        c.pv[j] = if v == "<missing>" { "" } else { v }
+        j += 1
     }
     c
 }
 
-fn index(keys: &Vec<&str>, name: &str) -> usize {
-    let mut i: usize = 0;
+fn index(keys: Vec<str>, name: str) -> u64 {
+    let i: u64 = 0
     while i < keys.len() {
-        if str_eq(keys[i], name) { return i; }
-        i += 1;
+        if keys[i] == name { return i }
+        i += 1
     }
     keys.len()
 }
 
 // "group:name:version" with an empty version when a platform supplies it.
-pub fn library(c: &Catalog, name: &str) -> &str {
-    let i = index(&c.lk, alias(name));
-    if i == c.lk.len() { return ""; }
-    json.cat(c.lm[i], ":", c.lv[i])
+pub fn library(c: Catalog, name: str) -> str {
+    let i = index(c.lk, alias(name))
+    if i == c.lk.len() { return "" }
+    bs.json.cat(c.lm[i], ":", c.lv[i])
 }
 
-pub fn plugin(c: &Catalog, name: &str) -> &str {
-    let i = index(&c.pk, alias(name));
-    if i == c.pk.len() { return ""; }
-    json.cat(c.pi[i], ":", c.pv[i])
+pub fn plugin(c: Catalog, name: str) -> str {
+    let i = index(c.pk, alias(name))
+    if i == c.pk.len() { return "" }
+    bs.json.cat(c.pi[i], ":", c.pv[i])
 }
 
-pub fn bundle(c: &Catalog, name: &str, out: &mut Vec<&str>) -> bool {
-    let i = index(&c.bk, alias(name));
-    if i == c.bk.len() { return false; }
-    let list = c.bv[i];
-    let n = str_len(list) as usize;
-    let mut start: usize = 0;
+pub fn bundle(c: Catalog, name: str, mut out: Vec<str>) -> bool {
+    let i = index(c.bk, alias(name))
+    if i == c.bk.len() { return false }
+    let list = c.bv[i]
+    let n = list.len()
+    let start: u64 = 0
     while start < n {
-        let end = scaffold.find(list, start, ",");
-        let lib = library(c, sys.slice(list, start, end));
-        if str_len(lib) == 0 { return false; }
-        out.push(lib);
-        start = end + 1;
+        let end = bs.text.find(list, start, ",")
+        let lib = library(c, bs.text.sub(list, start, end))
+        if lib.len() == 0 { return false }
+        out.push(lib)
+        start = end + 1
     }
     true
 }
