@@ -1837,6 +1837,8 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         let mut a = String.new();
         arg(&mut a, "-encoding");
         arg(&mut a, "UTF-8");
+        // Names of local variables, for the debugger. Gradle's debug builds carry them too.
+        arg(&mut a, "-g");
         let procs = all(job, "proc");
         if procs.len() == 0 { arg(&mut a, "-proc:none"); }
         else {
