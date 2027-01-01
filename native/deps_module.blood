@@ -132,7 +132,7 @@ fn score(b: [u8], attrs: u64, api: bool, platform: bool, kotlin: bool, jvm: bool
     else { return 0 }
     let target = member(b, attrs, "org.jetbrains.kotlin.platform.type")
     if target == 0 || is(b, target, "jvm") { s += 20000 }
-    else if is(b, target, "androidJvm") { s += if kotlin { 30000 } else { 20000 } }
+    else if is(b, target, "androidJvm") { s += if jvm { 10000 } else if kotlin { 30000 } else { 20000 } }
     else { return 0 }
     let environment = member(b, attrs, "org.gradle.jvm.environment")
     if environment == 0 { s += 2000 }
