@@ -16,7 +16,6 @@ fn ok(response: str) -> bool { bs.json.boolval(response, "ok") }
 fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
     let seconds: i64 = match operation {
         "build" => if bs.json.boolval(req, "bundle") || !bs.json.get(req, "variant").is_empty() { 3900 } else { 720 }
-        "import" => 1560
         "execute" => 660
         _ => 110
     }
@@ -214,7 +213,7 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
     let first = op == "info"
     // Locks are scoped to this request process. Child workers close inherited
     // descriptors before exec, so daemon lifetimes never extend a lock.
-    if (change || op is "execute" | "importModel") && bs.sys.lock(state("busy.lock"), true, false) < 0 {
+    if (change || op == "execute") && bs.sys.lock(state("busy.lock"), true, false) < 0 {
         return bs.json.error("Wait for the current task to finish")
     }
     let project = bs.sys.lock(state("project.lock"), change || first, true)
@@ -248,15 +247,8 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
             call("analysis", op, req)
         }
         "execute" => execute(req)
-        // Reading build files runs nothing. Importing runs Gradle, so it needs trust.
+        // Reading build files runs no project code and needs no trust confirmation.
         "model" => call("model", "read", "{}")
-        "importModel" => {
-            if !bs.json.boolval(req, "trust") { return bs.json.error("Confirm that you trust this project's build scripts") }
-            let problem = settled("importing")
-            if problem.len() == 0 { problem = configure() }
-            if problem.len() > 0 { return problem }
-            call("model", "import", "{\"trust\":true}")
-        }
         "debug" => {
             // Waiting for the app to stop can take a long time. Never hold the
             // project while it does. The session already owns its ADB settings.
