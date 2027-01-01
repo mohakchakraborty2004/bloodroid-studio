@@ -1,0 +1,46 @@
+// Exercise the compiled IPC worker in a private session. No VM or downloads.
+namespace bs.guest_test
+
+pub extern service Process {
+    fn getpid() -> i32 = "getpid"
+}
+
+fn request(op: str, body: str) -> str needs { bs.sys.Host } {
+    let worker = bs.sys.join(bs.sys.env("BS_BIN"), "guest")
+    let result = bs.sys.run([worker, "$op"], "", body, 5000, 65536)
+    if result.code == 0 && bs.json.valid(result.out) { result.out } else { "" }
+}
+
+fn idle(response: str) -> bool {
+    bs.json.get(response, "state") == "stopped" &&
+    bs.json.field(response, "active") == "false" &&
+    bs.json.field(response, "ok") == "null" &&
+    bs.json.get(response, "component") == "" && bs.json.get(response, "log") == ""
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host, Process } {
+        let path = bs.sys.env("BS_SESSION")
+        if !path.starts_with("/") || !bs.sys.setenv("BS_DATA", path) || !bs.sys.setenv("BS_OS", "linux") { return 1 }
+        if !idle(request("status", "{}")) || !idle(request("virtual", "{\"action\":\"status\"}")) ||
+           !idle(request("virtual", "{\"action\":\"stop\"}")) { return 2 }
+        let start = "{\"action\":\"start\"}"
+        if !bs.sys.mac() {
+            let guard = "$path/tools.lock"
+            let setup = "$path/tools.pid"
+            let lock = bs.sys.lock(guard, true, false)
+            if lock < 0 || bs.json.get(request("virtual", start), "error") != "Wait for setup to finish" { return 7 }
+            bs.sys.unlock(lock)
+            if bs.json.get(request("virtual", start), "error") != "Set up the virtual device first" { return 3 }
+            if !bs.sys.create(setup, "${Process.getpid()}") ||
+               bs.json.get(request("virtual", start), "error") != "Wait for setup to finish" ||
+               !bs.sys.remove(setup) || !bs.sys.remove(guard) { return 4 }
+        }
+        if !bs.sys.setenv("BS_OS", "mac") ||
+           bs.json.get(request("virtual", start), "error") != "The Android-x86 guest requires Linux" ||
+           bs.json.get(request("virtual", "{}"), "error") != "Invalid device command" ||
+           bs.json.get(request("status", "bad"), "error") != "Invalid request" { return 5 }
+        if !request("close", "{}").starts_with("{}") || !bs.sys.remove("$path/guest.guard") { return 6 }
+        0
+    }
+}

@@ -10,44 +10,14 @@ keeps its own license. Inside a package the license texts are in the
 
 ## Included in the packages
 
-### Blood runtime
+### Anomaly Blood
 
-The native workers are written in [Blood](https://github.com/jkindrix/blood)
-and link its runtime statically (revision
-`3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2`).
+The native workers include runtime and standard library code from
+[Anomaly Blood v0.0.30](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309).
 
-- Copyright (c) 2026 Justin Kindrix
-- License: MIT OR Apache-2.0
-- Texts: `Notices/Blood-MIT`, `Notices/Blood-APACHE`
-
-### libmprompt
-
-Part of the Blood runtime. Linked into the Linux workers.
-<https://github.com/koka-lang/libmprompt>
-
-```
-MIT License
-
-Copyright (c) 2021 Microsoft Research, Daan Leijen
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
+- Copyright (c) 2026 Anomaly
+- MIT license in `Notices/Blood-LICENSE`
+- Additional terms in `Notices/Blood-THIRD-PARTY-NOTICES.md` and `Notices/Blood-UNICODE-LICENSE.txt`
 
 ### Electron
 

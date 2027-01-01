@@ -117,11 +117,12 @@ Studio, JDK 또는 Kotlin을 업데이트하면 설정에서 다음 구성 요�
 
 ## Studio 빌드 및 테스트
 
-Linux x86-64에 Git, Node.js 22.12+, npm, Clang과 LLVM 버전 18, GNU coreutils, awk, 링커 및 표준 빌드 도구를 설치합니다. Electron에 필요한 라이브러리가 설치되어 있고 Chromium 샌드박스를 지원하는 그래픽 데스크톱 환경을 사용하세요. 빌드 시 [지정된 버전의 Blood 도구 모음][blood]을 가져옵니다. `BLOOD_ROOT`가 해당 버전을 체크아웃한 디렉터리를 가리키면 그 복사본을 사용합니다.
+Linux x86-64에 Git, Node.js 22.12+, npm, Clang과 LLVM 버전 18, GNU coreutils, awk, 링커 및 표준 빌드 도구를 설치합니다. Electron에 필요한 라이브러리가 설치되어 있고 Chromium 샌드박스를 지원하는 그래픽 데스크톱 환경을 사용하세요. 빌드 시 [지정된 버전의 Anomaly Blood 0.0.30 도구 모음][blood]을 가져옵니다. `ANOMALY_BLOOD_ROOT`가 해당 버전을 압축 해제한 디렉터리를 가리키면 그 복사본을 사용합니다.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio는 [Apache License 2.0][license]에 따라 배포됩니다. 패
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

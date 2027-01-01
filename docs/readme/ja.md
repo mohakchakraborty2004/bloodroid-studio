@@ -117,11 +117,12 @@ Studio、JDK、Kotlin のいずれかを更新すると、セットアップで�
 
 ## Studio をビルドしてテストする
 
-Linux x86-64 に Git、Node.js 22.12+、npm、Clang と LLVM のバージョン 18、GNU coreutils、awk、リンカー、標準のビルドツールをインストールします。Electron に必要なライブラリがあり、Chromium のサンドボックスに対応したデスクトップ環境を使用してください。ビルド時に[指定バージョンの Blood ツールチェーン][blood]を取得します。`BLOOD_ROOT` がそのバージョンをチェックアウトしたディレクトリを指している場合は、それを使用します。
+Linux x86-64 に Git、Node.js 22.12+、npm、Clang と LLVM のバージョン 18、GNU coreutils、awk、リンカー、標準のビルドツールをインストールします。Electron に必要なライブラリがあり、Chromium のサンドボックスに対応したデスクトップ環境を使用してください。ビルド時に[指定バージョンの Anomaly Blood 0.0.30 ツールチェーン][blood]を取得します。`ANOMALY_BLOOD_ROOT` がそのバージョンを展開したディレクトリを指している場合は、それを使用します。
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio は [Apache License 2.0][license] の下で提供されてい�
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
