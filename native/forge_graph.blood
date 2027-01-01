@@ -569,7 +569,9 @@ fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
     if apps > 1 && val(mods[app], "path") != ":app" { return "several application modules and none is :app" }
     let first = admit(mut g, mods[app])
     if !first.is_empty() { return first }
-    for at in 0..g.paths.len() {
+    // Each admitted project may add more dependencies to visit.
+    let at: u64 = 0
+    while at < g.paths.len() {
         let deps = items(bs.json.field(g.models[at], "dependencies"))
         for k in 0..deps.len() {
             let d = deps[k]
@@ -589,6 +591,7 @@ fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
                 }
             }
         }
+        at += 1
     }
     let android = bs.json.field(g.models[0], "android")
     // Each node is one DEX file, and old runtimes load about a hundred.
