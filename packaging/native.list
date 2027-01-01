@@ -13,3 +13,4 @@ workspace
 model
 deps
 builder
+analysis

@@ -1,0 +1,208 @@
+// Code intelligence for projects too large to scan on every request. The
+// documents being edited are read in full; every other declaration comes
+// from the persistent index, one package at a time. Only packages a document
+// can name are loaded: its own, its imports and its qualified names.
+namespace bs.code_store
+
+pub struct Scope {
+    store: bs.index_store.Index
+    pkgs: str
+    loaded: Set<str>
+    fresh: Set<str>
+    want: Vec<str> = []
+    settled: u64 = 0
+}
+
+pub fn open(root: str) -> Scope needs { bs.sys.Host } {
+    let store = bs.index_store.open(root)
+    let index = if store.ok { bs.sys.read(bs.index_store.file(store, "pkgs"), 268435456) } else { "" }
+    Scope { store, pkgs: "\n$index", loaded: Set.new(), fresh: Set.new() }
+}
+
+fn want(mut sc: Scope, name: str) {
+    if sc.loaded.insert("$name") { sc.want.push("$name") }
+}
+
+fn queue_packages(mut sc: Scope, h: bs.code_model.Header, t: [bs.code_scan.Word]) {
+    want(mut sc, "")
+    want(mut sc, h.pkg)
+    for imp in h.imports {
+        for k in 0..imp.target.len() {
+            if imp.target.byte(k) == '.' { want(mut sc, imp.target[..k]) }
+        }
+    }
+    let i = h.first
+    while i + 2 < t.len() {
+        if i > 0 && t[i].id && !bs.code_scan.is(t, i-1, ".") && bs.code_scan.is(t, i+1, ".") && t[i+2].id {
+            let chain = t[i].text.to_owned()
+            for _ in 0..32 {
+                if i+2 >= t.len() || !bs.code_scan.is(t, i+1, ".") || !t[i+2].id { break }
+                want(mut sc, chain)
+                i += 2
+                chain.push(".${t[i].text}")
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn add(mut sc: Scope, path: str, source: str, stamp: str, edited: bool, scoped: bool,
+           mut docs: Vec<bs.code_index.Source>, mut defs: Vec<bs.code_model.Symbol>) {
+    let text = bs.code_scan.normalize("$source")
+    sc.fresh.insert("$path")
+    let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+    let h = bs.code_model.header(scan.words)
+    bs.code_model.declarations(path, h, scan.words, mut defs)
+    if scoped { queue_packages(mut sc, h, scan.words) }
+    docs.push(bs.code_index.Source { path: "$path", text, stamp: "$stamp", edited })
+}
+
+fn folder(sc: Scope, dir: str, pkg: str, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    let rec = bs.mem.new(65536)
+    if !bs.mem.load(mut rec, bs.index_store.record(sc.store, dir), 268435456) { return }
+    let text = bs.mem.text(rec)
+    let first = true
+    let path = ""
+    let wanted = false
+    for line in text.split_views("\n") {
+        if first { first = false; continue }
+        if line.is_empty() { path = ""; wanted = false; continue }
+        if path.is_empty() {
+            let tab = bs.mem.until(line, 0, '\t')
+            path = "$dir${bs.json.unquote(line[..tab])}"
+        } else if line.starts_with("#") {
+            wanted = line[1..] == pkg && !sc.fresh.contains(path)
+        } else if line.starts_with("$$") && wanted {
+            if bs.code_model.restore(path, line[1..]) is .Some(sym) { defs.push(sym) }
+        }
+    }
+}
+
+pub fn settle(mut sc: Scope, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    while sc.settled < sc.want.len() {
+        let name = sc.want[sc.settled].clone()
+        sc.settled += 1
+        let key = "\n$name\t"
+        let i: u64 = 0
+        loop {
+            let hit = bs.mem.find(sc.pkgs, i, key)
+            if hit >= sc.pkgs.len() { break }
+            let from = hit + key.len()
+            i = bs.mem.until(sc.pkgs, from, '\n')
+            folder(sc, bs.json.unquote(sc.pkgs[from..i]), name, mut defs)
+        }
+    }
+}
+
+fn row(sc: Scope, p: [u8], mut defs: Vec<bs.code_model.Symbol>) -> bool {
+    let tab = p.len()
+    while tab > 0 && p[tab-1] != '\t' { tab -= 1 }
+    if tab <= 1 { return false }
+    let kind = bs.mem.until(p, 0, '\t') + 1
+    let pkg = bs.mem.until(p, kind, '\t') + 1
+    let owner = bs.mem.until(p, pkg, '\t')
+    if owner >= p.len() || sc.loaded.contains(bs.mem.text(p[pkg..owner])) { return false }
+    let path = bs.json.unquote(bs.mem.text(p[tab..]))
+    if sc.fresh.contains(path) { return false }
+    if bs.code_model.restore(path, p[..tab-1]) is .Some(sym) { defs.push(sym); return true }
+    false
+}
+// Declarations from other packages by name, for import suggestions. Names
+// are sorted, so a binary search finds the first candidate.
+pub fn named(mut sc: Scope, word: str, prefix: bool, cap: u64, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    let m = word.len()
+    if m == 0 || !sc.store.ok { return }
+    let fd = bs.mem.source(bs.index_store.file(sc.store, "names"))
+    if fd < 0 { return }
+    let buf = bs.mem.new(65536)
+    let lo: u64 = 0
+    let hi = bs.mem.size(fd)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let base = if mid == 0 { 0 } else { mid - 1 }
+        if !bs.mem.window(mut buf, fd, base, 16384) { hi = mid; continue }
+        let s = if mid == 0 { 0 } else { bs.mem.until(buf, 0, 10) + 1 }
+        if s >= buf.len() { hi = mid; continue }
+        let end = bs.mem.until(buf, s, 10)
+        let size = if end - s < m { end - s } else { m }
+        if bs.mem.order(buf.view_range(s, s+size), word) < 0 { lo = base + s + 1 } else { hi = mid }
+    }
+    let offset = lo
+    if lo > 0 {
+        bs.mem.window(mut buf, fd, lo - 1, 16384)
+        offset = lo - 1 + bs.mem.until(buf, 0, 10) + 1
+    }
+    let found: u64 = 0
+    let open = true
+    while open && found < cap {
+        if !bs.mem.window(mut buf, fd, offset, 262144) || buf.len() == 0 { break }
+        let i: u64 = 0
+        loop {
+            let end = bs.mem.until(buf, i, 10)
+            if end >= buf.len() { break }
+            let line = buf.view_range(i, end)
+            if end - i < m || !bs.mem.starts(line, word) || (!prefix && bs.mem.byte(line, m) != 9) {
+                open = false
+                break
+            }
+            if row(sc, line, mut defs) { found += 1 }
+            i = end + 1
+            if found >= cap { break }
+        }
+        if i == 0 { break }
+        offset += i
+    }
+    bs.mem.close(fd)
+    bs.mem.release(mut buf)
+}
+
+// Project declarations in name order, optionally only names containing the
+// query. The response stays below one megabyte.
+pub fn symbols(mut sc: Scope, query: str) -> str needs { bs.sys.Host } {
+    let m = query.len()
+    let out = bs.mem.new(65536)
+    bs.mem.put(mut out, "{\"symbols\":[")
+    let l = bs.mem.lines(bs.index_store.file(sc.store, "names"))
+    let count: u64 = 0
+    while out.len() < 1048576 && (m == 0 || count < 300) && bs.mem.line(mut l) {
+        let p = l.buf.view_range(l.start,l.end)
+        let n = l.end - l.start
+        let at = [0u64; 10]
+        let i: u64 = 0
+        let k: u64 = 0
+        while k < 10 && i < n {
+            at[k] = i
+            i = bs.mem.until(p, i, 9) + 1
+            k += 1
+        }
+        let tab = n
+        while tab > 0 && bs.mem.byte(p, tab - 1) != 9 { tab -= 1 }
+        if k < 10 || tab < i { continue }
+        let size = at[1] - 1
+        if m > 0 && !bs.mem.has_fold(p[..size], query) { continue }
+        let start = bs.mem.decimal(p, at[5], n)
+        let end = bs.mem.decimal(p, at[6], n)
+        if count > 0 { bs.mem.push(mut out, 44) }
+        bs.mem.put(mut out, "{\"path\":")
+        bs.mem.copy(mut out, p[tab..])
+        bs.mem.put(mut out, ",\"start\":")
+        bs.mem.number(mut out, start)
+        bs.mem.put(mut out, ",\"end\":")
+        bs.mem.number(mut out, end)
+        bs.mem.put(mut out, ",\"line\":")
+        bs.mem.number(mut out, bs.mem.decimal(p, at[7], n))
+        bs.mem.put(mut out, ",\"column\":")
+        bs.mem.number(mut out, bs.mem.decimal(p, at[8], n))
+        bs.mem.put(mut out, ",\"length\":")
+        bs.mem.number(mut out, if end > start { end - start } else { 0 })
+        bs.mem.put(mut out, ",\"name\":")
+        bs.mem.quoted(mut out, p[..size])
+        bs.mem.put(mut out, ",\"kind\":")
+        bs.mem.quoted(mut out, p[at[1]..at[2]-1])
+        bs.mem.push(mut out, 125)
+        count += 1
+    }
+    bs.mem.done(mut l)
+    bs.mem.put(mut out, "]}")
+    bs.mem.text(out)
+}
