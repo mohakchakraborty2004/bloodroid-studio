@@ -221,7 +221,7 @@ async function openFile(path, line, column, length) {
     analyze(file)
     preview()
   }
-  if (line) editor.goTo(line,column,column+(length || 0))
+  if (line) editor.goTo(line,column || 1,(column || 1)+(length || 0))
   if (layouts().includes(path)) {
     layout = path
     $('layout').value = path
