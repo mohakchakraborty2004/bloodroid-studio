@@ -36,7 +36,7 @@ for arch do
     esac
     mkdir -p "$work/$arch"
     for worker in $(cat packaging/native.list); do
-        case "$worker" in guest|image|provision|runner) continue ;; esac
+        case "$worker" in image|provision|runner) continue ;; esac
         ir=$work/ir/$arch/$worker
         rm -rf "$ir"
         mkdir -p "$ir"

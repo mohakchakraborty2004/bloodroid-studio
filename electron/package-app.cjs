@@ -31,7 +31,7 @@ function stageApp(root, app, bin, platform = 'linux') {
     fs.chmodSync(dest, executable ? 0o755 : 0o644)
   }
   for (const program of programs) {
-    if (platform !== 'linux' && program.startsWith('guest/')) continue
+    if (platform !== 'linux' && ['image', 'provision', 'runner'].includes(program)) continue
     const tool = path.basename(program)
     copy(path.join(bin, tool), 'build/' + tool, true)
   }
@@ -45,8 +45,8 @@ function stageApp(root, app, bin, platform = 'linux') {
 
 function bloodNotices(blood, dir) {
   fs.mkdirSync(dir, { recursive: true })
-  for (const license of ['APACHE', 'MIT']) {
-    fs.copyFileSync(path.join(blood, 'LICENSE-' + license), path.join(dir, 'Blood-' + license))
+  for (const license of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt']) {
+    fs.copyFileSync(path.join(blood, license), path.join(dir, 'Blood-' + license))
   }
 }
 
