@@ -59,6 +59,16 @@ State is kept in the Studio data directory under
 `forge-graph/<project>/<module>/cxx`, and nothing is written to `.cxx` or
 `build` in the project apart from the APK.
 
+## Measured
+
+`:hello-jniCallback` of ndk-samples on 2 cores with 4 GB, 1 January 2027. Time and peak memory of the whole process tree. Studio ran three rounds and Gradle two, on a shared machine, so the ranges are wide.
+
+| | Studio | Gradle, no daemon | Gradle, warm daemon |
+| --- | --- | --- | --- |
+| Clean, all ABIs | 16.6–67.0 s, 429 MiB | 42.1–78.5 s, 1,928 MiB | not measured |
+| After an edit of one file | 1.6–5.5 s, 45 MiB | 21.9–35.2 s, 793 MiB | 4.5–5.6 s, holds 0.7–1.1 GiB afterwards |
+| Unchanged | 0.1–0.3 s | not measured | not measured |
+
 ## Checks
 
 ```sh

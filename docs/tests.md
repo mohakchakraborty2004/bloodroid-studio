@@ -97,6 +97,17 @@ runs at a time. Closing the project or the window ends it.
 | `testState` | Events after the offset `from`, and whether the job is running |
 | `testStop` | Ends the job and every process it started |
 
+## Measured
+
+AntennaPod's `:parser:feed` (34 tests) on 2 cores with 4 GB, 1 January 2027. Time and peak memory of the whole process tree. Studio ran three rounds and Gradle two, on a shared machine, so the ranges are wide.
+
+| | Studio | Gradle, no daemon | Gradle, warm daemon |
+| --- | --- | --- | --- |
+| Clean | 7.6–15.7 s, 229 MiB | 35.9–55.9 s, 1,249 MiB | not measured |
+| After an edit | 3.8–7.1 s, 228 MiB | 20.7–23.7 s, 915 MiB | 2.2–3.0 s, holds 0.9–1.3 GiB afterwards |
+| One method, nothing changed | 2.2–3.4 s, 214 MiB | not measured | not measured |
+| Android Lint | 4.3–6.3 s, 237 MiB | 42.2–43.8 s, 961 MiB | not measured |
+
 ## Limits
 
 - The debug variant only, with the flavor a build uses.
