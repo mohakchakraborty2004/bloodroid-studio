@@ -976,8 +976,61 @@ fn jobs() -> usize {
 // The NDK of a module: the version it names, or its Android plugin's default.
 fn ndk_version(g: &Graph, i: usize) -> &str {
     let android = json.field(g.models[i], "android");
-    let named = forge_ndk.one(json.field(android, "settings"), "ndkVersion", build_type(g), &variant_flavors(g, i));
+    let named = forge_ndk.named_ndk(json.field(android, "settings"), build_type(g), &variant_flavors(g, i));
     if len(named) > 0 { named } else { ndk_tools.default_ndk(val(android, "agp")) }
+}
+
+fn add_abis(out: &mut Vec<&str>, names: &Vec<&str>, k: &forge_ndk.Packing) {
+    let mut i: usize = 0;
+    while i < names.len() {
+        if !has(&*out, names[i]) && (k.filters.len() == 0 || has(&k.filters, names[i])) { out.push(names[i]); }
+        i += 1;
+    }
+}
+
+// Turns what a run asks for into the one ABI to build: the first of the
+// device's that the whole APK would offer, which is the one Android would use.
+// The device is only asked when the app has native code. "" builds them all.
+fn pick_abi(g: &mut Graph, k: &forge_ndk.Packing) {
+    if len(g.only) == 0 { return; }
+    let asked = g.only;
+    g.only = "";
+    let mut offered: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        if g.kinds[i] < 2 && !given_node(&*g, i) {
+            let android = json.field(g.models[i], "android");
+            if forge_ndk.uses(json.field(android, "settings")) {
+                let plan = forge_ndk.plan(g.paths[i], g.dirs[i], "", android, g.min, build_type(&*g), &variant_flavors(&*g, i));
+                add_abis(&mut offered, &forge_ndk.offers(&plan), k);
+            }
+            let sets = source_sets(&*g, i);
+            let mut s: usize = 0;
+            while s < sets.len() { add_abis(&mut offered, &sys.list(sys.join(sets[s], "jniLibs")), k); s += 1; }
+        }
+        i += 1;
+    }
+    let parts = items(json.field(sys.read(answer(&*g, 0), 33554432), "components"));
+    i = 0;
+    while i < parts.len() {
+        let dir = val(json.field(parts[i], "aar"), "jni");
+        if len(dir) > 0 && json.boolval(parts[i], "runtime") { add_abis(&mut offered, &sys.list(dir), k); }
+        i += 1;
+    }
+    if offered.len() == 0 { return; }
+    let mut list = asked;
+    if asked.starts_with("@") {
+        let mut a = apk.command(sys.join(sys.env("BS_BIN"), "device"));
+        a.push("abi");
+        let r = sys.run(&a, "", cat("{\"serial\":", json.quote(sys.slice(asked, 1, len(asked))), "}"), 15000, 65536);
+        list = val(r.out, "abis");
+    }
+    let wanted = split(list, ",");
+    i = 0;
+    while i < wanted.len() {
+        if has(&offered, wanted[i]) { g.only = wanted[i]; return; }
+        i += 1;
+    }
 }
 
 // Compiles the native code of each module, producers of prefab packages
@@ -986,6 +1039,10 @@ fn ndk_version(g: &Graph, i: usize) -> &str {
 // the APK key needs to know.
 fn native(g: &mut Graph, state: &mut String, log: &mut String) -> &str {
     let pack = packing(&*g);
+    pick_abi(g, &pack);
+    // The test APK of this app runs in its process, so it takes the same one.
+    let chosen = sys.join(g.dir, "native.abi");
+    if !str_eq(sys.read(chosen, 64), g.only) { sys.write(chosen, g.only); }
     let mut done: Vec<bool> = Vec.new();
     let mut i: usize = 0;
     while i < g.paths.len() { done.push(false); i += 1; }
@@ -1796,6 +1853,9 @@ pub fn build(root: &str, target: &str, app: &str, abi: &str) -> Outcome {
     let unsupported = collect(&mut g, &mods, app);
     if len(unsupported) > 0 { return Outcome { result: "", reason: unsupported }; }
     g.only = abi;
+    // A test APK leaves out the modules its app has now, not ones it once had.
+    let members = sys.join(dir, "members");
+    if !str_eq(sys.read(members, 1048576), joined(&g.names, "\n")) { sys.write(members, joined(&g.names, "\n")); }
     let output = if len(target) > 0 { target } else { app_output(&g) };
     if output_linked(output, root) { return Outcome { result: apk.fail("Refusing symlink in APK output path"), reason: "" }; }
     // A single app with its own scripts keeps its wrapper, as documented,
@@ -2237,7 +2297,8 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     if !sys.mkdirs(dir) { return refused("No build state directory."); }
     g.dir = dir;
     g.test = "android";
-    g.only = abi;
+    let same = if app { sys.read(sys.join(g.shared, "native.abi"), 64) } else { "" };
+    g.only = if len(same) > 0 { same } else { abi };
     let named = setting(t.model, "testApplicationId");
     let id = if len(named) > 0 { named } else { str_concat(if app { target } else { space }, ".test") };
     if !app { target = id; }
@@ -2271,8 +2332,9 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let flavors = json.field(android, "productFlavors");
     if items(flavors).len() > 0 { model.push_str(cat(cat(",\"flavorDimensions\":", or_null(dims), ""), ",\"productFlavors\":", flavors)); }
     // The NDK that strips the native libraries of the tests.
-    let ndk = setting(t.model, "ndkVersion");
-    if len(ndk) > 0 { model.push_str(cat(",\"settings\":[{\"scope\":\"\",\"key\":\"ndkVersion\",\"value\":", json.quote(ndk), "}]")); }
+    let place = setting(t.model, "ndkPath");
+    let ndk = if len(place) > 0 { place } else { setting(t.model, "ndkVersion") };
+    if len(ndk) > 0 { model.push_str(cat(cat(",\"settings\":[{\"scope\":\"\",\"key\":\"", if len(place) > 0 { "ndkPath" } else { "ndkVersion" }, "\",\"value\":"), json.quote(ndk), "}]")); }
     if len(val(android, "agp")) > 0 { model.push_str(cat(",\"agp\":", json.quote(val(android, "agp")), "")); }
     model.push_str("},\"dependencies\":");
     model.push_str(cat(deps, "}", ""));
@@ -2281,10 +2343,11 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let far = reach(&mut g, &t.mods);
     if len(far) > 0 { return refused(far); }
     g.min = val(json.field(g.models[0], "android"), "minSdk");
+    let members = split(sys.read(sys.join(g.shared, "members"), 1048576), "\n");
     let mut i: usize = 0;
     while i < g.paths.len() {
         let shared = sys.join(sys.join(g.shared, "mod"), g.names[i]);
-        let held = app && i > 0 && sys.is_file(sys.join(shared, "abi"));
+        let held = app && i > 0 && has(&members, g.names[i]) && sys.is_file(sys.join(shared, "abi"));
         g.homes.push(if held { shared } else { "" });
         if held && sys.is_dir(sys.join(shared, "classes")) { g.extra.push(sys.join(shared, "classes")); }
         i += 1;

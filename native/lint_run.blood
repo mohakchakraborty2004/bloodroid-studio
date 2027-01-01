@@ -186,7 +186,10 @@ pub fn check(req: &str, all: &str, m: &str, dir: &str, java: &str) -> &str {
     let modules = json.field(plan.out, "modules");
     let compile = json.get(android, "compileSdk");
     let name = json.get(m, "path");
-    xml.push_str(cat("  <module name=\"", escape(name), cat("\" android=\"true\" library=\"", if json.field(m, "plugins").contains("com.android.application") { "false" } else { "true" }, "\"")));
+    // The command line tool reports nothing for a module marked as a library,
+    // so each module is described as an app, without the checks only an app needs.
+    let app = json.field(m, "plugins").contains("com.android.application");
+    xml.push_str(cat("  <module name=\"", escape(name), "\" android=\"true\" library=\"false\""));
     if len(compile) > 0 { xml.push_str(cat(" compile-sdk-version=\"android-", compile, "\"")); }
     xml.push_str(">\n");
     source_set(&mut xml, dir, "main");
@@ -257,6 +260,7 @@ pub fn check(req: &str, all: &str, m: &str, dir: &str, java: &str) -> &str {
     else if sys.is_file(own) { args.push("--config"); args.push(own); }
     else if sys.is_file(shared) { args.push("--config"); args.push(shared); }
     listed(&mut args, "--disable", option(m, "disable", ","));
+    if !app { args.push("--disable"); args.push("MissingApplicationIcon,AllowBackup,OldTargetApi,RtlEnabled,UnusedResources,UnusedIds"); }
     listed(&mut args, "--enable", option(m, "enable", ","));
     listed(&mut args, "--check", option(m, "checkOnly", ","));
     let base = option(m, "baseline", "\n");

@@ -265,6 +265,13 @@ fn execute(req: &str) -> &str {
 fn dispatch(op: &str, req: &str) -> &str {
     if op == "wireless" { return wireless.handle(req,tool("adb")); }
     if op == "execute" { return execute(req); }
+    // What a build for this device has to contain, best first.
+    if op == "abi" {
+        let t = select_target(text(req, "serial"));
+        if !t.error.is_empty() { return json.error(t.error); }
+        let r = adb_cmd(&t, "shell getprop ro.product.cpu.abilist", 5000);
+        return cat("{\"abis\":", q(device_text.trim(r.out)), "}");
+    }
     if op == "devices" { return inventory(); }
     if op == "screen" { return screen(req); }
     json.error("Unknown device operation")

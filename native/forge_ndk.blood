@@ -156,6 +156,12 @@ pub fn one(settings: &str, key: &str, build: &str, flavors: &Vec<&str>) -> &str 
     all[all.len() - 1]
 }
 
+// The NDK a module names: the directory of `ndkPath`, or a version, or "".
+pub fn named_ndk(settings: &str, build: &str, flavors: &Vec<&str>) -> &str {
+    let path = one(settings, "ndkPath", build, flavors);
+    if len(path) > 0 { path } else { one(settings, "ndkVersion", build, flavors) }
+}
+
 pub fn uses(settings: &str) -> bool {
     settings.contains("\"cmake.path\"") || settings.contains("\"ndkBuild.path\"")
 }
@@ -216,7 +222,7 @@ fn triple(abi: &str) -> &str {
 pub fn plan(path: &str, dir: &str, state: &str, android: &str, min: &str, build: &str, flavors: &Vec<&str>) -> Plan {
     let settings = json.field(android, "settings");
     let mut p = Plan { path: path, dir: dir, state: state, build: build, release: !str_eq(build, "debug"), system: "", script: "", version: "",
-        ndk: one(settings, "ndkVersion", build, flavors), min: min, args: Vec.new(), cflags: Vec.new(), cppflags: Vec.new(), targets: Vec.new(),
+        ndk: named_ndk(settings, build, flavors), min: min, args: Vec.new(), cflags: Vec.new(), cppflags: Vec.new(), targets: Vec.new(),
         abis: Vec.new(), prefab: json.boolval(json.field(android, "buildFeatures"), "prefab"), publish: list(settings, "prefab", build, flavors),
         settings: settings, aars: Vec.new(), modules: Vec.new() };
     let types = items(json.field(android, "buildTypes"));
@@ -252,6 +258,7 @@ pub fn plan(path: &str, dir: &str, state: &str, android: &str, min: &str, build:
 // What Setup has to install before this plan can build, or "".
 pub fn missing(p: &Plan) -> &str {
     if len(p.system) == 0 { return ""; }
+    if p.ndk.contains("/") && len(ndk_tools.ndk(p.ndk)) == 0 { return cat("ndkPath names no NDK: ", p.ndk, ""); }
     if len(ndk_tools.ndk(p.ndk)) == 0 { return cat("NDK ", p.ndk, " is not installed. Open Setup and install Native code (NDK and CMake)"); }
     if str_eq(p.system, "cmake") {
         let found = ndk_tools.cmake(p.version);
@@ -584,6 +591,16 @@ fn codemodel(p: &Plan, abi: &str, ndk_dir: &str) -> Built {
     out
 }
 
+fn revision(ndk_dir: &str) -> &str {
+    let text = sys.read(sys.join(ndk_dir, "source.properties"), 65536);
+    let mut at = scaffold.find(text, 0, "Pkg.Revision");
+    let b = text.as_bytes();
+    while at < b.len() && !(b[at] >= 48 && b[at] <= 57) { at += 1; }
+    sys.slice(text, at, scaffold.find(text, at, "\n"))
+}
+
+fn same(a: &Vec<&str>, b: &Vec<&str>) -> bool { str_eq(joined(a, "\n"), joined(b, "\n")) }
+
 fn no_work(out: &str) -> bool { out.contains("ninja: no work to do") }
 
 fn cmake_build(p: &Plan, abi: &str, ndk_dir: &str, cmake_dir: &str, jobs: usize, log: &mut String) -> Built {
@@ -600,13 +617,14 @@ fn cmake_build(p: &Plan, abi: &str, ndk_dir: &str, cmake_dir: &str, jobs: usize,
     let mut i: usize = 0;
     while i < model.targets.len() { a.push(model.targets[i]); i += 1; }
     let r = run(&a, folder(p, abi));
+    if r.code == 0 && no_work(r.out) { return model; }
+    // Ninja runs CMake again after an edit of a CMakeLists.txt. That can add,
+    // rename or remove targets, so the ones asked for may be the old ones.
+    let now = codemodel(p, abi, ndk_dir);
+    if len(now.error) == 0 && !same(&now.targets, &model.targets) { return cmake_build(p, abi, ndk_dir, cmake_dir, jobs, log); }
     if r.code != 0 { model.error = failed(cat(p.path, cat(" · native code (", abi, ")"), ""), &r); return model; }
-    if !no_work(r.out) {
-        apk.timing(log, cat(p.path, " · compile and link ", abi), start);
-        // An edited CMakeLists.txt can change the targets.
-        if r.out.contains("Re-running CMake") { return cmake_build(p, abi, ndk_dir, cmake_dir, jobs, log); }
-    }
-    model
+    apk.timing(log, cat(p.path, " · compile and link ", abi), start);
+    now
 }
 
 fn ndk_build(p: &Plan, abi: &str, ndk_dir: &str, jobs: usize, log: &mut String) -> Built {
@@ -631,18 +649,29 @@ fn ndk_build(p: &Plan, abi: &str, ndk_dir: &str, jobs: usize, log: &mut String) 
     while i < p.cppflags.len() { a.push(str_concat("APP_CPPFLAGS+=", p.cppflags[i])); i += 1; }
     i = 0;
     while i < p.args.len() { a.push(p.args[i]); i += 1; }
-    a.push(str_concat("-j", digits(jobs)));
     i = 0;
     while i < p.targets.len() { a.push(p.targets[i]); i += 1; }
+    // ndk-build compares dates only, so another flag or NDK starts afresh.
+    let local = sys.join(sys.join(objs, "local"), abi);
+    let mark = sys.join(objs, str_concat(abi, ".key"));
+    let key = cat(joined(&a, "\n"), "\n", forge_helper.stat_id(sys.join(ndk_dir, "source.properties")));
+    if !str_eq(sys.read(mark, 4194304), key) {
+        sys.remove(mark);
+        apk.cleanup(local);
+        if !put(mark, key) { out.error = "Cannot prepare the native build"; return out; }
+    }
+    a.push(str_concat("-j", digits(jobs)));
     let r = run(&a, sys.parent(p.script));
     if r.code != 0 { out.error = failed(cat(p.path, cat(" · native code (", abi, ")"), ""), &r); return out; }
     if r.out.contains("Compile") || r.out.contains("SharedLibrary") { apk.timing(log, cat(p.path, " · ndk-build ", abi), start); }
     // The libraries with symbols. Packaging strips them as it does for CMake.
-    let local = sys.join(sys.join(objs, "local"), abi);
+    // ndk-build installs exactly the current modules, and leaves the objects
+    // of removed ones behind.
+    let installed = sys.list(sys.join(sys.join(p.state, "libs"), abi));
     let names = sys.list(local);
     i = 0;
     while i < names.len() {
-        if names[i].ends_with(".so") { out.libs.push(sys.join(local, names[i])); }
+        if names[i].ends_with(".so") && (p.targets.len() > 0 || has(&installed, names[i])) { out.libs.push(sys.join(local, names[i])); }
         if names[i].ends_with(".a") { out.archives.push(sys.join(local, names[i])); }
         i += 1;
     }
@@ -704,7 +733,7 @@ fn publish(p: &Plan, abis: &Vec<&str>, results: &Vec<Built>, ndk_dir: &str) -> &
             while j < results[k].archives.len() { if len(from) == 0 && str_eq(base(results[k].archives[j]), str_concat(file, ".a")) { from = results[k].archives[j]; } j += 1; }
             if len(from) == 0 { return cat(cat(p.path, ": no target builds ", file), " for the prefab module ", part); }
             let into = sys.join(dir, str_concat("libs/android.", abis[k]));
-            let meta = cat(cat("{\"abi\":\"", abis[k], "\",\"api\":"), platform(p, abis[k]), cat(cat(",\"ndk\":", digits(number(p.ndk)), ",\"stl\":"), json.quote(stl_of(p)), "}"));
+            let meta = cat(cat("{\"abi\":\"", abis[k], "\",\"api\":"), platform(p, abis[k]), cat(cat(",\"ndk\":", digits(number(revision(ndk_dir))), ",\"stl\":"), json.quote(stl_of(p)), "}"));
             if !str_eq(sys.read(sys.join(into, "abi.json"), 4096), meta) && !put(sys.join(into, "abi.json"), meta) { return "Cannot write the prefab package"; }
             if !copy(from, sys.join(into, base(from))) { return "Cannot copy a prefab library"; }
             k += 1;
@@ -713,6 +742,9 @@ fn publish(p: &Plan, abis: &Vec<&str>, results: &Vec<Built>, ndk_dir: &str) -> &
     }
     ""
 }
+
+// The ABIs this module builds.
+pub fn offers(p: &Plan) -> Vec<&str> { if p.abis.len() > 0 { p.abis } else { default_abis(ndk_tools.ndk(p.ndk)) } }
 
 // Builds the native code of one module and writes `libs.list`: one line
 // "abi<TAB>file" per library that belongs in the APK. `only` limits the build
@@ -725,7 +757,7 @@ pub fn build(p: &Plan, only: &str, jobs: usize, log: &mut String) -> &str {
     if len(need) > 0 { return cat(p.path, ": ", need); }
     let ndk_dir = ndk_tools.ndk(p.ndk);
     let cmake_dir = if str_eq(p.system, "cmake") { ndk_tools.cmake(p.version) } else { "" };
-    let wanted = if p.abis.len() > 0 { p.abis } else { default_abis(ndk_dir) };
+    let wanted = offers(p);
     let mut abis: Vec<&str> = Vec.new();
     let mut i: usize = 0;
     while i < wanted.len() {

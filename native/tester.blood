@@ -404,6 +404,9 @@ fn on_device(req: &str, plan: &str) {
     let out = session("tests.device");
     sys.remove(out);
     let begin = sys.now_ms();
+    // What `stop` has to end on the device.
+    let target = json.get(plan, "package");
+    sys.atomic(session("tests.target"), cat(cat("{\"adb\":", json.quote(args[0]), ",\"serial\":"), json.quote(serial), cat(",\"package\":", json.quote(if len(target) > 0 { target } else { json.get(plan, "testPackage") }), "}")));
     let pid = sys.child(&args, sys.env("BS_SESSION"), out);
     if pid < 2 { trouble("ADB could not be started."); return; }
     let mut w = Watch { class: "", name: "", stack: "", more: false, start: 0, code: false, error: "" };
@@ -432,6 +435,7 @@ fn on_device(req: &str, plan: &str) {
         }
         if going { Pause.usleep(150000); }
     }
+    sys.remove(session("tests.target"));
     if len(w.error) > 0 || !w.code {
         trouble(if len(w.error) > 0 { w.error } else { cat("The device stopped the test run.\n", sys.tail(out, 4096), "") });
     }
@@ -487,6 +491,23 @@ fn launcher(root: &str) -> Vec<&str> {
     none
 }
 
+// Whether the project's wrapper is older than Gradle 7.6, the first release
+// whose tasks take --rerun.
+fn before_rerun(root: &str) -> bool {
+    let text = sys.read(sys.join(root, "gradle/wrapper/gradle-wrapper.properties"), 65536);
+    let at = find(text, 0, "/gradle-");
+    if at >= len(text) { return false; }
+    let from = at + 8;
+    let dot = find(text, from, ".");
+    let major = lint_run.number(sys.slice(text, from, dot));
+    if major < 1 { return false; }
+    let mut end = dot + 1;
+    let b = text.as_bytes();
+    while end < b.len() && b[end] >= 48 && b[end] <= 57 { end += 1; }
+    let minor = lint_run.number(sys.slice(text, if dot < len(text) { dot + 1 } else { dot }, if end < len(text) { end } else { len(text) }));
+    major < 7 || (major == 7 && minor < 6)
+}
+
 fn task(m: &str, name: &str) -> &str {
     let path = json.get(m, "path");
     if str_eq(path, ":") { str_concat(":", name) } else { cat(path, ":", name) }
@@ -512,9 +533,11 @@ fn through_gradle(req: &str, m: &str, reason: &str) -> bool {
     } else {
         let name = if is_android(m) { cat("test", variant, "UnitTest") } else { "test" };
         args.push("--continue");
-        args.push(task(m, name));
         // Results of an earlier run must never look like those of this one.
-        args.push("--rerun");
+        let old = before_rerun(root);
+        if old { args.push("--no-build-cache"); args.push(task(m, str_concat("clean", upper_first(name)))); }
+        args.push(task(m, name));
+        if !old { args.push("--rerun"); }
         filters(&mut args, &strings(json.field(req, "classes")), false);
         filters(&mut args, &strings(json.field(req, "methods")), true);
     }
@@ -561,14 +584,21 @@ fn device_outputs(req: &str, m: &str) -> bool {
     if len(test) == 0 { trouble(str_concat("Gradle left no test APK in ", test_dir)); return false; }
     let settings = items(json.field(json.field(m, "android"), "settings"));
     let mut runner = "android.test.InstrumentationTestRunner";
+    let mut extra = String.new();
     let mut i: usize = 0;
     while i < settings.len() {
-        if str_eq(json.get(settings[i], "key"), "testInstrumentationRunner") { runner = json.get(settings[i], "value"); }
+        let key = json.get(settings[i], "key");
+        let value = json.get(settings[i], "value");
+        if str_eq(key, "testInstrumentationRunner") { runner = value; }
+        if key.starts_with("testArgument.") {
+            if extra.len() > 0 { extra.push_str(","); }
+            extra.push_str(cat(cat("{\"key\":", json.quote(sys.slice(key, 13, len(key))), ",\"value\":"), json.quote(value), "}"));
+        }
         i += 1;
     }
     let plan = cat(cat("{\"apk\":", json.quote(if len(app) > 0 { sys.join(app_dir, apk_name(app)) } else { "" }), ",\"testApk\":"),
         cat(json.quote(sys.join(test_dir, apk_name(test))), ",\"testPackage\":", json.quote(json.get(test, "applicationId"))),
-        cat(",\"runner\":", json.quote(runner), "}"));
+        cat(cat(",\"package\":", json.quote(json.get(if len(app) > 0 { app } else { test }, "applicationId")), ",\"runner\":"), json.quote(runner), cat(",\"arguments\":[", extra.as_str(), "]}")));
     on_device(req, plan);
     true
 }
@@ -628,6 +658,7 @@ fn launch(req: &str) -> &str {
     if active() > 1 { return bad("Another run is still going. Stop it first."); }
     sys.remove(session("tests.events"));
     sys.remove(session("tests.pid"));
+    sys.remove(session("tests.target"));
     if !sys.atomic(session("tests.request"), req) || !sys.atomic(session("tests.grant"), "1") || !sys.write(session("tests.events"), "") { return bad("Cannot write the request"); }
     let mut args = command(sys.join(sys.env("BS_BIN"), "tester"));
     args.push("work");
@@ -668,10 +699,24 @@ fn state(req: &str) -> &str {
     mem.keep(out.p, out.len)
 }
 
+// Ending ADB here leaves the tests running there, so the device is told too.
+fn device_stop() {
+    let file = session("tests.target");
+    let target = sys.read(file, 65536);
+    let name = shell(json.get(target, "package"));
+    if len(name) < 3 || !serial_ok(json.get(target, "serial")) { return; }
+    sys.remove(file);
+    let mut args = command(json.get(target, "adb"));
+    args.push("-s"); args.push(json.get(target, "serial"));
+    args.push("shell"); args.push("am"); args.push("force-stop"); args.push(name);
+    sys.run_group(&args, "", "", 5000, 4096);
+}
+
 fn stop() -> &str {
     let pid = active();
     if pid > 1 {
         if !sys.stop(pid) { return bad("Could not stop the run"); }
+        device_stop();
         event("{\"t\":\"stopped\"}");
         event("{\"t\":\"end-of-job\"}");
     }

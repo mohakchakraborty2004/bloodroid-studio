@@ -146,4 +146,11 @@ android { namespace 'a.b'; compileSdk 35; ndkVersion '29.0.14206865'
   externalNativeBuild { cmake { path 'CMakeLists.txt'; version '4.1.0' } } }
 `)
   assert.match(plan(), /^NDK 29\.0\.14206865, CMake 4\.1\.0/)
+  // Shaders need the NDK alone, and ndkPath brings its own.
+  const plain = more => `plugins { id 'com.android.application' version '8.7.3' }\nandroid { namespace 'a.b'; compileSdk 35; ndkVersion '29.0.14206865'; ${more} }\n`
+  write('app/build.gradle', plain(''))
+  write('app/src/main/shaders/a.frag', '')
+  assert.match(plan(), /^NDK 29\.0\.14206865(?!, CMake)/)
+  write('app/build.gradle', plain("ndkPath '/opt/ndk'; externalNativeBuild { cmake { path 'CMakeLists.txt'; version '4.1.0' } }"))
+  assert.match(plan(), /^CMake 4\.1\.0/)
 })

@@ -65,7 +65,9 @@ pub fn default_ndk(agp: &str) -> &str {
 
 pub fn default_cmake() -> &str { "3.22.1" }
 
+// `version` is a version, or the absolute directory of an `ndkPath`.
 pub fn ndk(version: &str) -> &str {
+    if version.starts_with("/") { return if sys.is_file(sys.join(version, "build/cmake/android.toolchain.cmake")) { sys.real(version) } else { "" }; }
     if !version_ok(version) { return ""; }
     let roots = sdks();
     let mut i: usize = 0;

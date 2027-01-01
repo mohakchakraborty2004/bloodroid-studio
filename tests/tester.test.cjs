@@ -129,7 +129,28 @@ exit 1
   assert.ok(args.includes('--no-daemon'))
   assert.ok(args.includes(':app:testDebugUnitTest'))
   assert.deepEqual(args.flatMap((a, i) => a === '--tests' ? [args[i + 1]] : []).sort(), ['fx.Other', 'fx.SumTest.adds'])
+  assert.ok(args.includes('--rerun'))
   assert.ok(fs.existsSync(root))
+
+  // Tasks take --rerun since Gradle 7.6.
+  fs.mkdirSync(path.join(root, 'gradle/wrapper'), {recursive:true})
+  fs.writeFileSync(path.join(root, 'gradle/wrapper/gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-7.5.1-bin.zip\n')
+  await run({set:'test', classes:[], methods:['fx.SumTest#adds']})
+  const old = fs.readFileSync(path.join(home, 'args'), 'utf8').split('\n')
+  assert.ok(!old.includes('--rerun'))
+  assert.ok(old.indexOf(':app:cleanTestDebugUnitTest') < old.indexOf(':app:testDebugUnitTest') && old.includes(':app:cleanTestDebugUnitTest'))
+})
+
+test('device tests built by Gradle keep the runner and its arguments', async t => {
+  const s = setup(t, {builder:'echo \'{"ok":false,"reason":"Compose needs Gradle"}\'\n', gradlew:'exit 0\n',
+    adb:device(status('fx.ScreenTest', 'opens', 1) + status('fx.ScreenTest', 'opens', 0) + 'INSTRUMENTATION_CODE: -1')})
+  s.write(path.join(s.root, 'app/build.gradle'), files['app/build.gradle'].replace('minSdk 24', "minSdk 24\n testInstrumentationRunnerArguments size: 'small'"))
+  for (const [dir, id] of [['debug', 'fx.app'], ['androidTest/debug', 'fx.app.test']]) {
+    s.write(path.join(s.root, 'app/build/outputs/apk', dir, 'output-metadata.json'), JSON.stringify({applicationId:id, elements:[{outputFile:'x.apk'}]}))
+  }
+  const events = await s.run({set:'androidTest', serial:'emulator-5554'})
+  assert.deepEqual(events.filter(e => e.t === 'end').map(e => e.status), ['passed'], JSON.stringify(events))
+  assert.match(fs.readFileSync(path.join(s.home, 'adb'), 'utf8'), /am instrument -w -r -e 'size' 'small' fx\.app\.test\/androidx\.test\.runner\.AndroidJUnitRunner\n/)
 })
 
 test('a test class path without JUnit says so, and the JVM leaves nothing behind', async t => {
@@ -201,4 +222,14 @@ test('stop ends the run with everything it started', async t => {
   const end = s.call('testState', {from:0})
   assert.equal(end.active, false)
   assert.ok(end.events.some(e => e.t === 'stopped'))
+})
+
+test('stop also ends the tests on the device', async t => {
+  const s = setup(t, {builder:'cat "$HOME/plan"\n', adb:`printf '%s\\n' "$*" >> "$HOME/adb"\ncase "$*" in *instrument*) sleep 300 ;; *) echo Success ;; esac\n`})
+  fs.writeFileSync(path.join(s.home, 'plan'), plan(s.home, {apk:'/a.apk', testApk:'/t.apk', package:'fx.app', testPackage:'fx.app.test', runner:'x.Runner', arguments:[]}))
+  s.call('testRun', {trust:true, set:'androidTest', module:':app', serial:'emulator-5554', classes:[], methods:[]})
+  const calls = () => { try { return fs.readFileSync(path.join(s.home, 'adb'), 'utf8') } catch { return '' } }
+  for (let i = 0; i < 100 && !calls().includes('instrument'); i++) await new Promise(done => setTimeout(done, 50))
+  assert.deepEqual(s.call('testStop'), {ok:true})
+  assert.match(calls(), /-s emulator-5554 shell am force-stop 'fx\.app'\n$/)
 })

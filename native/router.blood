@@ -33,7 +33,7 @@ fn call(name: &str, operation: &str, req: &str) -> &str {
     let mut argv: Vec<&str> = Vec.new();
     argv.push(sys.join(sys.env("BS_BIN"), name));
     argv.push(operation);
-    let seconds = if str_eq(operation, "build") { 720 }
+    let seconds = if str_eq(operation, "build") { 1500 }
         else if str_eq(operation, "import") { 1560 }
         else if str_eq(operation, "execute") { 660 } else { 110 };
     let result = sys.run_group(&argv, sys.env("BS_APP"), req, seconds * 1000, 33554432);

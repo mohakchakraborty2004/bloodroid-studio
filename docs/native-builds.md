@@ -26,8 +26,8 @@ open project asks for, or the defaults of its Android plugin.
 | `packaging { jniLibs { … } }` | `useLegacyPackaging`, `pickFirsts`, `excludes`, `keepDebugSymbols` |
 | `src/*/jniLibs`, `src/main/shaders` | Prebuilt libraries, and GLSL compiled to SPIR-V assets |
 
-Running on a device builds only the ABI of that device. **Build** builds all
-of them.
+A run or a device test builds only the ABI that device would use: the first of
+its list that the app offers. **Build** builds all of them.
 
 ## What runs again
 

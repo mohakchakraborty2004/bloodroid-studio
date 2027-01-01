@@ -434,7 +434,7 @@ fn native_packages(missing: bool) -> Vec<&str> {
             while i != 0 {
                 let end = json.stop(modules,i);
                 if end == 0 { break; }
-                needs(json.field(sys.slice(modules,i,end),"android"),&mut wanted);
+                needs(sys.slice(modules,i,end),&mut wanted);
                 i = json.after(modules,end);
             }
         }
@@ -467,9 +467,13 @@ fn want(list: &mut Vec<&str>, pkg: &str) {
     list.push(pkg);
 }
 
-fn needs(android: &str, out: &mut Vec<&str>) {
+fn needs(node: &str, out: &mut Vec<&str>) {
+    let android = json.field(node,"android");
     let rows = json.field(android,"settings");
-    if !rows.contains("\"cmake.path\"") && !rows.contains("\"ndkBuild.path\"") { return; }
+    // The NDK also holds the compiler for shaders.
+    let shaders = json.is_object(android) && sys.is_dir(sys.join(sys.join(sys.env("BS_PROJECT"),json.get(node,"dir")),"src/main/shaders"));
+    if !shaders && !rows.contains("\"cmake.path\"") && !rows.contains("\"ndkBuild.path\"") { return; }
+    let mut own = "";
     let mut ndk = "";
     let mut cmake = "";
     let mut i = json.first(rows);
@@ -478,11 +482,13 @@ fn needs(android: &str, out: &mut Vec<&str>) {
         if end == 0 { break; }
         let row = sys.slice(rows,i,end);
         if str_eq(json.get(row,"key"),"ndkVersion") { ndk = json.get(row,"value"); }
+        if str_eq(json.get(row,"key"),"ndkPath") { own = json.get(row,"value"); }
         if str_eq(json.get(row,"key"),"cmake.version") { cmake = json.get(row,"value"); }
         i = json.after(rows,end);
     }
     if empty(ndk) { ndk = ndk_tools.default_ndk(json.get(android,"agp")); }
-    want(out,str_concat("ndk;",ndk));
+    // With ndkPath the project brings its own.
+    if empty(own) { want(out,str_concat("ndk;",ndk)); }
     // "3.22.1+" accepts any newer one that is installed already.
     if rows.contains("\"cmake.path\"") { want(out,str_concat("cmake;",or_path(cmake,ndk_tools.default_cmake()))); }
 }

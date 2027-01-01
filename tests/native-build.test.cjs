@@ -61,7 +61,7 @@ function project(t, home = sdk) {
     assert.ifError(child.error)
     return JSON.parse(child.stdout)
   }
-  return {root, env, build, write}
+  return {dir, root, env, build, write}
 }
 
 // Name, compression and the offset of the data of every native library.
@@ -98,7 +98,7 @@ test('native code is described by the model, and a missing NDK names the one to 
 })
 
 test('CMake and ndk-build libraries are compiled, packed and only rebuilt after an edit', real, t => {
-  const {build, write} = project(t)
+  const {dir, env, build, write} = project(t)
   const first = build()
   assert.equal(first.ok, true, first.log)
   const packed = libraries(first.apk)
@@ -128,4 +128,27 @@ test('CMake and ndk-build libraries are compiled, packed and only rebuilt after 
   const one = build({abi:'x86_64'})
   assert.equal(one.ok, true, one.log)
   assert.deepEqual(Object.keys(libraries(one.apk)), ['lib/x86_64/libsum.so', 'lib/x86_64/libwords.so'])
+
+  // The device is asked for its ABIs, and the first one the app offers counts.
+  const adb = path.join(dir, 'adb')
+  fs.writeFileSync(adb, '#!/bin/sh\ncase "$1" in devices) printf "List of devices attached\\nphone device\\n" ;; *) echo riscv64,arm64-v8a,x86_64 ;; esac\n', {mode:0o755})
+  env.BS_ADB = adb
+  const phone = build({action:'run', serial:'phone'})
+  assert.equal(phone.ok, true, phone.log)
+  assert.deepEqual(Object.keys(libraries(phone.apk)), ['lib/arm64-v8a/libsum.so', 'lib/arm64-v8a/libwords.so'])
+  const seven = sums(phone.apk).at(-1)
+
+  // A renamed target, another flag and a second ndk-build module, then without it.
+  const lists = 'app/src/main/cpp/CMakeLists.txt', mk = 'words/src/main/jni/Android.mk'
+  write(lists, files[lists].replace('add_library(sum', 'add_library(total').replace('libraries(sum', 'libraries(total'))
+  write('words/build.gradle', files['words/build.gradle'].replace('WORDS=7', 'WORDS=8'))
+  write(mk, files[mk] + 'include $(CLEAR_VARS)\nLOCAL_MODULE := more\nLOCAL_SRC_FILES := words.c\nLOCAL_C_INCLUDES := $(LOCAL_PATH)/include\ninclude $(BUILD_SHARED_LIBRARY)\n')
+  const renamed = build({abi:'arm64-v8a'})
+  assert.equal(renamed.ok, true, renamed.log)
+  assert.deepEqual(Object.keys(libraries(renamed.apk)), ['lib/arm64-v8a/libmore.so', 'lib/arm64-v8a/libtotal.so', 'lib/arm64-v8a/libwords.so'])
+  assert.notEqual(sums(renamed.apk).at(-1), seven)
+  write(mk, files[mk])
+  const fewer = build({abi:'arm64-v8a'})
+  assert.equal(fewer.ok, true, fewer.log)
+  assert.deepEqual(Object.keys(libraries(fewer.apk)), ['lib/arm64-v8a/libtotal.so', 'lib/arm64-v8a/libwords.so'])
 })
