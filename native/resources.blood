@@ -1,0 +1,233 @@
+// Resource definitions, lookups and problems in one source file. Resource
+// names are ASCII. Positions remain byte offsets until the host maps this
+// file into its compact project records.
+namespace bs.resources
+
+// "@type/name" defines, "?type/name" looks up, and "!" precedes a problem.
+pub struct Fact {
+    pub offset: u64
+    pub value: str
+}
+
+@inline
+fn at(s: [u8], i: u64) -> u8 { bs.mem.byte(s, i) }
+
+fn skip_space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s[i] <= ' ' { i += 1 }
+    i
+}
+
+// The offset after the next word, or the end of the source.
+fn after(s: [u8], start: u64, word: str) -> u64 {
+    let hit = bs.mem.find(s, start, word)
+    if hit < s.len() { hit + word.len() } else { hit }
+}
+
+fn ident(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' }
+
+fn word_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    while ident(at(s, i)) { i += 1 }
+    i
+}
+
+fn name_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    while ident(at(s, i)) || at(s, i) == '.' || at(s, i) == '-' { i += 1 }
+    i
+}
+
+fn problem(mut out: Vec<Fact>, offset: u64, message: str) { out.push(Fact { offset, value: "!$message" }) }
+
+fn resource(mut out: Vec<Fact>, s: [u8], marker: str, offset: u64, kind: u64, name: u64, end: u64) {
+    let stop = word_end(s, kind)
+    if kind == stop || name >= end { return }
+    let kind: [u8] = if bs.mem.at(s, kind, "string-array") { "array" } else if bs.mem.at(s, kind, "integer-array") { "array" } else if bs.mem.at(s, kind, "declare-styleable") { "styleable" } else { s[kind..stop] }
+    out.push(Fact { offset, value: "$marker${bs.mem.text(kind)}/${bs.mem.text(s[name..end])}" })
+}
+
+// Each attr inside a declare-styleable also gets a generated index
+// field (R.styleable.View_title or R.styleable.View_android_text).
+fn style_field(mut out: Vec<Fact>, s: [u8], group: u64, name: u64, end: u64) {
+    let style = bs.mem.text(s[group..name_end(s, group)])
+    let field = if bs.mem.at(s, name, "android:") { "android_${bs.mem.text(s[name + 8..end])}" } else { bs.mem.text(s[name..end]) }
+    out.push(Fact { offset: name, value: "@styleable/${style}_$field" })
+}
+
+// Return a declare-styleable name offset or the end sentinel.
+fn value_tag(mut out: Vec<Fact>, s: [u8], tag: u64, group: u64) -> u64 {
+    let kind = tag
+    let name = s.len()
+    let invalid = false
+    let formatted = false
+    let i = name_end(s, tag)
+    while i < s.len() && s[i] != '>' && s[i] != '<' {
+        let attr = i
+        i = name_end(s, i)
+        if i == attr {
+            i += 1
+            continue
+        }
+        let end = i
+        i = skip_space(s, i)
+        if at(s, i) != '=' { continue }
+        i = skip_space(s, i + 1)
+        let quote = at(s, i)
+        if quote != '"' && quote != '\'' { continue }
+        i += 1
+        let start = i
+        while i < s.len() && s[i] != quote && s[i] != '<' { i += 1 }
+        if i == s.len() || s[i] == '<' { break }
+        let key: [u8] = s[attr..end]
+        if bs.mem.is(key, "format") { formatted = true }
+        if bs.mem.is(key, "name") {
+            name = start
+            let local = if bs.mem.at(s, start, "android:") { start + 8 } else { start }
+            invalid = local >= i || name_end(s, local) != i
+        }
+        if bs.mem.is(key, "type") && word_end(s, start) == i { kind = start }
+        i += 1
+    }
+    // Nested style items refer to attributes, not declarations.
+    if bs.mem.at(s, kind, "item") || bs.mem.at(s, tag, "public") { return s.len() }
+    if name == s.len() {
+        if bs.mem.at(s, tag, "string") || bs.mem.at(s, tag, "color") || bs.mem.at(s, tag, "dimen") || kind != tag {
+            problem(mut out, tag, "Missing resource name")
+        }
+    } else if invalid { problem(mut out, name, "Invalid resource name") } else {
+        let framework = bs.mem.at(s, name, "android:")
+        if group < s.len() {
+            style_field(mut out, s, group, name, name_end(s, if framework { name + 8 } else { name }))
+            if !formatted && i > 0 && s[i - 1] == '/' { return s.len() }
+        }
+        if !framework { resource(mut out, s, "@", name, kind, name, name_end(s, name)) }
+        if bs.mem.at(s, tag, "declare-styleable") { return name }
+    }
+    s.len()
+}
+
+// Only local @type/name and ?attr/name lookups. The colon in a
+// package-qualified resource prevents a match, including @android:.
+fn xml_reference(mut out: Vec<Fact>, s: [u8], pos: u64) -> u64 {
+    let declare = bs.mem.at(s, pos, "@+id/")
+    let kind = pos + if declare { 2 } else { 1 }
+    let slash = word_end(s, kind)
+    if at(s, slash) != '/' { return slash }
+    let name = slash + 1
+    let end = name_end(s, name)
+    if name == end || kind == slash { problem(mut out, pos, "Incomplete resource reference") } else if declare { resource(mut out, s, "@", name, kind, name, end) } else { resource(mut out, s, "?", pos, kind, name, end) }
+    end
+}
+
+fn xml(mut out: Vec<Fact>, s: [u8], values: bool) {
+    let depth: u64 = 0
+    let group = s.len()
+    let tag = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '<' {
+            let next = at(s, i + 1)
+            if next == '!' && bs.mem.at(s, i, "<!--") {
+                i = after(s, i + 4, "-->")
+                continue
+            }
+            if next == '!' && bs.mem.at(s, i, "<![CDATA[") {
+                i = after(s, i + 9, "]]>")
+                continue
+            }
+            if next == '?' {
+                i = after(s, i + 2, "?>")
+                continue
+            }
+            tag = true
+            i += 1
+            if next == '/' {
+                if depth > 0 { depth -= 1 }
+            } else if ident(next) {
+                if values && depth == 1 { group = value_tag(mut out, s, i, s.len()) } else if depth == 2 && group < s.len() && bs.mem.at(s, i, "attr") { let _ = value_tag(mut out, s, i, group) }
+                depth += 1
+            }
+        } else if (tag && (c == '"' || c == '\'')) || c == '>' {
+            if c == '>' {
+                if i > 0 && s[i - 1] == '/' && depth > 0 { depth -= 1 }
+                tag = false
+            }
+            i = skip_space(s, i + 1)
+            if at(s, i) == '@' || bs.mem.at(s, i, "?attr/") { i = xml_reference(mut out, s, i) }
+            if c != '>' {
+                while i < s.len() && s[i] != c && s[i] != '<' { i += 1 }
+                if at(s, i) == c { i += 1 }
+            }
+        } else { i += 1 }
+    }
+}
+
+// Return the first byte after R.type.name. A dot before R indicates
+// a package-qualified lookup that may belong to a dependency.
+fn code_reference(mut out: Vec<Fact>, s: [u8], pos: u64) -> u64 {
+    let dot = skip_space(s, pos + 1)
+    if at(s, dot) != '.' { return pos + 1 }
+    let kind = skip_space(s, dot + 1)
+    let next = skip_space(s, word_end(s, kind))
+    if at(s, next) != '.' { return pos + 1 }
+    let name = skip_space(s, next + 1)
+    if at(s, name) == '*' { return name }
+    let end = word_end(s, name)
+    if end == name || !ident(at(s, kind)) { problem(mut out, pos, "Incomplete R reference") } else { resource(mut out, s, "?", pos, kind, name, end) }
+    end
+}
+
+fn code(mut out: Vec<Fact>, s: [u8]) {
+    let i: u64 = 0
+    let qualified = false
+    while i < s.len() {
+        let c = s[i]
+        if c <= ' ' {
+            i += 1
+            continue
+        }
+        if c == '/' && at(s, i + 1) == '/' {
+            i = bs.mem.until(s, i + 2, '\n') + 1
+            continue
+        }
+        if c == '/' && at(s, i + 1) == '*' {
+            i = after(s, i + 2, "*/")
+            continue
+        }
+        if c == '"' && bs.mem.at(s, i, "\"\"\"") { i = after(s, i + 3, "\"\"\"") } else if c == '"' || c == '\'' {
+            i += 1
+            while i < s.len() && s[i] != '\n' {
+                if s[i] == c {
+                    i += 1
+                    break
+                }
+                i += if s[i] == '\\' { 2 } else { 1 }
+            }
+        } else if c == 'R' && !qualified && !ident(at(s, i + 1)) { i = code_reference(mut out, s, i) } else if ident(c) { i = word_end(s, i) } else { i += 1 }
+        qualified = c == '.'
+    }
+}
+
+// Append what a file defines and looks up. Binary resources have no source.
+pub fn scan(mut out: Vec<Fact>, path: [u8], source: [u8]) {
+    let dir: u64 = 0
+    let file: u64 = 0
+    for i in 0..path.len() {
+        if path[i] == '/' {
+            dir = file
+            file = i + 1
+        }
+    }
+    let in_res = (dir == 4 || (dir > 4 && path[dir - 5] == '/')) && bs.mem.at(path, dir - 4, "res/")
+    let values = in_res && bs.mem.at(path, dir, "values")
+    if in_res && !values {
+        let end = file
+        while ident(at(path, end)) && !(path[end] >= 'A' && path[end] <= 'Z') { end += 1 }
+        if end == file || (end < path.len() && path[end] != '.') {
+            problem(mut out, 0, "Invalid Android resource filename: use lowercase letters, digits and underscores")
+        } else { resource(mut out, path, "@", 0, dir, file, end) }
+    }
+    if bs.mem.ends(path, ".java") || bs.mem.ends(path, ".kt") { code(mut out, source) } else if bs.mem.ends(path, ".xml") && !(in_res && bs.mem.at(path, dir, "raw")) { xml(mut out, source, values) }
+}

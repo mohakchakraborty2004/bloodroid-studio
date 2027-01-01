@@ -1,0 +1,626 @@
+namespace bs.deps
+
+// Dependency helper for trusted builds. It never evaluates project, POM or
+// module metadata code. Operations:
+//   resolve  the generated single-app project: declarations appended to
+//            app/build.gradle, class-only JARs for the direct builder
+//   local    the exact app/libs fileTree declaration
+//   graph    a project model on stdin (see deps_model.blood): the full
+//            runtime and compile graphs with JARs and AARs
+fn byte(s: str, i: u64) -> i32 { bs.text.byte(s, i) }
+fn matches(s: str, i: u64, word: str) -> bool { bs.mem.at(s, i, word) }
+
+fn seek(s: str, start: u64, c: i32) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && byte(s,i) != c { i += 1 }
+    i
+}
+
+fn space(c: i32) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+fn trim(s: str) -> str {
+    let i: u64 = 0
+    let end = s.len()
+    while space(byte(s,i)) { i += 1 }
+    while end > i && space(byte(s,end-1)) { end -= 1 }
+    bs.text.sub(s,i,end)
+}
+
+fn digit(c: i32) -> bool { c >= 48 && c <= 57 }
+fn upper(c: i32) -> bool { c >= 65 && c <= 90 }
+fn alnum(c: i32) -> bool { digit(c) || upper(c) || (c >= 97 && c <= 122) }
+
+fn component(s: str) -> bool {
+    let n = s.len()
+    if !alnum(byte(s,0)) { return false }
+    for i in 1..n {
+        let c = byte(s,i)
+        if c == 46 {
+            if !alnum(byte(s,i+1)) { return false }
+        } else if !alnum(c) && c != 45 && c != 95 { return false }
+    }
+    true
+}
+
+// A literal version: no range, dynamic selector, snapshot or interpolation.
+fn version(s: str) -> bool {
+    if !digit(byte(s,0)) || !component(s) { return false }
+    let n = s.len()
+    let j: u64 = 0
+    while j + 8 <= n {
+        let k: u64 = 0
+        while k < 8 {
+            let c = byte(s,j+k)
+            let low = if upper(c) { c + 32 } else { c }
+            if low != byte("snapshot",k) { break }
+            k += 1
+        }
+        if k == 8 { return false }
+        j += 1
+    }
+    true
+}
+
+fn blanks(s: str, start: u64) -> u64 {
+    let i = start
+    while byte(s,i) == 32 || byte(s,i) == 9 || byte(s,i) == 13 { i += 1 }
+    i
+}
+
+fn between(s: str, start: u64) -> u64 {
+    let i = blanks(s,start)
+    loop {
+        if matches(s,i,"//") { i = seek(s,i,10) }
+        if byte(s,i) != 10 { break }
+        i = blanks(s,i+1)
+    }
+    i
+}
+
+// The builder verifies the exact generated prefix. Skip only those top-level
+// blocks here, never a comment, arbitrary statement or nested dependencies.
+fn after_block(s: str, start: u64, name: str) -> u64 {
+    if !matches(s,start,name) { return start }
+    let n = s.len()
+    let i = between(s,start+(name.len()))
+    if byte(s,i) != 123 { return n }
+    let depth: u64 = 1
+    i += 1
+    while i < n {
+        let c = byte(s,i)
+        if c == 47 || c == 92 || c == 36 || matches(s,i,"dependencies") { return n }
+        if c == 123 { depth += 1 }
+        if c == 125 {
+            depth -= 1
+            if depth == 0 { return between(s,i+1) }
+        }
+        i += 1
+    }
+    n
+}
+
+// group:name:version, or group:name when a platform supplies the version.
+fn declare(mut w: bs.deps_data.World, coord: str, flags: u64) -> bool {
+    let n = coord.len()
+    if n > 180 { return false }
+    let a = seek(coord,0,58)
+    let b = seek(coord,a+1,58)
+    if a >= n || !component(bs.text.sub(coord,0,a)) || !component(bs.text.sub(coord,a+1,b)) { return false }
+    let ver: u64 = 0
+    if b < n {
+        if !version(bs.text.sub(coord,b+1,n)) { return false }
+        ver = bs.deps_data.id(mut w,bs.text.sub(coord,b+1,n))
+    } else if (flags & 16) != 0 { return false }
+    let group = bs.deps_data.id(mut w,bs.text.sub(coord,0,a))
+    let name = bs.deps_data.id(mut w,bs.text.sub(coord,a+1,b))
+    w.rows.push(bs.deps_data.Row { group, name, version: ver, strict: 0, flags, excl: 0 })
+    true
+}
+
+// The only supported suffix is a single, complete dependencies block of
+// implementation, api and runtimeOnly declarations with literal
+// coordinates, optionally wrapped in platform(...).
+fn declarations(s: str, mut w: bs.deps_data.World, kotlin: bool) -> bool {
+    let n = s.len()
+    if n >= 65536 || seek(s,0,0) != n { return false }
+    let plugins = after_block(s,between(s,0),"plugins")
+    let i = after_block(s,plugins,"android")
+    if !matches(s,i,"dependencies") { return false }
+    i = between(s,i+12)
+    if byte(s,i) != 123 { return false }
+    i = between(s,i+1)
+    while byte(s,i) != 125 {
+        let flags: u64 = 0
+        if matches(s,i,"implementation") { flags = 3; i += 14 }
+        else if matches(s,i,"runtimeOnly") { flags = 1; i += 11 }
+        else if matches(s,i,"api") && !alnum(byte(s,i+3)) { flags = 7; i += 3 }
+        else { return false }
+        i = blanks(s,i)
+        let wrapped = byte(s,i) == 40
+        if kotlin && !wrapped { return false }
+        if wrapped { i = blanks(s,i+1) }
+        let platform = matches(s,i,"platform")
+        if platform {
+            i = blanks(s,i+8)
+            if byte(s,i) != 40 { return false }
+            i = blanks(s,i+1)
+            flags = flags | 16
+        }
+        let quote = byte(s,i)
+        if quote != 34 && (quote != 39 || kotlin) { return false }
+        let end = seek(s,i+1,quote)
+        if end == n || !declare(mut w,bs.text.sub(s,i+1,end),flags) { return false }
+        i = blanks(s,end+1)
+        if platform {
+            if byte(s,i) != 41 { return false }
+            i = blanks(s,i+1)
+        }
+        if wrapped {
+            if byte(s,i) != 41 { return false }
+            i = blanks(s,i+1)
+        }
+        if byte(s,i) == 59 { i += 1 }
+        else if byte(s,i) != 10 && byte(s,i) != 125 && !matches(s,i,"//") { return false }
+        i = between(s,i)
+    }
+    between(s,i+1) == n
+}
+
+// The direct builder dexes classes only. Avoid silently dropping Java
+// resources, service providers, native code or version-specific classes.
+fn class_jar(path: str) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = ["/usr/bin/unzip", "-Z1", path.clone()]
+    let list = bs.sys.run(args,"","",5000,1048576)
+    if list.code != 0 || list.truncated { return false }
+    let i: u64 = 0
+    let classes = false
+    let manifest = false
+    while i < (list.out.len()) {
+        let end = seek(list.out,i,10)
+        let entry = bs.text.sub(list.out,i,end)
+        i = end+1
+        if entry.contains("..") || entry.starts_with("/") || entry.contains("\\") { return false }
+        if entry.ends_with("/") { continue }
+        if entry == "META-INF/MANIFEST.MF" { manifest = true; continue }
+        // A Java module descriptor does not supply alternative bytecode.
+        if entry == "META-INF/versions/9/module-info.class" || entry == "module-info.class" { continue }
+        if entry.ends_with(".class") {
+            if entry.starts_with("META-INF/") { return false }
+            classes = true
+            continue
+        }
+        if entry.starts_with("META-INF/maven/") && (entry.ends_with("/pom.xml") || entry.ends_with("/pom.properties")) { continue }
+        if entry.starts_with("META-INF/LICENSE") || entry.starts_with("META-INF/NOTICE") ||
+            entry == "LICENSE.txt" || entry == "LICENSE" || entry == "NOTICE" { continue }
+        return false
+    }
+    if manifest {
+        let read: Vec<str> = ["/usr/bin/unzip", "-p", path.clone(), "META-INF/MANIFEST.MF"]
+        let info = bs.sys.run(read,"","",5000,65536)
+        if info.code != 0 || info.truncated { return false }
+        // javac can follow Class-Path references outside the verified graph.
+        if bs.mem.has_fold(info.out, "class-path:") { return false }
+    }
+    classes
+}
+
+fn fallback(reason: str) -> str {
+    let log = "Dependencies: ${reason}. Use Gradle for this build.\n"
+    "{\"ok\":false,\"jars\":[],\"log\":${bs.json.quote(log)}}"
+}
+
+fn safe_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for i in 0..(path.len()) {
+        let c = byte(path,i)
+        // Classpath separator, control characters and unzip glob syntax.
+        if c < 32 || c == 127 || c == 58 || c == 42 || c == 63 || c == 91 { return false }
+    }
+    true
+}
+
+fn success(paths: [str], log: str) -> str {
+    let out = ""
+    out.push("{\"ok\":true,\"jars\":[")
+    for i in 0..paths.len() {
+        if i > 0 { out.push(",") }
+        out.push(bs.json.quote(paths[i]))
+    }
+    out.push("],\"log\":")
+    out.push(bs.json.quote(log))
+    out.push("}")
+    out
+}
+
+// Only the builder's exact fileTree declaration selects this operation.
+// Never accept a directory, repository or list of filenames from stdin.
+fn local_jars() -> str needs { bs.sys.Host } {
+    let root = bs.sys.env("BS_PROJECT")
+    let app = bs.sys.join(root,"app")
+    let dir = bs.sys.join(app,"libs")
+    if !safe_path(root) || bs.sys.is_link(root) || bs.sys.is_link(app) || bs.sys.is_link(dir) ||
+        !bs.sys.is_dir(app) || !bs.sys.access(app, 1) {
+        return fallback("unsafe local library directory")
+    }
+    let jars: Vec<str> = []
+    if !bs.sys.exists(dir) { return success(jars,"No local libraries\n") }
+    // Test read and search access before listing, since an unreadable
+    // directory must not be treated as an empty dependency set.
+    if !bs.sys.is_dir(dir) || !bs.sys.access(dir, 5) {
+        return fallback("unreadable local library directory")
+    }
+    let names = bs.sys.list(dir)
+    if names.len() > 1024 { return fallback("too many local libraries") }
+    for i in 0..names.len() {
+        let path = bs.sys.join(dir,names[i])
+        if !safe_path(path) || !path.ends_with(".jar") || bs.sys.is_link(path) || !bs.sys.is_file(path) {
+            return fallback("expected only regular JAR files in app/libs")
+        }
+        if !class_jar(path) { return fallback("unsupported local JAR contents or unzip is unavailable") }
+        jars.push(path)
+    }
+    jars.sort()
+    success(jars,"Local JARs from app/libs\n")
+}
+
+fn cache(mut w: bs.deps_data.World) -> bool needs { bs.sys.Host } {
+    !bs.sys.is_link(w.dir) && bs.sys.mkdirs(w.dir)
+}
+
+fn summary(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, start: i64) {
+    let libraries: u64 = 0
+    for i in 0..g.order.len() {
+        if g.order[i] >= g.projects { libraries += 1 }
+    }
+    w.log.push("Google Maven and Maven Central: $libraries libraries, ${w.downloads} files downloaded, ${w.hits} cached files read, ${bs.sys.now_ms() - start} ms\n")
+}
+
+// The generated single-app project. Its direct builder compiles and dexes
+// class-only JARs, so any Android library in the graph still needs Gradle.
+fn resolve() -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let root = bs.sys.env("BS_PROJECT")
+    let data = bs.sys.env("BS_DATA")
+    if !root.starts_with("/") || !safe_path(data) || bs.sys.is_link(data) {
+        return fallback("invalid project or cache root")
+    }
+    let app = bs.sys.join(root,"app")
+    let groovy = bs.sys.join(app,"build.gradle")
+    let kts = bs.sys.join(app,"build.gradle.kts")
+    if bs.sys.is_link(app) || bs.sys.is_link(groovy) || bs.sys.is_link(kts) || bs.sys.exists(groovy) == bs.sys.exists(kts) {
+        return fallback("expected one plain app Gradle script")
+    }
+    let kotlin = bs.sys.is_file(kts)
+    let script = if kotlin { kts } else { groovy }
+    let w = bs.deps_data.world(bs.sys.join(data,"maven-v2"),bs.sys.env("BS_DEPS_OFFLINE") == "1",start+80000)
+    let path = bs.deps_data.id(mut w,":app")
+    let project = bs.deps_data.project(mut w,path)
+    w.projects[project].row = w.rows.len()
+    if !declarations(bs.sys.read(script,65536),mut w,kotlin) {
+        return fallback("expected literal implementation, api or runtimeOnly declarations with pinned group:artifact:version")
+    }
+    w.projects[project].row_end = w.rows.len()
+    if w.projects[project].row_end > w.projects[project].row && !cache(mut w) { return fallback("unsafe or unavailable dependency cache") }
+    let ps = bs.deps_pom.poms()
+    let g = bs.deps_graph.graph(mut w,project,false)
+    if !bs.deps_graph.resolve(mut w,mut ps,mut g) { return fallback(w.error) }
+    // Do not download any JAR until the entire graph is supported.
+    let i: u64 = 0
+    while i < g.order.len() {
+        if bs.deps_graph.library(w,g,i) is .Some(c) {
+            if w.components[c].kind == .Aar {
+                return fallback("${bs.deps_data.coordinate(w,c)} is an Android library (AAR), which this direct build cannot merge yet")
+            }
+        }
+        i += 1
+    }
+    bs.deps_graph.want(mut w,g)
+    if !bs.deps_fetch.wave(mut w) || !bs.deps_graph.check(mut w,g) || !bs.deps_fetch.verify(mut w) {
+        return fallback(w.error)
+    }
+    let jars: Vec<str> = []
+    i = 0
+    while i < g.order.len() {
+        if bs.deps_graph.library(w,g,i) is .Some(c) {
+            let file = bs.deps_fetch.local(w,w.components[c].dir,w.components[c].file,"")
+            if !class_jar(file) {
+                return fallback("${bs.deps_data.coordinate(w,c)} has unsupported JAR contents or unzip is unavailable")
+            }
+            jars.push(file)
+        }
+        i += 1
+    }
+    summary(mut w,mut g,start)
+    success(jars,w.log)
+}
+
+fn text(mut out: std.bytes.Bytes, s: str) {
+    bs.mem.quoted(mut out,s)
+}
+
+fn flag(mut out: std.bytes.Bytes, name: str, value: bool) {
+    bs.mem.put(mut out,name)
+    bs.mem.put(mut out,if value { "true" } else { "false" })
+}
+
+// A file or directory of an unpacked Android library, when it has one.
+fn part(mut out: std.bytes.Bytes, dir: str, key: str, name: str, folder: bool) needs { bs.sys.Host } {
+    let path = bs.sys.join(dir,name)
+    if bs.sys.is_link(path) || (folder && !bs.sys.is_dir(path)) || (!folder && !bs.sys.is_file(path)) { return }
+    bs.mem.put(mut out,",\"")
+    bs.mem.put(mut out,key)
+    bs.mem.put(mut out,"\":")
+    text(mut out,path)
+}
+
+fn refused(mut w: bs.deps_data.World) -> str {
+    let out = bs.mem.new(1024)
+    bs.mem.put(mut out,"{\"ok\":false,\"error\":")
+    text(mut out,w.error)
+    bs.mem.put(mut out,",\"log\":")
+    text(mut out,w.log)
+    bs.mem.put(mut out,"}")
+    bs.mem.text(out)
+}
+
+fn listed(mut list: std.bytes.Bytes, path: str) {
+    if list.len() > 0 { bs.mem.push(mut list,44) }
+    text(mut list,path)
+}
+
+// Mark what each graph reached: 1 runtime, 2 compile, 4 as a library.
+fn reached(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, bit: u64, mut components: Map<u64, u64>, mut projects: Map<u64, u64>) {
+    for i in 0..g.order.len() {
+        let node = g.order[i]
+        if node < g.projects {
+            projects.insert(node, (projects.lookup(node) ?? 0) | bit)
+        } else if bs.deps_graph.selected(w, g, i) is .Some(c) {
+            let bits = (components.lookup(c) ?? 0) | bit
+            if bs.deps_graph.library(w, g, i) is .Some(_) { bits = bits | 4 }
+            components.insert(c, bits)
+        }
+    }
+}
+
+struct Answer {
+    out: std.bytes.Bytes
+    runtime: std.bytes.Bytes
+    compile: std.bytes.Bytes
+    projects: std.bytes.Bytes
+    count: u64
+    fetch: bool
+    unpack: bool
+}
+
+// Write the nodes of one graph that an earlier graph has not written.
+fn nodes(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Answer, mut components: Map<u64, u64>,
+         mut projects: Map<u64, u64>, mut unpacked: bs.deps_aar.Aars, mut dexed: bs.deps_dex.Dex, mut signed: bs.deps_sig.Sigs) needs { bs.sys.Host } {
+    let i: u64 = 0
+    while i < g.order.len() {
+        let node = g.order[i]
+        if node < g.projects {
+            let bits = projects.lookup(node) ?? 0
+            if (bits & 8) == 0 {
+                projects.insert(node, bits | 8)
+                if a.projects.len() > 0 { bs.mem.push(mut a.projects,44) }
+                bs.mem.put(mut a.projects,"{\"path\":")
+                text(mut a.projects,bs.deps_data.text(w,w.projects[node].path))
+                flag(mut a.projects,",\"runtime\":",(bits & 1) != 0)
+                flag(mut a.projects,",\"compile\":",(bits & 2) != 0)
+                bs.mem.put(mut a.projects,"}")
+            }
+            i += 1
+            continue
+        }
+        let c = bs.deps_graph.selected(w, g, i) ?? return
+        let bits = components.lookup(c) ?? 0
+        i += 1
+        if (bits & 8) != 0 { continue }
+        components.insert(c, bits | 8)
+        if a.count > 0 { bs.mem.push(mut a.out,44) }
+        a.count += 1
+        let library = (bits & 4) != 0 && w.components[c].kind != .None
+        bs.mem.put(mut a.out,"\n{\"id\":")
+        text(mut a.out,bs.deps_data.coordinate(w,c))
+        bs.mem.put(mut a.out,",\"kind\":")
+        text(mut a.out,if !library { "none" } else if w.components[c].kind == .Aar { "aar" } else { "jar" })
+        flag(mut a.out,",\"runtime\":",(bits & 1) != 0)
+        flag(mut a.out,",\"compile\":",(bits & 2) != 0)
+        flag(mut a.out,",\"platform\":",(bits & 4) == 0)
+        bs.mem.put(mut a.out,",\"metadata\":")
+        text(mut a.out,if w.components[c].module { "module" } else { "pom" })
+        if w.components[c].variant != 0 {
+            bs.mem.put(mut a.out,",\"variant\":")
+            text(mut a.out,bs.deps_data.text(w,w.components[c].variant))
+        }
+        if library && a.fetch {
+            let file = bs.deps_fetch.local(w,w.components[c].dir,w.components[c].file,"")
+            let digest = bs.sys.read("${file}.sha256",65)
+            bs.mem.put(mut a.out,",\"file\":")
+            text(mut a.out,file)
+            bs.mem.put(mut a.out,",\"sha256\":")
+            text(mut a.out,digest)
+            bs.mem.put(mut a.out,",\"repository\":")
+            text(mut a.out,bs.sys.read("${file}.origin",16))
+            let inside: Vec<str> = []
+            if w.components[c].kind == .Jar {
+                inside.push(file.clone())
+                if (bits & 1) != 0 { bs.deps_dex.add(mut dexed,file,digest) }
+                bs.deps_sig.add(mut signed,file,digest)
+            } else if a.unpack {
+                let dir = bs.deps_aar.dir(unpacked,c)
+                bs.deps_aar.jars(dir,mut inside)
+                bs.mem.put(mut a.out,",\"aar\":{\"dir\":")
+                text(mut a.out,dir)
+                part(mut a.out,dir,"manifest","AndroidManifest.xml",false)
+                part(mut a.out,dir,"res","res",true)
+                part(mut a.out,dir,"rtxt","R.txt",false)
+                part(mut a.out,dir,"proguard","proguard.txt",false)
+                part(mut a.out,dir,"jni","jni",true)
+                part(mut a.out,dir,"assets","assets",true)
+                bs.mem.put(mut a.out,",\"jars\":[")
+                for j in 0..inside.len() {
+                    if j > 0 { bs.mem.push(mut a.out,44) }
+                    text(mut a.out,inside[j])
+                    if (bits & 1) != 0 { bs.deps_dex.add(mut dexed,inside[j],"$digest-$j") }
+                    bs.deps_sig.add(mut signed,inside[j],"$digest-$j")
+                }
+                bs.mem.put(mut a.out,"]}")
+            }
+            for j in 0..inside.len() {
+                if (bits & 1) != 0 { listed(mut a.runtime,inside[j]) }
+                if (bits & 2) != 0 { listed(mut a.compile,inside[j]) }
+            }
+        }
+        bs.mem.put(mut a.out,"}")
+    }
+}
+
+// Full graphs for a project model. Every path in the answer is a verified
+// file in Studio's private cache.
+fn graph(request: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let data = bs.sys.env("BS_DATA")
+    let root = bs.sys.env("BS_PROJECT")
+    let w = bs.deps_data.world(bs.sys.join(data,"maven-v2"),bs.sys.env("BS_DEPS_OFFLINE") == "1",start+1200000)
+    if !safe_path(data) || bs.sys.is_link(data) || !cache(mut w) {
+        bs.deps_data.fail(mut w,"unsafe or unavailable dependency cache")
+        return refused(mut w)
+    }
+    let fetch = !bs.json.boolval(request,"metadataOnly")
+    let options = bs.deps_model.read(mut w,request,if root.starts_with("/") { root } else { "" })
+    if bs.deps_data.failed(w) { return refused(mut w) }
+    let ps = bs.deps_pom.poms()
+    let runtime = bs.deps_graph.graph(mut w,options.root,false)
+    let compile = bs.deps_graph.graph(mut w,options.root,true)
+    for (group, name, version) in options.forced {
+        bs.deps_graph.force(mut w, mut runtime, group, name, version)
+        bs.deps_graph.force(mut w, mut compile, group, name, version)
+    }
+    if !bs.deps_graph.resolve(mut w,mut ps,mut runtime) { return refused(mut w) }
+    if options.consistent { bs.deps_graph.align(w,mut compile,runtime) }
+    if !bs.deps_graph.resolve(mut w,mut ps,mut compile) { return refused(mut w) }
+    let resolved = bs.sys.now_ms()
+    if fetch {
+        bs.deps_graph.want(mut w,runtime)
+        bs.deps_graph.want(mut w,compile)
+        if !bs.deps_fetch.wave(mut w) || !bs.deps_graph.check(mut w,runtime) || !bs.deps_graph.check(mut w,compile) {
+            return refused(mut w)
+        }
+    }
+    if !bs.deps_fetch.verify(mut w) { return refused(mut w) }
+    let verified = bs.sys.now_ms()
+    let unpacked = bs.deps_aar.aars()
+    let dexed = bs.deps_dex.dex()
+    let signed = bs.deps_sig.sigs()
+    if fetch && options.unpack {
+        if !bs.deps_aar.unpack(mut w,mut runtime,mut unpacked) || !bs.deps_aar.unpack(mut w,mut compile,mut unpacked) {
+            return refused(mut w)
+        }
+    }
+    let unpacking = bs.sys.now_ms()
+    let components = Map.new<u64, u64>()
+    let projects = Map.new<u64, u64>()
+    reached(mut w,mut runtime,1,mut components,mut projects)
+    reached(mut w,mut compile,2,mut components,mut projects)
+    let a = Answer { out: bs.mem.new(262144), runtime: bs.mem.new(65536), compile: bs.mem.new(65536),
+        projects: bs.mem.new(4096), count: 0, fetch: fetch, unpack: options.unpack }
+    bs.mem.put(mut a.out,"{\"ok\":true,\"components\":[")
+    nodes(mut w,mut runtime,mut a,mut components,mut projects,mut unpacked,mut dexed,mut signed)
+    nodes(mut w,mut compile,mut a,mut components,mut projects,mut unpacked,mut dexed,mut signed)
+    bs.mem.put(mut a.out,"],\n\"projects\":[")
+    bs.mem.copy(mut a.out, a.projects)
+    bs.mem.put(mut a.out,"],\n\"runtime\":[")
+    bs.mem.copy(mut a.out, a.runtime)
+    bs.mem.put(mut a.out,"],\n\"compile\":[")
+    bs.mem.copy(mut a.out, a.compile)
+    bs.mem.put(mut a.out,"]")
+    let dexing: i64 = 0
+    if options.predex && fetch {
+        if !bs.deps_dex.run(mut w, mut dexed, options.min_sdk, bs.json.get(request, "desugarRules")) { return refused(mut w) }
+        dexing = bs.sys.now_ms() - unpacking
+        bs.mem.put(mut a.out,",\n\"dex\":[")
+        for d in 0..dexed.jars.len() {
+            if d > 0 { bs.mem.push(mut a.out,44) }
+            bs.mem.put(mut a.out,"\n{\"jar\":")
+            text(mut a.out,dexed.jars[d])
+            bs.mem.put(mut a.out,",\"dex\":")
+            text(mut a.out,dexed.outs[d])
+            bs.mem.put(mut a.out,"}")
+        }
+        bs.mem.put(mut a.out,"]")
+    }
+    let dexed_at = bs.sys.now_ms()
+    if options.signatures && fetch {
+        if !bs.deps_sig.run(mut w,mut signed) { return refused(mut w) }
+        bs.mem.put(mut a.out,",\n\"signatures\":[")
+        let d: u64 = 0
+        let first = true
+        while d < signed.jars.len() {
+            if !signed.outs[d].is_empty() {
+                if !first { bs.mem.push(mut a.out,44) }
+                first = false
+                bs.mem.put(mut a.out,"\n{\"jar\":")
+                text(mut a.out,signed.jars[d])
+                bs.mem.put(mut a.out,",\"index\":")
+                text(mut a.out,signed.outs[d])
+                bs.mem.put(mut a.out,"}")
+            }
+            d += 1
+        }
+        bs.mem.put(mut a.out,"]")
+    }
+    let signing = bs.sys.now_ms() - dexed_at
+    bs.mem.put(mut a.out,",\n\"stats\":{\"components\":")
+    bs.mem.number(mut a.out,a.count)
+    bs.mem.put(mut a.out,",\"downloaded\":")
+    bs.mem.number(mut a.out,w.downloads)
+    bs.mem.put(mut a.out,",\"cached\":")
+    bs.mem.number(mut a.out,w.hits)
+    bs.mem.put(mut a.out,",\"passes\":")
+    bs.mem.number(mut a.out,runtime.passes + compile.passes)
+    bs.mem.put(mut a.out,",\"resolveMs\":")
+    bs.mem.number(mut a.out,(resolved - start).to_u64())
+    bs.mem.put(mut a.out,",\"artifactMs\":")
+    bs.mem.number(mut a.out,(verified - resolved).to_u64())
+    bs.mem.put(mut a.out,",\"unpackMs\":")
+    bs.mem.number(mut a.out,(unpacking - verified).to_u64())
+    bs.mem.put(mut a.out,",\"dexMs\":")
+    bs.mem.number(mut a.out,dexing.to_u64())
+    bs.mem.put(mut a.out,",\"signatureMs\":")
+    bs.mem.number(mut a.out,signing.to_u64())
+    bs.mem.put(mut a.out,",\"ms\":")
+    bs.mem.number(mut a.out,(bs.sys.now_ms() - start).to_u64())
+    bs.mem.put(mut a.out,",\"peakRssMiB\":")
+    bs.mem.number(mut a.out,bs.mem.resident())
+    bs.mem.put(mut a.out,"},\n\"log\":")
+    summary(mut w,mut runtime,start)
+    text(mut a.out,w.log)
+    bs.mem.put(mut a.out,"}")
+    bs.mem.text(a.out)
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let op = if args.len() > 0 { args[0].clone() } else { "" }
+        if op == "index" {
+            return if args.len() >= 3 && bs.deps_sig.single(args[1], args[2]) { 0 } else { 1 }
+        }
+        let request = trim(bs.json.read())
+        let out = if !bs.json.valid(request) || !request.starts_with("{") {
+            fallback("expected a JSON object")
+        } else {
+            for name in ["UNZIP","UNZIPOPT","ZIPINFO","ZIPINFOOPT"] { bs.sys.setenv(name, "") }
+            match op {
+                "resolve" => resolve()
+                "local" => local_jars()
+                "graph" => graph(request)
+                _ => fallback("expected resolve, local or graph")
+            }
+        }
+        bs.sys.write_fd(1, "$out\n")
+        0
+    }
+}

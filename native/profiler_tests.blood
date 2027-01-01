@@ -1,0 +1,26 @@
+namespace bs.profiler
+
+const STAT: str = "S 1 1 0 0 -1 0 0 0 0 0 11 22 0 0 20 0 1 0 9000 0 0"
+
+test "profiler numbers stay exact" {
+    assert number("999999999999999") == 999999999999999 && number("1000000000000000") == -1 && number("") == -1 && number("-1") == -1
+    assert centiseconds("12.34") == 1234 && centiseconds("12.3") == -1 && centiseconds("1.234") == -1 && centiseconds("x2.34") == -1
+    assert plus(999999999999999, 1) == -1 && plus(-1, 1) == -1 && decimal(-1) == "null" && decimal(0) == "0"
+}
+
+test "profiler counts one app" {
+    let s = parse("up 100.00\nhz 100\nproc 10 10001 500 com.a\nstat 10 $STAT\nproc 11 10001 70 com.a:bg\nstat 11 $STAT\nproc 12 10001 9 com.ab\nqtag 2 wlan0 0x0 10001 0 100 1 200 1\nqtag 3 lo 0x0 10001 1 5 1 6 1\n", "com.a")
+    assert s.count == 2 && s.uid == "10001" && s.rss == 570 && s.ticks == 66 && s.up == 10000
+    assert s.processes == "/10:9000/11:9000" && s.network == "xt_qtaguid" && s.rx == 105 && s.tx == 206
+    assert parse("proc 10 10001 5 com.a\nproc 11 10002 5 com.a", "com.a").count == -1 && parse("up 1.00", "com.a").count == 0
+    let gone = parse("hz 100\nproc 10 10001 0 com.a\nbpf 10001 7 1 8 1\nbpf 10001 7 1 8 1", "com.a")
+    assert gone.ticks == -1 && gone.rss == -1 && gone.network == "" && gone.rx == -1
+}
+
+test "profiler rates need a matching baseline" {
+    let first = parse("up 100.00\nhz 100\nproc 10 10001 500 com.a\nstat 10 $STAT\nbpf 10001 1000 1 0 1", "com.a")
+    let next = parse("up 101.00\nhz 100\nproc 10 10001 500 com.a\nstat 10 ${STAT.replace("22 0 0", "72 0 0")}\nbpf 10001 3000 1 50 1", "com.a")
+    let old = baseline(first, "t")
+    assert response(next, "com.a", old) == "{\"package\":\"com.a\",\"uid\":10001,\"processes\":1,\"uptimeCs\":10100,\"rssKiB\":500,\"cpuPermille\":500,\"cpuSource\":\"proc\",\"networkSource\":\"bpf\",\"rxBps\":2000,\"txBps\":50}"
+    assert response(next, "com.a", "").contains("\"cpuPermille\":null") && response(first, "com.a", baseline(next, "t")).contains("\"rxBps\":null")
+}

@@ -1,0 +1,21 @@
+namespace bs.wireless
+
+test "wireless endpoints are private addresses with a port" {
+    for s in ["10.0.0.2:5555", "192.168.1.255:1", "172.16.0.1:65535", "172.31.9.9:37000"] { assert endpoint(s) }
+    for s in ["8.8.8.8:5555", "172.15.0.1:5555", "172.32.0.1:5555", "192.169.1.1:5555", "10.0.0.256:55", "10.0.0.01:55", "10.0.0:5555", "10.0.0.1:0", "10.0.0.1:65536", "10.0.0.1.5:55", "10.0.0.1:5:5", "10.0.0.1", "localhost:5555", "10.0.0.1 :55", "10.0.0.1:55é"] { assert !endpoint(s) }
+}
+
+test "wireless acknowledges only the exact endpoint" {
+    assert acknowledged("connect", "a:1", "connected to a:1\r\n") && acknowledged("connect", "a:1", "already connected to a:1")
+    assert !acknowledged("connect", "a:1", "connected to a:11") && !acknowledged("connect", "a:1", "failed to connect to a:1")
+    assert acknowledged("disconnect", "a:1", "disconnected a:1")
+    assert acknowledged("pair", "a:1", "Enter pairing code: Successfully paired to a:1 [guid=adb-X]\n")
+    assert !acknowledged("pair", "a:1", "Successfully paired to a:1 [guid=x]\ny]") && !acknowledged("pair", "a:1", "Enter pairing code:")
+    assert guid("Successfully paired to a:1 [guid=adb-X]\n") == "adb-X" && guid("Successfully paired to a:1") == "" && guid("]") == "" && guid("=]") == ""
+}
+
+test "wireless finds the one-time name" {
+    assert one_time_name("studio-aB3aB3aB3a") && !one_time_name("studio-aB3aB3aB3") && !one_time_name("studio-aB3aB3aB3;") && !one_time_name("phone")
+    let rows = "List of discovered mdns services\nadb-1\t_adb-tls-connect._tcp\t10.0.0.3:1\nstudio-x\t_adb-tls-connect._tcp.\t10.0.0.2:1\nstudio-x\t_adb-tls-pairing._tcp.\t10.0.0.2:2\n"
+    assert discovered(rows, "studio-x") == "10.0.0.2:2" && discovered(rows, "adb-1") == ""
+}

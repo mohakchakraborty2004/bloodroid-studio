@@ -1,0 +1,130 @@
+// Android-x86 9.0-r2, 64-bit. Run inside a private guest directory.
+namespace bs.image
+
+pub extern service Disk {
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn sendfile(output: i32, input: i32, mut offset: i64, count: u64) -> i64 = "sendfile"
+}
+
+pub const ISO: str = "android-x86_64-9.0-r2.iso"
+pub const ISO_SIZE: u64 = 965738496
+const PIN: str = "f7eb8fc56f29ad5432335dc054183acf086c539f3990f0b6e9ff58bd6df4604e"
+const OUTPUTS: [str; 3] = ["kernel", "initrd.img", "android.img"]
+
+fn verified(iso: i32) -> bool needs { bs.child.Host } {
+    bs.sys.create(".guest/pin", "$PIN  -\n") && bs.child.run(["sha256sum", "-c", ".guest/pin"], iso)
+}
+
+// ISO9660 uses both byte orders. Read the little-endian half.
+fn le32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+struct Extent { start: u64, size: u64 }
+
+// This release has a single root directory sector and single-extent files.
+// Only copy the four named payloads, never use ISO paths as output paths.
+fn locate(root: [u8], name: str) -> Option<Extent> {
+    let pos: u64 = 0
+    while pos + 33 <= 2048 {
+        let len = root[pos].to_u64()
+        if len < 34 || pos + len > 2048 { return .None }
+        let n = root[pos + 32].to_u64()
+        if 33 + n > len { return .None }
+        if std.bytes.eq(root[pos + 33..pos + 33 + n], name) {
+            let found = Extent { start: le32(root, pos + 2) * 2048, size: le32(root, pos + 10) }
+            if root[pos + 25] != 0 || found.size == 0 || found.start + found.size > ISO_SIZE { return .None }
+            return .Some(found)
+        }
+        pos += len
+    }
+    .None
+}
+
+fn extract(iso: i32, root: [u8], name: str, path: str) -> bool needs { bs.sys.Host, Disk } {
+    let .Some(extent) = locate(root, name) else { return false }
+    let fd = bs.sys.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL)
+    if fd < 0 { return false }
+    let offset = extent.start.to_i64()
+    let left = extent.size
+    while left > 0 {
+        let n = Disk.sendfile(fd, iso, mut offset, left)
+        if n <= 0 { break }
+        left -= n.to_u64()
+    }
+    bs.sys.close(fd) == 0 && left == 0
+}
+
+fn unpack(iso: i32) -> bool needs { bs.sys.Host, Disk } {
+    let block = bs.mem.new(2048)
+    // Primary volume descriptor at LBA 16, root directory record at byte 156.
+    if !bs.mem.window(mut block, iso, 32768, 2048) || block.len() != 2048 { return false }
+    if !bs.mem.starts(block, "\u{1}CD001") || le32(block, 166) != 2048 { return false }
+    let start = le32(block, 158) * 2048
+    if !bs.mem.window(mut block, iso, start, 2048) || block.len() != 2048 { return false }
+    extract(iso, block, "initrd.img", ".guest/initrd.img") && extract(iso, block, "kernel", ".guest/kernel") && extract(iso, block, "ramdisk.img", ".guest/root/android/ramdisk.img") && extract(iso, block, "system.sfs", ".guest/root/android/system.sfs")
+}
+
+// The launcher may use umask 077. Set the guest's directory modes
+// independently, still inside our private (0700) host staging root.
+fn guest_dir(path: str) -> bool needs { std.os.Libc, Disk } { bs.mem.mkdir(path) && Disk.chmod(bs.sys.c(path), 493) == 0 }
+
+fn link(from: str, to: str) -> bool needs { std.os.Libc } {
+    try { std.os.link_bytes(from, to)?; true } catch { std.os.Errno { .. } => false }
+}
+
+// link() never replaces an existing output, even if another build raced us.
+fn publish() -> bool needs { bs.sys.Host } {
+    for i in 0..OUTPUTS.len() {
+        if !link(".guest/${OUTPUTS[i]}", OUTPUTS[i]) {
+            for done in 0..i { bs.sys.remove(OUTPUTS[done]) }
+            return false
+        }
+    }
+    true
+}
+
+fn build(iso: i32) -> bool needs { bs.child.Host, Disk } {
+    if !verified(iso) {
+        bs.child.say("Expected the original Android-x86 9.0-r2 x86_64 ISO. Check sha256sum and the download.")
+        return false
+    }
+    if !bs.mem.mkdir(".guest/root") || !guest_dir(".guest/root/android") || !guest_dir(".guest/root/android/data") { return false }
+    if !unpack(iso) {
+        bs.child.say("Could not extract boot and system files")
+        return false
+    }
+    // The guest uses Linux 4.19. Avoid newer default ext4 features.
+    if !bs.child.run(["mke2fs", "-q", "-t", "ext4", "-O", "^orphan_file,^metadata_csum_seed", "-d", ".guest/root", ".guest/android.img", "4G"], 0) {
+        bs.child.say("mke2fs failed to create the test disk")
+        return false
+    }
+    if Disk.chmod(bs.sys.c(".guest/android.img"), 384) != 0 { return false }
+    if !bs.child.run(["e2fsck", "-fn", ".guest/android.img"], 0) {
+        bs.child.say("e2fsck failed to validate the test disk")
+        return false
+    }
+    publish()
+}
+
+fn cleanup() needs { bs.sys.Host } {
+    for file in ["pin", "kernel", "initrd.img", "android.img", "root/android/ramdisk.img", "root/android/system.sfs"] { bs.sys.remove(".guest/$file") }
+    for dir in [".guest/root/android/data", ".guest/root/android", ".guest/root", ".guest"] { bs.mem.rmdir(dir) }
+}
+
+fn refusal() -> str needs { bs.child.Host, Disk } {
+    for name in OUTPUTS { if bs.sys.exists(name) { return "Refusing to replace an existing guest. Use a fresh directory." } }
+    let iso = bs.sys.open(ISO, std.os.O_RDONLY)
+    if iso < 0 { return "Missing $ISO in the working directory" }
+    if !bs.mem.mkdir(".guest") { return "Cannot create .guest staging directory" }
+    let ok = build(iso)
+    bs.sys.close(iso)
+    cleanup()
+    if ok { "" } else { "Image build failed. Use a fresh writable directory with no existing outputs." }
+}
+
+pub fn main() -> u8 {
+    provide { bs.child.Host, Disk } {
+        let problem = refusal()
+        bs.child.say(if problem.len() > 0 { problem } else { "Ready: kernel, initrd.img, android.img" })
+        if problem.len() > 0 { 1 } else { 0 }
+    }
+}

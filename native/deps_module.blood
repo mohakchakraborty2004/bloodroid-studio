@@ -1,0 +1,327 @@
+// Gradle module metadata (.module) reader. It picks the variants an Android
+// debug build would get and turns them into dependency rows: the runtime
+// variant gives the runtime classpath and the API variant says which of
+// those libraries consumers also compile against.
+//
+// Positions are byte offsets into the document. 0 means absent, so lookups
+// chain without checks.
+namespace bs.deps_module
+
+pub fn ws(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && bs.deps_pool.space(b[i]) { i += 1 }
+    i
+}
+
+// Index after the closing quote, or past the end when unterminated.
+pub fn string_end(b: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < b.len() {
+        i = std.bytes.find_byte2(b, i, b.len(), '"', '\\')
+        if i < b.len() && b[i] == '"' { return i + 1 }
+        i += 2
+    }
+    b.len() + 1
+}
+
+// End of the JSON value at start, or past the end when malformed.
+pub fn skip(b: [u8], start: u64) -> u64 {
+    let n = b.len()
+    let c = bs.mem.byte(b, start)
+    if c == '"' { return string_end(b, start) }
+    let i = start
+    if c != '{' && c != '[' {
+        while i < n && b[i] != ',' && b[i] != '}' && b[i] != ']' && !bs.deps_pool.space(b[i]) { i += 1 }
+        return if i == start { n + 1 } else { i }
+    }
+    let depth: u64 = 0
+    while i < n {
+        match b[i] {
+            '"' => {
+                i = string_end(b, i)
+                continue
+            }
+            '{' | '[' => depth += 1
+            '}' | ']' => {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    n + 1
+}
+
+// Position of the value of key in a nested object, or 0. An absent object
+// is 0 as well.
+pub fn member(b: [u8], obj: u64, key: str) -> u64 { if obj == 0 { 0 } else { top(b, obj, key) } }
+
+// The same for the document's outermost object, which can start at 0.
+pub fn top(b: [u8], obj: u64, key: str) -> u64 {
+    if bs.mem.byte(b, obj) != '{' { return 0 }
+    let i = ws(b, obj + 1)
+    while bs.mem.byte(b, i) == '"' {
+        let end = string_end(b, i)
+        if end > b.len() { return 0 }
+        let v = ws(b, end)
+        if bs.mem.byte(b, v) != ':' { return 0 }
+        v = ws(b, v + 1)
+        if std.bytes.eq(b[i + 1..end - 1], key) { return v }
+        let stop = skip(b, v)
+        if stop > b.len() { return 0 }
+        i = ws(b, stop)
+        if bs.mem.byte(b, i) != ',' { return 0 }
+        i = ws(b, i + 1)
+    }
+    0
+}
+
+// First element of the array at arr, or 0 when it is empty or not an array.
+pub fn first(b: [u8], arr: u64) -> u64 {
+    if arr == 0 || bs.mem.byte(b, arr) != '[' { return 0 }
+    let i = ws(b, arr + 1)
+    if bs.mem.byte(b, i) == ']' { 0 } else { i }
+}
+
+pub fn following(b: [u8], element: u64) -> u64 {
+    let stop = skip(b, element)
+    if stop > b.len() { return 0 }
+    let i = ws(b, stop)
+    if bs.mem.byte(b, i) == ',' { ws(b, i + 1) } else { 0 }
+}
+
+pub fn is(b: [u8], value: u64, word: str) -> bool {
+    if value == 0 || bs.mem.byte(b, value) != '"' { return false }
+    let end = string_end(b, value)
+    end <= b.len() && std.bytes.eq(b[value + 1..end - 1], word)
+}
+
+// Interned string value without escapes, 0 otherwise.
+pub fn string(mut p: bs.deps_pool.Pool, doc: str, value: u64) -> u64 {
+    let b: [u8] = doc
+    if value == 0 || bs.mem.byte(b, value) != '"' { return 0 }
+    let end = string_end(b, value)
+    if end > b.len() || std.bytes.find_byte(b, value + 1, end - 1, '\\') < end - 1 { return 0 }
+    bs.deps_pool.id(mut p, doc[value + 1..end - 1])
+}
+
+// The string value of a key of an object, as string().
+pub fn named(mut p: bs.deps_pool.Pool, doc: str, obj: u64, key: str) -> u64 { string(mut p, doc, member(doc, obj, key)) }
+
+// 0 when an Android debug consumer cannot use the variant, otherwise higher
+// is a better match. Mirrors what Gradle does with the attributes the
+// Android and Kotlin plugins request, most significant first: usage,
+// category, Kotlin platform, JVM environment, build type and bundling. A
+// module without the Kotlin plugin does not ask for a Kotlin platform, so
+// there a jvm variant ties with an androidJvm one and Gradle's preference
+// for plain JARs decides.
+fn score(b: [u8], attrs: u64, api: bool, platform: bool, kotlin: bool, jvm: bool) -> u64 {
+    let s: u64 = 1
+    let category = member(b, attrs, "org.gradle.category")
+    if platform {
+        if !is(b, category, "platform") { return 0 }
+    } else if category != 0 && !is(b, category, "library") { return 0 }
+    if member(b, attrs, "org.gradle.docstype") != 0 { return 0 }
+    let usage = member(b, attrs, "org.gradle.usage")
+    if usage == 0 { s += 100000 }
+    else if api && is(b, usage, "java-api") { s += 500000 }
+    else if api && (is(b, usage, "kotlin-api") || is(b, usage, "java-api-jars")) { s += 400000 }
+    else if is(b, usage, "java-runtime") { s += if api { 300000 } else { 500000 } }
+    else if is(b, usage, "kotlin-runtime") || is(b, usage, "java-runtime-jars") { s += if api { 200000 } else { 400000 } }
+    else { return 0 }
+    let target = member(b, attrs, "org.jetbrains.kotlin.platform.type")
+    if target == 0 || is(b, target, "jvm") { s += 20000 }
+    else if is(b, target, "androidJvm") { s += if jvm { 10000 } else if kotlin { 30000 } else { 20000 } }
+    else { return 0 }
+    let environment = member(b, attrs, "org.gradle.jvm.environment")
+    if environment == 0 { s += 2000 }
+    else if is(b, environment, "android") { s += if jvm { 1000 } else { 3000 } }
+    else if is(b, environment, "standard-jvm") { s += if jvm { 3000 } else { 1000 } }
+    else { return 0 }
+    let build = member(b, attrs, "com.android.build.api.attributes.BuildTypeAttr")
+    if build == 0 { s += 400 }
+    else if is(b, build, "debug") { s += 600 }
+    else if is(b, build, "release") { s += 200 }
+    let bundling = member(b, attrs, "org.gradle.dependency.bundling")
+    if bundling == 0 || is(b, bundling, "external") { s += 10 }
+    if is(b, member(b, attrs, "org.gradle.libraryelements"), "jar") { s += 1 }
+    s
+}
+
+// A feature variant such as test fixtures declares capabilities that do not
+// include the library itself. Only the library's own variants are used.
+fn own(mut p: bs.deps_pool.Pool, doc: str, variant: u64, group: u64, name: u64) -> bool {
+    let cap = first(doc, member(doc, variant, "capabilities"))
+    if cap == 0 { return true }
+    while cap != 0 {
+        if named(mut p, doc, cap, "group") == group && named(mut p, doc, cap, "name") == name { return true }
+        cap = following(doc, cap)
+    }
+    false
+}
+
+// Widen the flags of the row an earlier variant already added for the same
+// library and version. kind tells edges, constraints and platforms apart.
+fn widen(mut w: bs.deps_data.World, from: u64, id: (u64, u64, u64), flags: u64, kind: u64) -> bool {
+    for r in from..w.rows.len() {
+        let row = w.rows[r]
+        if row.group == id.0 && row.name == id.1 && row.version == id.2 && (row.flags & 24) == kind {
+            w.rows[r].flags = row.flags | flags
+            return true
+        }
+    }
+    false
+}
+
+// Sets of excluded group and module pairs in a JSON array.
+pub fn exclusions(mut w: bs.deps_data.World, doc: str, list: u64) -> u64 {
+    let items: Vec<(u64, u64)> = []
+    let ex = first(doc, list)
+    while ex != 0 {
+        let group = named(mut w.pool, doc, ex, "group")
+        let name = named(mut w.pool, doc, ex, "module")
+        items.push(bs.deps_data.exclusion(w, group, name))
+        ex = following(doc, ex)
+    }
+    bs.deps_data.set_of(mut w, move items)
+}
+
+fn version_of(mut w: bs.deps_data.World, doc: str, given: u64, key: str) -> u64 {
+    let version = named(mut w.pool, doc, given, key)
+    bs.deps_pom.plain(mut w, version)
+}
+
+// Add one dependency or constraint entry.
+fn entry(mut w: bs.deps_data.World, doc: str, dep: u64, flags: u64, from: u64) {
+    let group = named(mut w.pool, doc, dep, "group")
+    let name = named(mut w.pool, doc, dep, "module")
+    if group == 0 || name == 0 { return }
+    let given = member(doc, dep, "version")
+    let strict = version_of(mut w, doc, given, "strictly")
+    let version = version_of(mut w, doc, given, "requires")
+    if version == 0 { version = strict }
+    if version == 0 { version = version_of(mut w, doc, given, "prefers") }
+    let bits = flags
+    let category = member(doc, member(doc, dep, "attributes"), "org.gradle.category")
+    if is(doc, category, "platform") { bits |= bs.deps_data.PLATFORM }
+    if is(doc, category, "enforced-platform") { bits |= bs.deps_data.PLATFORM | bs.deps_data.ENFORCED }
+    let excl = exclusions(mut w, doc, member(doc, dep, "excludes"))
+    // A variant can list one library at two versions. Keep both requests.
+    if !widen(mut w, from, (group, name, version), bits, bits & 24) {
+        w.rows.push(bs.deps_data.Row { group, name, version, strict, flags: bits, excl })
+    }
+}
+
+fn entries(mut w: bs.deps_data.World, doc: str, variant: u64, flags: u64, from: u64) {
+    let dep = first(doc, member(doc, variant, "dependencies"))
+    while dep != 0 {
+        entry(mut w, doc, dep, flags, from)
+        dep = following(doc, dep)
+    }
+    dep = first(doc, member(doc, variant, "dependencyConstraints"))
+    while dep != 0 {
+        entry(mut w, doc, dep, flags | bs.deps_data.CONSTRAINT, from)
+        dep = following(doc, dep)
+    }
+}
+
+// A variant published in another module: one edge to that module.
+fn redirect(mut w: bs.deps_data.World, doc: str, variant: u64, flags: u64, from: u64) -> bool {
+    let target = member(doc, variant, "available-at")
+    if target == 0 { return false }
+    let group = named(mut w.pool, doc, target, "group")
+    let name = named(mut w.pool, doc, target, "module")
+    let version = named(mut w.pool, doc, target, "version")
+    if group == 0 || name == 0 || version == 0 { return false }
+    if !widen(mut w, from, (group, name, version), flags, 0) {
+        w.rows.push(bs.deps_data.Row { group, name, version, strict: 0, flags, excl: 0 })
+    }
+    true
+}
+
+// The artifact of the runtime variant. A file can live in a sibling version
+// directory (../<version>/<name>), which is how Guava points its Android
+// variant at the -android JAR.
+fn artifact(mut w: bs.deps_data.World, doc: str, c: u64, variant: u64) {
+    let file = first(doc, member(doc, variant, "files"))
+    let kind: bs.deps_data.Kind = .None
+    let name: u64 = 0
+    while file != 0 {
+        name = named(mut w.pool, doc, file, "name")
+        let text = bs.deps_data.text(w, name)
+        if text.ends_with(".aar") { kind = .Aar } else if text.ends_with(".jar") { kind = .Jar }
+        if kind != .None { break }
+        file = following(doc, file)
+    }
+    if kind == .None { return }
+    let it = w.components[c]
+    let version = it.version
+    let url = named(mut w.pool, doc, file, "url")
+    let leaf = if url != 0 { url } else { name }
+    let link = "${bs.deps_data.text(w, url)}"
+    if link.starts_with("../") {
+        let slash = bs.mem.until(link, 3, '/')
+        version = if slash < link.len() { bs.deps_data.id(mut w, link[3..slash]) } else { 0 }
+        if !bs.deps_pool.safe(w.pool, version) { return bs.deps_data.component_error(mut w, c, "unsupported file location in module metadata") }
+        leaf = bs.deps_data.id(mut w, link[slash + 1..])
+    }
+    if !bs.deps_pool.safe(w.pool, leaf) { return bs.deps_data.component_error(mut w, c, "unsupported file name in module metadata") }
+    let dir = bs.deps_fetch.rel_dir(mut w, it.group, it.name, version)
+    let digest = named(mut w.pool, doc, file, "sha256")
+    let text = bs.deps_data.text(w, digest)
+    let sha = if text.len() == 64 && bs.deps_pool.hex(text, 0, 64) { digest } else { 0 }
+    w.components[c] = bs.deps_data.Component { kind, dir, file: leaf, sha, ..w.components[c] }
+}
+
+// Fill in a component from its module metadata. False means the file has no
+// usable variant and the POM should be used instead.
+pub fn load(mut w: bs.deps_data.World, doc: str, c: u64) -> bool {
+    let root = ws(doc, 0)
+    if bs.mem.byte(doc, root) != '{' || skip(doc, root) > doc.len() { return false }
+    let it = w.components[c]
+    let component = top(doc, root, "component")
+    let group = named(mut w.pool, doc, component, "group")
+    let name = named(mut w.pool, doc, component, "module")
+    if group == 0 { group = it.group }
+    if name == 0 { name = it.name }
+    // Best variant per use: runtime, API, and the same two of a platform.
+    let best: [u64; 4] = [0; 4]
+    let high: [u64; 4] = [0; 4]
+    let variant = first(doc, top(doc, root, "variants"))
+    while variant != 0 {
+        if own(mut w.pool, doc, variant, group, name) || own(mut w.pool, doc, variant, it.group, it.name) {
+            let attrs = member(doc, variant, "attributes")
+            for k: u64 in 0..4 {
+                let s = score(doc, attrs, k % 2 == 1, k >= 2, w.kotlin, w.jvm)
+                if s > high[k] {
+                    high[k] = s
+                    best[k] = variant
+                }
+            }
+        }
+        variant = following(doc, variant)
+    }
+    if best[0] == 0 && best[1] == 0 && best[2] == 0 && best[3] == 0 { return false }
+    let runtime = if best[0] != 0 { best[0] } else { best[1] }
+    let api = if best[1] != 0 { best[1] } else { best[0] }
+    let from = w.rows.len()
+    w.components[c].row = from
+    if runtime != 0 {
+        w.components[c].variant = named(mut w.pool, doc, runtime, "name")
+        if !redirect(mut w, doc, runtime, 1, from) {
+            entries(mut w, doc, runtime, 1, from)
+            artifact(mut w, doc, c, runtime)
+        }
+        if !redirect(mut w, doc, api, 6, from) { entries(mut w, doc, api, 6, from) }
+    }
+    let plat = w.rows.len()
+    w.components[c].row_end = plat
+    w.components[c].plat = plat
+    if best[2] != 0 { entries(mut w, doc, best[2], 1, plat) }
+    if best[3] != 0 { entries(mut w, doc, best[3], 6, plat) }
+    w.components[c].plat_end = w.rows.len()
+    if w.components[c].state != .Failed { w.components[c].state = .Loaded }
+    w.components[c].module = true
+    true
+}

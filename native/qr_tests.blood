@@ -1,0 +1,13 @@
+namespace bs.qr
+
+test "qr has the finder patterns and the size limit" {
+    let code = rows("WIFI:T:ADB;S:studio-abcdefghij;P:abcdefghijkl;;")
+    assert code.len() == 29 * 32 + 1 && code.starts_with("[\"11111110") && code.ends_with("\"]")
+    assert rows(Vec.filled<u8>(53, 'a')).len() > 0 && rows(Vec.filled<u8>(54, 'a')) == ""
+}
+
+test "qr codewords pad and correct" {
+    let all = codewords("a")
+    assert all[0] == 64 && all[1] == 22 && all[2] == 16 && all[3] == 236 && all[4] == 17 && all[54] == 17
+    assert gf_multiply(2, 128) == 29 && gf_multiply(1, 77) == 77 && gf_multiply(0, 5) == 0
+}
