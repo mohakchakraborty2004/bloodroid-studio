@@ -1,5 +1,5 @@
 Package {
     name: "bs"
     toolchain: "0.0.30"
-    ffi: Ffi { symbols: ["_exit", "access", "chdir", "close", "dup2", "execv", "flock", "fork", "ftruncate", "getdtablesize", "getrusage", "kill", "lseek", "mkstemp", "pipe", "poll", "read", "setenv", "setsid", "syscall", "unsetenv", "usleep", "waitpid", "write"] }
+    ffi: Ffi { symbols: ["_exit", "access", "chdir", "chmod", "close", "dup2", "execv", "execve", "execvp", "fchdir", "flock", "fork", "forkpty", "ftruncate", "getdtablesize", "getpgid", "getpid", "getppid", "getrusage", "getsid", "getuid", "ioctl", "kill", "link", "lseek", "lstat", "mkdtemp", "mkstemp", "pipe", "poll", "prctl", "read", "renameat2", "sendfile", "setenv", "setsid", "signal", "statvfs", "syscall", "tcgetpgrp", "umask", "unsetenv", "usleep", "waitid", "waitpid", "write"] }
 }

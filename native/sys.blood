@@ -8,6 +8,7 @@ namespace bs.sys
 pub extern service C {
     fn access(@ptr path: [u8], mode: i32) -> i32 = "access"
     fn chdir(@ptr path: [u8]) -> i32 = "chdir"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
     fn close(fd: i32) -> i32 = "close"
     fn close_range(number: i64, first: i64, last: i64, flags: i64) -> i64 = "syscall"
     fn dup2(fd: i32, dst: i32) -> i32 = "dup2"
@@ -19,7 +20,10 @@ pub extern service C {
     fn getdtablesize() -> i32 = "getdtablesize"
     fn getrusage(who: i32, @ptr mut usage: [i64]) -> i32 = "getrusage"
     fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn link(@ptr from: [u8], @ptr to: [u8]) -> i32 = "link"
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    fn lstat(@ptr path: [u8], @ptr mut info: [i64]) -> i32 = "lstat"
+    fn mkdtemp(@ptr mut pattern: [u8]) -> u64 = "mkdtemp"
     fn mkstemp(@ptr mut pattern: [u8]) -> i32 = "mkstemp"
     fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
     fn poll(@ptr mut fds: [i32], n: u64, ms: i32) -> i32 = "poll"
@@ -212,6 +216,26 @@ pub fn mkstemp(pattern: str) -> Temp needs { Host } {
     Temp { fd, path: text(move name) }
 }
 
+// A new private directory named by the pattern with its XXXXXX replaced, or "".
+pub fn mkdtemp(pattern: str) -> str needs { Host } {
+    if !valid(pattern) { return "" }
+    let name = c(pattern)
+    if C.mkdtemp(mut name) == 0 { return "" }
+    name.truncate(pattern.len())
+    text(move name)
+}
+
+// Hard link that never replaces an existing name.
+pub fn link(from: str, to: str) -> bool needs { C } { valid(from) && valid(to) && C.link(c(from), c(to)) == 0 }
+
+pub fn chmod(path: str, mode: u32) -> bool needs { C } { valid(path) && C.chmod(c(path), mode) == 0 }
+
+// The words of `struct stat` for the path itself.
+pub fn lstat(path: str) -> Option<[i64; 32]> needs { C } {
+    let info: [i64; 32] = [0; 32]
+    if valid(path) && C.lstat(c(path), mut info) == 0 { .Some(info) } else { .None }
+}
+
 pub fn atomic(path: str, data: [u8]) -> bool needs { Host } {
     let tmp = mkstemp("$path.XXXXXX")
     if tmp.fd < 0 { return false }
@@ -314,6 +338,17 @@ pub fn replace_worker(path: str, op: str, arg: str) needs { Host } {
         let argv: [u64; 4] = [name.as_ptr(), first.as_ptr(), second.as_ptr(), 0]
         close_inherited()
         let _ = C.execv(cmd, argv)
+    }
+}
+
+// Becomes another program. The caller keeps its environment and every
+// descriptor that is not close-on-exec. Returns only on failure.
+pub fn exec(args: [str]) needs { Host } {
+    provide { std.mem.Arena } {
+        let argv = Vec.with_capacity<u64>(args.len() + 1)
+        for arg in args { argv.push((std.ffi.CStr.from_str(arg) catch { std.Malformed { .. } => return }).as_ptr()) }
+        argv.push(0)
+        if args.len() > 0 { let _ = C.execv(c(args[0]), argv) }
     }
 }
 

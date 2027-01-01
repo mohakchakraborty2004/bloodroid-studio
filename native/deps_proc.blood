@@ -1,0 +1,85 @@
+// A bounded set of child processes for work that is independent per file:
+// checksums, AAR extraction and D8. Each child writes to its own file.
+namespace bs.deps_proc
+
+struct Job { pid: i32, code: Option<i32> }
+
+pub struct Jobs { priv list: Vec<Job>, priv live: u64, priv limit: u64, priv deadline: i64 }
+
+pub fn jobs(limit: u64, deadline: i64) -> Jobs { Jobs { list: [], live: 0, limit, deadline } }
+
+fn stop(mut j: Jobs) needs { bs.sys.C } {
+    for job in mut j.list {
+        if job.code is .None {
+            bs.sys.C.kill(-job.pid, 9)
+            bs.sys.C.kill(job.pid, 9)
+            let status: i32 = 0
+            bs.sys.C.waitpid(job.pid, mut status, 0)
+            job.code = .Some(124)
+        }
+    }
+    j.live = 0
+}
+
+// Wait until at least one running child has finished or the deadline passes.
+fn reap(mut j: Jobs) needs { bs.sys.C } {
+    loop {
+        let before = j.live
+        for job in mut j.list {
+            let status: i32 = 0
+            if job.code is .None && bs.sys.C.waitpid(job.pid, mut status, 1) == job.pid {
+                job.code = .Some(if (status & 127) != 0 { 128 + (status & 127) } else { (status / 256) & 255 })
+                j.live -= 1
+            }
+        }
+        if j.live < before || j.live == 0 { return }
+        if bs.sys.now_ms() >= j.deadline { break }
+        let _ = bs.sys.C.usleep(500)
+    }
+    stop(mut j)
+}
+
+// Returns the job index. A child that cannot start reports status 127.
+pub fn start(mut j: Jobs, args: [str], dir: str, out: str) -> u64 needs { bs.sys.Host } { launch(mut j, args, dir, out, true) }
+
+// Standard output alone goes to `out`. Messages are dropped.
+pub fn stream(mut j: Jobs, args: [str], dir: str, out: str) -> u64 needs { bs.sys.Host } { launch(mut j, args, dir, out, false) }
+
+fn launch(mut j: Jobs, args: [str], dir: str, out: str, messages: bool) -> u64 needs { bs.sys.Host } {
+    while j.live >= j.limit { reap(mut j) }
+    let fd = bs.mem.create(out)
+    let input = bs.sys.open("/dev/null", std.os.O_RDONLY)
+    let pid: i32 = -1
+    if fd >= 0 && input >= 0 && bs.sys.now_ms() < j.deadline { pid = bs.sys.job(args, dir, input, fd, if messages { fd } else { input }) }
+    bs.mem.close(fd)
+    bs.mem.close(input)
+    if pid > 0 { j.live += 1 }
+    j.list.push(Job { pid, code: if pid > 0 { .None } else { .Some(127) } })
+    j.list.len() - 1
+}
+
+pub fn finish(mut j: Jobs) needs { bs.sys.C } {
+    while j.live > 0 { reap(mut j) }
+}
+
+pub fn code(j: Jobs, index: u64) -> i32 {
+    if index >= j.list.len() { return -1 }
+    j.list[index].code ?? -1
+}
+
+// A private directory next to the files that will be renamed out of it, or "".
+pub fn temp(parent: str) -> str needs { bs.sys.Host } {
+    for _ in 0..100 {
+        let name = ""
+        std.text.push_hex_u64(mut name, std.perf.now_ns(), 16)
+        let path = bs.sys.join(parent, ".tmp-$name")
+        // Fails when the name exists, also as a link.
+        if bs.mem.mkdir(path) { return path }
+        if !bs.sys.is_link(path) && !bs.sys.exists(path) { return "" }
+    }
+    ""
+}
+
+pub fn remove_tree(path: str) needs { bs.sys.Host } {
+    if path.starts_with("/") { std.os.remove_all(path) catch { std.os.Errno { .. } => () } }
+}
