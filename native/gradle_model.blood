@@ -1541,10 +1541,50 @@ fn dimensions(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
     }
 }
 
+// Packaging rules: the files of libraries that stay out of the APK, that are
+// taken from the first library that has them, or that are joined. `path` is
+// what follows `packaging`, such as `resources.excludes`.
+fn packaging(sc: &gradle_syntax.Script, st: usize, path: &str, m: &mut Mod, e: &mut Env) {
+    let inner = body(sc, st);
+    if inner != 0 && (len(path) == 0 || str_eq(path, "resources") || str_eq(path, "jniLibs") || str_eq(path, "dex")) {
+        let mut s2 = sc.nodes[inner].first;
+        while s2 != 0 {
+            let h2 = head(sc, s2);
+            packaging(sc, s2, if len(path) == 0 { h2 } else { cat(path, ".", h2) }, m, e);
+            s2 = sc.nodes[s2].next;
+        }
+        return;
+    }
+    if path.starts_with("dex") { return; }
+    let group = if path.starts_with("jniLibs") { "jni." } else { "res." };
+    let p = prop(path);
+    if str_eq(p, "useLegacyPackaging") { store(sc, st, m, e, "pk.jni.legacy", "packaging.jniLibs.useLegacyPackaging"); return; }
+    let mut name = "";
+    if str_eq(p, "excludes") || str_eq(p, "exclude") { name = "excludes"; }
+    if str_eq(p, "pickFirsts") || str_eq(p, "pickFirst") { name = "pickFirsts"; }
+    if str_eq(p, "merges") || str_eq(p, "merge") { name = "merges"; }
+    if str_eq(p, "keepDebugSymbols") || str_eq(p, "doNotStrip") { return; }
+    if len(name) == 0 { why(m, sc, st, cat("packaging rule is not understood: ", quoted(sc, st), "")); return; }
+    let key = cat("pk.", group, name);
+    let mut list = if kind(sc, st) == 10 && sc.nodes[st].flag == 0 { "" } else { get(&m.keys, &m.vals, key) };
+    let mut c = child(sc, st, 1);
+    while c != 0 {
+        let v = eval(sc, c, m, e);
+        if scalar(&v) { list = cat(list, v.s, "\n"); }
+        else if v.kind == 5 {
+            let mut i: usize = 0;
+            while i < v.items.len() { list = cat(list, v.items[i], "\n"); i += 1; }
+        } else { blame(m, sc, st, cat("packaging.", path, ""), &v); }
+        c = if kind(sc, st) == 10 { 0 } else { sc.nodes[c].next };
+    }
+    set(&mut m.keys, &mut m.vals, key, list);
+}
+
 fn android(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut Env) {
     let first = lead(h);
     let inner = body(sc, st);
     let dotted = h.contains(".");
+    if str_eq(first, "packaging") || str_eq(first, "packagingOptions") { packaging(sc, st, if dotted { rest(h) } else { "" }, m, e); return; }
     if str_eq(first, "defaultConfig") { if dotted { statement_at(sc, st, 2, rest(h), m, e); } else { run(sc, inner, 2, "", m, e); } return; }
     if str_eq(h, "buildTypes") { run(sc, inner, 3, "", m, e); return; }
     if str_eq(h, "productFlavors") { run(sc, inner, 5, "", m, e); return; }

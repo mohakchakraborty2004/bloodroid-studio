@@ -16,6 +16,20 @@ external libraries.
   dependencies. The app is `:app`, or the only application module.
 - Java and Kotlin sources in `src/main/java`, `src/main/kotlin` and the
   `debug` source set, resources, manifests and assets of every module.
+- Product flavors. The debug variant is built with the first flavor by name
+  of each dimension, which is also Android Studio's default variant, and a
+  library module follows the flavor the app uses. The source sets of the
+  flavor (`src/free`, `src/freeDebug`), its dependencies
+  (`freeImplementation`), its `resValue`s and `BuildConfig` fields are taken.
+- View binding. Each layout gets the class Gradle generates, with the same
+  text: nullable fields for views missing from a configuration, `<include>`
+  and `<merge>` layouts, and `tools:viewBindingIgnore`.
+- Java annotation processors (`annotationProcessor`). They resolve apart
+  from the app's classpath and run inside the same `javac` process as the
+  module's compile. A dependency that only carries annotations starts no
+  processing.
+- Native libraries of Android libraries, stored uncompressed and aligned on
+  16 KB pages.
 - Maven dependencies of every module, including Android libraries, through
   the [native resolver](dependencies.md). Resources and manifests go through
   [aapt2 and the manifest merger](android-resources.md).
@@ -23,12 +37,12 @@ external libraries.
   build files ask for.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
-example `:feature: product flavors need Gradle`. The reasons are product
-flavors, custom source sets, Compose, view binding, data binding, AIDL,
-annotation processors (kapt, KSP), core library desugaring, native
-libraries, file dependencies, a Java level above Studio's JDK, plugins the
-graph does not know, and a project model that still needs its one-time
-import. A generated single app keeps the direct build described in [Android
+example `:feature: kapt dependencies need Gradle`. The reasons are custom
+source sets, Compose, data binding, AIDL, Kotlin annotation processors
+(kapt, KSP), core library desugaring, native libraries in the project
+itself, packaging rules that merge files or change native libraries, file
+dependencies, a Java level above Studio's JDK, plugins the graph does not
+know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
 debug builds](android-build.md), and a single app with custom scripts keeps
 its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
 with modules.
@@ -118,7 +132,9 @@ files the resolver keeps, until a dependency changes.
 
 Files that Gradle packages as Java resources are included:
 `kotlin_builtins`, version markers and `META-INF/services`, whose
-entries are joined. Kotlin module files are left out, as in Gradle. Assets come from the app, then modules, then libraries,
+entries are joined. Kotlin module files are left out, as in Gradle, and so
+are the licence and notice files Gradle leaves out by default and the files
+the app's `packaging { resources { excludes } }` names. Assets come from the app, then modules, then libraries,
 and the first copy of a path wins.
 
 ## State

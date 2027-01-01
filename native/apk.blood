@@ -118,7 +118,16 @@ pub fn gather(dir: &str, suffix: &str, files: &mut Vec<&str>, depth: i32) -> boo
     let mut i: usize = 0;
     while i < names.len() {
         let path = sys.join(dir, names[i]);
-        if sys.is_link(path) || !scaffold.printable(path) { return false; }
+        if !scaffold.printable(path) { return false; }
+        if sys.is_link(path) {
+            // A link to a file of the same project, such as an asset that points at LICENSE, is that file.
+            let real = sys.real(path);
+            let root = sys.real(sys.env("BS_PROJECT"));
+            if str_len(root) == 0 || !real.starts_with(str_concat(root, "/")) || !sys.is_file(real) || sys.is_link(real) { return false; }
+            if str_len(suffix) == 0 || path.ends_with(suffix) { files.push(path); }
+            i += 1;
+            continue;
+        }
         if sys.is_dir(path) {
             if !gather(path, suffix, files, depth+1) { return false; }
         } else if !sys.is_file(path) { return false; }

@@ -679,6 +679,25 @@ fn number(out: &mut String, m: &gradle_model.Mod, label: &str, key: &str) {
     else { out.push_str(json.quote(m.vals[i])); }
 }
 
+// One list of packaging rules, written only when the build sets it.
+fn rules(out: &mut String, m: &gradle_model.Mod, name: &str, key: &str) {
+    let list = gradle_model.get(&m.keys, &m.vals, key);
+    if len(list) == 0 { return; }
+    out.push_str(cat(",\"", name, "\":["));
+    let mut at: usize = 0;
+    let mut count: usize = 0;
+    while at < len(list) {
+        let end = scaffold.find(list, at, "\n");
+        if end > at {
+            if count > 0 { out.push_str(","); }
+            out.push_str(json.quote(sys.slice(list, at, end)));
+            count += 1;
+        }
+        at = end + 1;
+    }
+    out.push_str("]");
+}
+
 fn flag(out: &mut String, m: &gradle_model.Mod, label: &str, key: &str, default: bool) {
     let i = gradle_model.index(&m.keys, key);
     let on = if i < m.keys.len() { str_eq(m.vals[i], "true") } else { default };
@@ -896,7 +915,17 @@ fn android(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
         flag(out, m, features[i], str_concat("bf.", features[i]), false);
         i += 1;
     }
-    out.push_str("},\"compileOptions\":{");
+    out.push_str("}");
+    rules(out, m, "excludes", "pk.res.excludes");
+    rules(out, m, "pickFirsts", "pk.res.pickFirsts");
+    rules(out, m, "merges", "pk.res.merges");
+    rules(out, m, "jniExcludes", "pk.jni.excludes");
+    rules(out, m, "jniPickFirsts", "pk.jni.pickFirsts");
+    if len(gradle_model.get(&m.keys, &m.vals, "pk.jni.legacy")) > 0 {
+        out.push_str(",");
+        flag(out, m, "jniLegacyPackaging", "pk.jni.legacy", false);
+    }
+    out.push_str(",\"compileOptions\":{");
     item(out, m, "sourceCompatibility", "co.sourceCompatibility");
     out.push_str(",");
     item(out, m, "targetCompatibility", "co.targetCompatibility");

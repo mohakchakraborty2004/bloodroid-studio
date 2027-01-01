@@ -47,16 +47,11 @@ function project(t) {
 test('a project the graph cannot build goes to Gradle with the reason', t => {
   const {root, build, edit} = project(t)
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
-  edit('feature/build.gradle', "    kotlinOptions { jvmTarget = '17' }\n",
-    "    kotlinOptions { jvmTarget = '17' }\n    flavorDimensions 'tier'\n    productFlavors { free { dimension 'tier' } }\n")
-  const flavors = build()
-  assert.equal(flavors.ok, false)
-  assert.match(flavors.log, /wrapper --console=plain :app:assembleDebug/)
-  assert.match(flavors.log, /:feature: product flavors need Gradle/)
-  edit('feature/build.gradle', "    flavorDimensions 'tier'\n    productFlavors { free { dimension 'tier' } }\n", '')
-  edit('core/build.gradle', "compileSdk 35", "compileSdk 35\n    buildFeatures { viewBinding true }")
-  assert.match(build().log, /:core: Compose, view binding, data binding and AIDL need Gradle[^]*wrapper --console=plain/)
-  edit('core/build.gradle', 'viewBinding true', 'viewBinding false')
+  edit('core/build.gradle', "compileSdk 35", "compileSdk 35\n    buildFeatures { dataBinding true }")
+  const binding = build()
+  assert.equal(binding.ok, false)
+  assert.match(binding.log, /:core: Compose, data binding and AIDL need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
+  edit('core/build.gradle', 'dataBinding true', 'dataBinding false')
   edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    kapt 'com.example:processor:1.0'")
   assert.match(build().log, /wrapper --console=plain/)
   // The graph is off on request, and a single app with a wrapper keeps the wrapper.

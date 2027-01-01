@@ -141,9 +141,22 @@ fn index(x: &mut Xml, p: *mut u8, n: usize) -> bool {
             depth -= 1;
             let at = x.stack[depth];
             if !mem.same(mem.at(p, x.ts[at]), x.te[at] - x.ts[at], mem.at(p, start), stop - start) { return false; }
-            let from = trim_start(p, x.bs[at], open);
+            // Comments around the text are not part of it: <version><!-- v -->1.0<!-- /v --></version>
+            let mut from = trim_start(p, x.bs[at], open);
+            while from + 7 <= open && mem.starts(mem.at(p, from), open - from, "<!--") {
+                let done = mem.seek(p, open, from + 4, "-->");
+                if done >= open { break; }
+                from = trim_start(p, done + 3, open);
+            }
+            let mut to = trim_end(p, from, open);
+            while to >= from + 7 && mem.byte(p, to - 1) == 62 && mem.byte(p, to - 2) == 45 && mem.byte(p, to - 3) == 45 {
+                let mut back = to - 3;
+                while back > from && !mem.starts(mem.at(p, back), to - back, "<!--") { back -= 1; }
+                if !mem.starts(mem.at(p, back), to - back, "<!--") { break; }
+                to = trim_end(p, from, back);
+            }
             x.bs[at] = from;
-            x.be[at] = trim_end(p, from, open);
+            x.be[at] = to;
             x.nx[at] = x.ts.len();
         } else {
             if depth >= 64 || x.ts.len() >= 65536 { return false; }

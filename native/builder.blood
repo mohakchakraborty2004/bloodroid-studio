@@ -18,6 +18,7 @@ mod forge_helper;
 mod forge_zip;
 mod forge_manifest;
 mod forge_res;
+mod forge_binding;
 mod forge_pack;
 mod forge_abi;
 mod forge_graph;
@@ -444,6 +445,38 @@ fn join(req: &str) -> &str {
     "{\"ok\":true}"
 }
 
+fn texts(req: &str, name: &str) -> Vec<&str> {
+    let mut list: Vec<&str> = Vec.new();
+    let mut i = 0;
+    loop {
+        let item = json.at(json.field(req, name), i);
+        if str_len(item) == 0 { break; }
+        list.push(json.unquote(item));
+        i += 1;
+    }
+    list
+}
+
+// View binding classes for the layouts under `res`, written below the
+// private data directory. `layouts` and `namespaces` name the layouts of
+// other modules an `<include>` can point at.
+fn bindings(req: &str) -> &str {
+    let space = json.get(req, "namespace");
+    let out = json.get(req, "out");
+    let data = sys.env("BS_DATA");
+    if !data.starts_with("/") || !out.starts_with(str_concat(data, "/")) || out.contains("/../") || !scaffold.printable(out) ||
+       !scaffold.valid_id(space, false) {
+        return apk.fail("Expected a namespace and an output below the data directory");
+    }
+    let res = texts(req, "res");
+    let layouts = texts(req, "layouts");
+    let spaces = texts(req, "namespaces");
+    if layouts.len() != spaces.len() { return apk.fail("Expected one namespace per layout"); }
+    let error = forge_binding.write(space, &res, out, &layouts, &spaces);
+    if str_len(error) > 0 { return apk.fail(error); }
+    "{\"ok\":true}"
+}
+
 fn main() -> i32 {
     // The detached helper launcher has no request on stdin.
     if str_eq(args_get(1), "forge-helper") {
@@ -470,6 +503,7 @@ fn main() -> i32 {
     else if str_eq(args_get(1), "resources") { println_str(resources(req)); }
     else if str_eq(args_get(1), "code") { println_str(code(req)); }
     else if str_eq(args_get(1), "join") { println_str(join(req)); }
+    else if str_eq(args_get(1), "bindings") { println_str(bindings(req)); }
     else { println_str(json.error("Unknown builder operation")); }
     0
 }
