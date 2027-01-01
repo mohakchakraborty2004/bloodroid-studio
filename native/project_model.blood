@@ -21,6 +21,19 @@ fn byte(s: &str, i: usize) -> i32 { gradle_syntax.byte(s, i) }
 
 fn properties(e: &mut gradle_model.Env) {
     let text = gradle_model.read(e, "gradle.properties");
+    property_lines(e, text);
+}
+
+// The user's own gradle.properties wins over the project's, as in Gradle.
+fn user_properties(e: &mut gradle_model.Env) {
+    let mut home = sys.env("GRADLE_USER_HOME");
+    if len(home) == 0 && len(sys.env("HOME")) > 0 { home = sys.join(sys.env("HOME"), ".gradle"); }
+    if !home.starts_with("/") { return; }
+    let text = sys.read(sys.join(home, "gradle.properties"), 1048576);
+    property_lines(e, text);
+}
+
+fn property_lines(e: &mut gradle_model.Env, text: &str) {
     let n = len(text);
     let mut i: usize = 0;
     while i < n {
@@ -402,16 +415,18 @@ fn shared(sc: &gradle_syntax.Script, all: bool, m: &mut gradle_model.Mod, e: &mu
     }
 }
 
-pub fn load(root: &str) -> Project {
+// `live` reads signing settings: see gradle_model.Env.
+pub fn load(root: &str, live: bool) -> Project {
     let mut e = gradle_model.Env { root: root, pk: Vec.new(), pv: Vec.new(), xk: Vec.new(), xv: Vec.new(), cats: Vec.new(),
         paths: Vec.new(), dirs: Vec.new(), files: Vec.new(), accessors: false, builds: Vec.new(), conv: Vec.new(),
         conv_from: Vec.new(), inputs: Vec.new(), texts: Vec.new(), global: Vec.new(), name: "", scripts: Vec.new(),
         fnn: Vec.new(), fns: Vec.new(), fnd: Vec.new(), fno: Vec.new(), obn: Vec.new(), obs: Vec.new(), obd: Vec.new(),
         gvn: Vec.new(), gvs: Vec.new(), gvd: Vec.new(), plid: Vec.new(), pls: Vec.new(), pld: Vec.new(),
-        exts: Vec.new(), subs: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new() };
+        exts: Vec.new(), subs: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new(), live: live };
     let mut mods: Vec<gradle_model.Mod> = Vec.new();
     let mut rows: Vec<Row> = Vec.new();
     properties(&mut e);
+    if live { user_properties(&mut e); }
     gradle_model.read(&mut e, "gradle/wrapper/gradle-wrapper.properties");
     catalog(&mut e, "libs", "gradle/libs.versions.toml");
     let groovy = gradle_model.read(&mut e, "settings.gradle");
@@ -812,6 +827,9 @@ fn android(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
     out.push_str("{");
     item(out, m, "namespace", "namespace");
     out.push_str(",");
+    let agp = gradle_model.agp_version(e);
+    text(out, "agp", agp, len(agp) > 0);
+    out.push_str(",");
     let sdk = gradle_model.index(&m.keys, "compileSdk");
     let mut level = if sdk < m.keys.len() { m.vals[sdk] } else { "" };
     if level.starts_with("android-") { level = sys.slice(level, 8, len(level)); }
@@ -933,6 +951,8 @@ fn android(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
     flag(out, m, "coreLibraryDesugaringEnabled", "co.desugar", false);
     out.push_str("},\"sourceSets\":");
     source_sets(out, m, e);
+    out.push_str(",\"options\":");
+    option_rows(out, m);
     // Native code, packaging and tests. Left out when a project sets none of it.
     i = 0;
     while i < m.nkey.len() {
@@ -945,12 +965,30 @@ fn android(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
         out.push_str("}");
         i += 1;
     }
-    if m.nkey.len() > 0 {
-        out.push_str("],");
-        // The plugin version decides which NDK is the default.
-        text(out, "agp", gradle_model.agp_version(e), true);
-    }
+    if m.nkey.len() > 0 { out.push_str("]"); }
     out.push_str("}");
+}
+
+// Settings a release build needs, in the order the build files give them. "="
+// starts a list again, "+" adds to it and "?" marks one that could not be read.
+pub fn option_rows(out: &mut String, m: &gradle_model.Mod) {
+    out.push_str("[");
+    let mut i: usize = 0;
+    while i < m.oscope.len() {
+        if i > 0 { out.push_str(","); }
+        out.push_str("{");
+        text(out, "scope", m.oscope[i], true);
+        out.push_str(",");
+        text(out, "name", m.oname[i], true);
+        out.push_str(",");
+        text(out, "op", m.oop[i], true);
+        if len(m.okey[i]) > 0 { out.push_str(","); text(out, "key", m.okey[i], true); }
+        out.push_str(",");
+        text(out, "value", m.ovalue[i], true);
+        out.push_str("}");
+        i += 1;
+    }
+    out.push_str("]");
 }
 
 // One project, in the same shape the Gradle importer writes.

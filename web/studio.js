@@ -175,7 +175,36 @@ function modelDetails() {
   }
   return lines.join('\n')
 }
+// The build variant. Without a choice Studio builds the project's default one.
+const variantKey = () => 'bloodroid.variant:'+project?.root
+const variants = () => model?.variants?.list || []
+function chosenVariant() {
+  const name = $('variant').value
+  return variants().find(v => v.name === name)
+}
+function drawVariants() {
+  const list = variants(), el = $('variant')
+  $('variantBox').hidden = list.length < 2
+  let saved
+  try { saved = localStorage.getItem(variantKey()) } catch { /* private mode */ }
+  el.replaceChildren(...list.map(v => {
+    const option = node('option',v.name)
+    option.value = v.name
+    return option
+  }))
+  el.value = list.some(v => v.name === saved) ? saved : model?.variants?.default || ''
+}
+$('variant').onchange = () => {
+  const name = $('variant').value
+  try {
+    if (name === model?.variants?.default) localStorage.removeItem(variantKey())
+    else localStorage.setItem(variantKey(),name)
+  } catch { /* private mode */ }
+  status('Build variant: '+name)
+  if (tool === 'Build') showTool('Build')
+}
 function drawModel() {
+  drawVariants()
   const el = $('model')
   el.hidden = !model
   if (!model) return
@@ -951,6 +980,7 @@ function showTool(name) {
   }
   if (tool === 'Build') {
     actions.append(button('Build APK',()=>execute('build')))
+    if (variants().length) actions.append(button('Build App Bundle',()=>execute('bundle'),'secondary'))
     if ($('device').value) actions.append(button('Apply changes',()=>execute('apply'),'secondary'))
     if ($('device').value) actions.append(button('View screen',viewScreen,'secondary'))
   }
@@ -1002,9 +1032,12 @@ async function missingTools() {
 }
 async function execute(action,avd,emulatorSerial,auto) {
   if (running) return
-  const build = ['run','debug','build','apply'].includes(action)
+  const bundle = action === 'bundle'
+  const variant = chosenVariant()
+  if (action === 'debug' && variant && !variant.debuggable) return warn(variant.name+' cannot be debugged. Select a debuggable build variant.')
+  const build = ['run','debug','build','bundle','apply'].includes(action)
   const serial = emulatorSerial || $('device').value
-  if (!serial && !['build','emulator'].includes(action)) return requestDevice()
+  if (!serial && !['build','bundle','emulator'].includes(action)) return requestDevice()
   if (mac && build && !auto) {
     const key = project.key
     const missing = await missingTools()
@@ -1012,7 +1045,7 @@ async function execute(action,avd,emulatorSerial,auto) {
     if (missing) return setup.open(missing)
   }
   const buildKey = project.key
-  if (build && !trusted) return trustBuild('Trust & '+action,() => execute(action,avd))
+  if (build && !trusted) return trustBuild('Trust & '+(bundle ? 'build' : action),() => execute(action,avd))
   const emulator = ['emulator','emulator-connect','emulator-stop'].includes(action)
   const destination = emulator ? 'Devices' : ({logcat:'Logcat',debug:'Debug',attach:'Debug'})[action] || 'Build'
   const debugs = destination === 'Debug'
@@ -1031,14 +1064,15 @@ async function execute(action,avd,emulatorSerial,auto) {
     // An automatic Apply builds what was saved and leaves other edited tabs alone.
     if (build && !auto) await saveAll()
     if (!relevant()) return
-    status(build && serial==='@studio' && action!=='build'?'Building and deploying… First install may take several minutes.':action+' in progress…')
-    logs[destination] = build?'Building debug APK…':'Contacting Android tools…'
+    status(build && serial==='@studio' && !['build','bundle'].includes(action)?'Building and deploying… First install may take several minutes.':action+' in progress…')
+    logs[destination] = build?'Building '+(variant?.name || 'debug')+(bundle?' App Bundle…':' APK…'):'Contacting Android tools…'
     // Breakpoints reach the session before the app runs its first line.
     if (debugs) await debugSession.begin()
     if (!relevant()) return
     if (visible()) showTool(destination)
     intelligence.pause()
-    const result = await api('execute',{action,serial,trust:trusted,avd,confirm:action==='emulator-stop'})
+    const result = await api('execute',{action:bundle?'build':action,serial,trust:trusted,avd,confirm:action==='emulator-stop',
+      ...(build && variant && (bundle || variant.name !== model.variants.default) && {variant:variant.name}),...(bundle && {bundle})})
     if (!relevant()) return
     ok = result.ok
     status(ok ? action+' completed' : action+' failed')

@@ -33,7 +33,10 @@ fn call(name: &str, operation: &str, req: &str) -> &str {
     let mut argv: Vec<&str> = Vec.new();
     argv.push(sys.join(sys.env("BS_BIN"), name));
     argv.push(operation);
-    let seconds = if str_eq(operation, "build") { 1500 }
+    // Native code of a large app, and R8, which reads the whole app, take their
+    // time on a small computer.
+    let release = str_len(json.get(req, "variant")) > 0 || json.boolval(req, "bundle");
+    let seconds = if str_eq(operation, "build") { if release { 3900 } else { 1500 } }
         else if str_eq(operation, "import") { 1560 }
         else if str_eq(operation, "execute") { 660 } else { 110 };
     let result = sys.run_group(&argv, sys.env("BS_APP"), req, seconds * 1000, 33554432);
@@ -187,6 +190,7 @@ fn execute(req: &str) -> &str {
     if !build && !emulator && !attach && !str_eq(action, "logcat") && !str_eq(action, "stop") {
         return json.error("Unknown action");
     }
+    if json.boolval(req, "bundle") && !str_eq(action, "build") { return json.error("An App Bundle cannot be installed. Build an APK to run the app."); }
     if build && !json.boolval(req, "trust") {
         return json.error("Confirm that you trust this project's build scripts");
     }
@@ -207,6 +211,8 @@ fn execute(req: &str) -> &str {
         sys.remove(path);
         artifact = call("builder", "build", req);
         if !json.boolval(artifact, "ok") { return artifact; }
+        // A bundle goes to a store. It cannot be installed on a device.
+        if json.boolval(req, "bundle") { return artifact; }
         if !sys.atomic(path, artifact) { return json.error("Could not remember the built APK"); }
         if str_eq(action, "build") { return artifact; }
     } else if !emulator && !sys.is_file(path) {

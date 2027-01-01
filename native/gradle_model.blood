@@ -36,6 +36,9 @@ pub struct Env {
     pub tpk: Vec<&str>, pub tps: Vec<i32>,
     // subprojects/allprojects blocks that plugins of the root project add.
     pub shs: Vec<i32>, pub shn: Vec<usize>, pub shk: Vec<i32>, pub she: Vec<&str>,
+    // True only while signing settings are read: the environment and the
+    // user's own Gradle properties count, and the result is never stored.
+    pub live: bool,
 }
 
 pub struct Mod {
@@ -70,6 +73,10 @@ pub struct Mod {
     pub owner: &str,
     // Variables declared inside a block such as defaultConfig.
     pub locals: Vec<&str>,
+    // Options of a release build: scope, name, "=", "+" or "?", key and value.
+    pub oscope: Vec<&str>, pub oname: Vec<&str>, pub oop: Vec<&str>, pub okey: Vec<&str>, pub ovalue: Vec<&str>,
+    // Variant filters: script, block, the selector's node and the variable frame.
+    pub vf_s: Vec<i32>, pub vf_n: Vec<usize>, pub vf_sel: Vec<usize>, pub vf_env: Vec<&str>,
 }
 
 pub fn new_module(path: &str, dir: &str, file: &str) -> Mod {
@@ -78,7 +85,9 @@ pub fn new_module(path: &str, dir: &str, file: &str) -> Mod {
         fname: Vec.new(), fvalue: Vec.new(), dconf: Vec.new(), djson: Vec.new(), sname: Vec.new(), stype: Vec.new(),
         sop: Vec.new(), spath: Vec.new(), nscope: Vec.new(), nkey: Vec.new(), nval: Vec.new(), vk: Vec.new(), vv: Vec.new(), blocks: Vec.new(), block_why: Vec.new(), wide: Vec.new(), confined: false, depth: 0,
         scope: 0, rname: "", frames: 0, fmark: 0, ret: false, retv: "", probing: 0, owner: "", locals: Vec.new(), applied: Vec.new(), after_s: Vec.new(), after_n: Vec.new(),
-        after_scope: Vec.new(), after_env: Vec.new(), wp_id: Vec.new(), wp_s: Vec.new(), wp_n: Vec.new(), wp_env: Vec.new(), confs: Vec.new(), steps: 0 }
+        after_scope: Vec.new(), after_env: Vec.new(), wp_id: Vec.new(), wp_s: Vec.new(), wp_n: Vec.new(), wp_env: Vec.new(), confs: Vec.new(), steps: 0,
+        oscope: Vec.new(), oname: Vec.new(), oop: Vec.new(), okey: Vec.new(), ovalue: Vec.new(),
+        vf_s: Vec.new(), vf_n: Vec.new(), vf_sel: Vec.new(), vf_env: Vec.new() }
 }
 
 pub fn byte(s: &str, i: usize) -> i32 { gradle_syntax.byte(s, i) }
@@ -293,9 +302,32 @@ pub fn lookup(m: &mut Mod, e: &mut Env, name: &str) -> Val {
     if i < m.vk.len() { return stored(name, m.vv[i]); }
     i = index(&e.xk, name);
     if i < e.xk.len() { return stored(name, e.xv[i]); }
-    i = index(&e.pk, name);
-    if i < e.pk.len() { return val(1, e.pv[i]); }
+    let found = gradle_property(e, name);
+    if found.kind == 1 { return found; }
     val(0, cat("'", name, "' is not defined in the build scripts"))
+}
+
+fn gradle_property(e: &Env, key: &str) -> Val {
+    if e.live {
+        let given = sys.env(str_concat("ORG_GRADLE_PROJECT_", key));
+        if len(given) > 0 { return val(1, given); }
+    }
+    let i = index(&e.pk, key);
+    if i < e.pk.len() { return val(1, e.pv[i]); }
+    val(4, cat("Gradle property '", key, "' is not set in gradle.properties"))
+}
+
+// System.getenv("X"), System.getProperty("x") and their provider forms. The
+// environment never shapes the stored model. Signing settings may use it.
+fn outside(sc: &gradle_syntax.Script, n: usize, name: &str, m: &mut Mod, e: &mut Env) -> Val {
+    if !e.live || arg(sc, n, 0) == 0 { return val(4, "environment variables are not read"); }
+    let key = eval(sc, arg(sc, n, 0), m, e);
+    if !scalar(&key) { return val(0, key.s); }
+    let property = word(" getProperty systemProperty ", name);
+    if property && !str_eq(key.s, "user.home") { return val(4, "system properties are not read"); }
+    let found = sys.env(if property { "HOME" } else { key.s });
+    if len(found) == 0 { return val(4, cat("the environment variable ", key.s, " is not set")); }
+    val(1, found)
 }
 
 pub fn define(m: &mut Mod, e: &mut Env, name: &str, v: &Val, shared: bool) {
@@ -529,7 +561,7 @@ fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
         }
     }
     // The environment of a desktop build is not the environment of CI.
-    if recv != 0 && str_eq(rp, "System") && word(" getenv getProperty ", name) { return val(4, "environment variables are not read"); }
+    if recv != 0 && str_eq(rp, "System") && word(" getenv getProperty ", name) { return outside(sc, n, name, m, e); }
     if recv != 0 && a0 == 0 && body(sc, n) == 0 && word(" get toInt toString toInteger toLong asProvider trim toBoolean getOrNull getAsString asFile getAsFile toFile toList toSet toMutableList toTypedArray asList ", name) {
         let base = eval(sc, recv, m, e);
         if base.kind == 4 && len(base.s) > 0 && str_eq(name, "get") { return val(0, base.s); }
@@ -619,9 +651,7 @@ fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
         let key = eval(sc, a0, m, e);
         if !scalar(&key) { return val(0, ""); }
         if str_eq(name, "gradleProperty") {
-            let i = index(&e.pk, key.s);
-            if i < e.pk.len() { return val(1, e.pv[i]); }
-            return val(4, cat("Gradle property '", key.s, "' is not set in gradle.properties"));
+            return gradle_property(e, key.s);
         }
         let found = lookup(m, e, key.s);
         if found.kind == 0 && !found.s.contains("computed") && str_eq(name, "findProperty") { return val(4, ""); }
@@ -870,7 +900,7 @@ fn fire(m: &mut Mod, e: &mut Env, id: &str) {
             m.wp_id[i] = "";
             let wsc = e.scripts[m.wp_s[i] as usize];
             let env = m.wp_env[i];
-            run_captured(&wsc, m.wp_n[i], 0, env, m, e);
+            run_captured(&wsc, m.wp_n[i], 0, env, "", m, e);
         }
         i += 1;
     }
@@ -1067,6 +1097,218 @@ fn field(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env, scope: 
     m.fvalue.push(c.s);
 }
 
+fn option_name(given: &str) -> &str {
+    let n = prop(given);
+    if str_eq(n, "proguardFile") { return "proguardFiles"; }
+    if str_eq(n, "consumerProguardFile") { return "consumerProguardFiles"; }
+    if word(" resConfig resConfigs ", n) { return "resourceConfigurations"; }
+    if str_eq(n, "addManifestPlaceholders") { return "manifestPlaceholders"; }
+    if str_eq(n, "default") { return "isDefault"; }
+    n
+}
+
+// Settings of a variant that do not change what is read today but decide what
+// a release build does.
+fn is_option(n: &str) -> bool {
+    word(" proguardFiles consumerProguardFiles manifestPlaceholders resourceConfigurations missingDimensionStrategy vectorDrawables isDefault matchingFallbacks ndk crunchPngs pseudoLocalesEnabled optimization ", n)
+}
+
+fn option(m: &mut Mod, scope: &str, name: &str, op: &str, key: &str, value: &str) {
+    m.oscope.push(scope); m.oname.push(name); m.oop.push(op); m.okey.push(key); m.ovalue.push(value);
+}
+
+fn option_value(m: &mut Mod, scope: &str, name: &str, key: &str, v: &Val) -> bool {
+    if scalar(v) { option(m, scope, name, "+", key, v.s); return true; }
+    if v.kind == 4 { option(m, scope, name, "+", key, ""); return true; }
+    if v.kind == 20 && v.flag == 61 { option(m, scope, name, "+", key, v.s); return true; }
+    if v.kind == 13 {
+        let mut i: usize = 0;
+        while i + 1 < v.items.len() {
+            let item = unpack(v.items[i + 1]);
+            if !scalar(&item) { return false; }
+            option(m, scope, name, "+", v.items[i], item.s);
+            i += 2;
+        }
+        return true;
+    }
+    if v.kind != 5 { return false; }
+    let mut i: usize = 0;
+    while i < v.items.len() {
+        let item = unpack(v.items[i]);
+        if item.kind == 0 || !option_value(m, scope, name, key, &item) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Records one option statement. What cannot be read is recorded as unknown
+// with its text: a build that needs the option then refuses by name, and a
+// build that does not is unaffected. Nothing here makes a project unread.
+fn options(sc: &gradle_syntax.Script, st: usize, scope: &str, name: &str, how: &str, m: &mut Mod, e: &mut Env) {
+    let reasons = m.reasons.len();
+    let wide = m.wide.len();
+    let assign = kind(sc, st) == 10;
+    let target = child(sc, st, 0);
+    let mut ok = m.probing == 0;
+    let mut key = "";
+    if ok {
+        let indexed = assign && kind(sc, target) == 14;
+        if indexed {
+            let k = eval(sc, child(sc, target, 1), m, e);
+            if scalar(&k) { key = k.s; } else { ok = false; }
+        }
+        let from = m.oop.len();
+        if !indexed && ((assign && sc.nodes[st].flag == 0) || str_eq(how, "set") || str_eq(how, "clear")) { option(m, scope, name, "=", "", ""); }
+        let mut c = child(sc, st, 1);
+        let keyed = str_eq(how, "put") || str_eq(name, "missingDimensionStrategy");
+        if ok && keyed && c != 0 {
+            let k = eval(sc, c, m, e);
+            if scalar(&k) { key = k.s; } else { ok = false; }
+            c = sc.nodes[c].next;
+        }
+        while ok && c != 0 {
+            if kind(sc, c) != 1 {
+                let v = eval(sc, c, m, e);
+                ok = option_value(m, scope, name, key, &v);
+            }
+            c = if assign { 0 } else { sc.nodes[c].next };
+        }
+        while !ok && m.oop.len() > from { m.oscope.pop(); m.oname.pop(); m.oop.pop(); m.okey.pop(); m.ovalue.pop(); }
+    }
+    if !ok { option(m, scope, name, "?", "", cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), ": ", quoted(sc, st))); }
+    while m.reasons.len() > reasons { m.reasons.pop(); }
+    while m.wide.len() > wide { m.wide.pop(); }
+}
+
+// A statement about options below `place`, which is "scope|prefix":
+// `excludes += "x"`, `resources.pickFirsts.add("x")`, `resources { }`.
+fn option_at(sc: &gradle_syntax.Script, st: usize, place: &str, h: &str, m: &mut Mod, e: &mut Env) {
+    let bar = find(place, 0, "|");
+    let scope = sub(place, 0, bar);
+    let prefix = sub(place, bar + 1, len(place));
+    let inner = body(sc, st);
+    let mut name = h;
+    let mut how = "";
+    let last = tail(h);
+    if word(" add addAll put putAll set clear plusAssign ", last) && kind(sc, st) == 6 {
+        how = if str_eq(last, "set") || str_eq(last, "clear") { last } else if str_eq(last, "put") { last } else { "add" };
+        name = sub(h, 0, if len(h) > len(last) { len(h) - len(last) - 1 } else { 0 });
+    } else if last.starts_with("set") && len(last) > 3 && upper(byte(last, 3)) { how = "set"; }
+    if len(name) > 0 {
+        let end = option_name(tail(name));
+        name = str_concat(sub(name, 0, len(name) - len(tail(name))), end);
+    }
+    let full = if len(prefix) == 0 { name } else if len(name) == 0 { prefix } else { cat(prefix, ".", name) };
+    if inner != 0 && arg(sc, st, 0) == 0 && len(how) == 0 { quiet_run(sc, inner, 65, cat(scope, "|", full), m, e); return; }
+    options(sc, st, scope, full, how, m, e);
+}
+
+fn quiet_run(sc: &gradle_syntax.Script, block: usize, scope: i32, name: &str, m: &mut Mod, e: &mut Env) {
+    let reasons = m.reasons.len();
+    let wide = m.wide.len();
+    run(sc, block, scope, name, m, e);
+    while m.reasons.len() > reasons { m.reasons.pop(); }
+    while m.wide.len() > wide { m.wide.pop(); }
+}
+
+fn is_disabled(m: &Mod, name: &str) -> bool {
+    let mut i: usize = 0;
+    while i < m.oscope.len() {
+        if str_eq(m.oscope[i], "variants") && str_eq(m.ovalue[i], name) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// 1 when the selector of beforeVariants(selector().withBuildType("x")) takes
+// this variant, 0 when not, -1 when it cannot be read.
+fn selected(sc: &gradle_syntax.Script, n: usize, name: &str, build_type: &str, flavors: &Vec<&str>, m: &mut Mod, e: &mut Env) -> i32 {
+    if kind(sc, n) != 6 { return -1; }
+    let callee = child(sc, n, 0);
+    let what = text(sc, callee);
+    if kind(sc, callee) == 4 { return if str_eq(what, "selector") { 1 } else { -1 }; }
+    if kind(sc, callee) != 5 { return -1; }
+    let base = selected(sc, child(sc, callee, 0), name, build_type, flavors, m, e);
+    if base != 1 || str_eq(what, "all") { return base; }
+    let a = eval(sc, arg(sc, n, 0), m, e);
+    if str_eq(what, "withBuildType") && scalar(&a) { return yes(str_eq(a.s, build_type)); }
+    if str_eq(what, "withName") && scalar(&a) { return yes(str_eq(a.s, name)); }
+    if str_eq(what, "withFlavor") {
+        if a.kind == 13 && a.items.len() == 2 { return yes(has(flavors, unpack(a.items[1]).s)); }
+        let b = eval(sc, arg(sc, n, 1), m, e);
+        if scalar(&b) { return yes(has(flavors, b.s)); }
+    }
+    -1
+}
+
+// Every variant of an app, `freeDebug` and so on, and the filters over them.
+fn filter_variants(m: &mut Mod, e: &mut Env) {
+    if m.vf_n.len() == 0 { return; }
+    let mut rows: Vec<&str> = Vec.new();
+    rows.push("");
+    let mut d: usize = 0;
+    while d < m.dims.len() {
+        let mut next: Vec<&str> = Vec.new();
+        let mut r: usize = 0;
+        while r < rows.len() {
+            let mut f: usize = 0;
+            while f < m.flavors.len() {
+                let dim = get(&m.keys, &m.vals, cat("fl.", m.flavors[f], ".dimension"));
+                if (str_eq(dim, m.dims[d]) || (len(dim) == 0 && m.dims.len() == 1)) && next.len() < 4096 {
+                    next.push(if len(rows[r]) == 0 { m.flavors[f] } else { cat(rows[r], " ", m.flavors[f]) });
+                }
+                f += 1;
+            }
+            r += 1;
+        }
+        rows = next;
+        d += 1;
+    }
+    let mut types: Vec<&str> = Vec.new();
+    types.push("debug"); types.push("release");
+    let mut i: usize = 0;
+    while i < m.types.len() { unique(&mut types, m.types[i]); i += 1; }
+    i = 0;
+    while i < rows.len() * types.len() {
+        let ty = types[i % types.len()];
+        let row = rows[i / types.len()];
+        i += 1;
+        let mut flavors: Vec<&str> = Vec.new();
+        let mut flavor = "";
+        let mut at: usize = 0;
+        while at < len(row) {
+            let end = find(row, at, " ");
+            let one = sub(row, at, end);
+            flavor = if len(flavor) == 0 { one } else { str_concat(flavor, upper_first(one)) };
+            flavors.push(one);
+            at = end + 1;
+        }
+        let name = if len(flavor) == 0 { ty } else { str_concat(flavor, upper_first(ty)) };
+        let mut k: usize = 0;
+        while k < m.vf_n.len() {
+            let sc = e.scripts[m.vf_s[k] as usize];
+            let take = if m.vf_sel[k] == 0 { 1 } else { selected(&sc, m.vf_sel[k], name, ty, &flavors, m, e) };
+            if take == 1 {
+                let before = m.reasons.len();
+                let wide = m.wide.len();
+                run_captured(&sc, m.vf_n[k], 64, m.vf_env[k], cat(name, "|", cat(ty, "|", cat(flavor, "|", row))), m, e);
+                if m.reasons.len() > before && !is_disabled(m, name) { option(m, "android", "variantFilter", "?", "", m.reasons[before]); }
+                while m.reasons.len() > before { m.reasons.pop(); }
+                while m.wide.len() > wide { m.wide.pop(); }
+            } else if take < 0 { option(m, "android", "variantFilter", "?", "", cat(sc.file, ": a variant selector is not understood", "")); }
+            k += 1;
+        }
+    }
+}
+
+fn part(s: &str, at: usize) -> &str {
+    let mut i: usize = 0;
+    let mut n: usize = 0;
+    while n < at { i = find(s, i, "|") + 1; n += 1; }
+    if i > len(s) { return ""; }
+    sub(s, i, find(s, i, "|"))
+}
+
 fn ignored_variant(p: &str) -> bool {
     word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest shaders multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
 }
@@ -1080,7 +1322,10 @@ fn variant(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut E
         return;
     }
     if str_eq(p, "buildConfigField") || str_eq(p, "resValue") { field(sc, st, m, e, scope, p); return; }
-    if setting_head(sc, st, h, scope, m, e) { return; }
+    // A native filter shapes the release as well as the build of the code.
+    let known = is_option(option_name(first)) || is_option(option_name(p)) || (e.live && str_eq(first, "signingConfig"));
+    if known { option_at(sc, st, str_concat(scope, "|"), h, m, e); }
+    if setting_head(sc, st, h, scope, m, e) || known { return; }
     if ignored_variant(first) || ignored_variant(p) { return; }
     why(m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)));
 }
@@ -1142,6 +1387,15 @@ fn copy_type(m: &mut Mod, from: &str, name: &str) {
         }
         i += 1;
     }
+    let all = m.oscope.len();
+    i = 0;
+    while i < all {
+        if str_eq(m.oscope[i], scope) {
+            let on = m.oname[i]; let oo = m.oop[i]; let ok = m.okey[i]; let ov = m.ovalue[i];
+            option(m, target, on, oo, ok, ov);
+        }
+        i += 1;
+    }
 }
 
 fn build_type(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut Env, name: &str) {
@@ -1153,7 +1407,9 @@ fn build_type(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
     }
     if str_eq(p, "initWith") { init_with(sc, st, m, name); return; }
     if str_eq(p, "buildConfigField") || str_eq(p, "resValue") { field(sc, st, m, e, str_concat("buildType:", name), p); return; }
-    if setting_head(sc, st, h, str_concat("buildType:", name), m, e) { return; }
+    let known = is_option(option_name(lead(h))) || is_option(option_name(p)) || (e.live && str_eq(p, "signingConfig"));
+    if known { option_at(sc, st, cat("buildType:", name, "|"), h, m, e); }
+    if setting_head(sc, st, h, str_concat("buildType:", name), m, e) || known { return; }
     if ignored_variant(prop(lead(h))) || ignored_variant(p) || str_eq(p, "postprocessing") { return; }
     why(m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)));
 }
@@ -1430,8 +1686,29 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         let p = prop(h);
         if (str_eq(p, "sourceCompatibility") || str_eq(p, "targetCompatibility")) && !is_android(m) { java_level(sc, st, m, e, str_concat("java.", p), str_concat("java.", p)); }
     }
-    else if scope == 41 || scope == 42 { }
-    else if scope == 60 { setting_in(sc, st, h, lead_bar(name), rest_bar(name), m, e); }
+    else if scope == 70 { setting_in(sc, st, h, lead_bar(name), rest_bar(name), m, e); }
+    else if scope == 65 { option_at(sc, st, name, h, m, e); }
+    else if scope == 60 {
+        let item = if h.contains(".") { lead(h) } else { element(sc, st, h, m, e) };
+        if e.live && len(item) > 0 {
+            if !is_signer(m, item) { option(m, str_concat("signing:", item), "declared", "+", "", "true"); }
+            if h.contains(".") { option_at(sc, st, cat("signing:", item, "|"), rest(h), m, e); }
+            else { quiet_run(sc, element_body(sc, st), 61, item, m, e); }
+        } else if e.live && word(" all configureEach ", h) { }
+        else if e.live { option(m, "android", "signingConfigs", "?", "", cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), ": ", quoted(sc, st))); }
+    }
+    else if scope == 61 { if e.live { option_at(sc, st, cat("signing:", name, "|"), h, m, e); } }
+    else if scope == 64 {
+        // `enable = false` of beforeVariants, `ignore = true` of variantFilter.
+        let p = prop(h);
+        if word(" enable enabled ignore ", p) && !h.contains(".") {
+            let v = eval(sc, value_node(sc, st), m, e);
+            let t = truth(&v);
+            if t < 0 || v.kind == 22 || m.probing > 0 { why(m, sc, st, cat("a variant filter cannot be read: ", quoted(sc, st), "")); }
+            else if (t == 1) == str_eq(p, "ignore") && !is_disabled(m, part(name, 0)) { option(m, "variants", "disabled", "+", "", part(name, 0)); }
+        }
+    }
+    else if scope == 66 || scope == 41 || scope == 42 { }
     else { why(m, sc, st, cat("build logic is not understood: ", quoted(sc, st), "")); }
 }
 
@@ -1474,6 +1751,7 @@ fn components(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
     }
     if !word(" onVariants beforeVariants ", h) || inner == 0 { return; }
     let t = sub(sc.s, sc.nodes[inner].a, extent(sc, inner));
+    if str_eq(h, "beforeVariants") && t.contains("enable") { queue_filter(sc, inner, arg(sc, st, 0), m); }
     let apis = " addGeneratedSourceDirectory addStaticSourceDirectory registerJavaGeneratingTask registerResGeneratingTask registerGeneratedResFolders transformClassesWith toTransform resValues manifestPlaceholders versionCode.set versionName.set ";
     let mut start: usize = 1;
     while start < len(apis) {
@@ -1556,6 +1834,11 @@ fn dimensions(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
         } else { blame(m, sc, st, "flavorDimensions", &v); }
         c = if kind(sc, st) == 10 { 0 } else { sc.nodes[c].next };
     }
+}
+
+fn queue_filter(sc: &gradle_syntax.Script, block: usize, selector: usize, m: &mut Mod) {
+    if !has(&m.plugins, "com.android.application") || sc.id < 0 { return; }
+    m.vf_s.push(sc.id); m.vf_n.push(block); m.vf_sel.push(selector); m.vf_env.push(capture(m));
 }
 
 // Packaging rules: the files of libraries that stay out of the APK, that are
@@ -1642,7 +1925,13 @@ fn android(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut E
     if str_eq(p, "compileSdkPreview") { store(sc, st, m, e, "compileSdk", "compileSdk"); return; }
     if str_eq(p, "compileSdkMinor") && !dotted { store(sc, st, m, e, "compileSdkMinor", "compileSdkMinor"); return; }
     if str_eq(first, "flavorDimensions") { dimensions(sc, st, m, e); return; }
-    if setting_head(sc, st, h, "", m, e) { return; }
+    if option_block(first) { option_at(sc, st, "android|", if dotted { cat(option_root(first), ".", rest(h)) } else { option_root(first) }, m, e); }
+    if setting_head(sc, st, h, "", m, e) || option_block(first) { return; }
+    if str_eq(h, "variantFilter") && inner != 0 { queue_filter(sc, inner, 0, m); return; }
+    if str_eq(first, "signingConfigs") && e.live {
+        if dotted { dispatch(sc, st, 60, "", rest(h), m, e); } else { quiet_run(sc, inner, 60, "", m, e); }
+        return;
+    }
     if ignored_android(first) { return; }
     script(sc, st, h, m, e);
 }
@@ -2480,10 +2769,11 @@ pub fn finish(m: &mut Mod, e: &mut Env) {
     while a < m.after_s.len() && a < 64 {
         let asc = e.scripts[m.after_s[a] as usize];
         let env = m.after_env[a];
-        run_captured(&asc, m.after_n[a], m.after_scope[a], env, m, e);
+        run_captured(&asc, m.after_n[a], m.after_scope[a], env, "", m, e);
         a += 1;
     }
     if has(&m.plugins, "androidx.baselineprofile") { baseline_profile(m); }
+    filter_variants(m, e);
     if is_android(m) && str_eq(get(&m.keys, &m.vals, "bf.viewBinding"), "true") {
         // The generated binding classes extend a class of this library.
         let agp = agp_version(e);
@@ -2552,14 +2842,14 @@ fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &
     let wide = len(scope) == 0;
     if wide && word(" lint lintOptions ", first) {
         if h.contains(".") { setting_in(sc, st, rest(h), "lint", "", m, e); }
-        else { run(sc, body(sc, st), 60, "lint|", m, e); }
+        else { run(sc, body(sc, st), 70, "lint|", m, e); }
         return true;
     }
     if word(" externalNativeBuild packaging packagingOptions testOptions ", first) || (!wide && str_eq(first, "ndk")) || (wide && str_eq(first, "prefab")) {
         let group = if str_eq(first, "packagingOptions") { "packaging" } else { first };
         let at = if word(" packaging testOptions ", group) { "" } else { scope };
         if h.contains(".") { setting_in(sc, st, rest(h), group, at, m, e); }
-        else { run(sc, body(sc, st), 60, cat(group, "|", at), m, e); }
+        else { run(sc, body(sc, st), 70, cat(group, "|", at), m, e); }
         return true;
     }
     if (wide && word(" ndkVersion ndkPath testNamespace testBuildType ", p)) || (!wide && word(" testInstrumentationRunner testApplicationId ", p)) {
@@ -2643,7 +2933,7 @@ fn setting_in(sc: &gradle_syntax.Script, st: usize, h: &str, group: &str, scope:
         (str_eq(group, "packaging") && word(" jniLibs resources dex ", first)) || (str_eq(group, "testOptions") && str_eq(first, "unitTests"));
     if nested {
         if h.contains(".") { setting_in(sc, st, rest(h), first, scope, m, e); }
-        else { run(sc, body(sc, st), 60, cat(first, "|", scope), m, e); }
+        else { run(sc, body(sc, st), 70, cat(first, "|", scope), m, e); }
         return;
     }
     if str_eq(group, "lint") {
@@ -2694,7 +2984,7 @@ fn setting_in(sc: &gradle_syntax.Script, st: usize, h: &str, group: &str, scope:
         let item = element(sc, st, h, m, e);
         if len(item) > 0 {
             add_setting(m, scope, "prefab", item);
-            run(sc, element_body(sc, st), 60, cat(str_concat("prefab:", item), "|", scope), m, e);
+            run(sc, element_body(sc, st), 70, cat(str_concat("prefab:", item), "|", scope), m, e);
             return;
         }
     }
@@ -2715,7 +3005,7 @@ fn capture(m: &Mod) -> &str {
     pack(&v)
 }
 
-fn run_captured(sc: &gradle_syntax.Script, block: usize, scope: i32, env: &str, m: &mut Mod, e: &mut Env) {
+fn run_captured(sc: &gradle_syntax.Script, block: usize, scope: i32, env: &str, name: &str, m: &mut Mod, e: &mut Env) {
     let mark = m.vk.len();
     let fmark = m.fmark;
     let owner = m.owner;
@@ -2727,7 +3017,7 @@ fn run_captured(sc: &gradle_syntax.Script, block: usize, scope: i32, env: &str, 
         m.fmark = mark;
         m.owner = v.s;
     }
-    run(sc, block, scope, "", m, e);
+    run(sc, block, scope, name, m, e);
     m.ret = false;
     if len(env) > 0 {
         truncate(m, mark);
@@ -2743,7 +3033,7 @@ pub fn replay(m: &mut Mod, e: &mut Env) {
     while i < e.shn.len() {
         let rsc = e.scripts[e.shs[i] as usize];
         let env = e.she[i];
-        run_captured(&rsc, e.shn[i], 0, env, m, e);
+        run_captured(&rsc, e.shn[i], 0, env, "", m, e);
         i += 1;
     }
 }
@@ -2911,7 +3201,7 @@ fn find_fn(e: &Env, name: &str, nargs: usize, property: bool, bare: bool) -> usi
             let mut foreign = false;
             if bare && (fsc.nodes[node].flag & 1) != 0 {
                 let rt = tail(text(&fsc, child(&fsc, node, 2)));
-                foreign = type_scope(rt) < 0 && ob_index(e, rt) == e.obn.len() && !word(" String Any T Int Boolean List Map File Provider ", rt);
+                foreign = receiver_scope(e, text(&fsc, child(&fsc, node, 2))) < 0 && ob_index(e, rt) == e.obn.len() && !word(" String Any T Int Boolean List Map File Provider Properties ", rt);
             }
             if !foreign && ((fsc.nodes[node].flag & 2) != 0) == property {
                 if nargs <= count(&fsc, child(&fsc, node, 0)) { return i; }
@@ -2920,6 +3210,13 @@ fn find_fn(e: &Env, name: &str, nargs: usize, property: bool, bare: bool) -> usi
         }
     }
     best
+}
+
+// The receiver of an extension function. Containers of signing settings count
+// only while those settings are read.
+fn receiver_scope(e: &Env, ty: &str) -> i32 {
+    if e.live && ty.contains("NamedDomainObjectContainer") && (ty.contains("SigningConfig") || !ty.contains("<")) { return 60; }
+    type_scope(ty)
 }
 
 // Which receiver a type names, or -1.
@@ -3033,6 +3330,7 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "rootDir") { return val(1, e.root); }
         if str_eq(name, "projectDirectory") { return val(1, project_dir(m, e, sname)); }
         if str_eq(name, "isolated") { return recv(0, sname); }
+        if str_eq(name, "properties") { return recv(66, ""); }
         if str_eq(name, "layout") { return recv(47, sname); }
         if str_eq(name, "buildFile") && !str_eq(sname, "root") && len(m.file) > 0 { return val(1, sys.join(e.root, m.file)); }
         if word(" tasks logger gradle configurations buildDir objects components buildscript repositories resources ant state parent subprojects allprojects childProjects artifacts buildDirectory ", name) { return sink(); }
@@ -3047,11 +3345,14 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "kotlinOptions") { return recv(9, ""); }
         if str_eq(name, "sourceSets") { return recv(10, ""); }
         if str_eq(name, "namespace") || str_eq(name, "compileSdk") { return key_value(m, name); }
+        if str_eq(name, "signingConfigs") { return recv(60, ""); }
+        if option_block(name) { return recv(65, str_concat("android|", option_root(name))); }
         if ignored_android(name) || str_eq(name, "flavorDimensionList") { return sink(); }
         return val(0, "");
     }
     if scope == 2 {
         if word(" applicationId minSdk targetSdk versionCode versionName ", name) { return key_value(m, str_concat("dc.", name)); }
+        if is_option(option_name(name)) { return recv(65, str_concat("defaultConfig|", option_name(name))); }
         if ignored_variant(name) { return sink(); }
         return val(0, "");
     }
@@ -3064,6 +3365,7 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
             if v.kind == 4 { return boolean(str_eq(prop(name), "debuggable") && str_eq(sname, "debug")); }
             return v;
         }
+        if is_option(option_name(name)) { return recv(65, cat(if scope == 4 { "buildType:" } else { "flavor:" }, sname, str_concat("|", option_name(name)))); }
         if ignored_variant(name) { return sink(); }
         return val(0, "");
     }
@@ -3071,6 +3373,35 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "compilerOptions") { return recv(9, ""); }
         if str_eq(name, "sourceSets") { return recv(30, ""); }
         return val(0, "");
+    }
+    if scope == 60 {
+        if !e.live { return sink(); }
+        return if str_eq(name, "debug") || is_signer(m, name) { recv(61, name) } else { val(0, "") };
+    }
+    if scope == 61 { return if str_eq(name, "name") { val(1, sname) } else { val(0, "") }; }
+    if scope == 65 { return recv(65, if sname.ends_with("|") { str_concat(sname, name) } else { cat(sname, ".", name) }); }
+    if scope == 64 {
+        if str_eq(name, "name") { return val(1, part(sname, 0)); }
+        if str_eq(name, "buildType") { return val(1, part(sname, 1)); }
+        if str_eq(name, "flavorName") { return val(1, part(sname, 2)); }
+        if word(" flavors productFlavors ", name) {
+            let mut out = val(5, "");
+            let row = part(sname, 3);
+            let mut at: usize = 0;
+            while at < len(row) {
+                let end = find(row, at, " ");
+                let one = sub(row, at, end);
+                // (dimension, flavor) for the variant API, the name for variantFilter.
+                let mut pair = val(13, "");
+                pair.items.push("name"); pair.items.push(one);
+                pair.items.push("first"); pair.items.push(get(&m.keys, &m.vals, cat("fl.", one, ".dimension")));
+                pair.items.push("second"); pair.items.push(one);
+                out.items.push(pack(&pair));
+                at = end + 1;
+            }
+            return out;
+        }
+        return sink();
     }
     if scope == 30 { return recv(31, name); }
     if scope == 31 {
@@ -3102,9 +3433,9 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "settingsDirectory") { return val(1, e.root); }
         return sink();
     }
-    if scope == 60 {
+    if scope == 70 {
         let group = lead_bar(sname);
-        if word(" cmake ndkBuild jniLibs unitTests resources dex ", name) && word(" externalNativeBuild packaging testOptions ", group) { return recv(60, cat(name, "|", rest_bar(sname))); }
+        if word(" cmake ndkBuild jniLibs unitTests resources dex ", name) && word(" externalNativeBuild packaging testOptions ", group) { return recv(70, cat(name, "|", rest_bar(sname))); }
         // Reading back what was set is not followed. It is reported, never dropped.
         return val(0, "");
     }
@@ -3429,9 +3760,14 @@ fn name_value(sc: &gradle_syntax.Script, n: usize, t: &str, m: &mut Mod, e: &mut
     let f = find_fn(e, t, 0, true, true);
     if f < e.fnn.len() { return invoke_fn(sc, 0, f, &val(0, ""), m, e, true); }
     if ob_index(e, t) < e.obn.len() { return val(14, t); }
-    let mine = here(m);
-    let v = member(&mine, t, m, e);
-    if v.kind != 0 { return v; }
+    if str_eq(t, "signingConfigs") { return recv(60, ""); }
+    // Option blocks know any name, so the project's own names come first.
+    let open = m.scope == 65 || m.scope == 61;
+    if !(open && word(" project rootProject providers layout rootDir projectDir isolated ", t)) {
+        let mine = here(m);
+        let v = member(&mine, t, m, e);
+        if v.kind != 0 { return v; }
+    }
     if m.scope != 0 {
         let top = recv(0, "");
         let v2 = member(&top, t, m, e);
@@ -3478,6 +3814,7 @@ fn state(m: &Mod, e: &Env) -> i64 {
     h = mix(h, &m.fvalue); h = mix(h, &m.dconf); h = mix(h, &m.djson); h = mix(h, &m.sname); h = mix(h, &m.stype);
     h = mix(h, &m.sop); h = mix(h, &m.spath); h = mix(h, &m.vk); h = mix(h, &m.vv); h = mix(h, &m.blocks);
     h = mix(h, &m.reasons); h = mix(h, &m.applied); h = mix(h, &m.confs); h = mix(h, &e.exts); h = mix(h, &e.xk); h = mix(h, &e.xv);
+    if e.live { h = mix(h, &m.oscope); h = mix(h, &m.ovalue); }
     h = (h * 31 + (m.after_n.len() + m.wp_n.len() * 7 + e.shn.len() * 13 + e.fnn.len() * 17) as i64) % 1000000007;
     h
 }
@@ -3568,7 +3905,7 @@ fn invoke_args(f: usize, pos: &Vec<&str>, nk: &Vec<&str>, nv: &Vec<&str>, ty: &s
     if base.kind == 0 && (fsc.nodes[fnode].flag & 1) != 0 {
         // An extension of a type outside the model, such as Lint or Test.
         let rt = tail(text(&fsc, child(&fsc, fnode, 2)));
-        if type_scope(rt) < 0 && ob_index(e, rt) == e.obn.len() && !word(" String Any T Int Boolean List Map File Provider ", rt) { return sink(); }
+        if receiver_scope(e, text(&fsc, child(&fsc, fnode, 2))) < 0 && ob_index(e, rt) == e.obn.len() && !word(" String Any T Int Boolean List Map File Provider Properties ", rt) { return sink(); }
     }
     let plist = child(&fsc, fnode, 0);
     let mark = m.vk.len();
@@ -3609,7 +3946,7 @@ fn invoke_args(f: usize, pos: &Vec<&str>, nk: &Vec<&str>, nv: &Vec<&str>, ty: &s
     if base.kind == 20 { scope = base.flag; sname = base.s; }
     else if base.kind != 0 { m.vk.push("this"); m.vv.push(pack(base)); }
     else if (fsc.nodes[fnode].flag & 1) != 0 {
-        let s = type_scope(text(&fsc, child(&fsc, fnode, 2)));
+        let s = receiver_scope(e, text(&fsc, child(&fsc, fnode, 2)));
         if s >= 0 && s != scope { scope = s; sname = ""; }
     }
     let owner = m.owner;
@@ -3821,11 +4158,9 @@ fn scope_method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: 
         if str_eq(name, "gradleProperty") && a0 != 0 {
             let key = eval(sc, a0, m, e);
             if !scalar(&key) { return val(0, ""); }
-            let i = index(&e.pk, key.s);
-            if i < e.pk.len() { return val(1, e.pv[i]); }
-            return val(4, cat("Gradle property '", key.s, "' is not set in gradle.properties"));
+            return gradle_property(e, key.s);
         }
-        if word(" environmentVariable systemProperty ", name) { return val(4, "environment variables are not read"); }
+        if word(" environmentVariable systemProperty ", name) { return outside(sc, n, name, m, e); }
         if str_eq(name, "exec") && body(sc, n) != 0 { return exec(sc, body(sc, n), m, e); }
         if str_eq(name, "fileContents") && a0 != 0 {
             let f = eval(sc, a0, m, e);
@@ -3875,8 +4210,45 @@ fn scope_method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: 
         }
     }
     if s == 43 { return sink(); }
+    if s == 0 && str_eq(name, "getProperties") && a0 == 0 { return recv(66, ""); }
+    if s == 66 {
+        // project.properties.getOrDefault("key", "value")
+        if a0 == 0 { return val(0, ""); }
+        let key = eval(sc, a0, m, e);
+        if !scalar(&key) { return val(0, ""); }
+        let found = lookup(m, e, key.s);
+        if word(" containsKey contains ", name) { return boolean(found.kind != 0); }
+        if found.kind != 0 || found.s.contains("computed") { return found; }
+        if str_eq(name, "getOrDefault") { return eval(sc, arg(sc, n, 1), m, e); }
+        if str_eq(name, "get") { return val(4, ""); }
+        return val(0, "");
+    }
+    if s == 60 && word(" getByName named findByName maybeCreate create register getAt ", name) && a0 != 0 {
+        let key = eval(sc, a0, m, e);
+        if !scalar(&key) { return val(0, key.s); }
+        if str_eq(name, "findByName") && e.live && !str_eq(key.s, "debug") && !is_signer(m, key.s) { return val(4, ""); }
+        return recv(61, key.s);
+    }
     val(0, "")
 }
+
+fn is_signer(m: &Mod, name: &str) -> bool {
+    let mut i: usize = 0;
+    let scope = str_concat("signing:", name);
+    while i < m.oscope.len() {
+        if str_eq(m.oscope[i], scope) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn option_root(name: &str) -> &str {
+    if str_eq(name, "packagingOptions") { return "packaging"; }
+    if str_eq(name, "aaptOptions") { return "androidResources"; }
+    name
+}
+
+fn option_block(name: &str) -> bool { word(" packaging packagingOptions androidResources aaptOptions bundle splits dynamicFeatures assetPacks ", name) }
 
 fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut Mod, e: &mut Env) -> Val {
     let a0 = arg(sc, n, 0);
@@ -3884,6 +4256,7 @@ fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut M
     let block = body(sc, n);
     if base.kind == 22 { return sink(); }
     if base.kind == 0 { return copy(base); }
+    if str_eq(name, "orEmpty") && a0 == 0 { return if base.kind == 4 { val(1, "") } else { copy(base) }; }
     if block != 0 && word(" let also run apply takeIf takeUnless ", name) {
         let mark = m.vk.len();
         let mut scope = m.scope;
@@ -4189,6 +4562,10 @@ fn bare(sc: &gradle_syntax.Script, n: usize, name: &str, m: &mut Mod, e: &mut En
             return val(0, "");
         }
         return v;
+    }
+    if str_eq(name, "getDefaultProguardFile") && a0 != 0 {
+        let v = eval(sc, a0, m, e);
+        return if scalar(&v) { val(1, str_concat("default:", v.s)) } else { val(0, v.s) };
     }
     if word(" emptyList emptySet mutableListOf ArrayList ", name) && a0 == 0 { return val(5, ""); }
     if word(" emptyMap mutableMapOf HashMap LinkedHashMap ", name) && a0 == 0 { return val(13, ""); }
@@ -4598,7 +4975,7 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         let f = find_fn(e, cname, count(sc, st) - 1, false, false);
         if f < e.fnn.len() {
             let fsc = e.scripts[e.fns[f] as usize];
-            if (fsc.nodes[e.fnd[f]].flag & 1) != 0 && type_scope(text(&fsc, child(&fsc, e.fnd[f], 2))) == base.flag {
+            if (fsc.nodes[e.fnd[f]].flag & 1) != 0 && receiver_scope(e, text(&fsc, child(&fsc, e.fnd[f], 2))) == base.flag {
                 invoke_fn(sc, st, f, &base, m, e, false);
                 return true;
             }
@@ -4608,6 +4985,13 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         return true;
     }
     if base.kind == 0 { return false; }
+    // `file.withInputStream { props.load(it) }`: the block holds statements.
+    let opens = (base.kind == 1 || base.kind == 3) && word(" withInputStream withReader ", cname);
+    if block != 0 && (opens || (base.kind == 26 && word(" use withCloseable withStream withReader ", cname))) {
+        let source = if opens { val(26, base.s) } else { copy(&base) };
+        bind_run(sc, block, scope, name, pack(&source), "", m, e);
+        return true;
+    }
     let v = method(sc, st, &base, cname, m, e);
     if v.kind == 0 { why(m, sc, st, cat("build logic is not understood: ", quoted(sc, st), "")); }
     true

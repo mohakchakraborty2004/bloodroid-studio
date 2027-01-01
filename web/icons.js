@@ -9,6 +9,7 @@ const strokes = {
   folder:'M3 19V5h7l3 3h8v11z',
   file:'M5 3h9l5 5v13H5zM14 3v5h5M8 13h8M8 17h6',
   save:'M4 3h13l4 4v14H3V3zM7 3v6h9V3M7 21v-8h10v8',
+  layers:'M12 3 2 8l10 5 10-5zM2 13l10 5 10-5',
   hammer:'M3 19 13 9l2 2L5 21zM9 5l3-3 9 9-3 3z',
   phone:'M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4',
   play:'M6 4v16l14-8z',stop:'M5 5h14v14H5Z',

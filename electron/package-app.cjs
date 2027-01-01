@@ -17,6 +17,8 @@ const assets = [
   'forge/ForgeTest.java', 'forge/ForgeTestJUnit4.java', 'forge/ForgeTestPlatform.java', 'forge/ForgeMockable.java',
   'forge/ForgeHelper.java', 'forge/ForgeSign.java', 'forge/ForgeMerge.java',
   'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java',
+  // Release builds: R8 or D8 over the whole app, and App Bundles.
+  'forge/ForgeShrink.java', 'forge/ForgeBundle.java',
 ]
 
 function stageApp(root, app, bin, platform = 'linux') {

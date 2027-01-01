@@ -25,7 +25,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
     'template/MainActivity.java', 'template/AndroidManifest.xml', 'electron/main.cjs',
     'forge/ForgeTest.java', 'forge/ForgeTestJUnit4.java', 'forge/ForgeTestPlatform.java', 'forge/ForgeMockable.java',
     'forge/ForgeHelper.java', 'forge/ForgeSign.java', 'forge/ForgeMerge.java',
-    'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java',
+    'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java', 'forge/ForgeShrink.java', 'forge/ForgeBundle.java',
     'electron/preload.cjs', 'electron/host.cjs', 'electron/mirror.cjs', 'electron/logcat.cjs', 'electron/terminal.cjs', 'electron/icon.png'
   ]
   for (const file of [...files, 'runtime/electron', 'runtime/chrome-sandbox',

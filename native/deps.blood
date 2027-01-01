@@ -534,6 +534,7 @@ fn nodes(w: &mut deps_data.World, g: &mut deps_graph.Graph, a: &mut Answer, comp
                 part(&mut a.out,dir,"res","res",true);
                 part(&mut a.out,dir,"rtxt","R.txt",false);
                 part(&mut a.out,dir,"proguard","proguard.txt",false);
+                part(&mut a.out,dir,"profile","baseline-prof.txt",false);
                 part(&mut a.out,dir,"jni","jni",true);
                 part(&mut a.out,dir,"assets","assets",true);
                 mem.put(&mut a.out,",\"jars\":[");

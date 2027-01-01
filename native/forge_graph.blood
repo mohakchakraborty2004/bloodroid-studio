@@ -13,7 +13,14 @@ bridge "C" GraphOS {
 pub struct Outcome {
     pub result: &str,
     pub reason: &str,
+    // The same variant for Gradle: its task, and where the output goes with
+    // and without a signature.
+    pub task: &str,
+    pub target: &str,
+    pub plain: &str,
 }
+
+fn done(result: &str, reason: &str) -> Outcome { Outcome { result: result, reason: reason, task: "", target: "", plain: "" } }
 
 pub struct Graph {
     pub root: &str,
@@ -29,9 +36,17 @@ pub struct Graph {
     pub kinds: Vec<i32>,
     pub kotlin: Vec<bool>,
     pub spaces: Vec<&str>,
-    // The flavors of the variant built, one per dimension, joined by spaces.
+    // The variant built: the build type and flavors of each module, see
+    // native/forge_variant.blood. `variant` is the name of the app's.
     pub flavors: Vec<&str>,
-    pub want: &str,
+    pub types: Vec<&str>,
+    pub variant: &str,
+    // A variant that cannot be debugged is built for release. `minify` runs
+    // R8 over the whole app instead of D8 over each module.
+    pub release: bool,
+    pub minify: bool,
+    // Whether the linked resources are protocol buffers, for R8 and bundles.
+    pub proto: bool,
     pub jvm: Vec<&str>,
     pub libs: Vec<&str>,
     // The annotation processor path of a module, or "".
@@ -68,7 +83,7 @@ pub struct Graph {
 
 fn graph(root: &str, dir: &str) -> Graph {
     Graph { root: root, dir: dir, tools: "", plan: "", min: "", paths: Vec.new(), dirs: Vec.new(), names: Vec.new(),
-        models: Vec.new(), kinds: Vec.new(), kotlin: Vec.new(), spaces: Vec.new(), flavors: Vec.new(), want: "", jvm: Vec.new(), libs: Vec.new(), procs: Vec.new(),
+        models: Vec.new(), kinds: Vec.new(), kotlin: Vec.new(), spaces: Vec.new(), flavors: Vec.new(), types: Vec.new(), variant: "", release: false, minify: false, proto: false, jvm: Vec.new(), libs: Vec.new(), procs: Vec.new(),
         kt: Vec.new(), java: Vec.new(), code: Vec.new(), state: Vec.new(), pids: Vec.new(), abi: Vec.new(),
         built: Vec.new(), kept: Vec.new(), from: Vec.new(), to: Vec.new(), runtime: Vec.new(), predex: Vec.new(),
         res: "", sums: "", only: "", native: Vec.new(), test: "", top: 0, shared: "", homes: Vec.new(), given: Vec.new(), extra: Vec.new(), manifest: "" }
@@ -132,7 +147,7 @@ fn joined(list: &Vec<&str>, by: &str) -> &str {
     text
 }
 
-fn has(list: &Vec<&str>, s: &str) -> bool {
+pub fn has(list: &Vec<&str>, s: &str) -> bool {
     let mut i: usize = 0;
     while i < list.len() {
         if str_eq(list[i], s) { return true; }
@@ -143,7 +158,7 @@ fn has(list: &Vec<&str>, s: &str) -> bool {
 
 fn put(path: &str, text: &str) -> bool { sys.mkdirs(sys.parent(path)) && sys.atomic(path, text) }
 
-fn number(text: &str) -> usize {
+pub fn number(text: &str) -> usize {
     let b = text.as_bytes();
     let mut n: usize = 0;
     let mut i: usize = 0;
@@ -165,7 +180,7 @@ fn node(g: &Graph, path: &str) -> usize {
     g.paths.len()
 }
 
-fn home(g: &Graph, i: usize) -> &str {
+pub fn home(g: &Graph, i: usize) -> &str {
     if i < g.homes.len() && len(g.homes[i]) > 0 { return g.homes[i]; }
     sys.join(sys.join(g.dir, "mod"), g.names[i])
 }
@@ -173,12 +188,12 @@ fn home(g: &Graph, i: usize) -> &str {
 // The source sets of a module, lowest priority first, or those that hold its tests.
 fn source_sets(g: &Graph, i: usize) -> Vec<&str> {
     let prefix = if g.kinds[i] == 5 { "test" } else if i == 0 && str_eq(g.test, "android") { "androidTest" } else { "" };
-    let names = sets_of(if g.kinds[i] == 5 { g.kinds[0] } else { g.kinds[i] }, g.flavors[i]);
+    let names = forge_variant.sets(if g.kinds[i] == 5 { g.kinds[0] } else { g.kinds[i] }, g.types[i], g.flavors[i]);
     let src = sys.join(g.dirs[i], "src");
     let mut out: Vec<&str> = Vec.new();
     let mut k: usize = 0;
     while k < names.len() {
-        out.push(sys.join(src, if len(prefix) == 0 { names[k] } else if k == 0 { prefix } else { str_concat(prefix, first_case(names[k], true)) }));
+        out.push(sys.join(src, if len(prefix) == 0 { names[k] } else if k == 0 { prefix } else { str_concat(prefix, forge_variant.first_case(names[k], true)) }));
         k += 1;
     }
     out
@@ -207,7 +222,7 @@ fn kernel(path: &str) -> &str {
 }
 
 // Cores this process may use, which honours taskset and container limits.
-fn cores() -> usize {
+pub fn cores() -> usize {
     let forced = number(sys.env("BS_FORGE_JOBS"));
     if forced > 0 { return forced; }
     let mask = after(kernel("/proc/self/status"), "Cpus_allowed:");
@@ -345,132 +360,6 @@ fn plugin_ok(id: &str) -> bool {
     str_eq(id, "com.android.lint")
 }
 
-fn before(a: &str, b: &str) -> bool {
-    let mut i: usize = 0;
-    while i < len(a) && i < len(b) {
-        if a.as_bytes()[i] != b.as_bytes()[i] { return a.as_bytes()[i] < b.as_bytes()[i]; }
-        i += 1;
-    }
-    len(a) < len(b)
-}
-
-fn first_case(s: &str, upper: bool) -> &str {
-    if len(s) == 0 { return s; }
-    let c = s.as_bytes()[0];
-    let mut out = String.new();
-    if upper && c >= 97 && c <= 122 { out.push((c - 32) as char); }
-    else if !upper && c >= 65 && c <= 90 { out.push((c + 32) as char); }
-    else { return s; }
-    out.push_str(sys.slice(s, 1, len(s)));
-    out.as_str()
-}
-
-fn words(text: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec.new();
-    let all = split(text, " ");
-    let mut i: usize = 0;
-    while i < all.len() {
-        if len(all[i]) > 0 { out.push(all[i]); }
-        i += 1;
-    }
-    out
-}
-
-// The debug variant that is built. For each flavor dimension it takes the
-// flavor the app uses when the module has one of that name, otherwise the
-// first by name, which is also Android Studio's default variant.
-fn pick_flavors(android: &str, want: &str) -> &str {
-    let dims = strings(json.field(android, "flavorDimensions"));
-    let flavors = items(json.field(android, "productFlavors"));
-    let wanted = words(want);
-    let mut out: Vec<&str> = Vec.new();
-    let mut d: usize = 0;
-    while d < dims.len() {
-        let mut best = "";
-        let mut fixed = false;
-        let mut f: usize = 0;
-        while f < flavors.len() {
-            let name = val(flavors[f], "name");
-            let mut dim = val(flavors[f], "dimension");
-            if len(dim) == 0 && dims.len() == 1 { dim = dims[0]; }
-            if str_eq(dim, dims[d]) {
-                if has(&wanted, name) { best = name; fixed = true; }
-                else if !fixed && (len(best) == 0 || before(name, best)) { best = name; }
-            }
-            f += 1;
-        }
-        if len(best) > 0 { out.push(best); }
-        d += 1;
-    }
-    joined(&out, " ")
-}
-
-// Source sets of the variant, lowest priority first: main, each flavor, the
-// flavor combination, debug, and the variant itself.
-fn sets_of(kind: i32, flavors: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec.new();
-    out.push("main");
-    if kind == 2 { return out; }
-    let list = words(flavors);
-    let mut all = "";
-    let mut i: usize = 0;
-    while i < list.len() {
-        out.push(list[i]);
-        all = if i == 0 { list[i] } else { str_concat(all, first_case(list[i], true)) };
-        i += 1;
-    }
-    if list.len() > 1 { out.push(all); }
-    out.push("debug");
-    if list.len() > 0 { out.push(str_concat(all, "Debug")); }
-    out
-}
-
-// `freeImplementation` is `implementation` in the free variant and nothing in
-// another. Returns the plain configuration, or "" when it is not part of this variant.
-fn base_of(flavors: &str, conf: &str) -> &str {
-    let bases = " implementation api compileOnly compileOnlyApi runtimeOnly annotationProcessor kapt ksp coreLibraryDesugaring ";
-    if find(bases, 0, cat(" ", conf, " ")) < len(bases) { return conf; }
-    let sets = sets_of(0, flavors);
-    let mut i: usize = 1;
-    while i < sets.len() {
-        if conf.starts_with(sets[i]) && len(conf) > len(sets[i]) {
-            let rest = first_case(sys.slice(conf, len(sets[i]), len(conf)), false);
-            if find(bases, 0, cat(" ", rest, " ")) < len(bases) { return rest; }
-        }
-        i += 1;
-    }
-    ""
-}
-
-// Values of the variant from a list scoped by default config, flavor and
-// build type. A later scope replaces the same name of an earlier one.
-fn scoped(array: &str, flavors: &str) -> &str {
-    let all = items(array);
-    let mut order: Vec<&str> = Vec.new();
-    order.push("defaultConfig");
-    let list = words(flavors);
-    let mut i = list.len();
-    while i > 0 { i -= 1; order.push(str_concat("flavor:", list[i])); }
-    order.push("buildType:debug");
-    let mut names: Vec<&str> = Vec.new();
-    let mut kept: Vec<&str> = Vec.new();
-    let mut o: usize = 0;
-    while o < order.len() {
-        i = 0;
-        while i < all.len() {
-            if str_eq(val(all[i], "scope"), order[o]) {
-                let name = val(all[i], "name");
-                let mut at: usize = 0;
-                while at < names.len() && !str_eq(names[at], name) { at += 1; }
-                if at < names.len() { kept[at] = all[i]; } else { names.push(name); kept.push(all[i]); }
-            }
-            i += 1;
-        }
-        o += 1;
-    }
-    cat("[", joined(&kept, ","), "]")
-}
-
 fn test_conf(conf: &str) -> bool { conf.contains("test") || conf.contains("Test") || conf.starts_with("lint") }
 
 fn processor_conf(conf: &str) -> bool {
@@ -553,11 +442,23 @@ fn admit(g: &mut Graph, m: &str) -> &str {
     let android = json.field(m, "android");
     let mut space = "";
     let mut flavors = "";
+    let mut build_type = "";
     if kind != 2 {
         space = val(android, "namespace");
         if !scaffold.valid_id(space, false) { return str_concat(who, "no namespace in the build file"); }
-        flavors = pick_flavors(android, g.want);
-        if g.paths.len() == 0 { g.want = flavors; }
+        let mut pick = forge_variant.choose(android, g.variant);
+        if g.paths.len() == 0 {
+            if len(pick.build_type) == 0 { return cat(who, "no variant ", g.variant); }
+            g.variant = forge_variant.name(pick.build_type, pick.flavors);
+            let of = forge_variant.type_of(android, pick.build_type);
+            g.release = !json.boolval(of, "debuggable");
+            g.minify = json.boolval(of, "minifyEnabled");
+        } else {
+            pick = forge_variant.matching(json.field(g.models[0], "android"), g.types[0], g.flavors[0], android);
+            if pick.flavors.starts_with("!") { return str_concat(who, sys.slice(pick.flavors, 1, len(pick.flavors))); }
+        }
+        flavors = pick.flavors;
+        build_type = pick.build_type;
         let custom = items(json.field(android, "sourceSets"));
         let mut c: usize = 0;
         while c < custom.len() {
@@ -585,7 +486,7 @@ fn admit(g: &mut Graph, m: &str) -> &str {
     while i < deps.len() {
         let d = deps[i];
         let named = val(d, "configuration");
-        let conf = if test_conf(named) { "" } else { base_of(flavors, named) };
+        let conf = if test_conf(named) { "" } else { forge_variant.base(build_type, flavors, named) };
         if len(conf) > 0 {
             let kind_of = val(d, "kind");
             if processor_conf(conf) && !str_eq(conf, "annotationProcessor") { return cat(who, named, " dependencies need Gradle"); }
@@ -595,7 +496,7 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         }
         i += 1;
     }
-    place(g, m, dir, name, kind, kotlin, space, flavors);
+    place(g, m, dir, name, kind, kotlin, space, flavors, build_type);
     ""
 }
 
@@ -605,13 +506,15 @@ fn enlist(g: &mut Graph, m: &str) -> &str {
     if len(name) == 0 { return str_concat(val(m, "path"), ": unsupported project path"); }
     let plugins = json.field(m, "plugins");
     let kind = if is_app(m) { 0 } else if json.is_object(json.field(m, "android")) { 1 } else { 2 };
-    let flavors = if kind == 2 { "" } else { pick_flavors(json.field(m, "android"), g.want) };
-    if g.paths.len() == 0 { g.want = flavors; }
-    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "", flavors);
+    let android = json.field(m, "android");
+    let mut pick = forge_variant.choose(if kind == 2 { "" } else { android }, "");
+    if kind != 2 && g.paths.len() > 0 && g.kinds[0] != 2 { pick = forge_variant.matching(json.field(g.models[0], "android"), g.types[0], g.flavors[0], android); }
+    if pick.flavors.starts_with("!") { pick = forge_variant.choose(android, ""); }
+    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "", pick.flavors, pick.build_type);
     ""
 }
 
-fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str, flavors: &str) {
+fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str, flavors: &str, build_type: &str) {
     g.paths.push(val(m, "path"));
     g.dirs.push(dir);
     g.names.push(name);
@@ -620,6 +523,7 @@ fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool,
     g.kotlin.push(kotlin);
     g.spaces.push(space);
     g.flavors.push(flavors);
+    g.types.push(build_type);
     g.jvm.push(jvm_level(m));
     g.libs.push("");
     g.procs.push("");
@@ -633,8 +537,9 @@ fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool,
     g.kept.push(false);
 }
 
-// The app and every module it reaches through project dependencies.
-fn collect(g: &mut Graph, mods: &Vec<&str>, wanted: &str) -> &str {
+// The application module: the one called `wanted`, otherwise the only one or
+// the one called :app.
+fn application(mods: &Vec<&str>, wanted: &str) -> usize {
     let mut app = mods.len();
     let mut apps: usize = 0;
     let mut i: usize = 0;
@@ -645,14 +550,23 @@ fn collect(g: &mut Graph, mods: &Vec<&str>, wanted: &str) -> &str {
         }
         i += 1;
     }
+    if apps > 1 && !str_eq(val(mods[app], "path"), ":app") { return mods.len() + 1; }
+    app
+}
+
+// The app and every module it reaches through project dependencies.
+fn collect(g: &mut Graph, mods: &Vec<&str>, wanted: &str) -> &str {
+    let app = application(mods, wanted);
     if app == mods.len() { return if len(wanted) > 0 { str_concat(wanted, " is not an Android application module") } else { "no Android application module" }; }
-    if apps > 1 && len(wanted) == 0 && !str_eq(val(mods[app], "path"), ":app") { return "several application modules and none is :app"; }
+    if app > mods.len() { return "several application modules and none is :app"; }
+    let unclear = forge_variant.unread(&forge_variant.overall(json.field(mods[app], "android"), "productFlavors"));
+    if len(unclear) > 0 { return unclear; }
     let first = admit(g, mods[app]);
     if len(first) > 0 { return first; }
     let more = reach(g, mods);
     if len(more) > 0 { return more; }
     let android = json.field(g.models[0], "android");
-    g.min = val(android, "minSdk");
+    g.min = forge_variant.setting(android, g.flavors[0], "minSdk");
     if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle"; }
     ""
 }
@@ -665,7 +579,7 @@ fn reach(g: &mut Graph, mods: &Vec<&str>) -> &str {
         let mut k: usize = 0;
         while k < deps.len() {
             let d = deps[k];
-            if str_eq(val(d, "kind"), "project") && !test_conf(val(d, "configuration")) && len(base_of(g.flavors[at], val(d, "configuration"))) > 0 {
+            if str_eq(val(d, "kind"), "project") && !test_conf(val(d, "configuration")) && len(forge_variant.base(g.types[at], g.flavors[at], val(d, "configuration"))) > 0 {
                 let path = val(d, "path");
                 if node(&*g, path) == g.paths.len() {
                     let mut found = mods.len();
@@ -715,7 +629,7 @@ fn wanted(g: &Graph, i: usize, processors: bool, out: &mut String) -> usize {
     while k < deps.len() {
         let d = deps[k];
         let named = val(d, "configuration");
-        let mut conf = if test_conf(named) { "" } else { base_of(g.flavors[i], named) };
+        let mut conf = if test_conf(named) { "" } else { forge_variant.base(g.types[i], g.flavors[i], named) };
         let kind = val(d, "kind");
         k += 1;
         if len(conf) == 0 || str_eq(conf, "annotationProcessor") != processors || str_eq(kind, "files") { continue; }
@@ -797,7 +711,11 @@ fn processors(g: &Graph, i: usize) -> &str {
     if found { joined(&jars, ":") } else { "" }
 }
 
-fn answer(g: &Graph, i: usize) -> &str { sys.join(sys.join(g.dir, "deps"), str_concat(g.names[i], ".json")) }
+pub fn answer(g: &Graph, i: usize) -> &str { sys.join(sys.join(g.dir, "deps"), str_concat(g.names[i], ".json")) }
+
+// Whether DEX is made once for the whole app at the end, see
+// native/forge_release.blood, instead of for each module.
+fn whole(g: &Graph) -> bool { g.release || g.minify }
 
 // Classpaths for every module. The resolver runs when a build file, the
 // resolver or the Kotlin version changed and its answers are kept until then.
@@ -830,10 +748,10 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
         i = 0;
         while i < count {
             let mut req = String.new();
-            req.push_str(cat("{\"schema\":1,\"root\":", json.quote(g.paths[i]), ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}"));
+            req.push_str(cat("{\"schema\":1,\"root\":", json.quote(g.paths[i]), if g.release { ",\"variant\":{\"buildType\":\"release\",\"flavors\":[]}" } else { ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}" }));
             req.push_str(cat(",\"kotlin\":", kotlin, ""));
             if !dexed && g.kinds[0] == 2 { req.push_str(",\"jvm\":true"); }
-            if i == 0 && dexed { req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, "")); }
+            if i == 0 && dexed && !whole(&*g) { req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, "")); }
             req.push_str(cat(",\"modules\":{", modules, "}}"));
             let mut args = apk.command(sys.join(sys.env("BS_BIN"), "deps"));
             args.push("graph");
@@ -895,6 +813,19 @@ fn has_kotlin(g: &Graph) -> bool {
 
 // --- Inputs -----------------------------------------------------------------
 
+// The folders of files a module packages beside its classes, lowest priority first.
+fn java_resources(g: &Graph, i: usize) -> Vec<&str> {
+    let sets = forge_variant.sets(g.kinds[i], g.types[i], g.flavors[i]);
+    let mut out: Vec<&str> = Vec.new();
+    let mut s: usize = 0;
+    while s < sets.len() {
+        let dir = sys.join(sys.join(sys.join(g.dirs[i], "src"), sets[s]), "resources");
+        if sys.is_dir(dir) { out.push(dir); }
+        s += 1;
+    }
+    out
+}
+
 // One checksum batch over the sources and resources of every module.
 fn snapshot(g: &mut Graph) -> &str {
     let mut files: Vec<&str> = Vec.new();
@@ -923,6 +854,12 @@ fn snapshot(g: &mut Graph) -> &str {
         if kt.len() > 0 && !g.kotlin[i] { return cat(g.paths[i], ": ", "Kotlin sources without the Kotlin plugin"); }
         g.kt[i] = joined(&kt, "\n");
         g.java[i] = joined(&java, "\n");
+        let roots = java_resources(&*g, i);
+        k = 0;
+        while k < roots.len() {
+            if !apk.gather(roots[k], "", &mut files, 0) { return cat(g.paths[i], ": ", "unsupported symlink or resource path"); }
+            k += 1;
+        }
         code_end.push(files.len());
         if g.kinds[i] < 2 {
             let mut good = apk.gather(sys.join(dir, "src/main/shaders"), "", &mut files, 0);
@@ -958,12 +895,10 @@ fn snapshot(g: &mut Graph) -> &str {
 
 // --- Native code --------------------------------------------------------------
 
-fn build_type(g: &Graph) -> &str { "debug" }
-
-fn variant_flavors(g: &Graph, i: usize) -> Vec<&str> { words(g.flavors[i]) }
+fn variant_flavors(g: &Graph, i: usize) -> Vec<&str> { forge_variant.words(g.flavors[i]) }
 
 fn packing(g: &Graph) -> forge_ndk.Packing {
-    forge_ndk.packing(json.field(g.models[0], "android"), g.min, build_type(g), &variant_flavors(g, 0))
+    forge_ndk.packing(json.field(g.models[0], "android"), g.min, g.types[0], &variant_flavors(g, 0))
 }
 
 fn jobs() -> usize {
@@ -976,7 +911,7 @@ fn jobs() -> usize {
 // The NDK of a module: the version it names, or its Android plugin's default.
 fn ndk_version(g: &Graph, i: usize) -> &str {
     let android = json.field(g.models[i], "android");
-    let named = forge_ndk.named_ndk(json.field(android, "settings"), build_type(g), &variant_flavors(g, i));
+    let named = forge_ndk.named_ndk(json.field(android, "settings"), g.types[i], &variant_flavors(g, i));
     if len(named) > 0 { named } else { ndk_tools.default_ndk(val(android, "agp")) }
 }
 
@@ -1001,7 +936,7 @@ fn pick_abi(g: &mut Graph, k: &forge_ndk.Packing) {
         if g.kinds[i] < 2 && !given_node(&*g, i) {
             let android = json.field(g.models[i], "android");
             if forge_ndk.uses(json.field(android, "settings")) {
-                let plan = forge_ndk.plan(g.paths[i], g.dirs[i], "", android, g.min, build_type(&*g), &variant_flavors(&*g, i));
+                let plan = forge_ndk.plan(g.paths[i], g.dirs[i], "", android, g.min, g.types[i], &variant_flavors(&*g, i));
                 add_abis(&mut offered, &forge_ndk.offers(&plan), k);
             }
             let sets = source_sets(&*g, i);
@@ -1062,7 +997,7 @@ fn native(g: &mut Graph, state: &mut String, log: &mut String) -> &str {
                 if g.kinds[i] < 2 && !given_node(&*g, i) && forge_ndk.uses(json.field(android, "settings")) {
                     let own = sys.join(home(&*g, i), "native");
                     let min = val(android, "minSdk");
-                    let mut plan = forge_ndk.plan(g.paths[i], g.dirs[i], own, android, if len(min) > 0 { min } else { g.min }, build_type(&*g), &variant_flavors(&*g, i));
+                    let mut plan = forge_ndk.plan(g.paths[i], g.dirs[i], own, android, if len(min) > 0 { min } else { g.min }, g.types[i], &variant_flavors(&*g, i));
                     if plan.prefab {
                         let parts = items(json.field(sys.read(answer(&*g, i), 33554432), "components"));
                         let mut k: usize = 0;
@@ -1103,7 +1038,7 @@ fn native(g: &mut Graph, state: &mut String, log: &mut String) -> &str {
             while s > 0 { s -= 1; forge_ndk.from_dir(&mut found, &pack, g.only, sys.join(sets[s], "jniLibs"), level); }
         }
         if g.kinds[i] < 2 && given_node(&*g, i) {
-            forge_ndk.for_tests(&mut found, json.field(g.models[i], "android"), build_type(&*g), &variant_flavors(&*g, i), g.only, sys.join(home(&*g, i), "native/libs.list"));
+            forge_ndk.for_tests(&mut found, json.field(g.models[i], "android"), g.types[i], &variant_flavors(&*g, i), g.only, sys.join(home(&*g, i), "native/libs.list"));
         }
         i += 1;
     }
@@ -1199,50 +1134,174 @@ fn module_set(g: &Graph, i: usize, out: &mut String) {
         quoted_list(out, &overlays);
     }
     if i > 0 && len(val(android, "minSdk")) > 0 { out.push_str(cat(",\"minSdk\":", val(android, "minSdk"), "")); }
-    let values = scoped(json.field(android, "resValues"), g.flavors[i]);
+    if i > 0 && transitive_r(g) { out.push_str(str_concat(",\"uses\":", uses(g, i))); }
+    let values = forge_variant.scoped(json.field(android, "resValues"), g.types[i], g.flavors[i]);
     if items(values).len() > 0 { out.push_str(str_concat(",\"resValues\":", values)); }
     if json.boolval(json.field(android, "buildFeatures"), "buildConfig") {
-        let list = words(g.flavors[i]);
-        let mut flavor = "";
-        let mut f: usize = 0;
-        while f < list.len() {
-            flavor = if f == 0 { list[f] } else { str_concat(flavor, first_case(list[f], true)) };
-            f += 1;
-        }
-        out.push_str(cat(",\"buildConfig\":{\"buildType\":\"debug\",\"flavor\":", json.quote(flavor), ",\"fields\":"));
-        out.push_str(cat(scoped(json.field(android, "buildConfigFields"), g.flavors[i]), "}", ""));
+        let flavor = forge_variant.combined(g.flavors[i]);
+        out.push_str(cat(",\"buildConfig\":{\"buildType\":", json.quote(g.types[i]), cat(",\"flavor\":", json.quote(flavor), ",\"fields\":")));
+        out.push_str(cat(forge_variant.scoped(json.field(android, "buildConfigFields"), g.types[i], g.flavors[i]), "}", ""));
     }
     out.push_str("}");
 }
 
-fn debug_type(android: &str) -> &str {
-    let types = items(json.field(android, "buildTypes"));
+fn transitive_r(g: &Graph) -> bool {
+    sys.read(sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false")
+}
+
+// What the transitive R class of a library module holds besides its own
+// resources: the libraries on its compile classpath, and everything in the R
+// classes of the modules there.
+fn uses(g: &Graph, i: usize) -> &str {
+    let mut seen: Vec<usize> = Vec.new();
+    let mut names: Vec<&str> = Vec.new();
+    seen.push(i);
+    let mut at: usize = 0;
+    while at < seen.len() {
+        let one = seen[at];
+        at += 1;
+        if one != i { names.push(g.paths[one]); }
+        let parts = items(json.field(sys.read(answer(g, one), 33554432), "components"));
+        let mut k: usize = 0;
+        while k < parts.len() {
+            if json.boolval(parts[k], "compile") && str_eq(val(parts[k], "kind"), "aar") {
+                let id = val(parts[k], "id");
+                let name = sys.slice(id, 0, find(id, find(id, 0, ":") + 1, ":"));
+                if !has(&names, name) { names.push(name); }
+            }
+            k += 1;
+        }
+        k = 0;
+        while k < g.from.len() {
+            if g.from[k] == one {
+                let mut known = false;
+                let mut s: usize = 0;
+                while s < seen.len() { if seen[s] == g.to[k] { known = true; } s += 1; }
+                if !known { seen.push(g.to[k]); }
+            }
+            k += 1;
+        }
+    }
+    let mut out = String.new();
+    quoted_list(&mut out, &names);
+    out.as_str()
+}
+
+// The application ID of the variant: the one a flavor or the default config
+// sets, otherwise the namespace, and the suffixes.
+pub fn app_id(g: &Graph) -> &str {
+    let android = json.field(g.models[0], "android");
+    let mut id = forge_variant.setting(android, g.flavors[0], "applicationId");
+    if len(id) == 0 { id = g.spaces[0]; }
+    str_concat(id, forge_variant.suffix(android, g.types[0], g.flavors[0], "applicationIdSuffix"))
+}
+
+// Options that shape the resources and cannot be read stop the build.
+fn clear_options(g: &Graph) -> &str {
+    let names = split("manifestPlaceholders resourceConfigurations proguardFiles signingConfig", " ");
+    let mut n: usize = 0;
+    while n < names.len() {
+        let list = forge_variant.option(json.field(g.models[0], "android"), g.types[0], g.flavors[0], names[n]);
+        let bad = forge_variant.unread(&list);
+        if len(bad) > 0 && (n < 2 || (n == 2 && g.minify) || (n == 3 && g.release)) { return cat(names[n], " cannot be read: ", bad); }
+        n += 1;
+    }
+    unsupported(g)
+}
+
+// Options that change what is packaged and that nothing here carries out.
+// They go to Gradle by name. Leaving them out would look like a good build.
+fn unsupported(g: &Graph) -> &str {
+    let android = json.field(g.models[0], "android");
+    let all = items(json.field(android, "options"));
     let mut i: usize = 0;
-    while i < types.len() {
-        if str_eq(val(types[i], "name"), "debug") { return types[i]; }
+    while i < all.len() {
+        let name = val(all[i], "name");
+        let value = val(all[i], "value");
+        let scope = val(all[i], "scope");
+        i += 1;
+        if len(value) == 0 || str_eq(value, "false") { continue; }
+        if name.starts_with("splits.") && (name.ends_with(".enable") || name.ends_with(".isEnable")) { return ":app: splits, which make several APKs, need Gradle"; }
+        if str_eq(name, "dynamicFeatures") { return ":app: dynamic feature modules need Gradle"; }
+        if str_eq(name, "assetPacks") { return ":app: asset packs need Gradle"; }
+        if str_eq(name, "androidResources.generateLocaleConfig") { return ":app: generateLocaleConfig needs Gradle"; }
+        if g.minify && name.starts_with("optimization") && (str_eq(scope, "defaultConfig") || str_eq(scope, str_concat("buildType:", g.types[0]))) {
+            return ":app: the optimization block needs Gradle";
+        }
+    }
+    let locales = forge_variant.option(android, g.types[0], g.flavors[0], "pseudoLocalesEnabled");
+    if locales.len() > 0 && !str_eq(val(locales[locales.len() - 1], "value"), "false") { return ":app: pseudo locales need Gradle"; }
+    let abis = forge_variant.option(android, g.types[0], g.flavors[0], "ndk.abiFilters");
+    let bad = forge_variant.unread(&abis);
+    if len(bad) > 0 { return str_concat("ndk.abiFilters cannot be read: ", bad); }
+    ""
+}
+
+// Placeholders of the app, and of modules for the names the app leaves open.
+fn placeholders(g: &Graph) -> &str {
+    let mut names: Vec<&str> = Vec.new();
+    let mut out = String.new();
+    out.push_str("{");
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        if g.kinds[i] < 2 {
+            let list = forge_variant.option(json.field(g.models[i], "android"), g.types[i], g.flavors[i], "manifestPlaceholders");
+            let mut k: usize = 0;
+            while k < list.len() {
+                let name = val(list[k], "key");
+                if len(name) > 0 && !has(&names, name) {
+                    if names.len() > 0 { out.push_str(","); }
+                    names.push(name);
+                    out.push_str(cat(json.quote(name), ":", json.quote(val(list[k], "value"))));
+                }
+                k += 1;
+            }
+        }
         i += 1;
     }
-    "{}"
+    out.push_str("}");
+    out.as_str()
+}
+
+fn values(list: &Vec<&str>) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < list.len() { out.push(val(list[i], "value")); i += 1; }
+    out
 }
 
 // The model native/forge_res.blood links: libraries lowest, then modules, then the app.
 fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
     let android = json.field(g.models[0], "android");
-    let debug = debug_type(android);
-    let mut id = val(android, "applicationId");
-    if len(id) == 0 { id = g.spaces[0]; }
-    id = str_concat(id, val(debug, "applicationIdSuffix"));
+    let flavors = g.flavors[0];
+    let kind = g.types[0];
     let mut out = String.new();
     out.push_str(cat("{\"namespace\":", json.quote(g.spaces[0]), ",\"applicationId\":"));
-    out.push_str(cat(json.quote(id), ",\"minSdk\":", g.min));
-    let target = val(android, "targetSdk");
+    out.push_str(cat(json.quote(app_id(g)), ",\"minSdk\":", g.min));
+    let target = forge_variant.setting(android, flavors, "targetSdk");
     out.push_str(cat(",\"targetSdk\":", if len(target) > 0 { target } else { g.min }, ""));
-    if len(val(android, "versionCode")) > 0 { out.push_str(cat(",\"versionCode\":", val(android, "versionCode"), "")); }
-    out.push_str(cat(",\"versionName\":", json.quote(str_concat(val(android, "versionName"), val(debug, "versionNameSuffix"))), ""));
-    out.push_str(cat(",\"debuggable\":true,\"platform\":", json.quote(apk.platform()), ""));
-    if sys.read(sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false") {
-        out.push_str(",\"transitiveR\":true");
+    let code = forge_variant.setting(android, flavors, "versionCode");
+    if len(code) > 0 { out.push_str(cat(",\"versionCode\":", code, "")); }
+    out.push_str(cat(",\"versionName\":", json.quote(str_concat(forge_variant.setting(android, flavors, "versionName"), forge_variant.suffix(android, kind, flavors, "versionNameSuffix"))), ""));
+    out.push_str(cat(if g.release { ",\"debuggable\":false,\"platform\":" } else { ",\"debuggable\":true,\"platform\":" }, json.quote(apk.platform()), ""));
+    let rules = forge_release.aapt_rules(g);
+    if len(rules) > 0 { out.push_str(cat(",\"rules\":", json.quote(rules), "")); }
+    if g.proto { out.push_str(",\"proto\":true"); }
+    if g.release {
+        let crunch = forge_variant.option(android, kind, flavors, "crunchPngs");
+        if crunch.len() == 0 || !str_eq(val(crunch[crunch.len() - 1], "value"), "false") { out.push_str(",\"crunch\":true"); }
     }
+    let holders = placeholders(g);
+    if len(holders) > 2 { out.push_str(str_concat(",\"placeholders\":", holders)); }
+    let mut configs = values(&forge_variant.option(android, kind, flavors, "resourceConfigurations"));
+    let locales = values(&forge_variant.overall(android, "androidResources.localeFilters"));
+    apk.extend(&mut configs, &locales);
+    if configs.len() > 0 { out.push_str(",\"resConfigs\":"); quoted_list(&mut out, &configs); }
+    let stored = values(&forge_variant.overall(android, "androidResources.noCompress"));
+    if stored.len() > 0 { out.push_str(",\"noCompress\":"); quoted_list(&mut out, &stored); }
+    let extra = values(&forge_variant.overall(android, "androidResources.additionalParameters"));
+    if extra.len() > 0 { out.push_str(",\"linkOptions\":"); quoted_list(&mut out, &extra); }
+    if transitive_r(g) { out.push_str(",\"transitiveR\":true"); }
     let pack = packing(g);
     out.push_str(if pack.legacy { ",\"extractNativeLibs\":true" } else { ",\"extractNativeLibs\":false" });
     out.push_str(",\"sets\":[");
@@ -1274,11 +1333,12 @@ fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
         count += 1;
         module_set(g, i, &mut out);
         let sets = source_sets(g, i);
-        let mut s = sets.len();
-        while s > 0 {
-            s -= 1;
+        // Lowest priority first, like everything in this list.
+        let mut s: usize = 0;
+        while s < sets.len() {
             let dir = sys.join(sets[s], "assets");
             if sys.is_dir(dir) { assets.push(dir); }
+            s += 1;
         }
         if sys.is_dir(shader_dir(g, i)) { assets.push(shader_dir(g, i)); }
     }
@@ -1388,7 +1448,7 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
     let out = sys.join(g.dir, "res");
     let mark = sys.join(g.dir, "res.key");
     let tool = forge_helper.stat_id(forge_res.aapt2());
-    let key = cat(cat(g.plan, "\n", g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, cat("\n", g.manifest, sys.read(g.manifest, 65536))));
+    let key = cat(cat(g.plan, cat("\nr4 ", forge_release.aapt_rules(&*g), "\n"), g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, cat(if g.proto { "\nproto\n" } else { "\n" }, g.manifest, sys.read(g.manifest, 65536))));
     if str_eq(sys.read(mark, 67108864), key) && sys.is_file(sys.join(out, "resources.ap_")) {
         g.sums = sys.read(sys.join(g.dir, "gen.sums"), 33554432);
         log.push_str("Resources unchanged. Kept the linked resources and R classes.\n");
@@ -1475,10 +1535,13 @@ fn r_files(g: &Graph) -> Vec<&str> {
 // Local tests run on the JVM and need no DEX.
 fn plain(g: &Graph) -> bool { str_eq(g.test, "unit") }
 
+// A release makes its DEX files once, for the whole app.
+fn classes_only(g: &Graph) -> bool { plain(g) || whole(g) }
+
 // Everything that decides the output of a node.
 fn key(g: &Graph, i: usize) -> &str {
     let classes = class_key(g, i);
-    if plain(g) { return str_concat("classes only\n", classes); }
+    if classes_only(g) { return str_concat("classes only\n", classes); }
     // Below API 24 D8 desugars against every library the app runs with.
     let kind = g.kinds[i];
     cat(classes, cat("min ", g.min, "\n"), if kind < 3 && number(g.min) < 24 { cat("runtime ", joined(&g.runtime, ":"), "\n") } else { "" })
@@ -1550,7 +1613,7 @@ fn job(g: &Graph, i: usize) -> &str {
     let mut out = String.new();
     out.push_str(cat("kind=", digits(kind as usize), "\n"));
     out.push_str(cat("min=", g.min, "\n"));
-    if plain(g) { out.push_str("plain=1\n"); }
+    if classes_only(g) { out.push_str("nodex=1\n"); }
     if kind == 3 {
         push_lines(&mut out, "java", &r_files(g));
         out.push_str("jvm=8\n");
@@ -1563,11 +1626,12 @@ fn job(g: &Graph, i: usize) -> &str {
         push_lines(&mut out, "exclude", &strings(json.field(json.field(g.models[0], "android"), "excludes")));
         return out.as_str();
     }
+    push_lines(&mut out, "resources", &java_resources(g, i));
     let path = g.paths[i];
     let mut last = len(path);
     while last > 0 && path.as_bytes()[last - 1] != 58 { last -= 1; }
     let simple = sys.slice(path, last, len(path));
-    out.push_str(cat("module=", simple, if kind == 2 || kind == 5 { "\n" } else { "_debug\n" }));
+    out.push_str(cat("module=", simple, if kind == 2 || kind == 5 { "\n" } else { cat("_", forge_variant.name(g.types[i], g.flavors[i]), "\n") }));
     if kind == 5 { out.push_str(cat("friend=", sys.join(home(g, 0), "classes"), "\n")); }
     if i == 0 && str_eq(g.test, "android") { push_lines(&mut out, "friend", &g.extra); }
     out.push_str(cat("jvm=", g.jvm[i], "\n"));
@@ -1747,7 +1811,7 @@ fn schedule(g: &mut Graph, log: &mut String) -> &str {
 
 // --- Packaging ---------------------------------------------------------------
 
-fn add_zip(inputs: &mut Vec<&str>, dex: &mut Vec<bool>, file: &str, code: bool) {
+pub fn add_zip(inputs: &mut Vec<&str>, dex: &mut Vec<bool>, file: &str, code: bool) {
     if sys.is_file(file) { inputs.push(file); dex.push(code); }
 }
 
@@ -1828,84 +1892,154 @@ fn state_dir(root: &str) -> &str {
     dir
 }
 
+fn linked(path: &str, root: &str) -> bool {
+    let mut dir = path;
+    while len(dir) > len(root) {
+        if sys.is_link(dir) { return true; }
+        dir = sys.parent(dir);
+    }
+    false
+}
+
+fn last_part(path: &str) -> &str {
+    let mut last = len(path);
+    while last > 0 && path.as_bytes()[last - 1] != 58 { last -= 1; }
+    sys.slice(path, last, len(path))
+}
+
 // Builds the project when its model describes an app the graph supports.
-// `reason` says why not, and the caller then uses Gradle.
-// `app` names the app in a project with several, and `output` is then
-// where the Android plugin puts its APK.
-pub fn build(root: &str, target: &str, app: &str, abi: &str) -> Outcome {
-    let start = sys.now_ms();
+// `reason` says why not, and the caller then uses Gradle. Without a variant
+// this is the default debug APK. `app` names the app in a project with
+// several. Without `output` it goes where the Android plugin puts it.
+pub fn build(root: &str, output: &str, named: &str, variant: &str, bundle: bool, abi: &str) -> Outcome {
     let rec = model_store.read("{\"full\":true}");
+    let mods = items(json.field(rec, "modules"));
+    let mut target = output;
+    let mut plain = output;
+    let mut task = "";
+    let app = application(&mods, named);
+    if (len(variant) > 0 || bundle) && app < mods.len() {
+        let android = json.field(mods[app], "android");
+        let pick = forge_variant.choose(android, variant);
+        if len(pick.build_type) == 0 { return done(apk.fail(cat("There is no variant ", variant, " in this project.")), ""); }
+        let home = sys.join(root, val(mods[app], "dir"));
+        let name = last_part(val(mods[app], "path"));
+        target = sys.join(home, forge_release.output(name, pick.build_type, pick.flavors, bundle, true));
+        plain = sys.join(home, forge_release.output(name, pick.build_type, pick.flavors, bundle, false));
+        task = cat(val(mods[app], "path"), if bundle { ":bundle" } else { ":assemble" }, forge_variant.first_case(forge_variant.name(pick.build_type, pick.flavors), true));
+        if linked(target, root) { return done(apk.fail("Refusing symlink in the output path"), ""); }
+    }
+    let made = variant_build(root, target, plain, named, variant, bundle, abi, rec, &mods);
+    Outcome { result: made.result, reason: made.reason, task: task, target: target, plain: plain }
+}
+
+fn variant_build(root: &str, signed: &str, plain: &str, named: &str, variant: &str, bundle: bool, abi: &str, rec: &str, mods: &Vec<&str>) -> Outcome {
+    let start = sys.now_ms();
     let state = val(rec, "state");
+    let mut output = signed;
     // Projects that could not be read only stop the build when the app needs them.
     if !str_eq(state, "native") && !str_eq(state, "partial") {
         let why = val(rec, "summary");
-        return Outcome { result: "", reason: if len(why) > 0 { why } else { "The project model is unavailable." } };
+        return done("", if len(why) > 0 { why } else { "The project model is unavailable." });
     }
-    let mut dir = state_dir(root);
-    if len(dir) > 0 && len(app) > 0 {
-        if len(safe_name(app)) == 0 { return Outcome { result: "", reason: "unsupported project path" }; }
-        dir = sys.join(sys.join(dir, "app"), safe_name(app));
-        if !sys.mkdirs(dir) { dir = ""; }
+    let mut base = state_dir(root);
+    if len(base) > 0 && len(named) > 0 {
+        if len(safe_name(named)) == 0 { return done("", "unsupported project path"); }
+        base = sys.join(sys.join(base, "app"), safe_name(named));
+        if sys.is_link(base) || !sys.mkdirs(base) { base = ""; }
     }
-    if len(dir) == 0 { return Outcome { result: "", reason: "No build state directory." }; }
-    let mut g = graph(root, dir);
-    let mods = items(json.field(rec, "modules"));
-    let unsupported = collect(&mut g, &mods, app);
-    if len(unsupported) > 0 { return Outcome { result: "", reason: unsupported }; }
+    if len(base) == 0 { return done("", "No build state directory."); }
+    let mut g = graph(root, base);
+    g.variant = variant;
+    let unsupported = collect(&mut g, mods, named);
+    if len(unsupported) > 0 { return done("", unsupported); }
     g.only = abi;
-    // A test APK leaves out the modules its app has now, not ones it once had.
-    let members = sys.join(dir, "members");
-    if !str_eq(sys.read(members, 1048576), joined(&g.names, "\n")) { sys.write(members, joined(&g.names, "\n")); }
-    let output = if len(target) > 0 { target } else { app_output(&g) };
-    if output_linked(output, root) { return Outcome { result: apk.fail("Refusing symlink in APK output path"), reason: "" }; }
     // A single app with its own scripts keeps its wrapper, as documented,
-    // unless it was named or has native code.
-    if g.paths.len() < 2 && len(app) == 0 && len(target) > 0 && !forge_ndk.uses(json.field(json.field(g.models[0], "android"), "settings")) { return Outcome { result: "", reason: "" }; }
+    // unless it was named, a variant is asked for or it has native code.
+    if g.paths.len() < 2 && len(named) == 0 && len(variant) == 0 && !bundle && len(output) > 0 &&
+       !forge_ndk.uses(json.field(json.field(g.models[0], "android"), "settings")) { return done("", ""); }
+    if len(output) == 0 { output = app_output(&g); }
+    if linked(output, root) { return done(apk.fail("Refusing symlink in APK output path"), ""); }
+    let android = json.field(g.models[0], "android");
+    let unclear = clear_options(&g);
+    if len(unclear) > 0 { return done("", unclear); }
+    // Every variant but the default has a state of its own, so switching
+    // back and forth compiles nothing again.
+    let first = forge_variant.choose(android, "");
+    if !str_eq(g.variant, forge_variant.name(first.build_type, first.flavors)) { g.dir = sys.join(sys.join(base, "variants"), g.variant); }
+    if sys.is_link(g.dir) || !sys.mkdirs(g.dir) { return done("", "No build state directory."); }
+    // A test APK leaves out the modules its app has now, not ones it once had.
+    let members = sys.join(g.dir, "members");
+    if !str_eq(sys.read(members, 1048576), joined(&g.names, "\n")) { sys.write(members, joined(&g.names, "\n")); }
+    g.proto = whole(&g) || bundle;
     if len(d8_jar()) == 0 || !sys.is_file(d8_jar()) || len(apk.tool("aapt")) == 0 || len(forge_res.aapt2()) == 0 || !sys.is_file(apk.platform()) {
-        return Outcome { result: "", reason: "Install the Android SDK, build tools and D8 in Studio." };
+        return done("", "Install the Android SDK, build tools and D8 in Studio.");
     }
     if has_kotlin(&g) && (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0) {
-        return Outcome { result: "", reason: "Install Kotlin tools in Studio." };
+        return done("", "Install Kotlin tools in Studio.");
     }
-    make(&mut g, output, val(rec, "hash"), start)
+    make(&mut g, output, if len(plain) > 0 { plain } else { output }, bundle, val(rec, "hash"), start)
 }
 
 // Builds and packages a graph whose nodes are known.
-fn make(g: &mut Graph, output: &str, hash: &str, start: i64) -> Outcome {
+fn make(g: &mut Graph, signed: &str, plain: &str, bundle: bool, hash: &str, start: i64) -> Outcome {
     let dir = g.dir;
+    let mut output = signed;
+    let android = json.field(g.models[0], "android");
+    let at_end = whole(&*g) || bundle;
     let lock = sys.lock(sys.join(dir, "lock"), true, true);
     let mut log = String.new();
     log.push_str(cat("Module graph of ", digits(g.paths.len()), " modules from the project model.\n"));
+    if at_end { log.push_str(cat("Variant ", g.variant, if bundle { " as an App Bundle.\n" } else { ".\n" })); }
+    if g.release {
+        log.push_str("Not run: lintVital, the lint checks Gradle adds to a release.\n");
+        let symbols = forge_variant.option(android, g.types[0], g.flavors[0], "ndk.debugSymbolLevel");
+        if bundle && symbols.len() > 0 { log.push_str("Not added: native debug symbols (ndk.debugSymbolLevel).\n"); }
+        if bundle { log.push_str("Not added: the dependency list for the Play Console.\n"); }
+    }
     let failed = resolve(g, hash, &mut log);
-    if len(failed) > 0 { sys.unlock(lock); return Outcome { result: "", reason: failed }; }
+    if len(failed) > 0 { sys.unlock(lock); return done("", failed); }
+    let no_merger = forge_release.merger();
+    if len(no_merger) > 0 { log.push_str(cat("Cannot get the manifest merger: ", no_merger, "\n")); }
     drop_given(g);
     let key_error = apk.ensure_key();
-    if len(key_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(key_error), reason: "" }; }
+    if len(key_error) > 0 { sys.unlock(lock); return done(apk.fail(key_error), ""); }
+    // The key and the tools come first. A missing one should not cost a build.
+    let mut signer = forge_release.nobody();
+    let mut kit = forge_release.Tools { error: "", r8: "", plugin: "", kotlin: "", asm: "", bundle: "" };
+    if at_end {
+        signer = forge_release.key(g.root, g.dirs[0], g.paths[0], g.types[0], g.flavors[0]);
+        if len(signer.error) > 0 { sys.unlock(lock); return done(apk.fail(signer.error), ""); }
+        if !signer.found { output = plain; }
+        kit = forge_release.tools(val(android, "agp"), g.minify, bundle);
+        if len(kit.error) > 0 { sys.unlock(lock); return done(apk.fail(kit.error), ""); }
+    }
     g.tools = tools();
     let mut native_state = String.new();
     let unbuilt = native(g, &mut native_state, &mut log);
-    if len(unbuilt) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), unbuilt)), reason: "" }; }
+    if len(unbuilt) > 0 { sys.unlock(lock); return done(apk.fail(str_concat(log.as_str(), unbuilt)), ""); }
     let broken = snapshot(g);
-    if len(broken) > 0 { sys.unlock(lock); return Outcome { result: "", reason: broken }; }
+    if len(broken) > 0 { sys.unlock(lock); return done("", broken); }
     let mut text = String.new();
     text.push_str(g.plan);
     text.push_str(g.tools);
     text.push_str(forge_helper.stat_id(apk.key_path()));
+    if at_end { text.push_str(forge_release.identity(&*g, &signer, &kit)); }
     text.push_str(joined(&g.code, "\n"));
     text.push_str(g.res);
     text.push_str(native_state.as_str());
     text.push_str(given_state(&*g));
     let all = artifact_digest.hash(text.as_str());
-    let record = sys.read(sys.join(dir, "record"), 65536);
+    let record = sys.read(sys.join(dir, if bundle { "record.aab" } else { "record" }), 65536);
     apk.timing(&mut log, "Check inputs and APK", start);
     if len(all) == 64 && str_eq(all, json.get(record, "inputs")) && len(json.get(record, "apk")) == 64 &&
        str_eq(artifact_digest.content(output), json.get(record, "apk")) {
         sys.unlock(lock);
-        return Outcome { result: apk.success("APK cache hit. Verified signed APK unchanged.", output,
-            json.get(record, "package"), json.get(record, "activity"), json.get(record, "apk")), reason: "" };
+        return done(apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified signed APK unchanged." }, output,
+            json.get(record, "package"), json.get(record, "activity"), json.get(record, "apk")), "");
     }
     let res_error = resources(g, &mut log);
-    if len(res_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), res_error)), reason: "" }; }
+    if len(res_error) > 0 { sys.unlock(lock); return done(apk.fail(str_concat(log.as_str(), res_error)), ""); }
     // Two more nodes: the R classes of modules and libraries, and the libraries themselves.
     let mut extra = 3;
     while extra <= 4 {
@@ -1916,8 +2050,9 @@ fn make(g: &mut Graph, output: &str, hash: &str, start: i64) -> Outcome {
         g.kinds.push(extra);
         g.kotlin.push(false);
         g.spaces.push("");
-        g.jvm.push("8");
         g.flavors.push("");
+        g.types.push("");
+        g.jvm.push("8");
         g.libs.push("");
         g.procs.push("");
         g.kt.push("");
@@ -1931,16 +2066,20 @@ fn make(g: &mut Graph, output: &str, hash: &str, start: i64) -> Outcome {
         extra += 1;
     }
     let compile_error = schedule(g, &mut log);
-    if len(compile_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), compile_error)), reason: "" }; }
+    if len(compile_error) > 0 { sys.unlock(lock); return done(apk.fail(str_concat(log.as_str(), compile_error)), ""); }
     // The compilers are done. The helper boots while the APK is put together.
     // Its classes are compiled after the first build has signed, never here.
-    if forge_helper.compiled(forge_helper.id()) { forge_helper.start(); }
-    let result = package(&*g, output, all, &mut log);
+    // R8 needs the memory to itself, so a release starts it to sign, not before.
+    if at_end { forge_pack.rest(); }
+    else if forge_helper.compiled(forge_helper.id()) { forge_helper.start(); }
+    let result = if at_end {
+        forge_release.finish(&*g, &kit, &signer, bundle, output, all, &split(sys.read(sys.join(dir, "assets.list"), 1048576), "\n"), &mut log)
+    } else { package(&*g, output, all, &mut log) };
     sys.unlock(lock);
     apk.timing(&mut log, "BloodForge total", start);
     let full = str_concat(log.as_str(), json.get(result, "log"));
-    if !json.boolval(result, "ok") { return Outcome { result: apk.fail(full), reason: "" }; }
-    Outcome { result: apk.success(full, output, json.get(result, "package"), json.get(result, "activity"), json.get(result, "sha256")), reason: "" }
+    if !json.boolval(result, "ok") { return done(apk.fail(full), ""); }
+    done(apk.success(full, output, json.get(result, "package"), json.get(result, "activity"), json.get(result, "sha256")), "")
 }
 
 // --- Tests -------------------------------------------------------------------
@@ -1979,18 +2118,18 @@ fn given_state(g: &Graph) -> &str {
 // `testImplementation`, `testFreeApi` and the like as the plain name, or ""
 // when the tests of this variant do not have it. Main dependencies stay
 // visible to tests, except compile-only ones and processors.
-fn test_role(conf: &str, prefix: &str, flavors: &str) -> &str {
+fn test_role(conf: &str, prefix: &str, build_type: &str, flavors: &str) -> &str {
     if conf.starts_with(prefix) {
-        let role = base_of(flavors, first_case(sys.slice(conf, len(prefix), len(conf)), false));
+        let role = forge_variant.base(build_type, flavors, forge_variant.first_case(sys.slice(conf, len(prefix), len(conf)), false));
         return if str_eq(role, "coreLibraryDesugaring") { "" } else { role };
     }
     if test_conf(conf) { return ""; }
-    let role = base_of(flavors, conf);
+    let role = forge_variant.base(build_type, flavors, conf);
     if str_eq(role, "implementation") || str_eq(role, "api") || str_eq(role, "runtimeOnly") { role } else { "" }
 }
 
 // The dependencies of the tests of module `m`, as those of a module of its own.
-fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
+fn test_deps(m: &str, prefix: &str, build_type: &str, flavors: &str) -> &str {
     let mut out = String.new();
     out.push_str(cat("[{\"configuration\":\"implementation\",\"kind\":\"project\",\"path\":", json.quote(val(m, "path")), "}"));
     let deps = items(json.field(m, "dependencies"));
@@ -2001,7 +2140,7 @@ fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
         let mut i: usize = 0;
         while i < deps.len() {
             let conf = val(deps[i], "configuration");
-            let role = if conf.starts_with(prefix) == (round == 0) { test_role(conf, prefix, flavors) } else { "" };
+            let role = if conf.starts_with(prefix) == (round == 0) { test_role(conf, prefix, build_type, flavors) } else { "" };
             if len(role) > 0 {
                 let named = cat("\"configuration\":", json.quote(conf), "");
                 out.push_str(",");
@@ -2122,7 +2261,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let here = str_concat(path, ":unitTest");
     let engine = sys.join(dir, "engine");
     let known = sys.read(engine, 64);
-    let mut needs = test_deps(t.model, "test", g.flavors[0]);
+    let mut needs = test_deps(t.model, "test", g.types[0], g.flavors[0]);
     let odd = odd_tests(t.model, needs);
     if len(odd) > 0 { return refused(odd); }
     if len(known) > 0 {
@@ -2138,7 +2277,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     g.kotlin.push(g.kotlin[0]);
     g.spaces.push("");
     g.jvm.push(g.jvm[0]);
-    g.flavors.push(g.flavors[0]); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+    g.flavors.push(g.flavors[0]); g.types.push(g.types[0]); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
     g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false);
     let far = reach(&mut g, &t.mods);
     if len(far) > 0 { return refused(far); }
@@ -2176,7 +2315,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let count = g.paths.len();
     if g.kinds[0] < 2 {
         g.paths.push("R classes"); g.dirs.push(""); g.names.push(".r"); g.models.push(""); g.kinds.push(3); g.kotlin.push(false);
-        g.spaces.push(""); g.jvm.push("8"); g.flavors.push(""); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+        g.spaces.push(""); g.jvm.push("8"); g.flavors.push(""); g.types.push(""); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
         g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.homes.push("");
         g.from.push(1);
         g.to.push(count);
@@ -2267,13 +2406,15 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let space = val(android, "namespace");
     if len(space) == 0 { return refused(str_concat(path, " is not an Android module")); }
     let app = is_app(t.model);
+    let picked = forge_variant.choose(android, "");
+    if json.boolval(forge_variant.type_of(android, picked.build_type), "minifyEnabled") { return refused("device tests of a minified variant need Gradle"); }
     let mut target = "";
     let mut tested_apk = "";
     let mut log = "";
     let mut g = graph(root, "");
     if app {
         let usual = str_eq(path, ":app");
-        let built = build(root, "", if usual { "" } else { path }, abi);
+        let built = build(root, "", if usual { "" } else { path }, "", false, abi);
         if len(built.result) == 0 { return refused(built.reason); }
         if !json.boolval(built.result, "ok") { return broke("", json.get(built.result, "log")); }
         tested_apk = json.get(built.result, "apk");
@@ -2315,10 +2456,10 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     xml.push_str("    <application android:debuggable=\"true\">\n        <uses-library android:name=\"android.test.runner\" />\n    </application>\n</manifest>\n");
     if !str_eq(sys.read(g.manifest, 65536), xml.as_str()) && !put(g.manifest, xml.as_str()) { return refused("Cannot write the test manifest"); }
     // The test APK is an app of its own whose sources are src/androidTest.
-    let deps = test_deps(t.model, "androidTest", pick_flavors(android, ""));
+    let deps = test_deps(t.model, "androidTest", picked.build_type, picked.flavors);
     let odd = odd_tests(t.model, deps);
     if len(odd) > 0 { return refused(odd); }
-    let min = val(android, "minSdk");
+    let min = forge_variant.setting(android, picked.flavors, "minSdk");
     let mut model = String.new();
     model.push_str(cat("{\"status\":\"native\",\"path\":", json.quote(str_concat(path, ":androidTest")), ",\"dir\":"));
     model.push_str(cat(json.quote(val(t.model, "dir")), ",\"plugins\":[\"com.android.application\"", if json.field(t.model, "plugins").contains("kotlin") { ",\"org.jetbrains.kotlin.android\"]" } else { "]" }));
@@ -2330,7 +2471,31 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     model.push_str(cat(",\"compileOptions\":", if len(options) > 0 { options } else { "{}" }, ""));
     let dims = json.field(android, "flavorDimensions");
     let flavors = json.field(android, "productFlavors");
-    if items(flavors).len() > 0 { model.push_str(cat(cat(",\"flavorDimensions\":", or_null(dims), ""), ",\"productFlavors\":", flavors)); }
+    // Only the variant under test, without its ID suffixes: `id` has them.
+    model.push_str(cat(",\"buildTypes\":[{\"name\":", json.quote(picked.build_type), ",\"debuggable\":true}]"));
+    let rows_of = items(flavors);
+    let chosen = forge_variant.words(picked.flavors);
+    let mut kept = String.new();
+    let mut f: usize = 0;
+    while f < rows_of.len() {
+        if has(&chosen, val(rows_of[f], "name")) {
+            if kept.len() > 0 { kept.push_str(","); }
+            kept.push_str(cat(cat("{\"name\":", json.quote(val(rows_of[f], "name")), ",\"dimension\":"), json.quote(val(rows_of[f], "dimension")), "}"));
+        }
+        f += 1;
+    }
+    if chosen.len() > 0 { model.push_str(cat(cat(",\"flavorDimensions\":", or_null(dims), ""), ",\"productFlavors\":[", str_concat(kept.as_str(), "]"))); }
+    let given = items(json.field(android, "options"));
+    let mut options = String.new();
+    f = 0;
+    while f < given.len() {
+        if !val(given[f], "name").ends_with("Suffix") {
+            if options.len() > 0 { options.push_str(","); }
+            options.push_str(given[f]);
+        }
+        f += 1;
+    }
+    model.push_str(cat(",\"options\":[", options.as_str(), "]"));
     // The NDK that strips the native libraries of the tests.
     let place = setting(t.model, "ndkPath");
     let ndk = if len(place) > 0 { place } else { setting(t.model, "ndkVersion") };
@@ -2356,7 +2521,7 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let name = sys.slice(home_dir, len(sys.parent(home_dir)) + 1, len(home_dir));
     let output = sys.join(home_dir, cat("build/outputs/apk/androidTest/debug/", name, "-debug-androidTest.apk"));
     if output_linked(output, root) { return refused("Refusing symlink in APK output path"); }
-    let built = make(&mut g, output, t.hash, start);
+    let built = make(&mut g, output, output, false, t.hash, start);
     if len(built.result) == 0 { return refused(built.reason); }
     if !json.boolval(built.result, "ok") { return broke(log, json.get(built.result, "log")); }
     let mut out = String.new();
@@ -2654,6 +2819,9 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
             arg(&mut a, "generated");
         }
         arg(&mut a, "-Xlint:-options");
+        // The Android plugin compiles text concatenation this way, which shrinks
+        // better than the call sites D8 and R8 would have to expand.
+        if !str_eq(jvm, "8") { arg(&mut a, "-XDstringConcat=inline"); }
         arg(&mut a, "-source");
         arg(&mut a, jvm);
         arg(&mut a, "-target");
@@ -2831,9 +2999,9 @@ fn libraries(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
     let dexes = all(job, "dex");
     let excluded = all(job, "exclude");
     let start = sys.now_ms();
-    let error = d8(tmp, job, if dexes.len() == jars.len() { &dexes } else { &jars }, tmp);
+    let error = if len(one(job, "nodex")) > 0 { "" } else { d8(tmp, job, if dexes.len() == jars.len() { &dexes } else { &jars }, tmp) };
     if len(error) > 0 { return error; }
-    spent(log, "Merge library DEX", start);
+    if len(one(job, "nodex")) == 0 { spent(log, "Merge library DEX", start); }
     let files = sys.now_ms();
     let tree = sys.join(tmp, "jres");
     let mut i: usize = 0;
@@ -2902,6 +3070,15 @@ fn carry_out(dir: &str, job: &Vec<&str>, log: &mut String) -> &str {
             i += 1;
         }
         let ordered = sorted(&names);
+        let packed = all(job, "resources");
+        i = 0;
+        while i < packed.len() {
+            let mut copy = apk.command("/bin/cp");
+            copy.push("-R"); copy.push(str_concat(packed[i], "/.")); copy.push(classes);
+            let failed = run(&copy, tmp, 120000);
+            if len(failed) > 0 { return failed; }
+            i += 1;
+        }
         if !str_eq(kind, "3") {
             let start = sys.now_ms();
             abi = signature(tmp, &ordered, &all(job, "kt"));
@@ -2910,7 +3087,7 @@ fn carry_out(dir: &str, job: &Vec<&str>, log: &mut String) -> &str {
             let failed = zip_tree(classes, "", sys.join(tmp, "jres.zip"));
             if len(failed) > 0 { return failed; }
         }
-        if ordered.len() > 0 && len(one(job, "plain")) == 0 {
+        if ordered.len() > 0 && len(one(job, "nodex")) == 0 {
             let start = sys.now_ms();
             let failed = d8(tmp, job, &ordered, classes);
             if len(failed) > 0 { return failed; }

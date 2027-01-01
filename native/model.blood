@@ -10,6 +10,7 @@ mod gradle_toml;
 mod gradle_model;
 mod gradle_logic;
 mod project_model;
+mod forge_variant;
 mod model_store;
 
 fn main() -> i32 {
@@ -25,6 +26,7 @@ fn main() -> i32 {
     let req = json.read();
     if !json.valid(req) { println_str(json.error("Invalid request")); return 0; }
     if str_eq(op, "read") { println_str(model_store.read(req)); }
+    else if str_eq(op, "signing") { println_str(model_store.signing()); }
     else { println_str(json.error("Unknown model operation")); }
     0
 }

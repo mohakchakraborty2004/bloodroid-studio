@@ -23,6 +23,8 @@ mod forge_pack;
 mod forge_abi;
 mod ndk_tools;
 mod forge_ndk;
+mod forge_variant;
+mod forge_release;
 mod forge_graph;
 mod forge_code;
 
@@ -100,7 +102,10 @@ fn linked(path: &str, root: &str) -> bool {
     false
 }
 
-fn gradle(root: &str, output: &str, reason: &str) -> &str {
+fn gradle(root: &str, output: &str, reason: &str) -> &str { gradle_task(root, output, "", ":app:assembleDebug", reason) }
+
+// `bare` is where the output goes when Gradle leaves it unsigned.
+fn gradle_task(root: &str, output: &str, bare: &str, task: &str, reason: &str) -> &str {
     let wrapper = sys.join(root, "gradlew");
     let launcher = sys.env("BS_GRADLE");
     let mut args = apk.command(launcher);
@@ -111,8 +116,8 @@ fn gradle(root: &str, output: &str, reason: &str) -> &str {
         return apk.fail(str_concat(reason, "\nProvide gradlew or install Gradle in Studio."));
     }
     args.push("--console=plain");
-    args.push(":app:assembleDebug");
-    let result = sys.run_tail(&args, root, "", 600000, 32000);
+    args.push(task);
+    let result = sys.run_tail(&args, root, "", if str_len(bare) > 0 { 3600000 } else { 600000 }, 32000);
     // Why the module graph did not build this project comes first.
     let plain = str_eq(reason, "Custom Android build requires Gradle.") || str_len(reason) > 600;
     let log = json.cat(if plain { "" } else { str_concat(reason, "\n") }, json.cat(result.err, "\n", result.out), "");
@@ -121,7 +126,15 @@ fn gradle(root: &str, output: &str, reason: &str) -> &str {
         return apk.fail(json.cat("Gradle exited with ",int_to_string(result.code),str_concat("\n",log)));
     }
     if linked(output, root) { return apk.fail("Refusing symlink in Gradle output"); }
-    apk.verify(output, str_concat("Gradle :app:assembleDebug\n",log))
+    let note = json.cat("Gradle ", task, str_concat("\n", log));
+    if output.ends_with(".aab") {
+        if !sys.is_file(output) { return apk.fail(str_concat("Gradle wrote no bundle where it is expected.\n", log)); }
+        return apk.success(note, output, "", "", artifact_digest.content(output));
+    }
+    if !sys.is_file(output) && str_len(bare) > 0 && sys.is_file(bare) && !linked(bare, root) {
+        return apk.inspect(bare, note, artifact_digest.content(bare));
+    }
+    apk.verify(output, note)
 }
 
 fn custom_project(root: &str, src: &str) -> bool {
@@ -312,7 +325,7 @@ fn supported_sources(src: &str) -> bool {
 // "kotlin" or "", or nothing when the model does not describe such a project.
 fn modelled(root: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec.new();
-    let p = project_model.load(root);
+    let p = project_model.load(root, false);
     if p.mods.len() != 2 || p.env.global.len() > 0 || p.mods[0].plugins.len() > 0 { return out; }
     let app = &p.mods[1];
     if !str_eq(app.path, ":app") || !str_eq(app.dir, "app") || project_model.reasons(&p.rows[1], &p.env).len() > 0 { return out; }
@@ -347,14 +360,24 @@ fn build(req: &str) -> &str {
     // A project with several apps names the module to build. `abi` limits
     // native code to the connected device.
     let app_module = json.get(req, "module");
-    let abi = abi_of(req);
+    let variant = json.get(req, "variant");
+    let bundle = json.boolval(req, "bundle");
+    if !scaffold.printable(variant) || str_len(variant) > 200 { return apk.fail("Unknown build variant"); }
+    // A bundle holds every ABI, whatever device is connected.
+    let abi = if bundle { "" } else { abi_of(req) };
     if str_len(app_module) > 0 && !str_eq(app_module, ":app") {
-        let built = forge_graph.build(root, "", app_module, abi);
+        let built = forge_graph.build(root, "", app_module, variant, bundle, abi);
         if str_len(built.result) > 0 { return built.result; }
         return apk.fail(json.cat("Cannot build ", app_module, json.cat(". ", built.reason, ".")));
     }
     let output = sys.join(root, "app/build/outputs/apk/debug/app-debug.apk");
     if linked(output, root) { return apk.fail("Refusing symlink in APK output path"); }
+    if (str_len(variant) > 0 && !str_eq(variant, "debug")) || bundle {
+        let graph = forge_graph.build(root, output, "", variant, bundle, abi);
+        if str_len(graph.result) > 0 { return graph.result; }
+        if str_len(graph.task) == 0 { return apk.fail(str_concat("Cannot build this variant. ", graph.reason)); }
+        return gradle_task(root, graph.target, graph.plain, graph.task, json.cat("This variant requires Gradle. ", graph.reason, "."));
+    }
     let script = sys.read(sys.join(root, "app/build.gradle"), 131072);
     let settings = sys.read(sys.join(root, "settings.gradle"), 131072);
     let src = sys.join(root, "app/src/main");
@@ -372,7 +395,7 @@ fn build(req: &str) -> &str {
         // An app with modules or its own scripts builds as a module graph
         // when the project model describes all of it.
         if !str_eq(sys.env("BS_FORGE_GRAPH"), "0") {
-            let graph = forge_graph.build(root, output, "", abi);
+            let graph = forge_graph.build(root, output, "", "", false, abi);
             if str_len(graph.result) > 0 { return graph.result; }
             if str_len(graph.reason) > 0 {
                 return gradle(root, output, json.cat("Custom Android build requires Gradle. ", graph.reason, "."));
