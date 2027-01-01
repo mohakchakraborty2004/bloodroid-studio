@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**プロジェクトを支援する** · **[Buy Me a Coffee][coffee]** · **[Discord に参加する][discord]**
+
 **日本語** · [English][en] · **[全 21 言語][languages]**
 
 Bloodroid Studio は Android 開発用のデスクトップ IDE です。サンドボックス内で動作する Electron の UI が、Blood で書かれたネイティブバックエンドに接続します。
@@ -10,18 +14,56 @@ Android SDK がなくても、オフラインで Java、Kotlin、XML の編集�
 
 | プラットフォーム | ダウンロード | インストール方法 |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | [App Center][install] でパッケージを開きます。Java のサンプルプロジェクトをオフラインでビルドするために必要なツールは Ubuntu がインストールします。 |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | [App Center][install] でパッケージを開きます。Java のサンプルプロジェクトをオフラインでビルドするために必要なツールは Ubuntu がインストールします。<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | 展開し、**Bloodroid Studio.app** を Applications フォルダにドラッグします。 |
 | Windows · x64 · ポータブル版 · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | `C:\Bloodroid` など、ASCII 文字だけで構成された短いローカルパスにアーカイブ全体を展開します。プロジェクトのパスにも ASCII 文字のみを使用してください。`Bloodroid Studio.exe` を起動します。 |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [ソースコード (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [ソースコード (0.3.2 tar.gz)][source]
 
-[GitHub Releases][releases] から手動で更新してください。Ubuntu・macOS 版 0.3.1 では、検証済みビルド工程の再利用、端末画面のミラーリング、コードナビゲーション、Compose プレビュー、ローカル Git コミットに対応し、デプロイも改善しました。Bash ターミナルは Linux 専用です。Windows 版は、ビルドが新しい大規模プロジェクト向けエンジンに対応するまで 0.2.0 のままです。
+[GitHub Releases][releases] から手動で更新してください。Ubuntu・macOS 版 0.3.2 では、検証済みビルド工程の再利用、端末画面のミラーリング、コードナビゲーション、Compose プレビュー、ローカル Git コミットに対応し、デプロイも改善しました。Bash ターミナルは Linux 専用です。Windows 版は、ビルドが新しい大規模プロジェクト向けエンジンに対応するまで 0.2.0 のままです。
 
 **プレビュー版の注意点**　[macOS 版][mac] はアドホック署名のみで、Apple の公証を受けていないため、Gatekeeper が起動をブロックする場合があります。Windows 版は署名されておらず、動作確認は Wine 上でのみ行っています。信頼できるビルドだけを開いてください。
 
 ![Orbit の XML レイアウトを編集中の画面。右側にライブプレビューが表示されている][workspace]
+
+## より高速なビルド · [Bloodroid Studio 0.3.2][release-032]
+
+0.3.2 では Kotlin アプリと Java アプリのビルドが速くなりました。Kotlin は、ビルドが終わると終了する短命のビルドヘルパー内でインクリメンタルにコンパイルされます。リソースは aapt2 でリンクされ、Gradle のビルドファイルはネイティブに読み込まれ、複数モジュールのアプリは Gradle なしでビルドできます。
+
+| 測定項目 | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin アプリ: コード編集後のリビルド | 5.43 s | 4.03 s |
+| Kotlin アプリ: クリーンビルド | 5.41 s | 4.32 s |
+| Kotlin アプリ: 初回ビルド | 9.21 s | 8.39 s |
+| Kotlin アプリ: コンパイラのクラスアーカイブなしの初回ビルド | 9.21 s | 9.89 s |
+| Java アプリ: コード編集後のリビルド | 1.37 s | 1.16 s |
+| Kotlin アプリ: XML 編集後のリビルド | 914 ms | 403 ms |
+| 変更なしのビルド | 99 ms | 13 ms |
+| ビルドツールのピークメモリ（Kotlin 編集） | 270 MiB | 246 MiB |
+| プロジェクトを開いた状態のアイドル時メモリ | 238.5 MiB | 238.7 MiB |
+| ビルド後にメモリに残るビルドツール | なし | なし |
+
+同じビルドを CPU 2 コア、メモリ 4 GiB に制限した場合:
+
+| 測定項目 | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin アプリ: コード編集後のリビルド | 5.72 s | 4.03 s |
+| Kotlin アプリ: クリーンビルド | 5.78 s | 4.38 s |
+| Kotlin アプリ: 初回ビルド | 10.40 s | 9.20 s |
+| Kotlin アプリ: コンパイラのクラスアーカイブなしの初回ビルド | 10.40 s | 10.59 s |
+| Java アプリ: コード編集後のリビルド | 1.42 s | 1.23 s |
+| Kotlin アプリ: XML 編集後のリビルド | 904 ms | 405 ms |
+| 変更なしのビルド | 97 ms | 13 ms |
+| ビルドツールのピークメモリ（Kotlin 編集） | 284 MiB | 245 MiB |
+| プロジェクトを開いた状態のアイドル時メモリ | 238.9 MiB | 239.5 MiB |
+| ビルド後にメモリに残るビルドツール | なし | なし |
+
+4 コアの Linux VM 1 台で、生成したサンプルアプリを使い、交互に実行した 5 ラウンドの平均です。Windows 版 0.2.0 にはこれらの変更は含まれません。[測定方法と結果][perf] · 2027-01-01
+
+Studio、JDK、Kotlin のいずれかを更新すると、セットアップで次にコンポーネントをインストールするまで、コンパイラのクラスアーカイブは利用できません。アーカイブがない場合、新しい Kotlin プロジェクトの初回ビルドは遅くなります。測定には Linux 上で小規模なサンプルアプリを使いました。
+
+そのほかの新機能: ライブ Logcat パネル、Kotlin と Java に対応したネイティブデバッガー、インストール済みの内容を確認して 1 回だけインストールするデプロイ。
 
 ## 大規模プロジェクト · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [テストの前提条件][tests] · [デスクトップ版のアーキテクチャとパッケージ化][desktop] · [ネイティブルーター][router]
 
+## ライセンス
+
+Bloodroid Studio は [Apache License 2.0][license] の下で提供されています。パッケージには[サードパーティの通知][notices]が含まれます。協力していただける方は[コントリビューションガイド][contributing]をお読みください。
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

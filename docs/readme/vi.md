@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**Ủng hộ dự án** · **[Buy Me a Coffee][coffee]** · **[Tham gia Discord của chúng tôi][discord]**
+
 **Tiếng Việt** · [English][en] · **[Tất cả 21 ngôn ngữ][languages]**
 
 Bloodroid Studio là môi trường phát triển tích hợp (IDE) trên máy tính để bàn dành cho Android. Giao diện Electron chạy trong môi trường cách ly và kết nối với backend viết bằng Blood được biên dịch thành mã máy.
@@ -10,18 +14,56 @@ Ngay cả khi không có Android SDK, bạn vẫn có thể làm việc ngoại 
 
 | Nền tảng | Tải xuống | Cài đặt |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | Mở gói bằng [App Center][install]. Ubuntu sẽ cài các công cụ cần thiết để bạn có thể biên dịch và đóng gói dự án Java mẫu khi ngoại tuyến. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Mở gói bằng [App Center][install]. Ubuntu sẽ cài các công cụ cần thiết để bạn có thể biên dịch và đóng gói dự án Java mẫu khi ngoại tuyến.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Giải nén rồi kéo **Bloodroid Studio.app** vào thư mục Applications. |
 | Windows · x64 · Bản di động · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Giải nén toàn bộ tệp nén vào một đường dẫn ngắn trên máy, chỉ gồm các ký tự ASCII, chẳng hạn như `C:\Bloodroid`. Đường dẫn dự án cũng chỉ được chứa ký tự ASCII. Chạy `Bloodroid Studio.exe`. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Mã nguồn (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Mã nguồn (0.3.2 tar.gz)][source]
 
-Cập nhật thủ công qua [GitHub Releases][releases]. Phiên bản 0.3.1 cho Ubuntu và macOS hỗ trợ tái sử dụng các bước dựng ứng dụng đã xác minh, phản chiếu màn hình thiết bị, cải tiến triển khai, điều hướng mã, xem trước Compose và tạo commit Git cục bộ. Terminal Bash chỉ có trên Linux. Windows vẫn dùng phiên bản 0.2.0 cho đến khi bản dựng của nó hỗ trợ engine mới cho dự án lớn.
+Cập nhật thủ công qua [GitHub Releases][releases]. Phiên bản 0.3.2 cho Ubuntu và macOS hỗ trợ tái sử dụng các bước dựng ứng dụng đã xác minh, phản chiếu màn hình thiết bị, cải tiến triển khai, điều hướng mã, xem trước Compose và tạo commit Git cục bộ. Terminal Bash chỉ có trên Linux. Windows vẫn dùng phiên bản 0.2.0 cho đến khi bản dựng của nó hỗ trợ engine mới cho dự án lớn.
 
 **Các bản thử nghiệm.** [Ứng dụng cho macOS][mac] được ký theo kiểu ad hoc và chưa được Apple công chứng (notarization). Gatekeeper có thể chặn ứng dụng. Bản Windows chưa được ký và chỉ mới được thử nghiệm trên Wine. Chỉ mở những bản dựng mà bạn tin cậy.
 
 ![Chỉnh sửa bố cục XML của Orbit với bản xem trước cập nhật trực tiếp ở bên cạnh][workspace]
+
+## Build nhanh hơn · [Bloodroid Studio 0.3.2][release-032]
+
+Ở bản 0.3.2, ứng dụng Kotlin và Java được build nhanh hơn. Kotlin được biên dịch tăng dần trong một trình trợ giúp build tồn tại ngắn, tự thoát khi build xong; tài nguyên được liên kết bằng aapt2, các tệp build của Gradle được đọc trực tiếp và ứng dụng nhiều mô-đun được build mà không cần Gradle.
+
+| Phép đo | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Ứng dụng Kotlin: build lại sau khi sửa mã | 5.43 s | 4.03 s |
+| Ứng dụng Kotlin: build sạch | 5.41 s | 4.32 s |
+| Ứng dụng Kotlin: bản dựng đầu tiên | 9.21 s | 8.39 s |
+| Ứng dụng Kotlin: bản dựng đầu tiên khi chưa có kho lưu trữ lớp của trình biên dịch | 9.21 s | 9.89 s |
+| Ứng dụng Java: build lại sau khi sửa mã | 1.37 s | 1.16 s |
+| Ứng dụng Kotlin: build lại sau khi sửa XML | 914 ms | 403 ms |
+| Build khi không có thay đổi | 99 ms | 13 ms |
+| Bộ nhớ đỉnh của công cụ build (sửa Kotlin) | 270 MiB | 246 MiB |
+| Bộ nhớ khi nhàn rỗi với một dự án đang mở | 238.5 MiB | 238.7 MiB |
+| Công cụ build còn lại trong bộ nhớ sau khi build | Không có | Không có |
+
+Các lần build tương tự khi giới hạn ở 2 nhân CPU và 4 GiB bộ nhớ:
+
+| Phép đo | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Ứng dụng Kotlin: build lại sau khi sửa mã | 5.72 s | 4.03 s |
+| Ứng dụng Kotlin: build sạch | 5.78 s | 4.38 s |
+| Ứng dụng Kotlin: bản dựng đầu tiên | 10.40 s | 9.20 s |
+| Ứng dụng Kotlin: bản dựng đầu tiên khi chưa có kho lưu trữ lớp của trình biên dịch | 10.40 s | 10.59 s |
+| Ứng dụng Java: build lại sau khi sửa mã | 1.42 s | 1.23 s |
+| Ứng dụng Kotlin: build lại sau khi sửa XML | 904 ms | 405 ms |
+| Build khi không có thay đổi | 97 ms | 13 ms |
+| Bộ nhớ đỉnh của công cụ build (sửa Kotlin) | 284 MiB | 245 MiB |
+| Bộ nhớ khi nhàn rỗi với một dự án đang mở | 238.9 MiB | 239.5 MiB |
+| Công cụ build còn lại trong bộ nhớ sau khi build | Không có | Không có |
+
+Giá trị trung bình của năm lượt chạy xen kẽ trên một máy ảo Linux bốn nhân, dùng các ứng dụng mẫu được tạo tự động. Windows 0.2.0 không có những thay đổi này. [Phương pháp và kết quả][perf] · 2027-01-01
+
+Sau khi cập nhật Studio, JDK hoặc Kotlin, kho lưu trữ lớp của trình biên dịch sẽ dùng được trở lại khi trình thiết lập cài đặt một thành phần. Khi thiếu kho này, lần dựng đầu tiên của dự án Kotlin mới sẽ lâu hơn. Số liệu được đo trên các ứng dụng mẫu nhỏ chạy trên Linux.
+
+Cũng mới: bảng Logcat trực tiếp, trình gỡ lỗi gốc cho Kotlin và Java, và việc triển khai kiểm tra bản đã cài rồi chỉ cài một lần.
 
 ## Dự án lớn · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [Điều kiện để chạy kiểm thử][tests] · [Kiến trúc và cách đóng gói ứng dụng máy tính][desktop] · [Bộ định tuyến chạy mã máy][router]
 
+## Giấy phép
+
+Bloodroid Studio được cấp phép theo [Apache License 2.0][license]. Các gói có kèm [thông báo của bên thứ ba][notices]. Bạn muốn giúp? Hãy đọc [hướng dẫn đóng góp][contributing].
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

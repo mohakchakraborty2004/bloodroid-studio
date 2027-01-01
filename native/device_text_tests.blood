@@ -1,0 +1,17 @@
+namespace bs.device_text
+
+test "device text rules" {
+    assert trim(" \t a b\r\n") == "a b" && trim("  ") == ""
+    assert split("List\r\n\nA  device\n", true) == ["List", "A  device"]
+    assert split(" a\tb  c", false) == ["a", "b", "c"]
+    assert number("0", 9, true) && !number("0", 9, false) && number("5554", 5682, false) && !number("05", 9, true) && !number("12345678901", 99999999999, true)
+    assert serial("emulator-5554") && serial("[fe80::1%wlan0]:5555") && !serial("-s") && !serial("a;b") && !serial("")
+    assert java_name("com.example.App", true) && !java_name("App", true) && java_name("App", false) && !java_name("a..b", false) && !java_name("a.1b", false) && !java_name("a.", false)
+    assert component("a.b", ".Main") == "a.b/.Main" && component("a.b", "Main") == "a.b/.Main" && component("a.b", "a.b/x.Y") == "a.b/x.Y" && component("a.b", "x;y") == ""
+    assert base64("ab") == "YWI=" && base64("abc") == "YWJj"
+    assert png(b"\x89PNG\r\n\x1a\n1") && !png("PNG")
+}
+
+test "avd console ports" {
+    assert bs.avd.console("emulator-5554") && !bs.avd.console("emulator-5555") && !bs.avd.console("emulator-5552") && !bs.avd.console("emulator-5684") && !bs.avd.console("127.0.0.1:5554")
+}
