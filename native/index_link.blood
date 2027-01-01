@@ -1,0 +1,182 @@
+// Build the derived resource and declaration files from the completed pass.
+namespace bs.index_link
+
+struct Out { fd: i32, buf: std.bytes.Bytes, ok: bool, bytes: u64 }
+
+fn sink(path: str) -> Out needs { bs.sys.Host } {
+    Out { fd: bs.mem.create(path), buf: bs.mem.new(65536), ok: true, bytes: 0 }
+}
+
+fn drain(mut o: Out) needs { bs.sys.Host } {
+    if o.buf.len() == 0 { return }
+    if o.fd < 0 || !bs.mem.flush(o.fd, o.buf) { o.ok = false }
+    o.bytes += o.buf.len()
+    o.buf.clear()
+}
+
+fn finish(mut o: Out) -> bool needs { bs.sys.Host } {
+    drain(mut o)
+    bs.mem.close(o.fd)
+    o.ok && o.fd >= 0
+}
+
+fn store(s: bs.index_store.Index, name: str, data: [u8]) -> bool needs { bs.sys.Host } {
+    bs.mem.publish("${s.base}$name.tmp", bs.index_store.file(s, name), data)
+}
+
+fn sorted(s: bs.index_store.Index, name: str, data: str) -> bool needs { bs.sys.Host } {
+    let lines = data.split_views("\n")
+    lines.sort()
+    let out = bs.mem.new(data.len())
+    for i in 0..lines.len() {
+        if lines[i].is_empty() || (i > 0 && lines[i] == lines[i-1]) { continue }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    store(s, name, out)
+}
+
+fn sweep(s: bs.index_store.Index, dirs: str) needs { bs.sys.Host } {
+    let live = Set.new<str>()
+    for dir in dirs.split_views("\n") {
+        if !dir.is_empty() { live.insert(bs.index_store.hash(bs.json.unquote(dir))) }
+    }
+    let base = "${s.base}d"
+    for fan in bs.sys.list(base) {
+        let folder = "$base/$fan"
+        if bs.sys.is_link(folder) { continue }
+        for record in bs.sys.list(folder) {
+            if !live.contains(record) { bs.sys.remove("$folder/$record") }
+        }
+    }
+}
+
+// Drop abandoned stores only when their saved project has disappeared.
+fn prune(s: bs.index_store.Index) needs { bs.sys.Host } {
+    let own = s.base[..s.base.len()-1]
+    let home = bs.sys.parent(own)
+    for name in bs.sys.list(home) {
+        let folder = "$home/$name"
+        if folder == own || bs.sys.is_link(folder) { continue }
+        let root = bs.index_store.state_root(bs.sys.read("$folder/state", 65536))
+        if !root.starts_with("/") || bs.sys.exists(root) || name != bs.index_store.hash(root) { continue }
+        let records = "$folder/d"
+        if bs.sys.is_link(records) { continue }
+        for fan in bs.sys.list(records) {
+            let path = "$records/$fan"
+            if bs.sys.is_link(path) { continue }
+            for leaf in bs.sys.list(path) { bs.sys.remove("$path/$leaf") }
+            bs.mem.rmdir(path)
+        }
+        bs.mem.rmdir(records)
+        for leaf in bs.sys.list(folder) { bs.sys.remove("$folder/$leaf") }
+        bs.mem.rmdir(folder)
+    }
+}
+
+fn top_level(row: [u8]) -> bool {
+    let i: u64 = 0
+    for _ in 0..3 { i = bs.mem.until(row, i, '\t') + 1 }
+    i < row.len() && row[i] == '\t'
+}
+
+fn folded(value: str) -> str {
+    let out = bs.mem.new(value.len())
+    let bytes: [u8] = value
+    for c in bytes { out.push_byte(std.text.ascii_lower(c)) }
+    bs.mem.text(out)
+}
+
+struct Results { total: u64 = 0, limit: u64, rows: str = "", kept: u64 = 0 }
+
+fn keep(mut result: Results, row: str) {
+    result.total += 1
+    if result.kept >= result.limit { return }
+    if result.kept > 0 { result.rows.push(",") }
+    result.rows.push(row)
+    result.kept += 1
+}
+
+fn facts(mut symbols: Out, mut head: Results, mut problems: Results, mut defs: Set<str>, mut local: Set<str>,
+         path: str, line: str, second: bool) needs { bs.sys.Host } {
+    let tab = bs.mem.until(line, 0, '\t')
+    if tab + 1 >= line.len() { return }
+    let value = line[tab+1..]
+    let mark = value.byte(0)
+    let name = value[1..]
+    let msg = ""
+    if !second && mark == '@' {
+        defs.insert(folded(name))
+        let kind = name[..bs.mem.until(name, 0, '/')]
+        let row = "{\"path\":$path,${line[..tab]},\"name\":${bs.json.quote(value)},\"kind\":${bs.json.quote(kind)}}"
+        symbols.buf.push_str(row)
+        symbols.buf.push_byte('\n')
+        if symbols.buf.len() >= 262144 { drain(mut symbols) }
+        keep(mut head, row)
+        return
+    } else if !second && mark == '!' { msg = "$name" }
+    else if second && mark == '?' && !defs.contains(folded(name)) { msg = "Unresolved resource @$name" }
+    else if second && mark == '@' && !value.starts_with("@id/") && !local.insert(folded(name)) { msg = "Duplicate resource $value" }
+    else { return }
+    keep(mut problems, "{\"path\":$path,${line[..tab]},\"message\":${bs.json.quote(msg)}}")
+}
+
+pub fn link(s: bs.index_store.Index, moved: bool) -> bool needs { bs.sys.Host } {
+    let head = Results { limit: bs.index_store.setting("BS_INDEX_SYMBOLS", 5000) }
+    let problems = Results { limit: bs.index_store.setting("BS_INDEX_PROBLEMS", 2000) }
+    let dirs = bs.sys.read("${s.base}dirs", 1073741824)
+    if moved { sweep(s, dirs); prune(s) }
+    let defs = Set.new<str>()
+    let symbols = sink("${s.base}symbols.tmp")
+    let names = sink("${s.base}names.tmp")
+    let packages = ""
+    let rec = bs.mem.new(65536)
+    for second in [false, true] {
+        for dq in dirs.split_views("\n") {
+            if dq.len() < 2 { continue }
+            let dir = bs.json.unquote(dq)
+            if !bs.mem.load(mut rec, bs.index_store.record(s, dir), 268435456) { continue }
+            let local = Set.new<str>()
+            let text = bs.mem.text(rec)
+            let path = ""
+            let package_name = "\0"
+            let first = true
+            for line in text.split_views("\n") {
+                if first { first = false; continue }
+                if line.is_empty() { path = ""; continue }
+                if path.is_empty() {
+                    let end = bs.mem.until(line, 0, '\t')
+                    if end < 2 { continue }
+                    path = "${dq[..dq.len()-1]}${line[1..end]}"
+                } else if line.starts_with("\"") {
+                    facts(mut symbols, mut head, mut problems, mut defs, mut local, path, line, second)
+                } else if !second && line.starts_with("#") && package_name != line[1..] {
+                    package_name = "${line[1..]}"
+                    packages.push("$package_name\t$dq\n")
+                } else if !second && line.starts_with("$$") && top_level(line[1..]) {
+                    names.buf.push_str("${line[1..]}\t$path\n")
+                    if names.buf.len() >= 262144 { drain(mut names) }
+                }
+            }
+        }
+    }
+    let ok = finish(mut symbols)
+    ok = finish(mut names) && ok
+    ok = bs.sys.rename("${s.base}symbols.tmp", "${s.base}symbols") && ok
+    let source = "${s.base}names.tmp"
+    if names.bytes <= 8388608 {
+        ok = sorted(s, "names", bs.sys.read(source, 8388608)) && ok
+    } else {
+        bs.sys.setenv("LC_ALL", "C")
+        let run = bs.sys.run(["/usr/bin/sort", "-u", "-S", "32M", "-o", "${s.base}names", source.clone()], "/", "", 600000, 4096)
+        ok = run.code == 0 && !run.timed_out && ok
+    }
+    bs.sys.remove(source)
+    ok = sorted(s, "pkgs", packages) && ok
+    let result = "{\"symbols\":[${head.rows}],\"diagnostics\":[${problems.rows}]"
+    if head.total > head.limit || problems.total > problems.limit {
+        result.push(",\"truncated\":true,\"total\":{\"symbols\":${head.total},\"diagnostics\":${problems.total}}")
+    }
+    result.push("}")
+    store(s, "result", result) && ok
+}

@@ -1,0 +1,394 @@
+// The one resident debugger process. It owns the JDWP socket and a control
+// socket and sleeps in poll. Each request and VM event runs in a forked child
+// that exits, so this process holds a few integers and never grows.
+namespace bs.debug_monitor
+
+struct Cfg { launch: bool, serial: str, adb: str, cwd: str, package: str }
+
+struct Mon {
+    fd: i32
+    listen: i32
+    // Events that arrived while a child awaited a reply.
+    stash: i32
+    // The editor's open request for the next change, or -1.
+    waiter: i32
+    seq: i32
+    round: i32
+    lock: i32
+    field: u64
+    method: u64
+    object: u64
+    kind: u64
+    frame: u64
+    stop: str
+    root: str
+    done: bool
+}
+
+@derive(Copy, Eq)
+enum Job { Probe, Attach, Event, Stashed, Request, Cleanup }
+
+// What a child's exit status tells the monitor.
+priv const QUIET: i32 = 0
+priv const CHANGED: i32 = 3
+priv const OVER: i32 = 9
+
+fn adb(cfg: Cfg, command: str, ms: i64) -> bs.sys.Output needs { bs.sys.Host } {
+    let args = bs.device_target.argv(cfg.adb, cfg.serial)
+    for word in bs.device_text.split(command, false) { args.push(word.clone()) }
+    bs.sys.run(args, cfg.cwd, "", ms, 262144)
+}
+
+// Rows are "serial tcp:PORT jdwp:PID". Returns the local port for this app.
+fn find(rows: str, serial: str, pid: str, port: str) -> str {
+    for line in bs.device_text.split(rows, true) {
+        let fields = bs.device_text.split(line, false)
+        if fields.len() != 3 || fields[0] != serial || fields[2] != "jdwp:$pid" || !fields[1].starts_with("tcp:") { continue }
+        let mapped = fields[1][4..].clone()
+        if bs.device_text.number(mapped, 65535, false) && (port.len() == 0 || port == mapped) { return mapped }
+    }
+    ""
+}
+
+fn context(m: Mon) -> bs.debug_core.Ctx needs { bs.sys.Host } {
+    let vm = bs.jdwp.offline()
+    vm.fd = m.fd
+    vm.stash = m.stash
+    vm.next = (m.round % 500000) * 4096 + 1
+    vm.field = m.field
+    vm.method = m.method
+    vm.object = m.object
+    vm.kind = m.kind
+    vm.frame = m.frame
+    bs.debug_core.fresh(move vm, bs.debug_core.load())
+}
+
+fn finish(mut c: bs.debug_core.Ctx, seq: i32) -> i32 needs { bs.sys.Host } {
+    c.st.seq = seq
+    if c.over { c.st.status = "ended" }
+    if c.over || c.changed { c.st.seq += 1 }
+    if c.over || c.changed || c.dirty { bs.debug_core.save(c.st) }
+    if c.over { OVER } else if c.changed { CHANGED } else { QUIET }
+}
+
+fn reap(pid: i32) -> i32 needs { bs.sys.C } {
+    let status: i32 = 0
+    if pid < 1 || bs.sys.C.waitpid(pid, mut status, 0) != pid { return QUIET }
+    // A child killed by its alarm may have changed state before it died.
+    if (status & 127) != 0 { CHANGED } else { (status / 256) & 255 }
+}
+
+// Wakes the editor after a change.
+fn note(mut m: Mon, code: i32) needs { bs.sys.C } {
+    if code != CHANGED && code != OVER { return }
+    m.seq += 1
+    if m.waiter >= 0 {
+        bs.sys.write_fd(m.waiter, "1")
+        bs.sys.close(m.waiter)
+        m.waiter = -1
+    }
+    if code == OVER { m.done = true }
+}
+
+// ---- children ------------------------------------------------------------
+fn problem(message: str) needs { bs.sys.Host } {
+    let st = bs.debug_core.load()
+    st.message = message.clone()
+    bs.debug_core.save(st)
+    bs.debug_core.log(message)
+}
+
+// Finds the app's process and makes sure a local port reaches its JDWP
+// transport. 0 ready, 1 not yet, 2 cannot work.
+fn probe(cfg: Cfg) -> i32 needs { bs.sys.Host } {
+    let found = adb(cfg, "shell pidof ${cfg.package}", 5000)
+    let pid = bs.device_text.trim(found.out).to_owned()
+    if found.code != 0 || !bs.device_text.number(pid, 2147483647, false) { return 1 }
+    let forwards = adb(cfg, "forward --list", 5000)
+    if forwards.code != 0 {
+        problem("Could not list ADB forwards. ${bs.device_text.trim(forwards.err)}")
+        return 2
+    }
+    let port = find(forwards.out, cfg.serial, pid, "")
+    let owned = "0"
+    if port.len() == 0 {
+        let made = adb(cfg, "forward --no-rebind tcp:0 jdwp:$pid", 5000)
+        port = bs.device_text.trim(made.out).to_owned()
+        if made.code != 0 || !bs.device_text.number(port, 65535, false) {
+            problem("ADB could not forward a debugger port. ${bs.device_text.trim(made.err)}")
+            return 2
+        }
+        owned = pid.clone()
+    }
+    if !bs.sys.atomic(bs.debug_core.path("debug.port"), "$port $owned $pid") { return 2 }
+    let st = bs.debug_core.load()
+    st.pid = pid
+    bs.debug_core.save(st)
+    0
+}
+
+// The local port, the PID whose forward this session made or 0, and the PID.
+fn forwarded() -> Vec<str> needs { bs.sys.Host } {
+    bs.device_text.split(bs.sys.read(bs.debug_core.path("debug.port"), 64), false)
+}
+
+// Removes only a forward this session made, and only while it still points
+// at the same process. The port may have been reused since.
+fn cleanup(cfg: Cfg) needs { bs.sys.Host } {
+    let record = forwarded()
+    if record.len() == 3 && record[1] != "0" && (cfg.cwd.len() == 0 || bs.sys.is_socket(bs.sys.join(cfg.cwd, "guest-adb.sock"))) {
+        let rows = adb(cfg, "forward --list", 4000)
+        if rows.code == 0 && find(rows.out, cfg.serial, record[1], record[0]).len() > 0 { adb(cfg, "forward --remove tcp:${record[0]}", 4000) }
+    }
+    bs.sys.remove(bs.debug_core.path("debug.port"))
+    if cfg.launch { adb(cfg, "shell am clear-debug-app", 4000) }
+    let st = bs.debug_core.load()
+    if st.status != "ended" {
+        if st.status == "waiting" && st.message.len() == 0 { st.message = "The app did not start" }
+        st.status = "ended"
+        st.seq += 1
+        bs.debug_core.save(st)
+    }
+    bs.debug_core.log("Debugger detached")
+}
+
+// Events left behind by an earlier child, in the order they came.
+fn stashed(mut c: bs.debug_core.Ctx, fd: i32) needs { bs.sys.Host } {
+    let size = bs.sys.seek(fd, 0, 2)
+    bs.sys.seek(fd, 0, 0)
+    let all = bs.jdwp.Rd { data: bs.sys.read_fd_bytes(fd, if size > 0 { size.to_u64() } else { 0 }), pos: 0, bad: false }
+    bs.sys.C.ftruncate(fd, 0)
+    while !c.over {
+        let start = all.pos
+        let n = bs.jdwp.r32(mut all)
+        if all.bad || n < 11 || n.to_u64() > all.data.len() - start { break }
+        all.pos = start + n.to_u64()
+        let r = bs.jdwp.Rd { data: all.data[start..all.pos].to_vec(), pos: 0, bad: false }
+        bs.debug_session.event(mut c, mut r)
+    }
+}
+
+// The body of a child process. Returns its exit status.
+fn work(m: Mon, cfg: Cfg, job: Job, conn: i32) -> i32 needs { bs.sys.Host, bs.debug_core.C } {
+    if job == .Probe { return probe(cfg) }
+    if job == .Cleanup {
+        cleanup(cfg)
+        return QUIET
+    }
+    let c = context(m)
+    let answer = ""
+    match job {
+        .Attach => {
+            bs.debug_session.attach(mut c)
+            if cfg.launch { adb(cfg, "shell am clear-debug-app", 4000) }
+        }
+        .Event => {
+            let r = bs.jdwp.packet(c.vm, 5000)
+            if r.bad {
+                c.over = true
+                bs.debug_core.log("The app disconnected")
+            } else { bs.debug_session.event(mut c, mut r) }
+        }
+        .Stashed => stashed(mut c, m.stash)
+        _ => {
+            let req = bs.sys.read_fd(conn, 1048577)
+            answer = if bs.json.valid(req) && bs.json.is_object(req) { bs.debug_session.request(mut c, req) } else { bs.json.error("Invalid debug request") }
+        }
+    }
+    let code = finish(mut c, m.seq)
+    if job == .Request { bs.sys.write_fd(conn, answer) }
+    code
+}
+
+// Runs one job in a child and waits for it.
+fn child(mut m: Mon, cfg: Cfg, job: Job, conn: i32) -> i32 needs { bs.sys.Host, bs.debug_core.C } {
+    m.round += 1
+    let pid = bs.sys.C.fork()
+    if pid == 0 {
+        bs.debug_core.C.alarm(150)
+        bs.sys.C.exit(work(m, cfg, job, conn))
+    }
+    reap(pid)
+}
+
+// ---- control socket ------------------------------------------------------
+// R and a JSON request, answered on the same connection. Or W and a ten-digit
+// sequence number: one byte comes back once the state has moved past it.
+fn serve(mut m: Mon, cfg: Cfg) needs { bs.sys.Host, bs.debug_core.C } {
+    let conn = bs.jdwp.accept(m.listen)
+    if conn < 0 { return }
+    let head: [u8; 11] = [0; 11]
+    if bs.jdwp.read_all(conn, mut head[..1], 1000) {
+        if head[0] == 'R' {
+            let code = child(mut m, cfg, .Request, conn)
+            bs.sys.close(conn)
+            note(mut m, code)
+            return
+        }
+        if head[0] == 'W' && bs.jdwp.read_all(conn, mut head[1..], 1000) {
+            if bs.mem.decimal(head, 1, 11).to_i64() == m.seq.to_i64() {
+                if m.waiter >= 0 { bs.sys.close(m.waiter) }
+                m.waiter = conn
+                return
+            }
+            bs.sys.write_fd(conn, "1")
+        }
+    }
+    let _ = bs.sys.close(conn)
+}
+
+fn gone(m: Mon) -> bool needs { bs.sys.Host } { bs.sys.exists(m.stop) || !bs.sys.exists(m.root) }
+
+// One wake-up.
+fn tick(mut m: Mon, cfg: Cfg, ms: i32) needs { bs.sys.Host, bs.debug_core.C } {
+    if m.fd >= 0 && bs.sys.seek(m.stash, 0, 2) > 0 {
+        let code = child(mut m, cfg, .Stashed, -1)
+        note(mut m, code)
+        return
+    }
+    // struct pollfd { int fd; short events, revents; } twice, POLLIN.
+    let fds: [i32; 4] = [m.fd, 1, m.listen, 1]
+    if bs.sys.C.poll(mut fds, 2, ms) <= 0 {
+        if gone(m) { m.done = true }
+        return
+    }
+    if m.fd >= 0 && (fds[1] >> 16) != 0 {
+        let code = child(mut m, cfg, .Event, -1)
+        note(mut m, code)
+        return
+    }
+    if (fds[3] >> 16) != 0 { serve(mut m, cfg) }
+}
+
+// The process exists before its JDWP transport does, so a refused handshake
+// is retried for a while. No debuggable flag means it never succeeds.
+fn connect(mut m: Mon, cfg: Cfg) -> bool needs { bs.sys.Host } {
+    let record = forwarded()
+    if record.len() != 3 { return false }
+    let deadline = bs.sys.now_ms() + if cfg.launch { 20000 } else { 3000 }
+    let vm = bs.jdwp.offline()
+    while true {
+        vm.fd = bs.jdwp.dial(bs.debug_core.num(record[0]))
+        if vm.fd >= 0 && bs.jdwp.handshake(vm.fd) { break }
+        if vm.fd >= 0 { bs.sys.close(vm.fd) }
+        if bs.sys.now_ms() > deadline || gone(m) {
+            problem("PID ${record[2]} does not accept a debugger. Run a debug build and close any other debugger.")
+            return false
+        }
+        bs.sys.sleep_ms(100)
+    }
+    if !bs.jdwp.sizes(mut vm) {
+        problem("The app did not answer the debugger.")
+        return false
+    }
+    m.fd = vm.fd
+    m.field = vm.field
+    m.method = vm.method
+    m.object = vm.object
+    m.kind = vm.kind
+    m.frame = vm.frame
+    true
+}
+
+// Waits for the app's process and connects to it. A launch waits through
+// installation. An attach expects a running app.
+fn arrive(mut m: Mon, cfg: Cfg) -> bool needs { bs.sys.Host, bs.debug_core.C } {
+    let begun = bs.sys.now_ms()
+    let limit: i64 = if cfg.launch { 900000 } else { 4000 }
+    while !m.done {
+        let code = child(mut m, cfg, .Probe, -1)
+        if code == 0 { return connect(mut m, cfg) }
+        if code == 2 { return false }
+        if bs.sys.now_ms() - begun > limit {
+            problem(if cfg.launch { "The app did not start in time." } else { "No debuggable process found. Run a debug build of the app first." })
+            return false
+        }
+        tick(mut m, cfg, if bs.sys.now_ms() - begun > 60000 { 1000 } else { 150 })
+    }
+    false
+}
+
+pub fn run(args: [str]) -> u8 needs { bs.sys.Host, bs.debug_core.C } {
+    let cfg = Cfg { launch: args[1] == "launch", serial: args[2].clone(), adb: args[3].clone(), cwd: args[4].clone(), package: args[5].clone() }
+    if !bs.device_text.serial(cfg.serial) || !bs.device_text.java_name(cfg.package, true) || !cfg.adb.starts_with("/") { return 2 }
+    let lock = bs.sys.lock(bs.debug_core.path("debug.lock"), true, false)
+    if lock < 0 { return 3 }
+    // A client that hangs up must not end the session.
+    std.sys.Process.ignore_sigpipe()
+    let socket = bs.debug_core.path("debug.sock")
+    bs.sys.remove(socket)
+    bs.sys.remove(bs.debug_core.path("debug.port"))
+    let events = bs.sys.open(bs.debug_core.path("debug.events"), std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_APPEND | std.os.o_nofollow())
+    let m = Mon {
+        fd: -1, listen: bs.jdwp.serve(socket), stash: events, waiter: -1, seq: 1, round: 0, lock,
+        field: 8, method: 8, object: 8, kind: 8, frame: 8,
+        stop: bs.debug_core.path("debug.stop"), root: bs.sys.env("BS_SESSION"), done: false,
+    }
+    if m.listen < 0 || m.stash < 0 { return 4 }
+    let st = bs.debug_core.initial()
+    st.seq = 1
+    st.package = cfg.package.clone()
+    bs.debug_core.save(st)
+    bs.debug_core.log(if cfg.launch { "Waiting for ${cfg.package} to start" } else { "Attaching to ${cfg.package}" })
+    if arrive(mut m, cfg) {
+        let code = child(mut m, cfg, .Attach, -1)
+        note(mut m, code)
+        while !m.done { tick(mut m, cfg, 1000) }
+    }
+    child(mut m, cfg, .Cleanup, -1)
+    note(mut m, CHANGED)
+    if m.fd >= 0 { bs.sys.close(m.fd) }
+    bs.sys.close(m.listen)
+    bs.sys.close(m.stash)
+    bs.sys.remove(socket)
+    bs.sys.remove(bs.debug_core.path("debug.events"))
+    bs.sys.unlock(m.lock)
+    0
+}
+
+// ---- worker side ---------------------------------------------------------
+pub fn active() -> bool needs { bs.sys.Host } {
+    let lock = bs.sys.lock(bs.debug_core.path("debug.lock"), true, false)
+    if lock < 0 { return true }
+    bs.sys.unlock(lock)
+    false
+}
+
+// One request to the session. Empty when no session is listening.
+pub fn ask(req: str) -> str needs { bs.sys.Host } {
+    let fd = bs.jdwp.local(bs.debug_core.path("debug.sock"))
+    if fd < 0 { return "" }
+    let answer = ""
+    if bs.sys.write_fd(fd, "R$req") {
+        bs.jdwp.half_close(fd)
+        answer = bs.sys.read_fd(fd, 16777216)
+    }
+    bs.sys.close(fd)
+    answer
+}
+
+// Blocks until the session's state moves past seq, or the time runs out.
+pub fn wait(seq: i32, ms: i64) needs { bs.sys.Host } {
+    let fd = bs.jdwp.local(bs.debug_core.path("debug.sock"))
+    if fd < 0 { return }
+    let digits = "$seq"
+    if digits.len() <= 10 && bs.sys.write_fd(fd, "W${std.text.repeat("0", 10 - digits.len())}$digits") { bs.jdwp.readable(fd, ms) }
+    let _ = bs.sys.close(fd)
+}
+
+pub fn close() -> bool needs { bs.sys.Host } {
+    if !active() { return true }
+    let stop = bs.debug_core.path("debug.stop")
+    ask("{\"command\":\"exit\"}")
+    let begun = bs.sys.now_ms()
+    let flagged = false
+    let closed = false
+    while !closed && bs.sys.now_ms() - begun < 8000 {
+        closed = !active()
+        if closed { break }
+        if !flagged && bs.sys.now_ms() - begun > 1000 { flagged = bs.sys.write(stop, "") }
+        bs.sys.sleep_ms(20)
+    }
+    bs.sys.remove(stop)
+    closed
+}

@@ -1,0 +1,172 @@
+// Project text search in bounded steps. Files are streamed through one
+// reused buffer in project order; a step that runs out of time returns a
+// cursor, and the caller repeats the request to continue from there.
+// Matching is ASCII case insensitive and otherwise exact UTF-8.
+namespace bs.project_search
+
+fn fold(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    c
+}
+
+fn prefixes(query: [u8]) -> Vec<u64> {
+    let prefix: Vec<u64> = []
+    prefix.push(0)
+    let j: u64 = 0
+    for i in 1..query.len() {
+        while j > 0 && fold(query[j]) != fold(query[i]) { j = prefix[j - 1] }
+        if fold(query[j]) == fold(query[i]) { j += 1 }
+        prefix.push(j)
+    }
+    prefix
+}
+
+// Trim the containing line, then take at most 200 Unicode scalars.
+fn preview(text: str, start: u64, end: u64) -> str {
+    let data: [u8] = text
+    let left = start
+    while left > 0 && data[left - 1] != 10 { left -= 1 }
+    let right = end
+    while right < data.len() && data[right] != 10 { right += 1 }
+    while left < right && data[left] <= 32 { left += 1 }
+    while right > left && data[right - 1] <= 32 { right -= 1 }
+    let count: u64 = 0
+    let i = left
+    while i < right {
+        if data[i] < 128 || data[i] >= 192 {
+            if count == 200 { break }
+            count += 1
+        }
+        i += 1
+    }
+    bs.json.quote(bs.text.sub(text, left, i))
+}
+
+fn find(mut out: str, path: str, text: str, query: [u8],
+        prefix: [u64], width: u64, prior: u64, limit: u64) -> u64 {
+    let data: [u8] = text
+    let size = data.len()
+    let wanted = query.len()
+    let cur = bs.coordinates.origin()
+    let count = prior
+    let last_line: u64 = 0
+    let snippet: str = ""
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < size && count < limit {
+        let c = fold(data[i])
+        while j > 0 && fold(query[j]) != c { j = prefix[j - 1] }
+        if fold(query[j]) == c { j += 1 }
+        i += 1
+        if j == wanted {
+            let start = i - j
+            bs.coordinates.advance(mut cur, data, start)
+            if last_line != cur.line {
+                snippet = preview(text, start, i)
+                last_line = cur.line
+            }
+            if count > 0 { out.push(",") }
+            out.push("{\"path\":")
+            out.push(bs.json.quote(path))
+            out.push(",")
+            bs.coordinates.position(mut out, cur)
+            out.push(",\"length\":")
+            out.push("${width}")
+            out.push(",\"text\":")
+            out.push(snippet)
+            out.push("}")
+            count += 1
+            j = 0
+        }
+    }
+    count
+}
+
+fn setting(name: str, fallback: u64) -> u64 needs { bs.sys.Host } {
+    let value = bs.sys.env(name)
+    if value.is_empty() { return fallback }
+    bs.mem.decimal(value, 0, value.len())
+}
+
+fn number(request: str, key: str) -> u64 {
+    let value = bs.json.field(request, key)
+    let n = value.len()
+    if n == 0 || n > 9 { return 0 }
+    bs.mem.decimal(value, 0, n)
+}
+
+// Only consult edits for paths discovered in the active workspace. An
+// unsaved empty buffer overrides disk contents too.
+pub fn search(root: str, request: str) -> str needs { bs.sys.Host } {
+    let query = bs.json.get(request, "query")
+    let edits = bs.json.field(request, "edits")
+    let keys = bs.json.keys(edits)
+    let overlays = keys.len()
+    let cursor = bs.json.get(request, "cursor")
+    let found = number(request, "found")
+    let valid = !query.is_empty() && !query.contains("\n") && !query.contains("\r")
+    let bytes: [u8] = query
+    let prefix = prefixes(bytes)
+    let units = bs.coordinates.origin()
+    bs.coordinates.advance(mut units, bytes, bytes.len())
+    let limit: u64 = if found < 200 { 200 - found } else { 0 }
+    let deadline = bs.sys.now_ms() + (setting("BS_SEARCH_STEP_MS", 1500).to_i64())
+    let memory = setting("BS_INDEX_MEMORY_MB", 96)
+    let batch = setting("BS_SEARCH_BATCH", 0)
+    let skipped: i32 = 0
+    let count: u64 = 0
+    let seen: u64 = 0
+    let more = false
+    let out = ""
+    out.push("{\"hits\":[")
+    let w = bs.tree.open(root, false)
+    if !cursor.is_empty() { bs.tree.resume(mut w, cursor, false) }
+    let src = bs.mem.new(65536)
+    let full = bs.mem.new(512)
+    while bs.tree.next(mut w) {
+        let total = bs.tree.count(w)
+        let i: u64 = 0
+        while i < total {
+            let name = bs.tree.file_name(w, i)
+            i += 1
+            seen += 1
+            full.clear()
+            bs.mem.copy(mut full, w.path)
+            bs.mem.copy(mut full, name)
+            let text = ""
+            let edited = false
+            for k in 0..overlays {
+                if bs.mem.is(full, keys[k]) {
+                    text = bs.json.get(edits, keys[k])
+                    edited = true
+                    break
+                }
+            }
+            if !edited {
+                if bs.tree.load(mut src, bs.tree.dir_fd(w), name) != 0 { skipped += 1; continue }
+                text = bs.mem.text(src)
+            }
+            if valid && count < limit {
+                count = find(mut out, bs.mem.text(full), text, bytes, prefix, units.units, count, limit)
+            }
+        }
+        // A step ends between folders, once its time or memory is used up.
+        let due = if batch > 0 { seen >= batch } else { bs.sys.now_ms() >= deadline || bs.mem.resident() >= memory }
+        if due {
+            more = valid && count < limit
+            break
+        }
+    }
+    out.push("],\"skipped\":")
+    out.push("${skipped}")
+    if more {
+        out.push(",\"next\":")
+        let at = bs.mem.new(512)
+        bs.mem.push(mut at, 47)
+        bs.mem.copy(mut at, w.path)
+        out.push(bs.json.quote(bs.mem.text(at)))
+    }
+    out.push("}")
+    bs.tree.close(mut w)
+    out
+}
