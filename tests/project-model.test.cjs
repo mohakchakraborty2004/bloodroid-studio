@@ -734,6 +734,88 @@ android { namespace = "org.example.shared"; compileSdk = 35 }
   for (const id of [...ids, 'com.android.library', 'com.android.test', 'org.jetbrains.kotlin.jvm', 'org.jetbrains.kotlin.multiplatform']) assert.ok(known.includes(id), id)
 })
 
+test('what code generators are told is in the model: Protobuf, KSP, Room and tool versions', t => {
+  const f = fixture(t)
+  f.write('settings.gradle.kts', settings(['app', 'proto']))
+  f.write('gradle/libs.versions.toml', `[versions]
+protobuf = "4.29.2"
+kotlin = "2.3.0"
+[libraries]
+protobuf-protoc = { group = "com.google.protobuf", name = "protoc", version.ref = "protobuf" }
+protobuf-kotlin-lite = { group = "com.google.protobuf", name = "protobuf-kotlin-lite", version.ref = "protobuf" }
+[plugins]
+protobuf = { id = "com.google.protobuf", version = "0.9.6" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+ksp = { id = "com.google.devtools.ksp", version = "2.3.4" }
+`)
+  f.write('build.gradle.kts', `plugins {
+    id("com.android.application") version "9.3.2" apply false
+    alias(libs.plugins.kotlin.jvm) apply false
+    alias(libs.plugins.ksp) apply false
+    alias(libs.plugins.protobuf) apply false
+}
+`)
+  f.write('proto/build.gradle.kts', `plugins { alias(libs.plugins.kotlin.jvm); alias(libs.plugins.protobuf) }
+protobuf {
+    protoc { artifact = libs.protobuf.protoc.get().toString() }
+    generateProtoTasks {
+        all().configureEach {
+            builtins {
+                named("java") { option("lite") }
+                register("kotlin") { option("lite") }
+            }
+        }
+    }
+}
+dependencies { api(libs.protobuf.kotlin.lite) }
+`)
+  f.write('app/build.gradle.kts', `import com.android.build.api.variant.BuildConfigField
+import java.io.StringReader
+import java.util.Properties
+plugins { id("com.android.application"); alias(libs.plugins.ksp); id("androidx.room") version "2.8.3" }
+android { namespace = "com.example.app"; compileSdk = 36 }
+ksp { arg("room.incremental", "true") }
+room { schemaDirectory("$projectDir/schemas"); generateKotlin = true }
+dependencies { ksp("androidx.room:room-compiler:2.8.3") }
+val backendUrl = providers.fileContents(isolated.rootProject.projectDirectory.file("local.properties")).asText.map { text ->
+    val properties = Properties()
+    properties.load(StringReader(text))
+    properties["BACKEND_URL"]
+}.orElse("http://example.com")
+androidComponents {
+    onVariants {
+        it.buildConfigFields!!.put("BACKEND_URL", backendUrl.map { value ->
+            BuildConfigField(type = "String", value = """"$value"""", comment = null)
+        })
+    }
+}
+`)
+  f.write('local.properties', 'sdk.dir=/nowhere\n')
+  const result = f.call()
+  assert.equal(result.state, 'native', result.summary)
+  const proto = f.module(result, ':proto')
+  assert.deepEqual(proto.protobuf, { protoc: 'com.google.protobuf:protoc:4.29.2', languages: ['java:lite', 'kotlin:lite'] })
+  assert.equal(proto.kotlinVersion, '2.3.0')
+  const app = f.module(result, ':app')
+  assert.equal(app.kspVersion, '2.3.4')
+  assert.equal(app.agpVersion, '9.3.2')
+  assert.deepEqual(app.kspArgs, ['room.incremental=true', 'room.generateKotlin=true'])
+  assert.equal(app.roomSchemaDirectory, path.join(f.root, 'app/schemas'))
+  // A field a variant callback adds, with the default of a provider that has no value.
+  assert.deepEqual(app.android.buildConfigFields, [{ scope: 'variants', name: 'BACKEND_URL', type: 'String', value: '"http://example.com"' }])
+
+  // A compiler plugin such as gRPC is reported, so that the build can refuse it by name.
+  f.write('proto/build.gradle.kts', `plugins { alias(libs.plugins.kotlin.jvm); alias(libs.plugins.protobuf) }
+protobuf {
+    protoc { artifact = "com.google.protobuf:protoc:4.29.2" }
+    plugins { id("grpc") { artifact = "io.grpc:protoc-gen-grpc-java:1.70.0" } }
+    generateProtoTasks { all().forEach { task -> task.builtins { remove("java") } } }
+}
+`)
+  const grpc = f.module(f.call(), ':proto').protobuf
+  assert.deepEqual(grpc, { protoc: 'com.google.protobuf:protoc:4.29.2', languages: ['-java'], plugins: true })
+})
+
 test('control flow, functions and properties in build scripts', t => {
   const { write, call, module, root } = fixture(t)
   write('settings.gradle.kts', `rootProject.name = "Flow"

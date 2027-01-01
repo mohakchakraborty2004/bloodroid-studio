@@ -980,6 +980,43 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     } else { out.push_str("null"); }
     out.push_str(",");
     item(&mut out, m, "jvmToolchain", "java.toolchain");
+    let mut args = String.new();
+    i = 0;
+    while i < m.keys.len() {
+        if m.keys[i].starts_with("ksp.") {
+            args.push_str(cat(if len(args.as_str()) > 0 { "," } else { "" }, json.quote(cat(sys.slice(m.keys[i], 4, len(m.keys[i])), "=", m.vals[i])), ""));
+        }
+        i += 1;
+    }
+    if len(args.as_str()) > 0 { out.push_str(cat(",\"kspArgs\":[", args.as_str(), "]")); }
+    if len(gradle_model.get(&m.keys, &m.vals, "room.schema")) > 0 {
+        out.push_str(cat(",\"roomSchemaDirectory\":", json.quote(gradle_model.get(&m.keys, &m.vals, "room.schema")), ""));
+    }
+    if gradle_model.has(&m.plugins, "com.google.protobuf") {
+        out.push_str(cat(",\"protobuf\":{\"protoc\":", json.quote(gradle_model.get(&m.keys, &m.vals, "pb.protoc")), ",\"languages\":["));
+        let mut langs = String.new();
+        i = 0;
+        while i < m.keys.len() {
+            if m.keys[i].starts_with("pb.lang.") {
+                let name = sys.slice(m.keys[i], 8, len(m.keys[i]));
+                let text = if m.vals[i].starts_with("-") { str_concat("-", name) } else { cat(name, ":", sys.slice(m.vals[i], 1, len(m.vals[i]))) };
+                langs.push_str(cat(if len(langs.as_str()) > 0 { "," } else { "" }, json.quote(text), ""));
+            }
+            i += 1;
+        }
+        out.push_str(cat(langs.as_str(), "]", ""));
+        if len(gradle_model.get(&m.keys, &m.vals, "pb.plugins")) > 0 { out.push_str(",\"plugins\":true"); }
+        if len(gradle_model.get(&m.keys, &m.vals, "pb.local")) > 0 { out.push_str(",\"localCompiler\":true"); }
+        out.push_str("}");
+    }
+    // The tool versions the build scripts name, when they name them.
+    if len(gradle_model.kotlin_version(e)) > 0 { out.push_str(cat(",\"kotlinVersion\":", json.quote(gradle_model.kotlin_version(e)), "")); }
+    if gradle_model.has(&m.plugins, "com.google.devtools.ksp") && len(gradle_model.ksp_version(e)) > 0 {
+        out.push_str(cat(",\"kspVersion\":", json.quote(gradle_model.ksp_version(e)), ""));
+    }
+    if gradle_model.is_android(m) && len(gradle_model.agp_version(e)) > 0 {
+        out.push_str(cat(",\"agpVersion\":", json.quote(gradle_model.agp_version(e)), ""));
+    }
     out.push_str(",\"dependencies\":[");
     let mut rows: Vec<&str> = Vec.new();
     i = 0;

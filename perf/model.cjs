@@ -27,6 +27,7 @@ function canonical(m, exported = false) {
   if (only) rest.plugins = (rest.plugins || []).filter(p => only.has(p))
   if (rest.android && typeof rest.android.compileSdk === 'string') rest.android.compileSdk = rest.android.compileSdk.replace(/\.0$/, '')
   // Gradle's export has no packaging rules; they are checked by comparing APKs.
+  for (const k of ['kotlinVersion', 'agpVersion', 'kspVersion', 'kspArgs', 'roomSchemaDirectory', 'protobuf']) delete rest[k]
   if (rest.android) for (const k of ['excludes', 'pickFirsts', 'merges', 'jniExcludes', 'jniPickFirsts', 'jniLegacyPackaging']) delete rest.android[k]
   if (rest.android) rest.android.buildConfigFields = (rest.android.buildConfigFields || []).filter(f => f.scope !== 'variants')
   if (rest.kotlin) {

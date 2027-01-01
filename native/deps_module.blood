@@ -126,7 +126,7 @@ pub fn string(w: &mut deps_data.World, value: usize) -> usize {
 // module without the Kotlin plugin does not ask for a Kotlin platform, so
 // there a jvm variant ties with an androidJvm one and Gradle's preference
 // for plain JARs decides.
-fn score(p: *mut u8, n: usize, attrs: usize, api: bool, platform: bool, kotlin: bool) -> usize {
+fn score(p: *mut u8, n: usize, attrs: usize, api: bool, platform: bool, kotlin: bool, jvm: bool) -> usize {
     let mut s: usize = 1;
     let category = member(p, n, attrs, "org.gradle.category");
     if platform {
@@ -148,13 +148,13 @@ fn score(p: *mut u8, n: usize, attrs: usize, api: bool, platform: bool, kotlin: 
     }
     let target = member(p, n, attrs, "org.jetbrains.kotlin.platform.type");
     if target == 0 { s += 20000; }
-    else if is(p, n, target, "androidJvm") { s += if kotlin { 30000 } else { 20000 }; }
+    else if is(p, n, target, "androidJvm") { s += if jvm { 10000 } else if kotlin { 30000 } else { 20000 }; }
     else if is(p, n, target, "jvm") { s += 20000; }
     else { return 0; }
     let environment = member(p, n, attrs, "org.gradle.jvm.environment");
     if environment == 0 { s += 2000; }
-    else if is(p, n, environment, "android") { s += 3000; }
-    else if is(p, n, environment, "standard-jvm") { s += 1000; }
+    else if is(p, n, environment, "android") { s += if jvm { 1000 } else { 3000 }; }
+    else if is(p, n, environment, "standard-jvm") { s += if jvm { 3000 } else { 1000 }; }
     else { return 0; }
     let build = member(p, n, attrs, "com.android.build.api.attributes.BuildTypeAttr");
     if build == 0 { s += 400; }
@@ -326,7 +326,7 @@ pub fn load(w: &mut deps_data.World, c: usize) -> bool {
         if own(w, variant, group, name) || own(w, variant, w.cg[c], w.cn[c]) {
             k = 0;
             while k < 4 {
-                let s = score(p, n, attrs, k == 1 || k == 3, k >= 2, w.kotlin);
+                let s = score(p, n, attrs, k == 1 || k == 3, k >= 2, w.kotlin, w.jvm);
                 if s > high[k] { high[k] = s; best[k] = variant; }
                 k += 1;
             }

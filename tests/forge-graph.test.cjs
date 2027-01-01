@@ -50,7 +50,7 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
   edit('core/build.gradle', "compileSdk 35", "compileSdk 35\n    buildFeatures { dataBinding true }")
   const binding = build()
   assert.equal(binding.ok, false)
-  assert.match(binding.log, /:core: Compose, data binding and AIDL need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
+  assert.match(binding.log, /:core: data binding and AIDL need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
   edit('core/build.gradle', 'dataBinding true', 'dataBinding false')
   edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    kapt 'com.example:processor:1.0'")
   assert.match(build().log, /wrapper --console=plain/)
@@ -58,6 +58,17 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
   edit('app/build.gradle', "\n    kapt 'com.example:processor:1.0'", '')
   assert.match(build({BS_FORGE_GRAPH:'0'}).log, /wrapper --console=plain/)
   assert.equal(fs.existsSync(path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')), false)
+  // A Protobuf compiler plugin is refused by name, and so is a compiler that is not a Maven artifact.
+  edit('util/build.gradle', "id 'org.jetbrains.kotlin.jvm'", "id 'org.jetbrains.kotlin.jvm'\n    id 'com.google.protobuf' version '0.9.6'")
+  fs.appendFileSync(path.join(root, 'util/build.gradle'), `protobuf {
+    protoc { artifact = 'com.google.protobuf:protoc:4.29.2' }
+    plugins { grpc { artifact = 'io.grpc:protoc-gen-grpc-java:1.70.0' } }
+}
+`)
+  assert.match(build().log, /:util: Protobuf compiler plugins such as gRPC need Gradle[^]*wrapper/)
+  edit('util/build.gradle', "    plugins { grpc { artifact = 'io.grpc:protoc-gen-grpc-java:1.70.0' } }\n", '')
+  edit('util/build.gradle', "protoc { artifact = 'com.google.protobuf:protoc:4.29.2' }", "protoc { path = '/usr/bin/protoc' }")
+  assert.match(build().log, /:util: Protobuf needs its compiler named as protoc \{ artifact/)
 })
 
 test('modules build once, in parallel, and only again when their inputs or an ABI below them change', real, t => {
@@ -228,3 +239,116 @@ public class Job implements Runnable {
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
   assert.match(build().log, /:app: packaging rules that merge files or change native libraries need Gradle[^]*wrapper/)
 })
+
+test('desugaring, Protobuf, symbol processing and the resources of Firebase plugins build without Gradle', real, t => {
+  const {root, build, edit, env} = project(t)
+  const write = (name, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true})
+    fs.writeFileSync(path.join(root, name), text)
+  }
+  const run = (cmd, ...args) => execFileSync(cmd, args, {env, maxBuffer:64 << 20}).toString('latin1')
+  edit('build.gradle', "apply false", `apply false
+    id 'com.google.gms.google-services' version '4.4.2' apply false
+    id 'com.google.firebase.crashlytics' version '3.0.3' apply false
+    id 'com.google.android.gms.oss-licenses-plugin' version '0.10.6' apply false
+    id 'com.google.devtools.ksp' version '2.1.21-2.0.1' apply false
+    id 'com.google.protobuf' version '0.9.6' apply false`)
+  // The app: a flavor and a build type that both change its ID, the Firebase plugins and the desugared Java library.
+  edit('app/build.gradle', "id 'org.jetbrains.kotlin.android'", `id 'org.jetbrains.kotlin.android'
+    id 'com.google.gms.google-services'
+    id 'com.google.firebase.crashlytics'
+    id 'com.google.android.gms.oss-licenses-plugin'`)
+  edit('app/build.gradle', "    kotlinOptions { jvmTarget = '17' }\n", `    kotlinOptions { jvmTarget = '17' }
+    compileOptions { coreLibraryDesugaringEnabled true }
+    flavorDimensions 'content'
+    productFlavors { demo { dimension 'content'
+        applicationIdSuffix '.demo' } }
+    buildTypes { debug { applicationIdSuffix '.debug' } }
+`)
+  edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'")
+  write('app/google-services.json', JSON.stringify({
+    project_info:{project_number:'1234567', project_id:'multi-demo', storage_bucket:'multi-demo.example'},
+    client:[
+      {client_info:{mobilesdk_app_id:'1:1:android:other', android_client_info:{package_name:'com.example.multi'}}, api_key:[{current_key:'other-key'}]},
+      {client_info:{mobilesdk_app_id:'1:1:android:demo', android_client_info:{package_name:'com.example.multi.demo.debug'}},
+        oauth_client:[{client_id:'web.example', client_type:3}], api_key:[{current_key:"demo-key's"}]},
+    ]}))
+  edit('app/src/main/java/com/example/multi/MainActivity.kt', 'title = ', 'title = java.time.LocalDate.of(2027, 1, 1).toString() + com.example.feature.Card("card").title + ')
+  // A Kotlin module with Protobuf sources and a packed file among its resources.
+  edit('util/build.gradle', "id 'org.jetbrains.kotlin.jvm'", "id 'org.jetbrains.kotlin.jvm'\n    id 'com.google.protobuf'")
+  fs.appendFileSync(path.join(root, 'util/build.gradle'), `protobuf {
+    protoc { artifact = 'com.google.protobuf:protoc:4.29.2' }
+    generateProtoTasks {
+        all().configureEach { task ->
+            task.builtins {
+                java { option 'lite' }
+                kotlin { option 'lite' }
+            }
+        }
+    }
+}
+dependencies { api 'com.google.protobuf:protobuf-kotlin-lite:4.29.2' }
+`)
+  write('util/src/main/proto/com/example/util/note.proto', `syntax = "proto3";
+option java_package = "com.example.util.proto";
+option java_multiple_files = true;
+message Note { string text = 1; }
+`)
+  edit('util/src/main/java/com/example/util/Words.kt', 'text.uppercase() + "!"',
+    'com.example.util.proto.note { this.text = text.uppercase() + "!" }.text')
+  const packed = require('node:zlib').gzipSync('a list of words\n')
+  fs.mkdirSync(path.join(root, 'util/src/main/resources/words'), {recursive:true})
+  fs.writeFileSync(path.join(root, 'util/src/main/resources/words/list.gz'), packed)
+  // An Android module whose adapter class is written by a symbol processor.
+  edit('feature/build.gradle', "id 'org.jetbrains.kotlin.android'", "id 'org.jetbrains.kotlin.android'\n    id 'com.google.devtools.ksp'")
+  edit('feature/build.gradle', "implementation project(':core')", `implementation project(':core')
+    implementation 'com.squareup.moshi:moshi:1.15.2'
+    ksp 'com.squareup.moshi:moshi-kotlin-codegen:1.15.2'`)
+  write('feature/src/main/java/com/example/feature/Card.kt', `package com.example.feature
+
+import com.squareup.moshi.JsonClass
+
+@JsonClass(generateAdapter = true)
+data class Card(val title: String)
+`)
+  const built = build()
+  assert.equal(built.ok, true, built.log)
+  assert.doesNotMatch(built.log, /wrapper|Gradle build/)
+  assert.match(built.log, /Protobuf sources of :util/)
+  assert.match(built.log, /:feature · KSP/)
+  assert.match(built.log, /Desugared library/)
+  const apk = path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')
+  const names = run('unzip', '-Z1', apk).split('\n')
+  const dex = run('unzip', '-p', apk, 'classes*.dex')
+  assert.match(run('aapt', 'dump', 'badging', apk), /package: name='com\.example\.multi\.demo\.debug'/)
+  // What the plugins of the app add to its resources, for the client that matches its ID.
+  const table = run('aapt2', 'dump', 'resources', apk)
+  for (const [name, value] of [['google_app_id', '1:1:android:demo'], ['google_api_key', "demo-key's"], ['gcm_defaultSenderId', '1234567'],
+    ['project_id', 'multi-demo'], ['default_web_client_id', 'web.example'], ['com.google.firebase.crashlytics.mapping_file_id', '0'.repeat(32)]]) {
+    const at = table.indexOf(`string/${name}`)
+    assert.ok(at > 0 && table.slice(at, at + 400).includes(`"${value}"`), name)
+  }
+  assert.match(table, /raw\/third_party_licenses/)
+  assert.match(table, /raw\/third_party_license_metadata/)
+  // Generated sources: Protobuf classes for Java and Kotlin, and the adapter of the symbol processor.
+  for (const made of ['Lcom/example/util/proto/Note;', 'Lcom/example/util/proto/NoteKt;', 'Lcom/example/feature/CardJsonAdapter;']) assert.ok(dex.includes(made), made)
+  // Files of a module are packaged as they are: the .proto file, and a packed file keeps its name and bytes.
+  assert.ok(names.includes('com/example/util/note.proto'))
+  assert.deepEqual(execFileSync('unzip', ['-p', apk, 'words/list.gz'], {env}), packed)
+  // java.time on API 23 goes to the desugared library, which is in the APK.
+  assert.ok(dex.includes('Lj$/time/LocalDate;'))
+  assert.ok(!dex.includes('Lcom/squareup/moshi/kotlin/codegen/ksp/JsonClassSymbolProcessorProvider;'), 'processors stay out of the app')
+  run('apksigner', 'verify', apk)
+  // An edited .proto file writes its sources again; nothing else in the graph is resolved again.
+  edit('util/src/main/proto/com/example/util/note.proto', 'string text = 1;', 'string text = 1;\n  int32 stars = 2;')
+  const again = build()
+  assert.equal(again.ok, true, again.log)
+  assert.match(again.log, /Protobuf sources of :util/)
+  assert.ok(run('unzip', '-p', apk, 'classes*.dex').includes('getStars'))
+  // No client for the app's ID is an error that names the ID.
+  edit('app/build.gradle', "applicationIdSuffix '.demo'", "applicationIdSuffix '.other'")
+  const lost = build()
+  assert.equal(lost.ok, false)
+  assert.match(lost.log, /google-services\.json has no client for the package com\.example\.multi\.other\.debug/)
+})
+

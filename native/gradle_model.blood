@@ -1003,15 +1003,21 @@ fn plugin_entry(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) 
     if id.kind == 11 {
         let colon = find(id.s, 0, ":");
         if id.s.starts_with("com.android.") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02agp", sub(id.s, colon + 1, len(id.s))); }
+        if id.s.starts_with("org.jetbrains.kotlin.") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02kgp", sub(id.s, colon + 1, len(id.s))); }
+        if id.s.starts_with("com.google.devtools.ksp:") && colon + 1 < len(id.s) { set(&mut e.xk, &mut e.xv, "\x02ksp", sub(id.s, colon + 1, len(id.s))); }
         id = val(1, sub(id.s, 0, colon));
     }
     if !scalar(&id) {
         blame(m, sc, st, "plugin", &id);
         return;
     }
-    if scalar(&id) && id.s.starts_with("com.android.") && version != 0 {
+    if scalar(&id) && (id.s.starts_with("com.android.") || id.s.starts_with("org.jetbrains.kotlin.")) && version != 0 {
         let v = eval(sc, version, m, e);
-        if scalar(&v) { set(&mut e.xk, &mut e.xv, "\x02agp", v.s); }
+        if scalar(&v) { set(&mut e.xk, &mut e.xv, if id.s.starts_with("com.android.") { "\x02agp" } else { "\x02kgp" }, v.s); }
+    }
+    if scalar(&id) && str_eq(id.s, "com.google.devtools.ksp") && version != 0 {
+        let v = eval(sc, version, m, e);
+        if scalar(&v) { set(&mut e.xk, &mut e.xv, "\x02ksp", v.s); }
     }
     if apply { apply_plugin(m, e, sc, st, id.s); }
 }
@@ -1392,6 +1398,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         }
     }
     else if scope == 43 { components(sc, st, h, m, e); }
+    else if scope == 60 || scope == 61 { processing(sc, st, scope, h, m, e); }
     else if scope == 48 { variant_put(sc, st, name, h, m, e); }
     else if scope == 46 || scope == 45 || scope == 47 { }
     else if scope == 50 {
@@ -1488,7 +1495,7 @@ fn variant_put(sc: &gradle_syntax.Script, st: usize, what: &str, h: &str, m: &mu
         return;
     }
     m.fscope.push("variants");
-    m.fkind.push("buildConfig");
+    m.fkind.push("buildConfigField");
     m.ftype.push(ty.s);
     m.fname.push(key.s);
     m.fvalue.push(value.s);
@@ -1538,6 +1545,69 @@ fn dimensions(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
             while i < v.items.len() { unique(&mut m.dims, v.items[i]); i += 1; }
         } else { blame(m, sc, st, "flavorDimensions", &v); }
         c = if kind(sc, st) == 10 { 0 } else { sc.nodes[c].next };
+    }
+}
+
+// `ksp { arg(name, value) }` and `room { schemaDirectory(path) }`: options of
+// the symbol processors. Other settings of these blocks change no output.
+fn processing(sc: &gradle_syntax.Script, st: usize, scope: i32, h: &str, m: &mut Mod, e: &mut Env) {
+    if scope == 60 && str_eq(h, "arg") {
+        let k = eval(sc, arg(sc, st, 0), m, e);
+        let v = eval(sc, arg(sc, st, 1), m, e);
+        if !scalar(&k) || !scalar(&v) { why(m, sc, st, cat("a KSP argument is computed by ", quoted(sc, st), "")); return; }
+        set(&mut m.keys, &mut m.vals, str_concat("ksp.", k.s), v.s);
+    }
+    if scope == 61 && str_eq(prop(h), "generateKotlin") { store(sc, st, m, e, "ksp.room.generateKotlin", "room.generateKotlin"); }
+    if scope == 61 && str_eq(h, "schemaDirectory") {
+        let v = eval(sc, arg(sc, st, 0), m, e);
+        if !scalar(&v) || arg(sc, st, 1) != 0 { why(m, sc, st, cat("the Room schema directory is computed by ", quoted(sc, st), "")); return; }
+        set(&mut m.keys, &mut m.vals, "room.schema", v.s);
+    }
+}
+
+// The Protobuf plugin: the compiler it downloads (`pb.protoc`), the languages
+// it writes (`pb.lang.<name>`: "+" and the options, or "-" when removed) and
+// whether it runs compiler plugins. `ctx` is 0 in the block, 1 in `protoc`
+// and 2 in `builtins`, wherever the build script nests them.
+fn proto(sc: &gradle_syntax.Script, block: usize, ctx: i32, m: &mut Mod, e: &mut Env) {
+    let mut s = sc.nodes[block].first;
+    while s != 0 {
+        let h = tail(head(sc, s));
+        let inner = body(sc, s);
+        if ctx == 0 && str_eq(h, "protoc") && inner != 0 { proto(sc, inner, 1, m, e); }
+        else if ctx == 1 {
+            if str_eq(prop(h), "artifact") {
+                let v = eval(sc, value_node(sc, s), m, e);
+                if v.kind == 7 || scalar(&v) { set(&mut m.keys, &mut m.vals, "pb.protoc", v.s); }
+                else { blame(m, sc, s, "protobuf.protoc.artifact", &v); }
+            }
+            else if str_eq(prop(h), "path") { set(&mut m.keys, &mut m.vals, "pb.local", "true"); }
+        }
+        else if ctx != 2 && str_eq(h, "plugins") && inner != 0 {
+            if sc.nodes[inner].first != 0 { set(&mut m.keys, &mut m.vals, "pb.plugins", "true"); }
+        }
+        else if ctx != 2 && str_eq(h, "builtins") && inner != 0 { proto(sc, inner, 2, m, e); }
+        else if ctx == 2 && len(h) > 0 {
+            let mut name = h;
+            if word(" named register create id getByName maybeCreate remove ", h) {
+                let v = eval(sc, arg(sc, s, 0), m, e);
+                if !scalar(&v) { why(m, sc, s, cat("a Protobuf language is computed by ", quoted(sc, s), "")); return; }
+                name = v.s;
+            }
+            let mut options = if str_eq(h, "remove") { "-" } else { "+" };
+            let mut o = if inner != 0 { sc.nodes[inner].first } else { 0 };
+            while o != 0 {
+                if str_eq(tail(head(sc, o)), "option") {
+                    let v = eval(sc, arg(sc, o, 0), m, e);
+                    if !scalar(&v) { why(m, sc, o, cat("a Protobuf option is computed by ", quoted(sc, o), "")); return; }
+                    options = cat(options, if len(options) > 1 { "," } else { "" }, v.s);
+                }
+                o = sc.nodes[o].next;
+            }
+            set(&mut m.keys, &mut m.vals, str_concat("pb.lang.", name), options);
+        }
+        else if inner != 0 { proto(sc, inner, ctx, m, e); }
+        s = sc.nodes[s].next;
     }
 }
 
@@ -2015,6 +2085,7 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
                     if kind(sc, s3) == 6 && str_eq(head(sc, s3), "classpath") && arg(sc, s3, 0) != 0 {
                         let v = eval(sc, arg(sc, s3, 0), m, e);
                         if (v.kind == 1 || v.kind == 7) && v.s.starts_with("com.android.tools.build:gradle:") { set(&mut e.xk, &mut e.xv, "\x02agp", sub(v.s, 31, len(v.s))); }
+                        if (v.kind == 1 || v.kind == 7) && v.s.starts_with("org.jetbrains.kotlin:kotlin-gradle-plugin:") { set(&mut e.xk, &mut e.xv, "\x02kgp", sub(v.s, 42, len(v.s))); }
                     }
                     s3 = sc.nodes[s3].next;
                 }
@@ -2039,6 +2110,10 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
     }
     if k == 6 && word(" check require repositories ", h) { return; }
     if inner != 0 && count(sc, st) == 2 && len(h) > 0 && !h.contains(".") {
+        // What the symbol processors are told decides the code they write.
+        if str_eq(h, "ksp") { run(sc, inner, 60, "", m, e); }
+        if str_eq(h, "room") { run(sc, inner, 61, "", m, e); }
+        if str_eq(h, "protobuf") { proto(sc, inner, 0, m, e); }
         // A block that belongs to a plugin. Checked once all plugins are known.
         m.blocks.push(h);
         m.block_why.push(cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), cat(": block '", h, "' "), "does not belong to a supported plugin"));
@@ -2353,7 +2428,33 @@ fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut 
     if !any { why(m, sc, st, cat("dependency is not understood: ", quoted(sc, st), "")); }
 }
 
-fn agp_version(e: &Env) -> &str {
+// The version of the Kotlin Gradle plugin, which is the Kotlin compiler the
+// project is built with. "" when the build scripts do not write it.
+pub fn kotlin_version(e: &Env) -> &str { tool_version(e, "\x02kgp", "org.jetbrains.kotlin.") }
+
+// The version of KSP, which also names its Kotlin analysis.
+pub fn ksp_version(e: &Env) -> &str { tool_version(e, "\x02ksp", "com.google.devtools.ksp:") }
+
+fn tool_version(e: &Env, slot: &str, prefix: &str) -> &str {
+    let known = get(&e.xk, &e.xv, slot);
+    if len(known) > 0 { return known; }
+    let mut c: usize = 0;
+    while c < e.cats.len() {
+        let mut j: usize = 0;
+        while j < e.cats[c].pk.len() {
+            let p = gradle_toml.plugin(&e.cats[c], e.cats[c].pk[j]);
+            if p.starts_with(prefix) {
+                let v = sub(p, find(p, 0, ":") + 1, len(p));
+                if len(v) > 0 { return v; }
+            }
+            j += 1;
+        }
+        c += 1;
+    }
+    ""
+}
+
+pub fn agp_version(e: &Env) -> &str {
     let known = get(&e.xk, &e.xv, "\x02agp");
     if len(known) > 0 { return known; }
     let mut c: usize = 0;
@@ -2722,6 +2823,8 @@ fn type_scope(ty: &str) -> i32 {
     if str_eq(t, "ProviderFactory") { return 41; }
     if str_eq(t, "ProjectLayout") { return 47; }
     if str_eq(t, "PluginManager") { return 40; }
+    if str_eq(t, "KspExtension") { return 60; }
+    if str_eq(t, "RoomExtension") { return 61; }
     -1
 }
 
@@ -3819,6 +3922,8 @@ fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut M
     }
     if base.kind == 7 || base.kind == 11 || base.kind == 6 {
         if word(" copy get asProvider ", name) { return copy(base); }
+        // A library written out is its coordinates.
+        if base.kind == 7 && str_eq(name, "toString") { return val(1, base.s); }
     }
     if base.kind == 26 {
         if word(" use withCloseable withStream withReader ", name) {

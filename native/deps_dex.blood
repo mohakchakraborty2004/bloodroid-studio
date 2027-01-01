@@ -1,9 +1,10 @@
 // Per-library dexing, cached by content. D8 runs once for a library and a
 // given D8, platform and minimum API, in at most four JVMs at a time:
-//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>]/<library>.zip
+//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>][-dl<rules>]/<library>.zip
 // From API 24 a library dexes on its own. Below that, desugaring default
 // interface methods depends on the other libraries, so the whole classpath
-// is part of the key.
+// is part of the key. The same holds when the app uses the desugared Java
+// library: its rules are part of the key and D8 reads the other libraries.
 pub struct Dex { pub jars: Vec<&str>, pub names: Vec<&str>, pub outs: Vec<&str> }
 
 pub fn dex() -> Dex {
@@ -33,7 +34,7 @@ fn platform() -> &str {
     "/usr/lib/android-sdk/platforms/android-23/android.jar"
 }
 
-pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
+pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize, rules: &str) -> bool {
     if d.jars.len() == 0 { return true; }
     let d8 = tool();
     let android = platform();
@@ -52,7 +53,12 @@ pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
     let mut inputs: Vec<&str> = Vec.new();
     inputs.push(d8);
     inputs.push(android);
-    let shared = min_sdk < 24;
+    let desugared = str_len(rules) > 0;
+    if desugared && (!rules.starts_with("/") || !sys.is_file(rules) || sys.is_link(rules)) {
+        deps_data.fail(w, "the rules of the desugared library are unavailable", "");
+        return false;
+    }
+    let shared = min_sdk < 24 || desugared;
     if shared {
         let mut list = mem.new(65536);
         let mut i: usize = 0;
@@ -66,9 +72,10 @@ pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
         inputs.push(listing);
         mem.release(&mut list);
     }
+    if desugared { inputs.push(rules); }
     let mut sums: Vec<usize> = Vec.new();
     deps_fetch.digests(w, work, work, &inputs, false, &mut sums);
-    if sums[0] == 0 || sums[1] == 0 || (shared && sums[2] == 0) {
+    if sums[0] == 0 || sums[1] == 0 || (shared && sums[2] == 0) || (desugared && sums[3] == 0) {
         deps_data.fail(w, "cannot fingerprint D8 or the Android platform", "");
         deps_proc.remove_tree(work);
         return false;
@@ -82,6 +89,10 @@ pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
     if shared {
         mem.put(&mut config, "-cp");
         mem.copy(&mut config, deps_pool.ptr(sums[2]), 32);
+    }
+    if desugared {
+        mem.put(&mut config, "-dl");
+        mem.copy(&mut config, deps_pool.ptr(sums[3]), 32);
     }
     let store = sys.join(root, mem.keep(config.p, config.len));
     if sys.is_link(store) || !sys.mkdirs(store) { deps_data.fail(w, "unsafe or unavailable dex cache", ""); return false; }
@@ -111,6 +122,10 @@ pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
             args.push(android);
             args.push("--min-api");
             args.push(int_to_string(min_sdk as i32));
+            if desugared {
+                args.push("--desugared-lib");
+                args.push(rules);
+            }
             if shared {
                 let mut k: usize = 0;
                 while k < d.jars.len() {

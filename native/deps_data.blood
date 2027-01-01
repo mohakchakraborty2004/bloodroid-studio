@@ -33,6 +33,8 @@ pub struct World {
     pub dir: &str,
     pub offline: bool,
     pub kotlin: bool,
+    // The libraries run on a desktop JVM, as build tools do, not on Android.
+    pub jvm: bool,
     pub deadline: i64,
     // Dependency rows.
     pub rg: Vec<usize>,
@@ -98,7 +100,7 @@ pub fn world(dir: &str, offline: bool, deadline: i64) -> World {
     let star = deps_pool.id(&mut pool, "*");
     let mut w = World {
         pool: pool, buf: mem.new(65536), tmp: mem.new(1024), log: mem.new(4096), error: mem.new(256),
-        dir: dir, offline: offline, kotlin: true, deadline: deadline,
+        dir: dir, offline: offline, kotlin: true, jvm: false, deadline: deadline,
         rg: column(), rn: column(), rv: column(), rs: column(), rf: column(), rx: column(),
         xs: column(), xl: column(), xi: column(),
         cg: column(), cn: column(), cv: column(), cstate: column(), crow: column(), crow_end: column(),

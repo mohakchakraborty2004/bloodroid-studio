@@ -1,6 +1,9 @@
 // Verified artifact cache with two fixed HTTPS repositories. Nothing here
 // takes a repository URL, a redirect or a path from project or POM data:
 // every URL is a fixed origin followed by validated coordinate segments.
+// A repository may itself hand a large file to another host, as Maven
+// Central does for the Kotlin compiler: that one file is then followed over
+// HTTPS, and it still has to match the checksum the repository published.
 //
 // $BS_DATA/maven-v2/<group path>/<name>/<version>/<file>          content
 //                                            .../<file>.sha256   local pin
@@ -271,9 +274,10 @@ fn url(config: &mut mem.Buf, repo: usize, dir: usize, file: usize, suffix: &str,
 }
 
 // One curl process transfers a whole wave in parallel over reused HTTP/2
-// connections. It never follows a redirect or reads a curl configuration
-// file, and it reports the final status of every transfer.
-fn transfer(w: &mut deps_data.World, work: &str, config: &mut mem.Buf, files: &mut Vec<usize>, sums: &mut Vec<usize>, olds: &mut Vec<usize>) -> bool {
+// connections. It never reads a curl configuration file, it follows a
+// redirect only when `follow` is set, and it reports the final status of
+// every transfer.
+fn transfer(w: &mut deps_data.World, work: &str, config: &mut mem.Buf, files: &mut Vec<usize>, sums: &mut Vec<usize>, olds: &mut Vec<usize>, follow: bool) -> bool {
     let mut args: Vec<&str> = Vec.new();
     args.push("/usr/bin/curl");
     args.push("-q");
@@ -292,6 +296,13 @@ fn transfer(w: &mut deps_data.World, work: &str, config: &mut mem.Buf, files: &m
     args.push("268435456");
     args.push("--retry");
     args.push("2");
+    if follow {
+        args.push("--location");
+        args.push("--proto-redir");
+        args.push("=https");
+        args.push("--max-redirs");
+        args.push("3");
+    }
     args.push("--write-out");
     args.push("%{http_code} %{filename_effective}\\n");
     args.push("--config");
@@ -408,7 +419,21 @@ pub fn wave(w: &mut deps_data.World) -> bool {
             i += 1;
         }
         if count == 0 { break; }
-        if !transfer(w, work, &mut config, &mut files, &mut sums, &mut olds) { break; }
+        if !transfer(w, work, &mut config, &mut files, &mut sums, &mut olds, false) { break; }
+        // Files the repository moved, when it gave or pinned their checksum.
+        let mut again = mem.new(4096);
+        let mut moved: usize = 0;
+        i = 0;
+        while i < todo.len() {
+            let item = todo[i];
+            if w.qstate[item] == 0 && (files[i] == 301 || files[i] == 302 || files[i] == 307 || files[i] == 308) &&
+               (w.qsha[item] != 0 || sums[i] == 200 || olds[i] == 200) {
+                url(&mut again, repo_for(w.qgroup[item], attempt), w.qdir[item], w.qfile[item], "", 102, i);
+                moved += 1;
+            }
+            i += 1;
+        }
+        if moved > 0 && !transfer(w, work, &mut again, &mut files, &mut sums, &mut olds, true) { break; }
         let mut names: Vec<&str> = Vec.new();
         let mut legacy: Vec<&str> = Vec.new();
         let mut owners: Vec<usize> = Vec.new();

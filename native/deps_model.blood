@@ -5,6 +5,7 @@
 //  "variant":{"buildType":"debug","flavors":["demo"]},
 //  "catalog":"gradle/libs.versions.toml",
 //  "force":["group:name:version"],
+//  "jvm":true,                    the libraries run on a desktop JVM (build tools)
 //  "kotlin":true,                 the root applies the Kotlin plugin (default)
 //  "consistentResolution":true,   compile versions follow runtime (default,
 //                                 as the Android plugin did before 9.0)
@@ -246,6 +247,7 @@ pub fn read(w: &mut deps_data.World, project_root: &str) -> Options {
     if deps_pool.byte(p, n, deps_module.top(p, n, top, "signatures")) == 116 { o.signatures = true; }
     if deps_pool.byte(p, n, deps_module.top(p, n, top, "offline")) == 116 { w.offline = true; }
     if deps_pool.byte(p, n, deps_module.top(p, n, top, "kotlin")) == 102 { w.kotlin = false; }
+    if deps_pool.byte(p, n, deps_module.top(p, n, top, "jvm")) == 116 { w.jvm = true; }
     if deps_pool.byte(p, n, deps_module.top(p, n, top, "consistentResolution")) == 102 { o.consistent = false; }
     let sdk = deps_module.top(p, n, top, "minSdk");
     if sdk != 0 && deps_pool.digit(deps_pool.byte(p, n, sdk)) {
