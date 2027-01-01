@@ -1,0 +1,161 @@
+// On-demand SDK components. Reading the model does not run project code.
+namespace bs.ndk_setup
+
+pub struct Package {
+    pub ndk: bool
+    pub version: str
+}
+
+fn want(mut list: Vec<Package>, ndk: bool, version: str) {
+    for p in list { if p.ndk == ndk && p.version == version { return } }
+    list.push(Package { ndk, version: version.clone() })
+}
+
+fn module(mut out: Vec<Package>, root: str, node: str) -> bool needs { bs.sys.Host } {
+    let android = bs.json.field(node, "android")
+    if !bs.json.is_object(android) { return false }
+    let rows = bs.json.field(android, "settings")
+    let own = false
+    let ndk = ""
+    let cmake = ""
+    let make = false
+    let cmake_build = false
+    let i = bs.json.first(rows)
+    while i != 0 {
+        let end = bs.json.stop(rows, i)
+        if end == 0 { break }
+        let row = bs.sys.slice(rows, i, end)
+        match bs.json.get(row, "key") {
+            "ndkVersion" => ndk = bs.json.get(row, "value")
+            "ndkPath" => own = !bs.json.get(row, "value").is_empty()
+            "cmake.version" => cmake = bs.json.get(row, "value")
+            "cmake.path" => cmake_build = true
+            "ndkBuild.path" => make = true
+            _ => ()
+        }
+        i = bs.json.after(rows, end)
+    }
+    // Shaders use the compiler in the NDK, without CMake.
+    if !make && !cmake_build && !bs.sys.is_dir(bs.sys.join(bs.sys.join(root, bs.json.get(node, "dir")), "src/main/shaders")) { return false }
+    if ndk.is_empty() { ndk = bs.ndk_tools.default_ndk(bs.json.get(android, "agp")) }
+    if !own { want(mut out, true, ndk) }
+    if cmake_build { want(mut out, false, if cmake.is_empty() { bs.ndk_tools.default_cmake() } else { cmake.clone() }) }
+    true
+}
+
+fn packages(root: str, model: str) -> Vec<Package> needs { bs.sys.Host } {
+    let out: Vec<Package> = []
+    let modules = bs.json.field(model, "modules")
+    let i = bs.json.first(modules)
+    let native = false
+    while i != 0 {
+        let end = bs.json.stop(modules, i)
+        if end == 0 { break }
+        if module(mut out, root, bs.sys.slice(modules, i, end)) { native = true }
+        i = bs.json.after(modules, end)
+    }
+    if !native {
+        want(mut out, true, bs.ndk_tools.default_ndk(""))
+        want(mut out, false, bs.ndk_tools.default_cmake())
+    }
+    out
+}
+
+pub fn requested() -> Vec<Package> needs { bs.sys.Host } {
+    let root = bs.sys.env("BS_PROJECT")
+    if root.starts_with("/") && bs.sys.is_dir(root) {
+        let args = [bs.sys.join(bs.sys.env("BS_BIN"), "model"), "read"]
+        let r = bs.sys.run(args, root, "{\"full\":true}", 30000, 67108864)
+        if r.code == 0 && !r.truncated { return packages(root, r.out) }
+    }
+    packages(root, "")
+}
+
+pub fn missing(list: [Package]) -> Vec<Package> needs { bs.sys.Host } {
+    let out: Vec<Package> = []
+    for p in list {
+        let dir = if p.ndk { bs.ndk_tools.ndk(p.version) } else { bs.ndk_tools.cmake(p.version) }
+        if dir.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn plan(list: [Package]) -> str {
+    let out = ""
+    for p in list {
+        if !out.is_empty() { out.push(", ") }
+        if p.ndk { out.push("NDK ${p.version}") }
+        else { out.push("CMake ${bs.ndk_tools.least_cmake(p.version)}") }
+    }
+    out
+}
+
+// Upper bounds for Setup. The archive metadata gives the exact download size.
+pub fn mb(list: [Package]) -> u64 needs { bs.sys.Host } {
+    let total: u64 = 0
+    for p in list { total += if !p.ndk { 50 } else if bs.sys.mac() { 1050 } else { 790 } }
+    total
+}
+
+pub struct Archive {
+    pub file: str
+    pub size: str
+    pub sha1: str
+}
+
+fn between(text: str, left: str, right: str) -> str {
+    let a = bs.mem.find(text, 0, left)
+    if a == text.len() { return "" }
+    let start = a + left.len()
+    let end = bs.mem.find(text, start, right)
+    if end == text.len() { return "" }
+    bs.sys.slice(text, start, end).to_owned()
+}
+
+fn valid(a: Archive) -> bool {
+    if !a.file.ends_with(".zip") || a.file.contains("..") || a.file.starts_with(".") { return false }
+    let file: [u8] = a.file
+    for c in file {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') { return false }
+    }
+    if a.size.is_empty() || a.size.len() > 10 || a.size.starts_with("0") || a.sha1.len() != 40 { return false }
+    let size: [u8] = a.size
+    for c in size { if c < '0' || c > '9' { return false } }
+    let digest: [u8] = a.sha1
+    for c in digest { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+// Only stable packages under the SDK license and for this host.
+pub fn archive(repo: str, path: str, mac: bool) -> Option<Archive> {
+    if repo.contains("<!") || repo.contains("&") { return .None }
+    let pkg = between(repo, "<remotePackage path=\"$path\">", "</remotePackage>")
+    if pkg.contains("<remotePackage") || between(pkg, "<channelRef", "/>") != " ref=\"channel-0\"" ||
+       between(pkg, "<uses-license", "/>") != " ref=\"android-sdk-license\"" { return .None }
+    let host = if mac { "macosx" } else { "linux" }
+    let at = bs.mem.find(pkg, 0, "<archive>")
+    while at < pkg.len() {
+        let end = bs.mem.find(pkg, at, "</archive>")
+        if end == pkg.len() { return .None }
+        let part = bs.sys.slice(pkg, at, end)
+        if part.contains("<host-os>$host</host-os>") && !part.contains("<host-arch>") && !part.contains("<host-bits>32") {
+            let a = Archive {
+                file: between(part, "<url>", "</url>"), size: between(part, "<size>", "</size>"),
+                sha1: between(part, "<checksum type=\"sha1\">", "</checksum>")
+            }
+            if valid(a) { return .Some(a) }
+            return .None
+        }
+        at = bs.mem.find(pkg, end, "<archive>")
+    }
+    .None
+}
+
+// An additional digest for the archives checked independently of Google's index.
+pub fn pin(file: str) -> str {
+    match file {
+        "android-ndk-r29-linux.zip" => "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf"
+        "cmake-4.1.0-linux.zip" => "f5e575581e5953ea27bca945fc3580ab1e8bc1ca85fa8aa899e3b6378f4accf3"
+        _ => ""
+    }
+}
