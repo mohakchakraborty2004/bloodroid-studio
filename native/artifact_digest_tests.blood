@@ -1,0 +1,14 @@
+namespace bs.artifact_digest
+
+test "artifact digest of data and files" {
+    assert hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-digest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/a"
+        let data = Vec.filled<u8>(700001, 7)
+        assert bs.sys.write(path, data) && content(path) == hash(data)
+        std.os.symlink("a", "${t.path()}/l")?
+        assert content("${t.path()}/l") == "" && content("${t.path()}/none") == "" && content(t.path()) == ""
+    }
+}

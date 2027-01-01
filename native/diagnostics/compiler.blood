@@ -1,0 +1,146 @@
+/// Stages one editor snapshot and runs javac or kotlinc on it, from `native/diagnostics.blood`.
+namespace bs.diagnostics.compiler
+
+priv const TIMEOUT_MS: u64 = 15000
+priv const MAX_OUTPUT: u64 = 262144
+// How long output may still arrive from descendants after the compiler itself exits.
+priv const LINGER_MS: u64 = 100
+priv const SLICE_NS: u64 = 4000000
+
+pub struct Result { code: u8, output: std.bytes.Bytes }
+
+/// A refusal to show to the user.
+pub struct Refused { message: str }
+
+/// The one C binding this worker adds to `std`.
+pub extern service Environ { fn unset(name: std.ffi.CStr) -> i32 = "unsetenv" }
+
+pub fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// A file that can stand alone on a class path.
+pub fn is_jar(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains(":") { return false }
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { _ => false }
+}
+
+fn isolate() needs { Environ } fails { Refused } {
+    for name in [c"JDK_JAVAC_OPTIONS", c"JAVA_TOOL_OPTIONS", c"JDK_JAVA_OPTIONS", c"_JAVA_OPTIONS", c"CLASSPATH"] {
+        if Environ.unset(name) != 0 { fail Refused { message: "Cannot isolate compiler options" } }
+    }
+}
+
+fn stage(work: std.os.DirFd, name: [u8], text: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    work.mkdir_at_bytes(b"source", 448)?
+    work.mkdir_at_bytes(b"classes", 448)?
+    let dir = work.open_dir_at_nofollow_bytes(b"source")?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd = dir.open_at_bytes(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384)?
+    defer std.os.close(move fd)?
+    std.os.write_all(fd, text)?
+}
+
+fn arguments(kotlin: bool, scratch: str, source: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let android = env("BS_ANDROID_JAR")
+    let cp = env("BS_KOTLIN_CP")
+    let stdlib = env("BS_KOTLIN_STDLIB")
+    if kotlin && (!cp.starts_with("/") || !is_jar(stdlib)) {
+        fail Refused { message: "Set up the Kotlin compiler to check this file" }
+    }
+    let args = Vec.new<str>()
+    let prefix = if kotlin { "" } else { "-J" }
+    for flag in ["-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC", "-Xmx256m",
+        "-Duser.language=en", "-Duser.country=US", "-Dfile.encoding=UTF-8"] { args.push("$prefix$flag") }
+    args.push("${prefix}-Djava.io.tmpdir=$scratch")
+    if kotlin {
+        for flag in ["-cp", cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
+            "-Xdisable-default-scripting-plugin", "-jvm-target", "1.8"] { args.push(flag.clone()) }
+        let sdk = is_jar(android)
+        if sdk { args.push("-no-jdk") }
+        args.push("-classpath")
+        args.push(if sdk { "$android:$stdlib" } else { stdlib.clone() })
+    } else {
+        for flag in ["-encoding", "UTF-8", "-proc:none", "-implicit:none", "-classpath", "classes",
+            "-Xmaxerrs", "50", "-Xmaxwarns", "50"] { args.push(flag.clone()) }
+        if is_jar(android) {
+            for flag in ["-source", "8", "-target", "8", "-bootclasspath", android] { args.push(flag.clone()) }
+        }
+    }
+    args.push("-d")
+    args.push("classes")
+    // A fixed relative prefix also prevents @argfile and option expansion.
+    args.push(source.clone())
+    args
+}
+
+/// Check `text`, named `name`, in the empty folder `work`, which is open as `dir`.
+pub fn run(dir: std.os.DirFd, work: str, name: str, text: [u8], kotlin: bool) -> Result
+    needs { Environ, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Refused }
+{
+    let home = env("JAVA_HOME")
+    let tool = std.path.join(home, if kotlin { "bin/java" } else { "bin/javac" })
+    if !home.starts_with("/") || std.sys.which(tool, .BinaryOnly).is_none() {
+        fail Refused { message: "Set up a JDK to check this file" }
+    }
+    let args = arguments(kotlin, work, "source/$name")?
+    isolate()?
+    stage(dir, name, text) catch { std.os.Errno { .. } => fail Refused { message: "Cannot stage the editor buffer" } }
+    let cmd = std.sys.command(tool)
+    cmd.args = move args
+    cmd.cwd = work.clone()
+    capture(cmd) catch {
+        Refused { message } => fail Refused { message },
+        std.sys.IoError { .. } => fail Refused { message: "Compiler check failed. Check local tools." },
+    }
+}
+
+// Run `cmd` in this process group, because Studio cancels a check by killing the group.
+// `std.sys.run_bytes` gives a child with a time limit a group of its own, which would
+// leave the compiler running. Both pipes are drained in turn so that neither can fill.
+fn capture(cmd: std.sys.Command) -> Result needs { std.sys.Process, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options)?
+    // Closes the pipes, then kills the compiler unless it has already been reaped.
+    defer std.sys.IoChild.abort(move child)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let timer = std.time.Timer.start()
+    let end = TIMEOUT_MS
+    while true {
+        let done = exit.is_some()
+        if !done {
+            exit = child.wait_within(SLICE_NS)?
+            if exit.is_some() { end = elapsed(timer) + LINGER_MS }
+        }
+        let more_out = read(mut child, mut out, true)?
+        let more_err = read(mut child, mut err, false)?
+        if out.len() > MAX_OUTPUT || err.len() > MAX_OUTPUT {
+            fail Refused { message: "Compiler output too large" }
+        }
+        if done && !more_out && !more_err { break }
+        if elapsed(timer) >= end {
+            if done { break }
+            if exit.is_none() { fail Refused { message: "Compiler check timed out" } }
+        }
+    }
+    let .Some(.Code { code }) = exit else { fail Refused { message: "Compiler check failed. Check local tools." } }
+    err.push_byte('\n')
+    err.push_bytes(out)
+    Result { code, output: move err }
+}
+
+fn elapsed(timer: std.time.Timer) -> u64 needs { std.sys.Clock } { std.num.max(timer.elapsed_ms().to_i64(), 0).to_u64() }
+
+// Append what is ready. False once the pipe has reached its end.
+fn read(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stdout: bool) -> bool fails { std.sys.IoError } {
+    try {
+        let n = if stdout { child.read_stdout_within(mut into, 1000000)? } else { child.read_stderr_within(mut into, 1000000)? }
+        n > 0
+    } catch { std.sys.IoError { kind, path } => {
+        if !(kind is .TimedOut) { fail std.sys.IoError { kind, path: path.clone() } }
+        true
+    } }
+}

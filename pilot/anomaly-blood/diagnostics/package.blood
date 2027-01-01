@@ -1,8 +1,0 @@
-/// The `diagnostics` worker, ported from `native/diagnostics.blood`.
-Package {
-    name: "diagnostics"
-    entry: "diagnostics.main"
-    toolchain: "0.0.30"
-    caps: [.Env, .Fs, .Process, .Stdio, .Clock]
-    ffi: Ffi { symbols: ["unsetenv"] }
-}
