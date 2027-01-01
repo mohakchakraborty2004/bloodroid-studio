@@ -1,0 +1,146 @@
+// Which process a PID belongs to, so "package:" filters follow an app across
+// restarts. Three sources, none of them polling: one process list when the
+// stream starts, the system's own "Start proc" lines, and a fresh process
+// list when a log arrives from a PID that is not known yet.
+namespace bs.logcat_procs
+
+priv const MAX_NAMES: u64 = 2048
+priv const MAX_NAME: u64 = 95
+priv const MAX_PIDS: u64 = 8192
+priv const MAX_WAITING: u64 = 64
+
+pub struct Procs {
+    // Index 0 is "not known yet" and index 1 "looked up and not found".
+    names: Vec<Vec<u8>>
+    pids: Map<i32, u16>
+    // PIDs that wait for a name.
+    waiting: Vec<i32>
+}
+
+pub fn create() -> Procs { Procs { names: [[], []], pids: Map.new<i32, u16>(), waiting: [] } }
+
+pub fn Procs.name(p: Procs, index: u16) -> [u8] { p.names[index.to_u64()] }
+pub fn Procs.lookup(p: Procs, pid: i32) -> u16 { if p.pids.get_view(pid) is .Some(index) { index } else { 0 } }
+
+fn Procs.intern(mut p: Procs, text: [u8]) -> u16 {
+    let name = bs.mem.part(text, 0, MAX_NAME)
+    if name.len() == 0 { return 1 }
+    for i in 2..p.names.len() { if std.bytes.eq(p.names[i], name) { return i.to_u16() } }
+    if p.names.len() >= MAX_NAMES { return 1 }
+    p.names.push(name.to_vec())
+    (p.names.len() - 1).to_u16()
+}
+
+fn Procs.assign(mut p: Procs, pid: i32, index: u16) {
+    if pid <= 0 { return }
+    // PIDs are reused, so the table only grows. Start again when it is full.
+    // Stored entries keep the name they were given.
+    if p.pids.len() >= MAX_PIDS { p.pids.clear() }
+    p.pids.insert(pid, index)
+}
+
+// Remember a PID with no name. True when it is new, so a lookup is due.
+pub fn Procs.note(mut p: Procs, pid: i32) -> bool {
+    if p.waiting.contains(pid) || p.waiting.len() >= MAX_WAITING { return false }
+    p.waiting.push(pid)
+    true
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn number(text: [u8], start: u64, end: u64) -> i32 {
+    if end <= start || end - start > 9 { return 0 }
+    for c in text[start..end] { if !digit(c) { return 0 } }
+    bs.mem.decimal(text, start, end).to_i32()
+}
+
+// "Start proc 4321:com.example/u0a99 for ..." since Android 5, and
+// "Start proc com.example for activity ...: pid=4321 uid=..." before it.
+pub fn Procs.started(mut p: Procs, text: [u8]) {
+    let n = text.len()
+    if !bs.mem.starts(text, "Start proc ") { return }
+    let begin: u64 = 11
+    let i = begin
+    while i < n && digit(text[i]) { i += 1 }
+    if i > begin && i < n && text[i] == ':' {
+        let end = i + 1
+        while end < n && text[end] != '/' && text[end] > ' ' { end += 1 }
+        let pid = number(text, begin, i)
+        if pid <= 0 || end == i + 1 { return }
+        let index = p.intern(text[i + 1..end])
+        p.assign(pid, index)
+        return
+    }
+    let end = begin
+    while end < n && text[end] > ' ' { end += 1 }
+    let at = bs.mem.find(text, end, "pid=")
+    if at >= n || end == begin { return }
+    let stop = at + 4
+    while stop < n && digit(text[stop]) { stop += 1 }
+    let pid = number(text, at + 4, stop)
+    if pid <= 0 { return }
+    let index = p.intern(text[begin..end])
+    p.assign(pid, index)
+}
+
+fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+// Offset of the wanted column in a line, or its length when it is shorter.
+fn column(line: [u8], wanted: u64) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    while true {
+        while i < line.len() && space(line[i]) { i += 1 }
+        if i >= line.len() || k == wanted { break }
+        while i < line.len() && !space(line[i]) { i += 1 }
+        k += 1
+    }
+    i
+}
+
+// A header names the columns. Without one the PID is second.
+fn heading(line: [u8]) -> u64 {
+    let wanted: u64 = 1
+    for k: u64 in 0..8 {
+        let at = column(line, k)
+        if at >= line.len() { break }
+        let rest = line[at..]
+        if bs.mem.starts(rest, "PID") && (rest.len() == 3 || space(rest[3])) { wanted = k }
+    }
+    wanted
+}
+
+// Output of "ps -A -o PID,NAME", or of the older "ps" whose PID is the
+// second column. The name is always last. Every PID still waiting for a
+// name is settled, found or not, so one process is never asked for twice.
+pub fn Procs.snapshot(mut p: Procs, text: [u8]) {
+    let start: u64 = 0
+    let wanted: u64 = 0
+    let first = true
+    while start < text.len() {
+        let end = bs.mem.until(text, start, '\n')
+        let stop = end
+        while stop > start && space(text[stop - 1]) { stop -= 1 }
+        let line = text[start..stop]
+        start = end + 1
+        let begin = column(line, 0)
+        if first && begin < line.len() {
+            first = false
+            if !digit(line[begin]) {
+                wanted = heading(line)
+                continue
+            }
+        }
+        let at = column(line, wanted)
+        let after = at
+        while after < line.len() && !space(line[after]) { after += 1 }
+        let pid = number(line, at, after)
+        let from = line.len()
+        while from > 0 && !space(line[from - 1]) { from -= 1 }
+        if pid > 0 && from > after {
+            let index = p.intern(line[from..])
+            p.assign(pid, index)
+        }
+    }
+    for pid in std.mem.take(mut p.waiting) { if p.lookup(pid) == 0 { p.assign(pid, 1) } }
+}

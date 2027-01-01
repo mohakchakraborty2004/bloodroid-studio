@@ -1,0 +1,142 @@
+// Lossless locations for Java and Kotlin names. A delimiter links to its
+// partner and to the enclosing delimiter. Index zero means file scope.
+namespace bs.code_scan
+
+@derive(Copy)
+pub struct Word {
+    pub text: view str = ""
+    pub id: bool = false
+    // UTF-16 offsets in the document.
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub line: u64 = 1
+    pub column: u64 = 1
+    pub outer: u64 = 0
+    pub mate: u64 = 0
+}
+
+pub struct Scan {
+    pub words: Vec<Word>
+    // The caret is inside a comment or literal.
+    pub hidden: bool
+    pub broken: bool
+    pub units: u64
+}
+
+pub fn decimal(value: str, fallback: u64) -> u64 {
+    let b: [u8] = value
+    if b.len() == 0 || b.len() > 9 { return fallback }
+    for c in b { if !digit(c) { return fallback } }
+    bs.mem.decimal(value, 0, value.len())
+}
+
+// CRLF and CR line ends become LF.
+pub fn normalize(move text: str) -> str {
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+}
+
+fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+const RESERVED: str = " _ abstract as assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for fun goto if implements import in instanceof int interface is long native new null object package private protected public return short static strictfp super switch synchronized this throw throws transient true try typealias typeof val var void volatile when while "
+
+// A plain ASCII identifier that is a keyword in neither language.
+pub fn name_ok(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 128 || !letter(b[0]) { return false }
+    for c in b { if c >= 128 || c == '$' || !(letter(c) || digit(c)) { return false } }
+    !RESERVED.contains(" $name ")
+}
+
+pub fn word(t: [Word], i: u64) -> view str { if i < t.len() { t[i].text } else { "" } }
+
+@inline
+pub fn is(t: [Word], i: u64, s: str) -> bool { i < t.len() && t[i].text == s }
+
+@inline
+fn at(b: [u8], i: u64) -> u8 { bs.mem.byte(b, i) }
+
+pub fn scan(text: str, kotlin: bool, caret: u64) -> Scan {
+    let b: [u8] = text
+    let t: Vec<Word> = [Word {}]
+    let cur = bs.coordinates.origin()
+    let hidden = false
+    let broken = false
+    let outer: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let first = i
+        let c = b[i]
+        i += 1
+        if c <= ' ' { continue }
+        let id = letter(c)
+        let comment = false
+        let open = false
+        let literal = false
+        if c == '/' && at(b, i) == '/' {
+            comment = true
+            open = true
+            i = bs.mem.until(b, i, '\n')
+        } else if c == '/' && at(b, i) == '*' {
+            comment = true
+            i += 1
+            let depth: u64 = 1
+            while i < b.len() && depth > 0 {
+                if b[i] == '*' && at(b, i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else if kotlin && b[i] == '/' && at(b, i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else { i += 1 }
+            }
+            open = depth != 0
+            if open { broken = true }
+        } else if c == '"' || c == '\'' || (kotlin && c == '`') {
+            literal = true
+            let triple = c == '"' && at(b, i) == '"' && at(b, i + 1) == '"'
+            if triple { i += 2 }
+            open = true
+            while i < b.len() {
+                if !triple && b[i] == '\n' { break }
+                if b[i] == c && (!triple || (at(b, i + 1) == c && at(b, i + 2) == c)) {
+                    i += if triple { 3 } else { 1 }
+                    open = false
+                    break
+                }
+                if b[i] == '\\' && c != '`' && (!triple || !kotlin) && i + 1 < b.len() { i += 1 }
+                i += 1
+            }
+            if open { broken = true }
+        } else if id || digit(c) {
+            while i < b.len() && (letter(b[i]) || digit(b[i])) { i += 1 }
+        }
+        bs.coordinates.advance(mut cur, b, first)
+        let bs.coordinates.Cursor { units: start, line, column, .. } = cur
+        bs.coordinates.advance(mut cur, b, i)
+        if (comment || literal) && caret > start && (caret < cur.units || (open && caret == cur.units)) { hidden = true }
+        if comment { continue }
+        let mate: u64 = 0
+        if c == ')' || c == ']' || c == '}' {
+            let expected = if c == ')' { "(" } else if c == ']' { "[" } else { "{" }
+            if outer == 0 || t[outer].text != expected { broken = true } else {
+                mate = outer
+                outer = t[outer].outer
+                t[mate].mate = t.len()
+            }
+        }
+        t.push(Word { text: bs.sys.slice(text, first, i), id, start, end: cur.units, line, column, outer, mate })
+        if c == '(' || c == '[' || c == '{' { outer = t.len() - 1 }
+    }
+    bs.coordinates.advance(mut cur, b, b.len())
+    Scan { words: t, hidden, broken: broken || outer != 0, units: cur.units }
+}
+
+// The name at the caret, or zero.
+pub fn selected(t: [Word], caret: u64) -> u64 {
+    for i in 1..t.len() {
+        if t[i].start > caret { break }
+        if t[i].id && caret <= t[i].end { return i }
+    }
+    0
+}

@@ -1,0 +1,138 @@
+// Native JDWP debugger. One request per worker. Only the session monitor
+// outlives a request, and only while an app is being debugged.
+namespace bs.debugger
+
+fn result(ok: bool, log: str) -> str { "{\"ok\":$ok,\"log\":${bs.json.quote(log)}}" }
+
+fn text(req: str, name: str) -> str {
+    let v = bs.json.field(req, name)
+    if v.starts_with("\"") { bs.json.unquote(v) } else { "" }
+}
+
+fn shell(t: bs.device_target.Target, command: str) -> bs.sys.Output needs { bs.sys.Host } {
+    let args = bs.device_target.argv(t.adb, t.serial)
+    args.push("shell")
+    for word in bs.device_text.split(command, false) { args.push(word.clone()) }
+    bs.sys.run(args, t.cwd, "", 8000, 65536)
+}
+
+// Package of the last build, or "".
+fn package() -> str needs { bs.sys.Host } {
+    let artifact = bs.sys.read(bs.debug_core.path("artifact.json"), 4194304)
+    if !bs.json.valid(artifact) || !bs.json.boolval(artifact, "ok") { return "" }
+    let name = bs.json.get(artifact, "package")
+    if bs.device_text.java_name(name, true) { name } else { "" }
+}
+
+fn forget() needs { bs.sys.Host } {
+    for name in ["debug.json", "debug.log", "debug.out", "debug.stop"] { bs.sys.remove(bs.debug_core.path(name)) }
+}
+
+// Waits until the monitor has attached or given up.
+fn outcome(ms: i64) -> str needs { bs.sys.Host } {
+    let deadline = bs.sys.now_ms() + ms
+    while true {
+        let st = bs.debug_core.load()
+        let alive = bs.debug_monitor.active()
+        if st.status != "waiting" || !alive || bs.sys.now_ms() > deadline {
+            let log = bs.sys.tail(bs.debug_core.path("debug.log"), 8192)
+            if alive && st.status == "waiting" { return result(true, "${log}Still waiting for the app to start.") }
+            return result(alive && st.status != "ended", log)
+        }
+        bs.debug_monitor.wait(st.seq, 200)
+    }
+    ""
+}
+
+fn begin(req: str, launch: bool) -> str needs { bs.sys.Host } {
+    let name = package()
+    if name.len() == 0 { return bs.json.error("Build or run the app first") }
+    let t = bs.device_target.select_target(text(req, "serial"))
+    if t.error.len() > 0 { return result(false, t.error) }
+    if !bs.debug_monitor.close() { return result(false, "Could not close the previous debug session") }
+    forget()
+    if launch {
+        // The app waits for this debugger before it runs any of its own code.
+        shell(t, "am force-stop $name")
+        let armed = shell(t, "am set-debug-app -w $name")
+        if armed.code != 0 || armed.timed_out { return result(false, "Android refused to wait for the debugger. ${bs.device_text.trim(armed.err)}") }
+    }
+    let args: Vec<str> = [
+        bs.sys.join(bs.sys.env("BS_BIN"), "debugger"), "--monitor", if launch { "launch" } else { "attach" },
+        t.serial.clone(), t.adb.clone(), t.cwd.clone(), name,
+    ]
+    let pid = bs.sys.start(args, "", bs.debug_core.path("debug.out"))
+    if pid < 1 { return result(false, "Could not start the debugger") }
+    for _ in 0..150 {
+        if bs.sys.is_socket(bs.debug_core.path("debug.sock")) && bs.debug_monitor.active() {
+            return if launch { result(true, "Debugger waiting for the app") } else { outcome(15000) }
+        }
+        if !bs.sys.alive(pid) { break }
+        bs.sys.sleep_ms(20)
+    }
+    result(false, "Could not start the debugger. ${bs.sys.tail(bs.debug_core.path("debug.out"), 2048)}")
+}
+
+fn forward(req: str) -> str needs { bs.sys.Host } {
+    let answer = bs.debug_monitor.ask(req)
+    if bs.json.valid(answer) { answer } else { bs.json.error("No app is being debugged") }
+}
+
+fn snapshot() -> str needs { bs.sys.Host } { bs.debug_session.snapshot(bs.debug_monitor.active()) }
+
+fn message(req: str) -> str needs { bs.sys.Host } {
+    match text(req, "command") {
+        "breakpoints" => {
+            let list = bs.json.field(req, "list").to_owned()
+            if !bs.debug_break.valid(list) { return bs.json.error("Invalid breakpoint list") }
+            if !bs.sys.atomic(bs.debug_core.path("debug.breakpoints"), list) { return bs.json.error("Could not save breakpoints") }
+            if bs.debug_monitor.active() { bs.debug_monitor.ask("{\"command\":\"sync\"}") }
+            snapshot()
+        }
+        "wait" => {
+            let seen = bs.json.field(req, "seq")
+            if bs.device_text.number(seen, 2147483647, true) && bs.debug_monitor.active() { bs.debug_monitor.wait(bs.debug_core.num(seen).to_i32(), 25000) }
+            snapshot()
+        }
+        "state" => snapshot()
+        "exit" => if bs.debug_monitor.close() { bs.debug_session.snapshot(false) } else { bs.json.error("Could not close the debugger") }
+        "resume" | "pause" | "step" => {
+            let answer = forward(req)
+            if bs.json.field(answer, "error").len() > 0 { answer } else { snapshot() }
+        }
+        "threads" | "frames" | "locals" | "children" | "eval" => forward(req)
+        _ => bs.json.error("Unknown debug command")
+    }
+}
+
+fn dispatch(op: str, req: str) -> str needs { bs.sys.Host } {
+    match op {
+        "debug" => message(req)
+        "arm" => begin(req, true)
+        "attach" => begin(req, false)
+        "result" => outcome(20000)
+        "close" => {
+            if !bs.debug_monitor.close() { return bs.json.error("Could not close debugger") }
+            forget()
+            "{\"ok\":true}"
+        }
+        _ => bs.json.error("Unknown debugger operation")
+    }
+}
+
+fn answer(args: [str]) -> str needs { bs.sys.Host } {
+    if args.len() != 1 { return bs.json.error("Missing debugger operation") }
+    let req = bs.json.read()
+    if !bs.json.valid(req) || !bs.json.is_object(req) { return bs.json.error("Invalid debugger request") }
+    dispatch(args[0], req)
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host, bs.debug_core.C } {
+        let args = bs.sys.args()
+        let session = bs.sys.env("BS_SESSION").starts_with("/")
+        if session && args.len() == 6 && args[0] == "--monitor" { return bs.debug_monitor.run(args) }
+        bs.sys.write_fd(1, "${if session { answer(args) } else { bs.json.error("Missing Studio session") }}\n")
+        0
+    }
+}

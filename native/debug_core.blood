@@ -1,0 +1,459 @@
+// Shared context for one debugger request. Class metadata is fetched on
+// demand and lives only until this short-lived child exits.
+namespace bs.debug_core
+
+// What the debugger needs from C beyond bs.sys.
+pub extern service C {
+    fn alarm(seconds: u32) -> u32 = "alarm"
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+// Pairs of code index and JVM line, in the order the VM reports them.
+@derive(Copy)
+pub struct Line {
+    pub index: i64
+    pub line: i32
+}
+
+pub struct Method {
+    pub id: i64
+    pub name: str
+    pub sig: str
+    pub mods: i32
+    pub loaded: bool
+    pub lines: Vec<Line>
+}
+
+pub struct Class {
+    pub id: i64
+    pub tag: i32
+    pub sig: str
+    pub source: str
+    pub have_source: bool
+    pub smap: str
+    pub have_smap: bool
+    pub have_methods: bool
+    pub methods: Vec<Method>
+}
+
+pub struct Place {
+    pub file: str
+    pub dir: str
+    pub line: i32
+    pub class: str
+    pub method: str
+    pub inlined: bool
+}
+
+pub struct State {
+    pub seq: i32
+    pub status: str
+    pub reason: str
+    pub thread: i64
+    pub at: str
+    pub exception: str
+    pub holds: i32
+    pub step: i32
+    pub step_kind: str
+    pub step_file: str
+    pub step_line: i32
+    pub step_inlined: bool
+    pub step_count: i32
+    pub installed: str
+    pub prepare: str
+    pub ex_ids: str
+    pub ex_mode: str
+    pub package: str
+    pub pid: str
+    pub message: str
+    pub art: bool
+}
+
+pub struct Ctx {
+    pub vm: bs.jdwp.Vm
+    pub classes: Vec<Class>
+    pub st: State
+    pub prepared: Vec<i64>
+    pub changed: bool
+    pub dirty: bool
+    pub over: bool
+}
+
+pub fn path(name: str) -> str needs { bs.sys.Host } { bs.sys.join(bs.sys.env("BS_SESSION"), name) }
+
+// A decimal number as far as it fits, or 0 for anything else.
+pub fn num(s: str) -> i64 { std.text.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+
+pub fn flag(b: bool) -> str { if b { "true" } else { "false" } }
+
+pub fn split(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < s.len() {
+        let end = bs.mem.until(s, start, sep)
+        if end > start { out.push(s[start..end].clone()) }
+        start = end + 1
+    }
+    out
+}
+
+// The elements of a validated JSON array, as they are written.
+pub fn items(array: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = bs.json.first(array)
+    while at > 0 {
+        let end = bs.json.stop(array, at)
+        if end == 0 { break }
+        out.push(array[at..end].clone())
+        at = bs.json.after(array, end)
+    }
+    out
+}
+
+pub fn initial() -> State {
+    State {
+        seq: 0, status: "waiting", reason: "", thread: 0, at: "", exception: "", holds: 0, step: 0,
+        step_kind: "", step_file: "", step_line: 0, step_inlined: false, step_count: 0,
+        installed: "[]", prepare: "[]", ex_ids: "", ex_mode: "", package: "", pid: "", message: "", art: false,
+    }
+}
+
+fn pair(mut out: str, key: str, value: str) {
+    out.push(if out.len() > 1 { ",\"" } else { "\"" })
+    out.push(key)
+    out.push("\":")
+    out.push(value)
+}
+
+fn text(mut out: str, key: str, value: str) { pair(mut out, key, bs.json.quote(value)) }
+
+pub fn encode(s: State) -> str {
+    let out = "{"
+    pair(mut out, "seq", "${s.seq}")
+    text(mut out, "status", s.status)
+    text(mut out, "reason", s.reason)
+    text(mut out, "thread", "${s.thread}")
+    pair(mut out, "at", if s.at.len() == 0 { "null" } else { s.at })
+    pair(mut out, "exception", if s.exception.len() == 0 { "null" } else { s.exception })
+    pair(mut out, "holds", "${s.holds}")
+    pair(mut out, "step", "${s.step}")
+    text(mut out, "stepKind", s.step_kind)
+    text(mut out, "stepFile", s.step_file)
+    pair(mut out, "stepLine", "${s.step_line}")
+    pair(mut out, "stepInlined", flag(s.step_inlined))
+    pair(mut out, "stepCount", "${s.step_count}")
+    pair(mut out, "installed", s.installed)
+    pair(mut out, "prepare", s.prepare)
+    text(mut out, "exIds", s.ex_ids)
+    text(mut out, "exMode", s.ex_mode)
+    text(mut out, "package", s.package)
+    text(mut out, "pid", s.pid)
+    text(mut out, "message", s.message)
+    pair(mut out, "art", flag(s.art))
+    out.push("}")
+    out
+}
+
+fn object(text: str, key: str) -> str {
+    let v = bs.json.field(text, key)
+    if v.starts_with("{") { v.to_owned() } else { "" }
+}
+
+fn array(text: str, key: str) -> str {
+    let v = bs.json.field(text, key)
+    if v.starts_with("[") { v.to_owned() } else { "[]" }
+}
+
+fn int(text: str, key: str) -> i32 { num(bs.json.field(text, key)).to_i32() }
+
+pub fn load() -> State needs { bs.sys.Host } {
+    let text = bs.sys.read(path("debug.json"), 4194304)
+    let s = initial()
+    if !bs.json.valid(text) || !bs.json.is_object(text) {
+        s.status = "ended"
+        return s
+    }
+    s.seq = int(text, "seq")
+    s.status = bs.json.get(text, "status")
+    s.reason = bs.json.get(text, "reason")
+    s.thread = num(bs.json.get(text, "thread"))
+    s.at = object(text, "at")
+    s.exception = object(text, "exception")
+    s.holds = int(text, "holds")
+    s.step = int(text, "step")
+    s.step_kind = bs.json.get(text, "stepKind")
+    s.step_file = bs.json.get(text, "stepFile")
+    s.step_line = int(text, "stepLine")
+    s.step_inlined = bs.json.boolval(text, "stepInlined")
+    s.step_count = int(text, "stepCount")
+    s.installed = array(text, "installed")
+    s.prepare = array(text, "prepare")
+    s.ex_ids = bs.json.get(text, "exIds")
+    s.ex_mode = bs.json.get(text, "exMode")
+    s.package = bs.json.get(text, "package")
+    s.pid = bs.json.get(text, "pid")
+    s.message = bs.json.get(text, "message")
+    s.art = bs.json.boolval(text, "art")
+    s
+}
+
+pub fn save(s: State) -> bool needs { bs.sys.Host } { bs.sys.atomic(path("debug.json"), encode(s)) }
+
+// The console keeps the newest 64 KiB. Only session children append.
+pub fn log(line: str) needs { bs.sys.Host } {
+    let file = path("debug.log")
+    let fd = bs.sys.open(file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow())
+    if fd < 0 { return }
+    let size = bs.sys.seek(fd, 0, 2)
+    bs.sys.write_fd(fd, "$line\n")
+    bs.sys.close(fd)
+    if size > 262144 { let _ = bs.sys.atomic(file, bs.sys.tail(file, 65536)) }
+}
+
+pub fn fresh(move vm: bs.jdwp.Vm, move st: State) -> Ctx {
+    Ctx { vm, classes: [], st, prepared: [], changed: false, dirty: false, over: false }
+}
+
+// ---- names ---------------------------------------------------------------
+// Lcom/example/Main$1; becomes com.example.Main$1 and [I becomes int[].
+pub fn type_name(sig: str) -> str {
+    match bs.mem.byte(sig, 0) {
+        0 => ""
+        '[' => "${type_name(sig[1..].clone())}[]"
+        // Generic arguments are not part of the runtime name.
+        'L' if sig.len() > 1 => {
+            let end = bs.mem.until(sig, 1, ';')
+            let open = bs.mem.until(sig, 1, '<')
+            sig[1..if open < end { open } else { end }].clone().replace_ascii_byte('/', '.')
+        }
+        'I' => "int"
+        'J' => "long"
+        'Z' => "boolean"
+        'B' => "byte"
+        'C' => "char"
+        'S' => "short"
+        'F' => "float"
+        'D' => "double"
+        'V' => "void"
+        _ => sig.clone()
+    }
+}
+
+pub fn signature(name: str) -> str { "L${name.replace_ascii_byte('.', '/')};" }
+
+// Offset of the last byte equal to c, or -1.
+pub fn last(s: [u8], c: u8) -> i64 {
+    let i = s.len().to_i64() - 1
+    while i >= 0 && s[i.to_u64()] != c { i -= 1 }
+    i
+}
+
+// Package directory of a class signature or SMAP path, without a slash.
+pub fn package_dir(sig: str) -> str {
+    let start: i64 = if sig.starts_with("L") && sig.ends_with(";") { 1 } else { 0 }
+    let end = last(sig, '/')
+    if end < start { "" } else { bs.sys.slice(sig, start.to_u64(), end.to_u64()).to_owned() }
+}
+
+pub fn basename(file: str) -> str { bs.sys.slice(file, (last(file, '/') + 1).to_u64(), file.len()).to_owned() }
+
+// ---- class metadata ------------------------------------------------------
+fn cached(c: Ctx, id: i64) -> Option<u64> {
+    for i in 0..c.classes.len() { if c.classes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn known(mut c: Ctx, id: i64, tag: i32, sig: str) -> u64 {
+    if cached(c, id) is .Some(i) { return i }
+    c.classes.push(Class {
+        id, tag, sig: sig.clone(), source: "", have_source: false, smap: "", have_smap: false, have_methods: false, methods: [],
+    })
+    c.classes.len() - 1
+}
+
+// A command about one class.
+pub fn ask(mut c: Ctx, set: i32, number: i32, class: i64) -> bs.jdwp.Rd needs { bs.sys.C } {
+    let body = bs.mem.new(8)
+    bs.jdwp.wtype(c.vm, mut body, class)
+    bs.jdwp.call(mut c.vm, set, number, body)
+}
+
+// A command about one object, thread or string.
+pub fn inquire(mut c: Ctx, set: i32, number: i32, object: i64) -> bs.jdwp.Rd needs { bs.sys.C } {
+    let body = bs.mem.new(8)
+    bs.jdwp.wobj(c.vm, mut body, object)
+    bs.jdwp.call(mut c.vm, set, number, body)
+}
+
+pub fn class_of(mut c: Ctx, id: i64, tag: i32) -> u64 needs { bs.sys.C } {
+    if cached(c, id) is .Some(i) { return i }
+    let r = ask(mut c, 2, 1, id)
+    known(mut c, id, tag, if r.bad { "" } else { bs.jdwp.rstr(mut r) })
+}
+
+// Name of the source file, or "".
+pub fn source(mut c: Ctx, ci: u64) -> str needs { bs.sys.C } {
+    if !c.classes[ci].have_source {
+        let r = ask(mut c, 2, 7, c.classes[ci].id)
+        if !r.bad { c.classes[ci].source = bs.jdwp.rstr(mut r) }
+        c.classes[ci].have_source = true
+    }
+    c.classes[ci].source.clone()
+}
+
+// Fetches the class's source map. Only Kotlin classes carry one worth a
+// round trip.
+pub fn smap(mut c: Ctx, ci: u64) needs { bs.sys.C } {
+    if c.classes[ci].have_smap { return }
+    c.classes[ci].have_smap = true
+    if source(mut c, ci).ends_with(".java") { return }
+    let r = ask(mut c, 2, 12, c.classes[ci].id)
+    if !r.bad { c.classes[ci].smap = bs.jdwp.rstr(mut r) }
+}
+
+pub fn methods(mut c: Ctx, ci: u64) needs { bs.sys.C } {
+    if c.classes[ci].have_methods { return }
+    c.classes[ci].have_methods = true
+    let r = ask(mut c, 2, 5, c.classes[ci].id)
+    if r.bad { return }
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let id = bs.jdwp.rmethod(c.vm, mut r)
+        let name = bs.jdwp.rstr(mut r)
+        let sig = bs.jdwp.rstr(mut r)
+        let mods = bs.jdwp.r32(mut r)
+        if r.bad { break }
+        c.classes[ci].methods.push(Method { id, name, sig, mods, loaded: false, lines: [] })
+    }
+}
+
+pub fn method_of(mut c: Ctx, ci: u64, id: i64) -> Option<u64> needs { bs.sys.C } {
+    methods(mut c, ci)
+    for i in 0..c.classes[ci].methods.len() { if c.classes[ci].methods[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn lines(mut c: Ctx, ci: u64, mi: u64) needs { bs.sys.C } {
+    if c.classes[ci].methods[mi].loaded { return }
+    c.classes[ci].methods[mi].loaded = true
+    // Native and abstract methods have no code.
+    if (c.classes[ci].methods[mi].mods & 0x500) != 0 { return }
+    let body = bs.mem.new(16)
+    bs.jdwp.wtype(c.vm, mut body, c.classes[ci].id)
+    bs.jdwp.wmethod(c.vm, mut body, c.classes[ci].methods[mi].id)
+    let r = bs.jdwp.call(mut c.vm, 6, 1, body)
+    if r.bad { return }
+    bs.jdwp.r64(mut r)
+    bs.jdwp.r64(mut r)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let index = bs.jdwp.r64(mut r)
+        let line = bs.jdwp.r32(mut r)
+        if r.bad { break }
+        c.classes[ci].methods[mi].lines.push(Line { index, line })
+    }
+}
+
+fn line_at(mut c: Ctx, ci: u64, mi: u64, index: i64) -> i32 needs { bs.sys.C } {
+    lines(mut c, ci, mi)
+    let best = Line { index: -1, line: 0 }
+    for l in c.classes[ci].methods[mi].lines { if l.index <= index && l.index >= best.index { best = l } }
+    best.line
+}
+
+pub fn place(mut c: Ctx, tag: i32, class: i64, method: i64, index: i64) -> Place needs { bs.sys.C } {
+    let ci = class_of(mut c, class, tag)
+    let name = ""
+    let jvm: i32 = 0
+    if method_of(mut c, ci, method) is .Some(mi) {
+        name = c.classes[ci].methods[mi].name.clone()
+        jvm = line_at(mut c, ci, mi, index)
+    }
+    let file = source(mut c, ci)
+    let at = Place {
+        file: file.clone(), dir: package_dir(c.classes[ci].sig), line: jvm, class: type_name(c.classes[ci].sig), method: name, inlined: false,
+    }
+    if jvm > 0 && !file.ends_with(".java") {
+        smap(mut c, ci)
+        let hit = bs.debug_smap.source(c.classes[ci].smap, jvm)
+        if hit.line > 0 {
+            at.inlined = hit.file != file || hit.line != jvm
+            at.line = hit.line
+            if hit.path.len() > 0 { at.dir = package_dir(hit.path) }
+            at.file = hit.file
+        }
+    }
+    at
+}
+
+pub fn place_json(at: Place) -> str {
+    let out = "{"
+    text(mut out, "file", at.file)
+    text(mut out, "dir", at.dir)
+    pair(mut out, "line", "${at.line}")
+    text(mut out, "class", at.class)
+    text(mut out, "method", at.method)
+    pair(mut out, "inlined", flag(at.inlined))
+    out.push("}")
+    out
+}
+
+// ---- common commands -----------------------------------------------------
+pub fn classes_by_signature(mut c: Ctx, sig: str) -> Vec<i64> needs { bs.sys.C } {
+    let found: Vec<i64> = []
+    let body = bs.mem.new(sig.len() + 4)
+    bs.jdwp.wstr(mut body, sig)
+    let r = bs.jdwp.call(mut c.vm, 1, 2, body)
+    if r.bad { return found }
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let tag = bs.jdwp.r8(mut r)
+        let id = bs.jdwp.rtype(c.vm, mut r)
+        bs.jdwp.r32(mut r)
+        if r.bad { break }
+        found.push(id)
+        known(mut c, id, tag, sig)
+    }
+    found
+}
+
+// The first loaded class with this name, or 0.
+pub fn class_named(mut c: Ctx, name: str) -> i64 needs { bs.sys.C } {
+    let ids = classes_by_signature(mut c, signature(name))
+    if ids.len() > 0 { ids[0] } else { 0 }
+}
+
+pub fn string_value(mut c: Ctx, id: i64) -> str needs { bs.sys.C } {
+    if id == 0 { return "" }
+    let r = inquire(mut c, 10, 1, id)
+    if r.bad { "" } else { bs.jdwp.rstr(mut r) }
+}
+
+// Index of an object's runtime class.
+pub fn object_class(mut c: Ctx, id: i64) -> Option<u64> needs { bs.sys.C } {
+    // The VM's agent does not survive a null object in every command.
+    if id == 0 {
+        c.vm.err = 20
+        return .None
+    }
+    let r = inquire(mut c, 9, 1, id)
+    let tag = bs.jdwp.r8(mut r)
+    let kind = bs.jdwp.rtype(c.vm, mut r)
+    if r.bad { .None } else { .Some(class_of(mut c, kind, tag)) }
+}
+
+pub fn superclass(mut c: Ctx, id: i64) -> i64 needs { bs.sys.C } {
+    let r = ask(mut c, 3, 1, id)
+    bs.jdwp.rtype(c.vm, mut r)
+}
+
+pub fn resume_all(mut c: Ctx) needs { bs.sys.C } {
+    for _ in 0..if c.st.holds < 1 { 1 } else { c.st.holds } { bs.jdwp.simple(mut c.vm, 1, 9) }
+    c.st.holds = 0
+}
+
+pub fn running(mut c: Ctx) {
+    c.st.status = "running"
+    c.st.reason = ""
+    c.st.thread = 0
+    c.st.at = ""
+    c.st.exception = ""
+    c.changed = true
+}

@@ -1,0 +1,141 @@
+// One private snapshot per window. Reuse only declarations, never source
+// buffers, and never write declarations from an unsaved overlay to disk.
+namespace bs.code_index
+
+pub struct Source {
+    pub path: str
+    pub text: str
+    pub stamp: str
+    pub edited: bool
+}
+
+pub struct Snapshot {
+    pub docs: Vec<Source>
+    pub defs: Vec<bs.code_model.Symbol>
+}
+
+pub struct Refused { pub message: str }
+
+// Not an error: the project is analysed from the persistent index instead.
+pub struct Large {}
+
+const WEIGHT: u64 = 8388608
+
+pub fn source(path: str) -> bool { path.ends_with(".java") || path.ends_with(".kt") }
+
+fn refuse(message: str) -> Refused { Refused { message: "$message" } }
+
+struct Found { path: str, stamp: str }
+
+// Every source with its stamp. Projects that cannot fit the limits are
+// recognized here, before any source is read.
+fn sources(root: str) -> Vec<Found> needs { bs.sys.Host } fails { Large } {
+    let found: Vec<Found> = []
+    let limit = bs.tree.eager()
+    let seen: u64 = 0
+    let weight: u64 = 0
+    let w = bs.tree.open(root, false)
+    while seen <= limit && bs.tree.next(mut w) {
+        let folder = bs.mem.text(w.path)
+        seen += bs.tree.count(w)
+        for i in 0..bs.tree.count(w) {
+            let name = bs.tree.file_name(w, i)
+            if !source(name) { continue }
+            weight += bs.tree.file_size(w, i)
+            found.push(Found { path: "$folder$name", stamp: bs.mem.text(bs.tree.file_stamp(w, i)) })
+        }
+    }
+    bs.tree.close(mut w)
+    if seen > limit || weight > WEIGHT { fail Large {} }
+    found
+}
+
+// Declarations of every source, and the text of those that were read.
+// With all, every source is read.
+pub fn project(root: str, active: str, changes: str, all: bool) -> Snapshot needs { bs.sys.Host } fails { Refused, Large } {
+    let keys = bs.json.keys(changes)
+    if keys.len() > 100 { fail refuse("Too many unsaved documents") }
+    let found = sources(root)?
+    let session = bs.sys.env("BS_SESSION")
+    let file = bs.sys.join(session, "code-v1")
+    let prefix = "${bs.json.quote(root)}\n"
+    // Entries of the last snapshot in project order: a line with path and
+    // stamp, the declarations, and an empty line.
+    let old = if session.starts_with("/") { bs.sys.read(file, WEIGHT + 1) } else { "" }
+    if old.len() > WEIGHT || !old.starts_with(prefix) || !old.ends_with("\n\n") { old = prefix.clone() }
+    let pos = prefix.len()
+    // The new snapshot, once it differs from the start of the old one.
+    let out = std.bytes.Bytes.new()
+    let dirty = false
+    let total: u64 = 0
+    let edits: u64 = 0
+    let docs: Vec<Source> = []
+    let defs: Vec<bs.code_model.Symbol> = []
+    for one in move found {
+        let Found { path, stamp } = move one
+        let overlay = keys.contains(path)
+        if overlay { edits += 1 }
+        let key = "${bs.json.quote(path)}\t$stamp\n"
+        let start = pos
+        let hit = bs.mem.at(old, pos, key)
+        pos = bs.mem.until(old, pos, '\n') + 1
+        let body = pos
+        while pos < old.len() && old.byte(pos) != '\n' { pos = bs.mem.until(old, pos, '\n') + 1 }
+        let cached: view str = bs.sys.slice(old, body, pos)
+        pos = if pos < old.len() { pos + 1 } else { old.len() }
+        if !hit && out.len() == 0 { out.push_str(old[..start]) }
+        let text = ""
+        if overlay {
+            let value = bs.json.field(changes, path)
+            if !value.starts_with("\"") { fail refuse("Expected unsaved text") }
+            text = bs.json.unquote(value)
+            if text.len() > 524288 { fail refuse("Invalid or oversized project source") }
+        } else if all || !hit || path == active {
+            text = bs.files.read(root, path)
+            if bs.files.failed(text) {
+                if all || path == active { fail refuse("Cannot safely read all required project sources") }
+                dirty = true
+                continue
+            }
+        }
+        total += text.len()
+        if total > WEIGHT || defs.len() > 30000 { fail Large {} }
+        text = bs.code_scan.normalize(move text)
+        let before = defs.len()
+        if hit && !overlay {
+            if !load(path, cached, mut defs) {
+                bs.sys.remove(file)
+                fail refuse("Index cache reset. Retry the request.")
+            }
+        } else {
+            let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+            bs.code_model.declarations(path, bs.code_model.header(scan.words), scan.words, mut defs)
+        }
+        if hit {
+            if out.len() > 0 { out.push_str(old[start..pos]) }
+        } else if overlay { out.push_str("-\n\n") } else {
+            dirty = true
+            out.push_str(key)
+            for n in before..defs.len() {
+                bs.code_model.store(mut out, defs[n])
+                out.push_byte('\n')
+            }
+            out.push_byte('\n')
+        }
+        docs.push(Source { path, text, stamp, edited: overlay })
+    }
+    if edits != keys.len() { fail refuse("Unknown project document in edits") }
+    if dirty && session.starts_with("/") && out.len() <= WEIGHT { bs.sys.atomic(file, out) }
+    Snapshot { docs, defs }
+}
+
+fn load(path: str, block: [u8], mut defs: Vec<bs.code_model.Symbol>) -> bool {
+    let at: u64 = 0
+    while at < block.len() {
+        let line: [u8] = block[at..bs.mem.until(block, at, '\n')]
+        let .Some(sym) = bs.code_model.restore(path, line) else { return false }
+        defs.push(sym)
+        at += line.len() + 1
+    }
+    true
+}
