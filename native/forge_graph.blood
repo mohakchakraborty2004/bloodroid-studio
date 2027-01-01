@@ -1952,6 +1952,8 @@ fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
 
 // Why Studio cannot compile the tests of a module itself, or "".
 fn odd_tests(m: &str, deps: &str) -> &str {
+    let unread = setting(m, "tests.unread");
+    if len(unread) > 0 { return cat(val(m, "path"), ": ", unread); }
     if deps.contains("\"configuration\":\"kapt\"") || deps.contains("\"configuration\":\"ksp\"") { return cat(val(m, "path"), ": ", "Kotlin annotation processors of tests need Gradle"); }
     if deps.contains("\"testFixtures\":true") { return cat(val(m, "path"), ": ", "test fixtures need Gradle"); }
     let custom = items(json.field(json.field(m, "android"), "sourceSets"));

@@ -2536,6 +2536,14 @@ fn add_setting(m: &mut Mod, scope: &str, key: &str, value: &str) {
     m.nval.push(value);
 }
 
+// A value only tests use never keeps the module from being built. The reason
+// is kept as a setting, and a test run hands the module to Gradle with it.
+fn blame_setting(m: &mut Mod, sc: &gradle_syntax.Script, st: usize, key: &str, v: &Val) {
+    if !key.starts_with("test") && !key.starts_with("unitTests.") { blame(m, sc, st, key, v); return; }
+    let place = cat(sc.file, " line ", int_to_string(sc.nodes[st].line));
+    add_setting(m, "", "tests.unread", cat(place, ": ", if len(v.s) > 0 { cat(key, " cannot be read: ", v.s) } else { cat(key, " is computed by ", quoted(sc, st)) }));
+}
+
 // The blocks that hold these settings. Packaging and test options written
 // inside a build type are those of the android block, as Kotlin resolves them.
 fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &mut Mod, e: &mut Env) -> bool {
@@ -2559,11 +2567,25 @@ fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &
         return true;
     }
     if !wide && word(" testInstrumentationRunnerArguments testInstrumentationRunnerArgument ", p) {
+        // testInstrumentationRunnerArguments clearPackageData: "true"
+        let mut pair = if kind(sc, st) == 6 { child(sc, st, 1) } else { 0 };
+        let mut pairs = false;
+        while pair != 0 {
+            if kind(sc, pair) == 9 {
+                pairs = true;
+                let value = eval(sc, child(sc, pair, 0), m, e);
+                let key = str_concat("testArgument.", text(sc, pair));
+                if scalar(&value) { drop_setting(m, scope, key, "", true); add_setting(m, scope, key, value.s); }
+                else { blame_setting(m, sc, st, p, &value); }
+            }
+            pair = sc.nodes[pair].next;
+        }
+        if pairs { return true; }
         let mut v = eval(sc, value_node(sc, st), m, e);
         let second = if kind(sc, st) == 6 { arg(sc, st, 1) } else { 0 };
         if scalar(&v) && second != 0 {
             let value = eval(sc, second, m, e);
-            if !scalar(&value) { blame(m, sc, st, p, &value); return true; }
+            if !scalar(&value) { blame_setting(m, sc, st, p, &value); return true; }
             add_setting(m, scope, str_concat("testArgument.", v.s), value.s);
             return true;
         }
@@ -2572,7 +2594,7 @@ fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &
             let key = eval(sc, child(sc, child(sc, st, 0), 1), m, e);
             if scalar(&key) && scalar(&v) { drop_setting(m, scope, str_concat("testArgument.", key.s), "", true); add_setting(m, scope, str_concat("testArgument.", key.s), v.s); return true; }
         }
-        if v.kind != 13 { blame(m, sc, st, p, &v); return true; }
+        if v.kind != 13 { blame_setting(m, sc, st, p, &v); return true; }
         let mut i: usize = 0;
         while i + 1 < v.items.len() {
             let value = unpack(v.items[i + 1]);
@@ -2606,7 +2628,7 @@ fn setting_value(sc: &gradle_syntax.Script, st: usize, h: &str, key: &str, scope
                 if removes { drop_setting(m, scope, key, v.items[i], false); } else { add_setting(m, scope, key, v.items[i]); }
                 i += 1;
             }
-        } else if v.kind != 4 || many { blame(m, sc, st, key, &v); return; }
+        } else if v.kind != 4 || many { blame_setting(m, sc, st, key, &v); return; }
         c = if call { sc.nodes[c].next } else { 0 };
     }
 }
@@ -4516,6 +4538,7 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
             return false;
         }
         if tk == 14 {
+            if str_eq(prop(head(sc, st)), "testInstrumentationRunnerArguments") { return false; }
             let held = eval(sc, child(sc, target, 0), m, e);
             return held.kind == 22;
         }
