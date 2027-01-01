@@ -1,0 +1,277 @@
+/// Tests on a device through `am instrument`, from `native/tester.blood`.
+namespace bs.test_device
+
+priv const SLICE_NS: u64 = 4000000
+priv const MAX_STACK: u64 = 32768
+
+fn adb(serial: str) -> Vec<str> needs { bs.sys.Host } {
+    let tool = bs.sys.env("BS_ADB")
+    let args: Vec<str> = []
+    args.push(if tool.is_empty() { "adb" } else { tool })
+    args.push("-s")
+    args.push(serial.clone())
+    args
+}
+
+/// Whether `s` can name a device and cannot be taken for an option.
+pub fn serial_ok(s: [u8]) -> bool {
+    if s.is_empty() || s.len() > 128 || s[0] == '-' { return false }
+    for c in s {
+        let fine = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c is '.' | '-' | '_' | ':' | '[' | ']'
+        if !fine { return false }
+    }
+    true
+}
+
+fn failed(r: bs.sys.Output) -> bool { r.code != 0 || bs.test_xml.has(r.out, "Failure") }
+
+// `own` is the package of a test APK. It holds no data, so one that was signed with another
+// key is replaced. The app itself never is.
+fn install(serial: str, apk: str, own: str) -> bool needs { bs.sys.Host } {
+    let args = adb(serial)
+    for a in ["install", "-r", "-t", "-g", apk.clone()] { args.push(a.clone()) }
+    let r = bs.sys.run(args, "", "", 600000, 16384)
+    if !failed(r) { return true }
+    if bs.test_xml.has(r.out, "INSTALL_FAILED_UPDATE_INCOMPATIBLE") || bs.test_xml.has(r.err, "INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+        if own.is_empty() {
+            bs.test_events.trouble("The device has this app signed with another key. Uninstall it there first. That deletes its data.")
+            return false
+        }
+        let drop = adb(serial)
+        drop.push("uninstall")
+        drop.push(own.clone())
+        let _ = bs.sys.run(drop, "", "", 120000, 4096)
+        r = bs.sys.run(args, "", "", 600000, 16384)
+        if !failed(r) { return true }
+    }
+    bs.test_events.trouble_with("The APK could not be installed.\n", r.out, r.err)
+    false
+}
+
+/// A class or method name inside single quotes for the device shell, or "" for a name that
+/// cannot be quoted.
+pub fn shell(text: str) -> str {
+    if text.contains("'") || text.contains("\n") || text.contains("\\") { return "" }
+    "'$text'"
+}
+
+// What has been read of the test that is running.
+struct Watch {
+    class: str = ""
+    name: str = ""
+    stack: str = ""
+    more: bool = false
+    start: i64 = 0
+    code: bool = false
+    error: str = ""
+}
+
+fn lossy(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+fn said(mut w: Watch, text: [u8]) {
+    w.error.push(lossy(text))
+    w.error.push("\n")
+    w.more = false
+}
+
+// One line of `am instrument -r`.
+fn status_line(mut w: Watch, line: [u8]) needs { bs.sys.Host } {
+    if line.starts_with("INSTRUMENTATION_STATUS: ") {
+        let rest = line[24..]
+        let eq = rest.find_byte(0, rest.len(), '=')
+        let key = rest[..eq]
+        let value = bs.test_xml.part(rest, eq + 1, rest.len())
+        w.more = std.bytes.eq(key, "stack")
+        if std.bytes.eq(key, "class") { w.class = lossy(value) }
+        if std.bytes.eq(key, "test") { w.name = lossy(value) }
+        if w.more { w.stack = lossy(value) }
+    } else if line.starts_with("INSTRUMENTATION_STATUS_CODE: ") {
+        let code = line[29..]
+        w.more = false
+        if std.bytes.eq(code, "1") {
+            w.start = bs.sys.now_ms()
+            w.stack = ""
+            bs.test_events.begun(w.class, w.name)
+            return
+        }
+        let status = if std.bytes.eq(code, "0") { "passed" }
+            else if std.bytes.eq(code, "-3") || std.bytes.eq(code, "-4") { "skipped" }
+            else if std.bytes.eq(code, "-1") || std.bytes.eq(code, "-2") { "failed" }
+            else { "" }
+        if !status.is_empty() {
+            bs.test_events.ended(w.class, w.name, status, bs.sys.now_ms() - w.start, w.stack)
+            w.stack = ""
+        }
+    } else if line.starts_with("INSTRUMENTATION_CODE:") {
+        w.code = true
+        w.more = false
+    } else if line.starts_with("INSTRUMENTATION_RESULT: shortMsg=") { said(mut w, line[33..]) }
+    else if line.starts_with("INSTRUMENTATION_RESULT: longMsg=") { said(mut w, line[32..]) }
+    else if line.starts_with("INSTRUMENTATION_FAILED:") { said(mut w, line) }
+    else if line.starts_with("Error:") { said(mut w, line) }
+    else if line.starts_with("INSTRUMENTATION_") { w.more = false }
+    else if w.more && w.stack.len() < MAX_STACK {
+        w.stack.push("\n")
+        w.stack.push(lossy(line))
+    }
+}
+
+// Passes each whole line of `text` on. Returns how many bytes were used. A last line
+// without its end is kept for later unless `all` is set.
+fn feed(mut w: Watch, text: [u8], all: bool) -> u64 needs { bs.sys.Host } {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = text.find_byte(at, n, '\n')
+        if end == n && !all { break }
+        let stop = if end > at && text[end - 1] == '\r' { end - 1 } else { end }
+        status_line(mut w, text[at..stop])
+        at = if end < n { end + 1 } else { n }
+    }
+    at
+}
+
+// The command line of one run, or nothing when a selected name cannot reach the device.
+fn instrument(serial: str, req: std.json.Cursor, plan: std.json.Cursor) -> Vec<str> needs { bs.sys.Host } {
+    let args = adb(serial)
+    for a in ["shell", "am", "instrument", "-w", "-r"] { args.push(a.clone()) }
+    if bs.test_json.field(plan, "arguments") is .Some(found) {
+        let extra = found
+        while bs.test_json.next(mut extra) is .Some(item) {
+            let key = shell(bs.test_json.text(item, "key"))
+            let value = shell(bs.test_json.text(item, "value"))
+            if !key.is_empty() && !value.is_empty() {
+                args.push("-e")
+                args.push(key)
+                args.push(value)
+            }
+        }
+    }
+    let names = ""
+    for class in bs.test_json.strings(req, "classes") {
+        if !names.is_empty() { names.push(",") }
+        names.push(class)
+    }
+    for method in bs.test_json.strings(req, "methods") {
+        // "name[0]" is one run of a parameterized method.
+        if !names.is_empty() { names.push(",") }
+        names.push(method[..(method.find("[") ?? method.len())])
+    }
+    if !names.is_empty() {
+        let quoted = shell(names)
+        if quoted.is_empty() { return [] }
+        args.push("-e")
+        args.push("class")
+        args.push(quoted)
+    }
+    args.push("${bs.test_json.text(plan, "testPackage")}/${bs.test_json.text(plan, "runner")}")
+    args
+}
+
+fn target(adb_tool: str, serial: str, package: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adb\":")
+    std.json.push_str(mut out, adb_tool)
+    out.push_str(",\"serial\":")
+    std.json.push_str(mut out, serial)
+    out.push_str(",\"package\":")
+    std.json.push_str(mut out, package)
+    out.push_byte('}')
+    out
+}
+
+// Follows the output of `args` until it ends. The last bytes it wrote are left in `recent`.
+fn follow(args: Vec<str>, mut w: Watch, mut recent: std.bytes.Bytes) -> bool
+    needs { bs.sys.Host }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { cmd.args.push(args[i].clone()) }
+    cmd.cwd = bs.sys.env("BS_SESSION")
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    // ADB stays in this worker's group, so stopping the run stops it too.
+    options.own_group = false
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let text = std.bytes.Bytes.with_capacity(65536)
+    let used: u64 = 0
+    let exit: Option<std.sys.Exit> = .None
+    while true {
+        let done = exit.is_some()
+        if !done { exit = child.wait_within(SLICE_NS)? }
+        let before = text.len()
+        let more = try { child.read_stdout_within(mut text, 100000000)? > 0 } catch { std.sys.IoError { kind, path } => {
+            if !(kind is .TimedOut) && !(kind is .WouldBlock) { fail std.sys.IoError { kind, path: path.clone() } }
+            true
+        } }
+        recent.push_bytes(text.view_range(before, text.len()))
+        if recent.len() > 8192 {
+            let last = std.bytes.Bytes.new()
+            last.push_bytes(recent.view_range(recent.len() - 4096, recent.len()))
+            recent = move last
+        }
+        let finished = done && (!more || text.len() == before)
+        used += feed(mut w, text.view_range(used, text.len()), finished)
+        if used > 65536 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(text.view_range(used, text.len()))
+            text = move rest
+            used = 0
+        }
+        if finished { break }
+    }
+    true
+}
+
+/// Installs the APKs of `plan` on the device `req` names and runs the selected tests there.
+pub fn run(req: std.json.Cursor, plan: std.json.Cursor) needs { bs.sys.Host } {
+    let serial = bs.test_json.text(req, "serial")
+    if !serial_ok(serial) {
+        bs.test_events.trouble("Select a device first.")
+        return
+    }
+    let apk = bs.test_json.text(plan, "apk")
+    let own = bs.test_json.text(plan, "testPackage")
+    bs.test_events.note("Installing on $serial")
+    if !apk.is_empty() && !install(serial, apk, "") { return }
+    if !install(serial, bs.test_json.text(plan, "testApk"), own) { return }
+    let args = instrument(serial, req, plan)
+    if args.is_empty() {
+        bs.test_events.trouble("A selected test has a name the device shell cannot take.")
+        return
+    }
+    bs.test_events.note("Running tests on the device")
+    let begin = bs.sys.now_ms()
+    // What `stop` has to end on the device.
+    let app = bs.test_json.text(plan, "package")
+    let file = bs.test_events.session("tests.target")
+    let _ = bs.sys.atomic(file, target(args[0], serial, if app.is_empty() { own } else { app }))
+    let w = Watch {}
+    let recent = std.bytes.Bytes.new()
+    let started = follow(args, mut w, mut recent) catch { std.sys.IoError { .. } => false }
+    let _ = bs.sys.remove(file)
+    if !started {
+        bs.test_events.trouble("ADB could not be started.")
+        return
+    }
+    if !w.error.is_empty() { bs.test_events.trouble(w.error) }
+    else if !w.code { bs.test_events.trouble_with("The device stopped the test run.\n", bs.test_xml.part(recent, if recent.len() > 4096 { recent.len() - 4096 } else { 0 }, recent.len()), "") }
+    else if w.start == 0 { bs.test_events.note("No tests matched.") }
+    bs.test_events.time(bs.sys.now_ms() - begin)
+}
+
+/// Ends the tests on the device. Ending ADB here leaves them running there.
+pub fn stop() needs { bs.sys.Host } {
+    let file = bs.test_events.session("tests.target")
+    let text = bs.sys.read(file, 65536)
+    let c = std.json.Cursor.new(text)
+    let name = shell(bs.test_json.text(c, "package"))
+    let serial = bs.test_json.text(c, "serial")
+    if name.len() < 3 || !serial_ok(serial) { return }
+    let _ = bs.sys.remove(file)
+    let args: Vec<str> = []
+    for a in [bs.test_json.text(c, "adb"), "-s", serial, "shell", "am", "force-stop", name] { args.push(a.clone()) }
+    let _ = bs.sys.run(args, "", "", 5000, 4096)
+}

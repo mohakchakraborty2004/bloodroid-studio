@@ -38,6 +38,7 @@ pub struct Plan {
     pub flavors: Vec<str> = []
     pub spaces: Vec<str> = []
     /// The libraries the app runs with, and the archives of native code.
+    pub side: Vec<bool> = []
     pub runtime: Vec<str> = []
     pub native: Vec<str> = []
     /// The model of every module, as JSON text.
@@ -250,6 +251,7 @@ pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -
     // Android 9 and later run DEX straight from the APK when it is stored.
     if bs.forge_r8.number(p.min) >= 28 { add(mut lines, "storedex", "1") }
     for i in 0..p.paths.len() {
+        if i < p.side.len() && p.side[i] { continue }
         let dir = bs.sys.join(p.home(i), "classes")
         if bs.sys.is_dir(dir) { add(mut lines, "program", dir) }
         add(mut lines, "data", bs.sys.join(p.home(i), "jres.zip"))
