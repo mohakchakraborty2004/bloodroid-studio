@@ -95,61 +95,41 @@ before the APK replaces the last one. A bundle has a JAR signature.
 Without a signing configuration the APK is complete but unsigned and named
 `app-release-unsigned.apk`, as in Gradle. Android does not install it.
 
+## Java library desugaring and licences
+
+For a release with `coreLibraryDesugaringEnabled`, declare the
+`coreLibraryDesugaring` dependency. Studio resolves it separately from the
+app, passes its rules to D8 or R8, and uses L8 to package the library code
+the app needs. For release variants using `com.google.android.gms.oss-licenses-plugin`,
+Studio generates `third_party_licenses` and `third_party_license_metadata`
+from the runtime libraries and their POMs.
+
 ## Memory and time
 
 R8 holds the whole app in memory, so it is the largest step of a build. The
 release step starts after every compiler has exited, runs R8 on two threads
-and sizes its heap by the libraries of the app, 512 to 1200 MiB at first.
-At 1200 MiB the process takes about 1.4 GiB. If that is not enough it tries
-again with more, as long as the memory is free, and says so in the log. `BS_R8_HEAP_MB` sets the heap yourself. Every
-process ends with the build. An unchanged variant answers from the record of
-the last one, and each variant keeps its own state, so switching back and
-forth compiles nothing again.
+and chooses an initial heap of 512 to 1000 MiB based on the size of the
+libraries. This leaves room for the editor, builder and native JVM allocations.
+If R8 runs out of heap and memory is available, Studio logs the retry and
+raises the heap by 25 percent. Setting `BS_R8_HEAP_MB` to a value of at
+least 256 fixes the heap and disables retries. The initial heap is separate
+from the total memory used by Studio and the build processes.
 
-Against Gradle's output for the same sources and key
-(`perf/forge/release-compare.cjs`), on 4 cores of a shared machine:
+Each variant keeps its own build state. After a build finishes, all workers
+exit. An unchanged variant reuses its recorded output.
 
-| App | Android plugin | APK size | DEX bytes | Classes | Methods |
-| --- | --- | --- | --- | --- | --- |
-| AntennaPod `playRelease`, 36 modules | 9.0.1 | -0.26 % | +0.03 % | -0.01 % | 0.00 % |
-| AntennaPod `freeRelease` | 9.0.1 | -0.07 % | +0.04 % | 0.00 % | 0.00 % |
-| AntennaPod `playRelease`, App Bundle | 9.0.1 | -1.99 % | +0.03 % | 0.00 % | 0.00 % |
-| Kotlin sample with coroutines and AppCompat | 8.7.3 | -0.64 % | equal | equal | equal |
-| Variant sample, three minified variants | 8.7.3 | see below | equal | equal | equal |
-| Now in Android `demoRelease`, R8 step only | 9.3.2 | -0.13 % | equal | equal | equal |
-| Thunderbird `fossRelease`, R8 step only | 9.5.3 | +0.01 % packed | equal | equal | equal |
-
-The bundle is smaller because Gradle's resource table also names the source
-file and line of every resource. Studio leaves those out. The tables are
-otherwise equal, down to one Hindi string in which Gradle replaces a thin
-space by a normal one.
-
-The variant sample is a 70 KB file. Its content is within 1 percent and its
-`mapping.txt` is Gradle's byte for byte, but padding before the native
-library differs by up to 10 KB either way. Of Now in Android and Thunderbird
-only the release step was run, on the inputs Gradle gave R8
-(`perf/forge/r8-replay.cjs`), because their modules still need Gradle.
-
-| R8 step | Heap | Time | Peak of the R8 process |
-| --- | --- | --- | --- |
-| AntennaPod | 1200 MiB | 143 s | 1359 MiB |
-| Now in Android | 1200 MiB | 98 s | 1238 MiB |
-| Thunderbird | 1200 MiB | 229 s | 1384 MiB |
-
-A clean AntennaPod release took 174 s and 1660 MiB at most for all build
-processes together, and 207 s and 1896 MiB when limited to 2 cores and 4 GB.
-R8 alone stays below 1.5 GB. Together with the Studio window, at about 250
-MiB, an app of this size does not.
-
-Installed on an Android 15 emulator, the release APK and the APK made from
-the bundle start for AntennaPod and for the variant sample.
+To compare a native build with Gradle, build the same variant with the same
+test key and use `perf/forge/release-compare.cjs`. It compares the package,
+DEX files, class and method counts, and resources. ZIP alignment can make
+up a large fraction of a small APK that contains uncompressed native libraries.
+In bundles, Studio omits paths to the original resource files.
 
 ![AntennaPod's release build, made without Gradle, on Android 15](images/release-antennapod.png)
 
 ## When Gradle still builds
 
 The [limits of the module graph](module-builds.md) hold for every variant.
-Compose, KSP, kapt, Hilt, data binding, core library desugaring and Kotlin
+Compose, KSP, kapt, Hilt, data binding and Kotlin
 Multiplatform modules need Gradle. Studio then runs `assemble<Variant>` or
 `bundle<Variant>` and the log starts with the reason.
 
@@ -176,4 +156,5 @@ node perf/forge/r8-replay.cjs DUMP AGP_VERSION GRADLE.apk OUT.apk
 
 `release-compare.cjs` compares size, DEX files, classes, methods and
 resources and fails above 1 percent. `r8-replay.cjs` runs the release step
-on the R8 inputs of a Gradle build, for apps the graph cannot compile.
+on the R8 inputs of a Gradle build. This is an isolated control only. It cannot
+verify a native build or measure the memory used by the full application.
