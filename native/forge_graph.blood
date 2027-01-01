@@ -1910,8 +1910,32 @@ fn test_deps(m: str, prefix: str, flavors: str) -> str {
             }
         }
     }
+    out.push(test_framework(deps, prefix, flavors, val(m, "kotlinVersion")))
     out.push("]")
     out
+}
+
+// As in the Kotlin plugin, kotlin-test needs the adapter for the selected
+// framework. An explicit adapter wins, even if it follows kotlin-test.
+fn test_framework(deps: [str], prefix: str, flavors: str, kotlin: str) -> str {
+    let version = ""
+    let found = false
+    let adapter = "kotlin-test-junit"
+    for dep in deps {
+        let conf = val(dep, "configuration")
+        if !conf.starts_with(prefix) || test_role(conf, prefix, flavors).is_empty() { continue }
+        let group = val(dep, "group")
+        let name = val(dep, "name")
+        if group == "org.jetbrains.kotlin" {
+            if name == "kotlin-test-junit" || name == "kotlin-test-junit5" || name == "kotlin-test-testng" { return "" }
+            if name == "kotlin-test" { found = true; version = val(dep, "version") }
+        }
+        if group == "org.junit.jupiter" { adapter = "kotlin-test-junit5" }
+        if group == "org.testng" { adapter = "kotlin-test-testng" }
+    }
+    if version.is_empty() { version = kotlin.clone() }
+    if !found || version.is_empty() { return "" }
+    ",{\"configuration\":\"implementation\",\"kind\":\"module\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"$adapter\",\"version\":${bs.json.quote(version)}}"
 }
 
 // Why Studio cannot compile the tests of a module itself, or "".
