@@ -1,0 +1,122 @@
+// The build accepts one compiler: the official Anomaly Blood release pinned in
+// packaging/toolchain.sh. Every substitution below must be refused.
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const {spawnSync} = require('node:child_process')
+
+const root = path.join(__dirname, '..')
+const script = path.join(root, 'packaging/toolchain.sh')
+const supported = ['linux-x64', 'linux-arm64', 'darwin-arm64'].includes(`${process.platform}-${process.arch}`)
+const options = {skip: !supported && 'No Anomaly Blood release for this host'}
+
+function run(file, args = [], env = {}) {
+  const clean = {...process.env}
+  for (const name of ['BLOOD_ROOT', 'ANOMALY_BLOOD_ARCHIVE']) delete clean[name]
+  const r = spawnSync(file, args, {cwd: root, env: {...clean, ...env}, encoding: 'utf8', timeout: 300000})
+  return {code: r.status, out: r.stdout, err: r.stderr}
+}
+
+function refused(result, reason) {
+  assert.notEqual(result.code, 0)
+  assert.match(result.err, reason)
+  assert.match(result.err, /only Anomaly Blood 0\.0\.30 from https:\/\/github\.com\/anomalyco\/blood builds this project/)
+  assert.equal(result.out, '')
+}
+
+// A copy of the verified release that shares its files until one is replaced.
+function copy(t) {
+  const good = run(script)
+  assert.equal(good.code, 0, good.err)
+  const dir = fs.mkdtempSync(path.join(root, '.tools/check-'))
+  t.after(() => { spawnSync('chmod', ['-R', 'u+w', dir]); fs.rmSync(dir, {recursive: true, force: true}) })
+  const release = path.join(dir, 'release')
+  const source = good.out.trim()
+  for (const entry of fs.readdirSync(source, {recursive: true, withFileTypes: true})) {
+    const from = path.join(entry.parentPath, entry.name)
+    const to = path.join(release, path.relative(source, from))
+    if (entry.isDirectory()) { fs.mkdirSync(to, {recursive: true}); continue }
+    fs.mkdirSync(path.dirname(to), {recursive: true})
+    try { fs.linkSync(from, to) } catch { fs.copyFileSync(from, to) }
+  }
+  return {dir, release, replace(name, data, mode = 0o755) {
+    fs.rmSync(path.join(release, name), {force: true})
+    fs.writeFileSync(path.join(release, name), data, {mode})
+  }}
+}
+
+const stub = '#!/bin/sh\necho "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)"\n'
+
+test('the verified release is accepted', options, () => {
+  const good = run(script)
+  assert.equal(good.code, 0, good.err)
+  assert.equal(run(script, ['verify', good.out.trim()]).code, 0)
+  assert.match(run(script, ['stamp']).out, /^anomaly-blood 0\.0\.30 [a-z0-9_-]+ [0-9a-f]{64} [0-9a-f]{64}\n$/)
+})
+
+test('another compiler is refused, even if it reports the pinned version', options, t => {
+  const c = copy(t)
+  c.replace('blood', stub)
+  refused(run(script, ['verify', c.release]), /is not the 0\.0\.30 compiler/)
+  refused(run('sh', ['build.sh'], {ANOMALY_BLOOD_ROOT: c.release}), /is not the 0\.0\.30 compiler/)
+})
+
+test('a compiler with one changed byte is refused', options, t => {
+  const c = copy(t)
+  const data = fs.readFileSync(path.join(c.release, 'blood'))
+  data[data.length >> 1] ^= 1
+  c.replace('blood', data)
+  refused(run(script, ['verify', c.release]), /is not the 0\.0\.30 compiler/)
+})
+
+test('changed, added, missing and linked release files are refused', options, t => {
+  const c = copy(t)
+  const extra = path.join(c.release, 'std-store/extra')
+  fs.writeFileSync(extra, '')
+  refused(run(script, ['verify', c.release]), /differs from the official 0\.0\.30 release/)
+  fs.rmSync(extra)
+  assert.equal(run(script, ['verify', c.release]).code, 0)
+  const notice = fs.readFileSync(path.join(c.release, 'LICENSE'))
+  c.replace('LICENSE', Buffer.concat([notice, Buffer.from('\n')]), 0o644)
+  refused(run(script, ['verify', c.release]), /differs from the official 0\.0\.30 release/)
+  fs.rmSync(path.join(c.release, 'LICENSE'))
+  refused(run(script, ['verify', c.release]), /differs from the official 0\.0\.30 release/)
+  fs.symlinkSync('README.md', path.join(c.release, 'LICENSE'))
+  refused(run(script, ['verify', c.release]), /contains links/)
+})
+
+test('directories without the release and the previous variable are refused', options, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-toolchain-'))
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}))
+  refused(run(script, [], {ANOMALY_BLOOD_ROOT: dir}), /holds no Anomaly Blood compiler/)
+  refused(run(script, [], {ANOMALY_BLOOD_ROOT: path.join(dir, 'none')}), /is not a directory/)
+  refused(run('sh', ['build.sh'], {BLOOD_ROOT: dir}), /BLOOD_ROOT is set/)
+})
+
+test('an archive other than the official one is refused and leaves nothing behind', options, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-toolchain-'))
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}))
+  // The script fetches next to itself, so run a copy in an empty project.
+  fs.mkdirSync(path.join(dir, 'packaging'))
+  fs.copyFileSync(script, path.join(dir, 'packaging/toolchain.sh'))
+  const archive = path.join(dir, 'blood.tar.gz')
+  fs.writeFileSync(archive, 'not the release')
+  const env = {ANOMALY_BLOOD_ARCHIVE: archive, ANOMALY_BLOOD_ROOT: ''}
+  refused(run(path.join(dir, 'packaging/toolchain.sh'), [], env), /is not the official release file/)
+  assert.deepEqual(fs.readdirSync(path.join(dir, '.tools')), [])
+})
+
+test('every built worker comes from the pinned compiler', options, t => {
+  const record = path.join(root, 'build/toolchain.txt')
+  if (!fs.existsSync(record) && !process.env.CI) return t.skip('Run npm run build:native first')
+  const [stamp, ...lines] = fs.readFileSync(record, 'utf8').trim().split('\n')
+  assert.equal(stamp + '\n', run(script, ['stamp']).out)
+  const sums = new Map(lines.map(line => line.split(' ')))
+  for (const worker of fs.readFileSync(path.join(root, 'packaging/native.list'), 'utf8').trim().split('\n')) {
+    const data = fs.readFileSync(path.join(root, 'build', worker))
+    assert.equal(crypto.createHash('sha256').update(data).digest('hex'), sums.get(worker), `build/${worker} was not built by build.sh`)
+  }
+})
