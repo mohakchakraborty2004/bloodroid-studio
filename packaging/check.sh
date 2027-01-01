@@ -18,3 +18,9 @@ tmp=$(cd "$tmp" && pwd)
 "$root/blood" build bs.guest.main -o "$tmp/guest"
 "$root/blood" build bs.guest_test.main -o "$tmp/guest_test"
 BS_SESSION="$tmp" BS_BIN="$tmp" "$tmp/guest_test"
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    for target in provision image runner disk_test; do
+        "$root/blood" build "bs.$target.main" -o "$tmp/$target"
+    done
+    (cd "$tmp" && BS_BIN="$tmp" ./disk_test && ./runner --self-test)
+fi
