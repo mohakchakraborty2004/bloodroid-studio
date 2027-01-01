@@ -163,15 +163,19 @@ The older `deps resolve` operation, which a build with a `dependencies` block ca
 
 ## Building and measuring the native engine
 
-The standalone build uses the [pinned Blood seed](https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2) and its runtime sources on Linux x86-64. Set BLOOD_ROOT to that checkout and install LLVM and Clang 18. Run the following from the repository root.
+On Linux x86-64, install Clang 18. The build verifies the official
+[Anomaly Blood 0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and uses a generic CPU target.
+Run from the repository root.
 
 ```sh
-perf/native.test.sh
-perf/native.sh "$BLOOD_ROOT" native/analysis.blood build/analysis
+npm run check:native
+sh build.sh analysis
 RUNS=31 node perf/bench.cjs build/analysis
 ```
 
-The helper builds the runtime IR once per output directory. The key covers the seed, runtime sources, and local ABI adapters. The adapters remove duplicate declarations and the runtime entry point, supply missing intrinsics and restore variadic POSIX signatures for Darwin arm64. One adapter, `locals.awk`, turns the tracked heap cell the seed emits for every local whose address is taken into a plain allocation and reads slice lengths inline. LLVM then removes the cells that never leave their frame, which is most of them. LLVM internalizes everything except main, removes unused code and runs O2 across modules. Clang links dispatch support from the upstream archive and strips unused sections and symbols. Use BS_EMIT_BC=1 or a .bc destination to stop before linking. Package only executables. The minimal seed release fallback lacks the FFI normalization required by multi-module workers.
+To reuse a local release, set `ANOMALY_BLOOD_ROOT` to its unpacked directory.
+Record `build/toolchain.txt` alongside measurements to identify the compiler
+and worker checksums.
 
 Use Node 22 or newer for the measurements. Each analysis sample includes process creation, request and response pipes and exit. The fixture includes Java and XML editing, a 256 KiB comment, UTF-16 and malformed input checks, a 56-hit search, unsaved edits and 128 layout files. Three warmups precede each timed series. Pass additional executables to rotate their order each round. Every response must match the first executable byte for byte and pass a workload-specific check. The output includes file lengths, raw milliseconds, medians and nearest-rank p95. Pin to an available CPU with taskset for less scheduler noise.
 

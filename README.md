@@ -119,11 +119,12 @@ For cold starts, we reset the IDE profile or cache and kept OS caches warm. Unpa
 
 ## Build and test Studio
 
-On Linux x86-64, install Git, Node.js 22.12+, npm, Clang and LLVM 18, GNU coreutils, awk, a linker and standard build tools. Use a graphical desktop with Electron libraries and Chromium sandbox support. The build fetches the [pinned Blood toolchain][blood] unless `BLOOD_ROOT` points to that checkout.
+On Linux x86-64, install Git, Node.js 22.12+, npm, Clang and LLVM 18, GNU coreutils, awk, a linker and standard build tools. Use a graphical desktop with Electron libraries and Chromium sandbox support. The build fetches the [pinned Anomaly Blood 0.0.30 toolchain][blood] unless `ANOMALY_BLOOD_ROOT` points to the unpacked official release.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -161,7 +162,7 @@ Bloodroid Studio is licensed under the [Apache License 2.0][license]. Packages i
 [devices]: docs/devices.md
 [build]: docs/android-build.md
 [deps]: docs/dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: tests/README.md
 [desktop]: docs/electron.md
 [router]: native/router.blood

@@ -4,7 +4,7 @@ For an installed build, see [Ubuntu installation](installer.md) or [macOS packag
 
 ## Run from source on Linux x64
 
-Use Node.js 22.12 or later, npm, LLVM and Clang 18, GNU coreutils, awk and a graphical session with Electron's system libraries and Chromium sandbox support. The build uses the pinned upstream Blood seed and runtime. Set `BLOOD_ROOT` to reuse a checkout containing the runtime, bootstrap and license files. Otherwise the build fetches the pinned sources. The first Electron launch or package build downloads the runtime.
+Use Node.js 22.12 or later, npm, LLVM and Clang 18, GNU coreutils, awk and a graphical session with Electron's system libraries and Chromium sandbox support. The build downloads [Anomaly Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The installer verifies the archive, compiler binary and complete unpacked release against pinned SHA-256 values. Set `ANOMALY_BLOOD_ROOT` to an unpacked official release or `ANOMALY_BLOOD_ARCHIVE` to a local release tarball for offline installation. Run `packaging/toolchain.sh release` to check the pinned tag and checksums against upstream. CI also verifies the signed release with `gh release verify v0.0.30 --repo anomalyco/blood`. To check a local archive against that attestation, use `gh release verify-asset v0.0.30 ARCHIVE --repo anomalyco/blood`. The first Electron launch or package build downloads the runtime.
 
 ```sh
 npm ci

@@ -94,12 +94,12 @@ async function main([arch, cache, dest = 'dist']) {
     archives[target] = path.resolve(cache, 'electron-v' + devDependencies.electron + '-darwin-' + target + '.zip')
     await checkArchive(archives[target], target)
   }
-  const blood = path.resolve(process.env.BLOOD_ROOT || '.tools/blood')
+  const blood = execFileSync(path.join(root, 'packaging/toolchain.sh'), {encoding:'utf8'}).trim()
   const out = path.resolve(dest)
   fs.mkdirSync(out, { recursive: true })
   const work = fs.mkdtempSync(path.join(out, '.mac-'))
   try {
-    execFileSync('sh', [path.join(__dirname, 'native.sh'), blood, work, ...arches], {stdio:'inherit'})
+    execFileSync('sh', [path.join(__dirname, 'native.sh'), work, ...arches], {stdio:'inherit', env:{...process.env, MAC_WORKERS:''}})
     for (const target of arches) bundle(target, archives[target], blood, work, out)
   } finally {
     fs.rmSync(work, { recursive: true, force: true })
