@@ -38,7 +38,7 @@ function project(t) {
   }
   const edit = (name, from, to) => {
     const file = path.join(root, name), text = fs.readFileSync(file, 'utf8')
-    assert.ok(text.includes(from), from)
+    assert.ok(typeof from === 'string' ? text.includes(from) : from.test(text), String(from))
     fs.writeFileSync(file, text.replace(from, to))
   }
   return {root, env, build, edit}
@@ -148,4 +148,83 @@ test('modules build once, in parallel, and only again when their inputs or an AB
   assert.equal(mapped.ok, true, mapped.log)
   assert.match(mapped.log, /1 of 6 nodes built/)
   assert.equal(stamps(), before)
+})
+
+test('flavors, view binding, an annotation processor and packaging rules build without Gradle', real, t => {
+  const {root, build, edit, env} = project(t)
+  const write = (name, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true})
+    fs.writeFileSync(path.join(root, name), text)
+  }
+  const tiers = "    flavorDimensions 'tier'\n    productFlavors { paid { dimension 'tier' }\n        free { dimension 'tier' } }\n"
+  edit('app/build.gradle', "    kotlinOptions { jvmTarget = '17' }\n", "    kotlinOptions { jvmTarget = '17' }\n" + tiers +
+    "    packaging { resources { excludes += ['kotlin/annotation/**', '/kotlin/{ranges,reflect}/*.kotlin_builtins'] } }\n")
+  edit('core/build.gradle', 'compileSdk 35', "compileSdk 35\n    buildFeatures { viewBinding true }\n" + tiers)
+  fs.appendFileSync(path.join(root, 'core/build.gradle'), `dependencies {
+    freeImplementation 'androidx.annotation:annotation:1.9.1'
+    compileOnly 'com.google.auto.service:auto-service-annotations:1.1.1'
+    annotationProcessor 'com.google.auto.service:auto-service:1.1.1'
+}
+`)
+  write('core/src/main/res/layout/store_row.xml', `<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content">
+    <TextView android:id="@+id/row_title" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+</LinearLayout>
+`)
+  write('core/src/free/java/com/example/core/Tier.java', `package com.example.core;
+
+import androidx.annotation.NonNull;
+
+public class Tier { @NonNull public static String name() { return "tier-free"; } }
+`)
+  write('core/src/paid/java/com/example/core/Tier.java', 'package com.example.core;\n\npublic class Tier { public static String name() { return "tier-paid"; } }\n')
+  write('core/src/free/res/values/tier.xml', '<resources>\n    <string name="tier_label">Free</string>\n</resources>\n')
+  write('core/src/main/java/com/example/core/Job.java', `package com.example.core;
+
+import com.google.auto.service.AutoService;
+
+@AutoService(Runnable.class)
+public class Job implements Runnable {
+    public void run() { }
+}
+`)
+  edit('core/src/main/java/com/example/core/Store.java', 'public String label() { return context.getString(R.string.core_label) + VERSION; }',
+    `public String label() {
+        com.example.multi.core.databinding.StoreRowBinding row =
+            com.example.multi.core.databinding.StoreRowBinding.inflate(android.view.LayoutInflater.from(context));
+        row.rowTitle.setText(Tier.name() + context.getString(R.string.tier_label));
+        return context.getString(R.string.core_label) + VERSION + row.rowTitle.getText();
+    }`)
+  const built = build()
+  assert.equal(built.ok, true, built.log)
+  assert.doesNotMatch(built.log, /wrapper|Gradle build/)
+  const apk = path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')
+  const run = (cmd, ...args) => execFileSync(cmd, args, {env, maxBuffer:64 << 20}).toString('latin1')
+  const names = run('unzip', '-Z1', apk).split('\n')
+  const dex = run('unzip', '-p', apk, 'classes*.dex')
+  // The flavor that is first by name, in every module.
+  assert.ok(dex.includes('tier-free') && !dex.includes('tier-paid'))
+  assert.match(run('aapt2', 'dump', 'resources', apk), /string\/tier_label/)
+  // The binding class, and the library Gradle adds for it.
+  assert.ok(dex.includes('Lcom/example/multi/core/databinding/StoreRowBinding;'))
+  assert.ok(dex.includes('Landroidx/viewbinding/ViewBindings;'))
+  // The processor ran inside the module's compile and its output is packaged.
+  assert.equal(run('unzip', '-p', apk, 'META-INF/services/java.lang.Runnable').trim(), 'com.example.core.Job')
+  assert.ok(!dex.includes('Lcom/google/auto/service/processor/AutoServiceProcessor;'), 'processors stay out of the app')
+  // Packaging rules of the app.
+  assert.ok(names.includes('kotlin/kotlin.kotlin_builtins'))
+  for (const gone of ['kotlin/annotation/annotation.kotlin_builtins', 'kotlin/ranges/ranges.kotlin_builtins', 'kotlin/reflect/reflect.kotlin_builtins']) {
+    assert.ok(!names.includes(gone), gone)
+  }
+  run('apksigner', 'verify', apk)
+  // An edit of a layout writes its binding again and compiles only that module.
+  edit('core/src/main/res/layout/store_row.xml', 'row_title', 'row_name')
+  edit('core/src/main/java/com/example/core/Store.java', /rowTitle/g, 'rowName')
+  const again = build()
+  assert.equal(again.ok, true, again.log)
+  assert.ok(run('unzip', '-p', apk, 'classes*.dex').includes('rowName'))
+  // Rules the packager does not follow are refused by name, not skipped.
+  edit('app/build.gradle', "excludes += ['kotlin/annotation/**'", "merges += ['META-INF/notes.txt']\n        excludes += ['kotlin/annotation/**'")
+  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
+  assert.match(build().log, /:app: packaging rules that merge files or change native libraries need Gradle[^]*wrapper/)
 })
