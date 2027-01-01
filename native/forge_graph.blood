@@ -3178,22 +3178,22 @@ fn test_deps(m: str, prefix: str, build_type: str, flavors: str) -> str {
 fn test_framework(deps: [str], prefix: str, build_type: str, flavors: str, kotlin: str) -> str {
     let version = ""
     let found = false
-    let name = "kotlin-test-junit"
-    let i: u64 = 0
-    while i < deps.len() {
-        let d = deps[i]
-        i += 1
-        let conf = val(d, "configuration")
+    let adapter = "kotlin-test-junit"
+    for dep in deps {
+        let conf = val(dep, "configuration")
         if !conf.starts_with(prefix) || test_role(conf, prefix, build_type, flavors).is_empty() { continue }
-        let id = "${val(d, "group")}:${val(d, "name")}"
-        if id.starts_with("org.jetbrains.kotlin:kotlin-test-") { return "" }
-        if id == "org.jetbrains.kotlin:kotlin-test" { found = true; version = val(d, "version") }
-        if id.starts_with("org.junit.jupiter:") { name = "kotlin-test-junit5" }
-        if id.starts_with("org.testng:") { name = "kotlin-test-testng" }
+        let group = val(dep, "group")
+        let name = val(dep, "name")
+        if group == "org.jetbrains.kotlin" {
+            if name == "kotlin-test-junit" || name == "kotlin-test-junit5" || name == "kotlin-test-testng" { return "" }
+            if name == "kotlin-test" { found = true; version = val(dep, "version") }
+        }
+        if group == "org.junit.jupiter" { adapter = "kotlin-test-junit5" }
+        if group == "org.testng" { adapter = "kotlin-test-testng" }
     }
     if version.is_empty() { version = kotlin.clone() }
     if !found || version.is_empty() { return "" }
-    ",{\"configuration\":\"implementation\",\"kind\":\"module\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"$name\",\"version\":${bs.json.quote(version)}}"
+    ",{\"configuration\":\"implementation\",\"kind\":\"module\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"$adapter\",\"version\":${bs.json.quote(version)}}"
 }
 
 // Why Studio cannot compile the tests of a module itself, or "".

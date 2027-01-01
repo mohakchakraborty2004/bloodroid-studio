@@ -1,0 +1,14 @@
+namespace bs.forge_graph
+
+test "kotlin-test gets exactly one framework adapter for the selected suite" {
+    let base = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test\",\"version\":\"2.1.21\"}"
+    let explicit = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test-junit5\"}"
+    let jupiter = "{\"configuration\":\"testImplementation\",\"group\":\"org.junit.jupiter\",\"name\":\"junit-jupiter-api\"}"
+    let device = "{\"configuration\":\"androidTestImplementation\",\"group\":\"org.junit.jupiter\",\"name\":\"junit-jupiter-api\"}"
+    let added = test_framework([base.clone(), device], "test", "", "", "2.0.0")
+    assert added.contains("\"kotlin-test-junit\"") && added.contains("\"2.1.21\"")
+    assert test_framework([jupiter.clone(), base.clone()], "test", "", "", "").contains("\"kotlin-test-junit5\"")
+    assert test_framework([base.clone(), explicit], "test", "", "", "").is_empty()
+    assert test_framework([base], "androidTest", "", "", "").is_empty()
+    assert test_framework([jupiter], "test", "", "", "2.1.21").is_empty()
+}
