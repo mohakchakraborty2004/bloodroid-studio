@@ -296,11 +296,28 @@ fn modelled(root: str) -> Vec<str> needs { bs.sys.Host } {
     out
 }
 
+// The ABIs to choose from, or "@" and the device that names them.
+fn abi_of(req: str) -> str {
+    let named = bs.json.get(req, "abi")
+    let serial = bs.json.get(req, "serial")
+    if !named.is_empty() || serial.is_empty() || bs.json.get(req, "action") == "build" { return named }
+    "@$serial"
+}
+
 fn build(req: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
     let root = bs.sys.env("BS_PROJECT")
     if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    // A project with several apps names the module to build. `abi` limits
+    // native code to the connected device.
+    let app_module = bs.json.get(req, "module")
+    let abi = abi_of(req)
+    if !app_module.is_empty() && app_module != ":app" {
+        let built = bs.forge_graph.build(root, "", app_module, abi)
+        if !built.result.is_empty() { return built.result }
+        return bs.apk.fail("Cannot build ${app_module}. ${built.reason}.")
+    }
     let output = bs.sys.join(root, "app/build/outputs/apk/debug/app-debug.apk")
     if linked(output, root) { return bs.apk.fail("Refusing symlink in APK output path") }
     let script = bs.sys.read(bs.sys.join(root, "app/build.gradle"), 131072)
@@ -320,7 +337,7 @@ fn build(req: str) -> str needs { bs.sys.Host } {
         // An app with modules or its own scripts builds as a module graph
         // when the project model describes all of it.
         if bs.sys.env("BS_FORGE_GRAPH") != "0" {
-            let graph = bs.forge_graph.build(root, output)
+            let graph = bs.forge_graph.build(root, output, "", abi)
             if !graph.result.is_empty() { return graph.result }
             if !graph.reason.is_empty() {
                 return gradle(root, output, "Custom Android build requires Gradle. ${graph.reason}.")
@@ -352,6 +369,17 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     let log = "$notes${bs.json.get(result,"log")}"
     if !bs.json.boolval(result, "ok") { return bs.apk.fail(log) }
     bs.apk.success(log,output,bs.json.get(result,"package"),bs.json.get(result,"activity"),bs.json.get(result,"sha256"))
+}
+
+// Compiles the tests of one module for native/tester.blood, which runs them.
+fn tests(req: str) -> str needs { bs.sys.Host } {
+    if !bs.json.boolval(req, "trust") { return bs.apk.fail("Tests require project trust") }
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    let path = bs.json.get(req, "module")
+    if bs.json.get(req, "set") == "androidTest" { return bs.forge_graph.device(root, path, abi_of(req)) }
+    if bs.json.get(req, "set") == "lint" { return bs.forge_graph.lint(root, path) }
+    bs.forge_graph.unit(root, path)
 }
 
 // Resources, merged manifest and generated sources for a complete model of
@@ -450,6 +478,7 @@ fn route(op: str, req: str) -> str needs { bs.sys.Host } {
     match op {
         "create" => create(req)
         "build" => build(req)
+        "tests" => tests(req)
         "resources" => resources(req)
         "code" => code(req)
         "join" => join(req)
