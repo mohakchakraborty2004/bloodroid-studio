@@ -2571,7 +2571,14 @@ fn setting_head(sc: bs.gradle_syntax.Script, st: u64, h: str, scope: str, mut m:
     let wide = len(scope) == 0
     if wide && word(" lint lintOptions ", first) {
         if h.contains(".") { setting_in(sc, st, rest(h), "lint", "", mut m, mut e) }
-        else { run(sc, body(sc, st), 60, "lint|", mut m, mut e) }
+        else if arg(sc, st, 0) != 0 && kind(sc, arg(sc, st, 0)) == 27 {
+            // Kotlin convention plugins pass a Lint extension as the action.
+            let f = find_fn(e, text(sc, arg(sc, st, 0)), 0, false, false)
+            if f < e.fnn.len() {
+                let none: Vec<str> = []
+                invoke_args(f, none, none, none, "", "", recv(60, "lint|"), mut m, mut e, false)
+            }
+        } else { run(sc, body(sc, st), 60, "lint|", mut m, mut e) }
         return true
     }
     if word(" externalNativeBuild packaging packagingOptions testOptions ", first) || (!wide && first == "ndk") || (wide && first == "prefab") {
@@ -2669,7 +2676,7 @@ fn setting_in(sc: bs.gradle_syntax.Script, st: u64, h: str, group: str, scope: s
     if group == "lint" {
         // Only a lint run reads these, so a value that is not understood
         // never keeps the module from being built.
-        if word(" disable enable checkOnly lintConfig baseline baselineFile ", p) {
+        if word(" disable enable checkOnly checkDependencies lintConfig baseline baselineFile ", p) {
             let c = child(sc, st, 1)
             while c != 0 {
                 let v = eval(sc, c, mut m, mut e)
