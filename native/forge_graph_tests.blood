@@ -12,3 +12,16 @@ test "kotlin-test gets exactly one framework adapter for the selected suite" {
     assert test_framework([base], "androidTest", "", "").is_empty()
     assert test_framework([jupiter], "test", "", "2.1.21").is_empty()
 }
+
+test "walk through newly admitted modules and stop at an existing node" {
+    provide { bs.sys.Host } {
+        let g = graph("/p", "/tmp")
+        g.suite = "lint"
+        let a = "{\"path\":\":a\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":b\"}]}"
+        let b = "{\"path\":\":b\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"implementation\",\"path\":\":c\"}]}"
+        let c = "{\"path\":\":c\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":a\"}]}"
+        assert enlist(mut g, a).is_empty()
+        assert reach(mut g, [a, b, c]).is_empty()
+        assert g.paths.len() == 3 && g.paths[2] == ":c"
+    }
+}
