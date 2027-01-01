@@ -226,5 +226,5 @@ public class Job implements Runnable {
   // Rules the packager does not follow are refused by name, not skipped.
   edit('app/build.gradle', "excludes += ['kotlin/annotation/**'", "merges += ['META-INF/notes.txt']\n        excludes += ['kotlin/annotation/**'")
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
-  assert.match(build().log, /:app: packaging rules that merge files or change native libraries need Gradle[^]*wrapper/)
+  assert.match(build().log, /:app: packaging rules that merge files need Gradle[^]*wrapper/)
 })

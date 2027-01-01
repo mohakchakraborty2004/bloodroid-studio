@@ -504,6 +504,8 @@ fn through_gradle(req: &str, m: &str, reason: &str) -> bool {
     note(cat("Using Gradle for this module: ", reason, "."));
     // Nothing of a test run may stay in memory, so no Gradle daemon either.
     args.push("--console=plain"); args.push("--no-daemon");
+    // Gradle 9 can wait forever with isolated projects when few cores are free.
+    args.push("-Dorg.gradle.isolated-projects=false");
     if device {
         if plugin(m, "com.android.application") { args.push(task(m, str_concat("assemble", variant))); }
         args.push(task(m, cat("assemble", variant, "AndroidTest")));
