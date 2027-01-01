@@ -8,7 +8,10 @@ pub struct Val { pub kind: i32, pub s: &str, pub items: Vec<&str>, pub flag: i32
 // 11 plugin "id:version", 13 map as key/value pairs, 14 object or enum entry
 // of the build logic (s is its name), 20 receiver (flag is the scope, s its
 // name), 21 lambda "script:node", 22 something that cannot shape the model,
-// 25 version catalog. List and map items are packed values.
+// 25 version catalog, 26 open file, 33 task registered by the build logic
+// (s is "script:block|Type", its item the captured names), 34 setting of an
+// extension the build logic defines ("name|Type|path"), 35 output of a task
+// (the task and "|property"). List and map items are packed values.
 
 pub struct Env {
     pub root: &str,
@@ -59,6 +62,9 @@ pub struct Mod {
     pub blocks: Vec<&str>, pub block_why: Vec<&str>,
     // Reasons that can reach other projects when this is the root project.
     pub wide: Vec<&str>, pub confined: bool,
+    // Sources and resources that tasks of the build logic write: where they go
+    // ("set|kind") and the packed task output.
+    pub made_to: Vec<&str>, pub made_by: Vec<&str>,
     pub depth: i32,
     // Interpreter state: the receiver statements run against, call frames,
     // a `return` in flight, hooks that run later and a step budget.
@@ -86,7 +92,7 @@ pub fn new_module(path: &str, dir: &str, file: &str) -> Mod {
     Mod { path: path, dir: dir, file: file, plugins: Vec.new(), reasons: Vec.new(), keys: Vec.new(), vals: Vec.new(),
         types: Vec.new(), flavors: Vec.new(), dims: Vec.new(), fscope: Vec.new(), fkind: Vec.new(), ftype: Vec.new(),
         fname: Vec.new(), fvalue: Vec.new(), dconf: Vec.new(), djson: Vec.new(), sname: Vec.new(), stype: Vec.new(),
-        sop: Vec.new(), spath: Vec.new(), nscope: Vec.new(), nkey: Vec.new(), nval: Vec.new(), vk: Vec.new(), vv: Vec.new(), blocks: Vec.new(), block_why: Vec.new(), wide: Vec.new(), confined: false, depth: 0,
+        sop: Vec.new(), spath: Vec.new(), nscope: Vec.new(), nkey: Vec.new(), nval: Vec.new(), vk: Vec.new(), vv: Vec.new(), blocks: Vec.new(), block_why: Vec.new(), wide: Vec.new(), confined: false, made_to: Vec.new(), made_by: Vec.new(), depth: 0,
         scope: 0, rname: "", frames: 0, fmark: 0, ret: false, retv: "", probing: 0, owner: "", locals: Vec.new(), applied: Vec.new(), after_s: Vec.new(), after_n: Vec.new(),
         after_scope: Vec.new(), after_env: Vec.new(), wp_id: Vec.new(), wp_s: Vec.new(), wp_n: Vec.new(), wp_env: Vec.new(), confs: Vec.new(), steps: 0,
         oscope: Vec.new(), oname: Vec.new(), oop: Vec.new(), okey: Vec.new(), ovalue: Vec.new(),
@@ -532,6 +538,199 @@ pub fn body(sc: &gradle_syntax.Script, call: usize) -> usize {
     0
 }
 
+// `tasks.register<T>("name") { }` and `register("name", T::class.java) { }`
+// where T is a task class of the build logic.
+fn task_value(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
+    let first = child(sc, n, 1);
+    if first == 0 || body(sc, n) == 0 || sc.id < 0 { return val(0, ""); }
+    let mut ty = "";
+    if kind(sc, first) == 4 && sc.nodes[first].flag == 1 { ty = tail(eval(sc, first, m, e).s); }
+    else if arg(sc, n, 1) != 0 {
+        let t = quoted(sc, arg(sc, n, 1));
+        let at = find(t, 0, "::class");
+        if at < len(t) { ty = tail(sub(t, if byte(t, 0) == 96 { 1 } else { 0 }, at)); }
+    }
+    let i = ob_index(e, ty);
+    if len(ty) == 0 || i == e.obn.len() { return val(0, ""); }
+    let osc = e.scripts[e.obs[i] as usize];
+    let header = sub(osc.s, osc.nodes[e.obd[i]].a, osc.nodes[child(&osc, e.obd[i], 1)].a);
+    if !header.contains("DefaultTask") { return val(0, ""); }
+    let mut out = val(33, cat(int_to_string(sc.id), ":", cat(int_to_string(body(sc, n) as i32), "|", ty)));
+    out.items.push(capture(m));
+    out
+}
+
+// The value of an extension setting: what a build script set, else the
+// convention its class declares, else null.
+fn ext_value(v: &Val, m: &mut Mod, e: &mut Env) -> Val {
+    let name = lead_bar(v.s);
+    let ty = lead_bar(rest_bar(v.s));
+    let path = rest_bar(rest_bar(v.s));
+    let key = cat("ext.", name, str_concat(".", path));
+    if index(&m.keys, key) < m.keys.len() { return unpack(get(&m.keys, &m.vals, key)); }
+    let owner = if path.contains(".") { ext_type(e, ty, sub(path, 0, len(path) - len(tail(path)) - 1)) } else { ty };
+    let i = ob_index(e, owner);
+    if i == e.obn.len() { return val(0, cat("the extension type ", owner, " is not in the build logic")); }
+    let osc = e.scripts[e.obs[i] as usize];
+    let mut st = osc.nodes[child(&osc, e.obd[i], 1)].first;
+    while st != 0 {
+        let block = if kind(&osc, st) == 1 { st } else if str_eq(head(&osc, st), "init") { body(&osc, st) } else { 0 };
+        let mut s2 = if block != 0 { osc.nodes[block].first } else { 0 };
+        while s2 != 0 {
+            if str_eq(head(&osc, s2), str_concat(tail(path), ".convention")) && arg(&osc, s2, 0) != 0 { return eval(&osc, arg(&osc, s2, 0), m, e); }
+            s2 = osc.nodes[s2].next;
+        }
+        st = osc.nodes[st].next;
+    }
+    val(4, cat("'", cat(name, ".", path), "' is not set"))
+}
+
+// The type of a nested extension: `val keys: KeysExtension = objects.newInstance()`.
+fn ext_type(e: &Env, ty: &str, path: &str) -> &str {
+    let i = ob_index(e, ty);
+    if i == e.obn.len() { return ty; }
+    let osc = e.scripts[e.obs[i] as usize];
+    let t = sub(osc.s, osc.nodes[e.obd[i]].a, extent(&osc, e.obd[i]));
+    let at = find(t, 0, cat("val ", lead(path), ":"));
+    if at >= len(t) { return ""; }
+    let mut from = at + 5 + len(lead(path));
+    while byte(t, from) == 32 { from += 1; }
+    let mut to = from;
+    while to < len(t) && byte(t, to) > 32 && byte(t, to) != 61 { to += 1; }
+    if len(rest(path)) > 0 { ext_type(e, sub(t, from, to), rest(path)) } else { sub(t, from, to) }
+}
+
+// Stores what a block such as `featureFlag { catalog.set(..) }` sets.
+fn ext_block(sc: &gradle_syntax.Script, block: usize, prefix: &str, m: &mut Mod, e: &mut Env) {
+    let mut st = sc.nodes[block].first;
+    while st != 0 {
+        let h = head(sc, st);
+        let inner = body(sc, st);
+        if kind(sc, st) == 6 && inner != 0 && count(sc, st) == 2 && len(h) > 0 { ext_block(sc, inner, cat(prefix, ".", h), m, e); }
+        else {
+            let set_to = kind(sc, st) == 6 && h.ends_with(".set") && arg(sc, st, 0) != 0;
+            if set_to || (kind(sc, st) == 10 && len(h) > 0 && sc.nodes[st].flag == 0) {
+                let v = eval(sc, if set_to { arg(sc, st, 0) } else { child(sc, st, 1) }, m, e);
+                set(&mut m.keys, &mut m.vals, cat(prefix, ".", if set_to { sub(h, 0, len(h) - 4) } else { h }), pack(&v));
+            }
+        }
+        st = sc.nodes[st].next;
+    }
+}
+
+// One property of a generating task: `name.set(value)` or `name = value`.
+fn task_setting(sc: &gradle_syntax.Script, st: usize, name: &str, h: &str, m: &mut Mod, e: &mut Env) {
+    let id = lead(name);
+    let whole = if len(rest(name)) > 0 { cat(rest(name), ".", h) } else { h };
+    if word(" group description onlyIf dependsOn mustRunAfter shouldRunAfter outputs inputs notCompatibleWithConfigurationCache ", lead(whole)) { return; }
+    let called = kind(sc, st) == 6 && word(" set convention setFrom from setAll ", tail(whole)) && arg(sc, st, 0) != 0 && arg(sc, st, 1) == 0;
+    if !called && kind(sc, st) != 10 { why(m, sc, st, cat("a task that writes sources is configured by code: ", quoted(sc, st), "")); return; }
+    let prop = if called { sub(whole, 0, len(whole) - len(tail(whole)) - 1) } else { whole };
+    let out = get(&m.keys, &m.vals, cat("made.", id, ".out"));
+    if str_eq(prop, out) { return; }
+    let mut v = eval(sc, if called { arg(sc, st, 0) } else { child(sc, st, 1) }, m, e);
+    if v.kind == 34 { v = ext_value(&v, m, e); }
+    if v.kind == 4 { return; }
+    if !scalar(&v) && v.kind != 5 { blame(m, sc, st, cat("task property ", prop, ""), &v); return; }
+    set(&mut m.keys, &mut m.vals, cat("made.", id, str_concat(".p.", prop)), if v.kind == 5 { string_list(&v.items) } else { json.quote(v.s) });
+}
+
+// Works out the tasks whose output the build compiles or packages.
+fn finish_tasks(m: &mut Mod, e: &mut Env) {
+    let mut i: usize = 0;
+    while i < m.made_by.len() && i < 32 {
+        let v = unpack(m.made_by[i]);
+        let id = int_to_string(i as i32);
+        let spec = lead_bar(v.s);
+        let colon = find(spec, 0, ":");
+        let sid = to_int(sub(spec, 0, colon));
+        let node = to_int(sub(spec, colon + 1, len(spec))) as usize;
+        let ty = lead_bar(rest_bar(v.s));
+        let o = ob_index(e, ty);
+        set(&mut m.keys, &mut m.vals, cat("made.", id, ".type"), ty);
+        set(&mut m.keys, &mut m.vals, cat("made.", id, ".out"), rest_bar(rest_bar(v.s)));
+        set(&mut m.keys, &mut m.vals, cat("made.", id, ".file"), e.scripts[e.obs[o] as usize].file);
+        let tsc = e.scripts[sid as usize];
+        run_captured(&tsc, node, 90, if v.items.len() > 0 { v.items[0] } else { "" }, id, m, e);
+        i += 1;
+    }
+}
+
+fn wire(m: &mut Mod, to: &str, v: &Val) { m.made_to.push(to); m.made_by.push(pack(v)); }
+
+// BuildConfig fields of the com.github.gmazzo.buildconfig plugin.
+fn constants(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut Env) {
+    let p = prop(h);
+    if word(" packageName className ", p) {
+        let v = eval(sc, value_node(sc, st), m, e);
+        if scalar(&v) { set(&mut m.keys, &mut m.vals, str_concat("gb.", p), v.s); } else { blame(m, sc, st, str_concat("buildConfig.", p), &v); }
+        return;
+    }
+    if !str_eq(h, "buildConfigField") { why(m, sc, st, cat("buildConfig.", h, " is not supported")); return; }
+    let mut ty = "";
+    let first = child(sc, st, 1);
+    let mut at: usize = 0;
+    if first != 0 && kind(sc, first) == 4 && sc.nodes[first].flag == 1 { ty = tail(text(sc, first)); }
+    else if named(sc, st, "type") != 0 || arg(sc, st, 2) != 0 {
+        let t = if named(sc, st, "type") != 0 { named(sc, st, "type") } else { arg(sc, st, 0) };
+        if named(sc, st, "type") == 0 { at = 1; }
+        ty = if kind(sc, t) == 2 { text(sc, t) } else { scaffold.replace(lead(scaffold.replace(scaffold.replace(quoted(sc, t), "`", ""), "::", ".")), "type = ", "") };
+    }
+    let n = if named(sc, st, "name") != 0 { named(sc, st, "name") } else { arg(sc, st, at) };
+    let w = if named(sc, st, "value") != 0 { named(sc, st, "value") } else { arg(sc, st, at + 1) };
+    let key = eval(sc, n, m, e);
+    let mut v = eval(sc, w, m, e);
+    if len(ty) == 0 { ty = if v.kind == 3 { "Boolean" } else if kind(sc, w) == 3 { "Int" } else { "String" }; }
+    if n == 0 || w == 0 || !scalar(&key) || !word(" String Boolean Int Long boolean int long ", ty) || (!scalar(&v) && v.kind != 34) {
+        why(m, sc, st, cat("a BuildConfig field is computed: ", quoted(sc, st), ""));
+        return;
+    }
+    set(&mut m.keys, &mut m.vals, str_concat("gb.f.", key.s), cat(upper_first(ty), "|", pack(&v)));
+}
+
+// A plugin of the build logic that adds a Kotlin compiler plugin: either a
+// module of this project, or a published one. Options and conditions are code.
+fn compiler_subplugin(m: &mut Mod, e: &mut Env, i: usize) {
+    let psc = e.scripts[e.pls[i] as usize];
+    let node = e.pld[i];
+    let refuse = cat(cat(psc.file, ": plugin '", e.plid[i]), "' adds a Kotlin compiler plugin in a way Bloodroid cannot follow", ": Bloodroid has no native build for it");
+    let mut artifact: Vec<&str> = Vec.new();
+    let mut swaps: Vec<&str> = Vec.new();
+    let mut deps: Vec<&str> = Vec.new();
+    let mut st = psc.nodes[child(&psc, node, 1)].first;
+    while st != 0 {
+        if kind(&psc, st) == 17 {
+            let f = text(&psc, st);
+            let t = sub(psc.s, psc.nodes[st].a, extent(&psc, st));
+            if str_eq(f, "getPluginArtifact") { texts_in(&psc, st, &mut artifact); }
+            else if str_eq(f, "apply") {
+                texts_in(&psc, st, &mut swaps);
+                if swaps.len() != 0 && (swaps.len() != 2 || !t.contains("substitute(") || !t.contains("project(")) { unique(&mut m.reasons, refuse); return; }
+            }
+            else if str_eq(f, "applyToCompilation") {
+                texts_in(&psc, st, &mut deps);
+                if t.contains("SubpluginOption(") || !t.contains("emptyList") || (deps.len() > 0 && !t.contains("implementation(project(")) { unique(&mut m.reasons, refuse); return; }
+            }
+            else if str_eq(f, "isApplicable") && !t.contains("= true") && !t.contains("return true") { unique(&mut m.reasons, refuse); return; }
+        }
+        st = psc.nodes[st].next;
+    }
+    if artifact.len() != 3 { unique(&mut m.reasons, refuse); return; }
+    let id = cat(artifact[0], ":", artifact[1]);
+    if swaps.len() == 2 && str_eq(swaps[0], id) { set(&mut m.keys, &mut m.vals, str_concat("kp.", swaps[1]), "project"); }
+    else if swaps.len() == 0 { set(&mut m.keys, &mut m.vals, cat("kp.", id, str_concat(":", artifact[2])), "module"); }
+    else { unique(&mut m.reasons, refuse); return; }
+    let mut d: usize = 0;
+    while d < deps.len() { set(&mut m.keys, &mut m.vals, str_concat("kd.", deps[d]), "true"); d += 1; }
+}
+
+fn texts_in(sc: &gradle_syntax.Script, n: usize, out: &mut Vec<&str>) {
+    if n == 0 { return; }
+    if kind(sc, n) == 2 { out.push(text(sc, n)); }
+    let mut c = sc.nodes[n].first;
+    while c != 0 { texts_in(sc, c, out); c = sc.nodes[c].next; }
+}
+
 fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
     let callee = child(sc, n, 0);
     let ck = kind(sc, callee);
@@ -543,13 +742,17 @@ fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
     // A constructor written with its package: `java.util.Properties()`.
     if word(" java.util java.io ", rp) { recv = 0; rp = ""; }
     let ck = if recv == 0 { 4 } else { ck };
+    if word(" register create ", name) {
+        let made = task_value(sc, n, m, e);
+        if made.kind == 33 { return made; }
+    }
     let a0 = arg(sc, n, 0);
     let a1 = arg(sc, n, 1);
     if ck == 4 {
         let i = rindex(&m.vk, name);
         if i < m.vk.len() {
             let f = unpack(m.vv[i]);
-            if f.kind == 22 { return sink(); }
+            if hollow(f.kind) { return sink(); }
             if f.kind == 21 {
                 let mut pos: Vec<&str> = Vec.new();
                 let mut nk: Vec<&str> = Vec.new();
@@ -567,13 +770,18 @@ fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
     if recv != 0 && str_eq(rp, "System") && word(" getenv getProperty ", name) { return outside(sc, n, name, m, e); }
     if recv != 0 && a0 == 0 && body(sc, n) == 0 && word(" get toInt toString toInteger toLong asProvider trim toBoolean getOrNull getAsString asFile getAsFile toFile toList toSet toMutableList toTypedArray asList ", name) {
         let base = eval(sc, recv, m, e);
+        if base.kind == 34 {
+            let held = ext_value(&base, m, e);
+            return if held.kind == 4 && str_eq(name, "get") { val(0, held.s) } else { held };
+        }
         if base.kind == 4 && len(base.s) > 0 && str_eq(name, "get") { return val(0, base.s); }
         if (base.kind == 1 || base.kind == 3) && word(" trim toBoolean ", name) { return simple_method(&base, name); }
-        if base.kind == 1 || base.kind == 3 || str_eq(name, "get") || str_eq(name, "asProvider") || base.kind == 5 || base.kind == 22 { return base; }
+        if base.kind == 1 || base.kind == 3 || str_eq(name, "get") || str_eq(name, "asProvider") || base.kind == 5 || hollow(base.kind) { return base; }
         return method(sc, n, &base, name, m, e);
     }
     if recv != 0 && a0 != 0 && (str_eq(name, "getOrElse") || str_eq(name, "orElse")) {
-        let base = eval(sc, recv, m, e);
+        let mut base = eval(sc, recv, m, e);
+        if base.kind == 34 { base = ext_value(&base, m, e); }
         if base.kind != 0 && base.kind != 4 { return base; }
         if base.kind == 0 && !base.s.contains("is not set") && !base.s.contains("not defined") && len(base.s) > 0 { return base; }
         return eval(sc, a0, m, e);
@@ -692,7 +900,7 @@ pub fn eval(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Va
     if k == 1 { return lambda(sc, n, m); }
     if k == 15 {
         let a = eval(sc, child(sc, n, 0), m, e);
-        if a.kind == 22 { return a; }
+        if hollow(a.kind) { return a; }
         let b = eval(sc, child(sc, n, 1), m, e);
         if a.kind == 5 && b.kind != 0 {
             let mut out = copy(&a);
@@ -751,7 +959,7 @@ pub fn eval(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Va
             return lookup(m, e, key.s);
         }
         let from = eval(sc, child(sc, n, 0), m, e);
-        if from.kind == 22 { return from; }
+        if hollow(from.kind) { return from; }
         if from.kind == 13 && scalar(&key) { return member(&from, key.s, m, e); }
         if from.kind == 5 && is_int(key.s) && to_int(key.s) >= 0 && (to_int(key.s) as usize) < from.items.len() { return unpack(from.items[to_int(key.s) as usize]); }
         return val(0, "");
@@ -759,18 +967,19 @@ pub fn eval(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Va
     if k == 16 {
         let c = eval(sc, child(sc, n, 0), m, e);
         let t = truth(&c);
-        if t < 0 || c.kind == 22 { return val(0, c.s); }
+        if t < 0 || hollow(c.kind) { return val(0, c.s); }
         let br = child(sc, n, if t == 1 { 1 } else { 2 });
         if br == 0 { return val(4, ""); }
         return run_value(sc, br, m.scope, m.rname, m, e, true);
     }
     if k == 19 { return when_value(sc, n, m, e, true); }
+    if k == 25 { return run_value(sc, child(sc, n, 0), m.scope, m.rname, m, e, true); }
     if k == 21 { return operator(sc, n, m, e); }
     if k == 22 {
         let v = eval(sc, child(sc, n, 0), m, e);
         if str_eq(text(sc, n), "!") {
             let t = truth(&v);
-            if t < 0 || v.kind == 22 { return val(0, v.s); }
+            if t < 0 || hollow(v.kind) { return val(0, v.s); }
             return boolean(t == 0);
         }
         if scalar(&v) && is_int(v.s) { return val(1, int_to_string(0 - to_int(v.s))); }
@@ -935,8 +1144,7 @@ fn run_plugin(m: &mut Mod, e: &mut Env, i: usize) {
     // class X : Plugin<Project> { override fun apply(target: Project) { ... } }
     let header = sub(psc.s, psc.nodes[node].a, psc.nodes[child(&psc, node, 1)].a);
     if header.contains("KotlinCompilerPluginSupportPlugin") {
-        let reason = cat(cat(psc.file, ": plugin '", e.plid[i]), "' adds a Kotlin compiler plugin that this project builds itself", ": Bloodroid has no native build for it");
-        unique(&mut m.reasons, reason);
+        compiler_subplugin(m, e, i);
         return;
     }
     let mut st = psc.nodes[child(&psc, node, 1)].first;
@@ -1472,7 +1680,9 @@ fn source_dir(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
                     m.sname.push(name); m.stype.push(kind_name); m.sop.push("+"); m.spath.push(v.items[i]);
                     i += 1;
                 }
-            } else if v.kind == 22 {
+            } else if v.kind == 35 || v.kind == 33 {
+                wire(m, cat(name, "|", kind_name), &v);
+            } else if hollow(v.kind) {
                 why(m, sc, st, cat(cat("sourceSets.", name, "."), kind_name, cat(" gets sources that a task of the build logic generates: ", quoted(sc, st), "")));
                 return;
             } else {
@@ -1723,6 +1933,22 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
     }
     else if scope == 43 { components(sc, st, h, m, e); }
     else if scope == 80 || scope == 81 { processing(sc, st, scope, h, m, e); }
+    else if scope == 90 { task_setting(sc, st, name, h, m, e); }
+    else if scope == 93 { constants(sc, st, h, m, e); }
+    else if scope == 52 { }
+    else if scope == 49 {
+        // variant.sources.res?.addGeneratedSourceDirectory(task, Task::output)
+        let by = if named(sc, st, "taskProvider") != 0 { named(sc, st, "taskProvider") } else { arg(sc, st, 0) };
+        let prop_ref = if named(sc, st, "wiredWith") != 0 { named(sc, st, "wiredWith") } else { arg(sc, st, 1) };
+        let mut v = eval(sc, by, m, e);
+        if !str_eq(tail(h), "addGeneratedSourceDirectory") || v.kind != 33 || prop_ref == 0 || kind(sc, prop_ref) != 27 || !word(" java kotlin res assets resources ", name) {
+            why(m, sc, st, cat("a variant callback adds sources in a way that is not supported: ", quoted(sc, st), ""));
+        } else {
+            v.kind = 35;
+            v.s = cat(v.s, "|", text(sc, prop_ref));
+            wire(m, str_concat("variant|", name), &v);
+        }
+    }
     else if scope == 82 {
         // Compose resources: the class that names them.
         let p = prop(h);
@@ -1769,7 +1995,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         if word(" enable enabled ignore ", p) && !h.contains(".") {
             let v = eval(sc, value_node(sc, st), m, e);
             let t = truth(&v);
-            if t < 0 || v.kind == 22 || m.probing > 0 { why(m, sc, st, cat("a variant filter cannot be read: ", quoted(sc, st), "")); }
+            if t < 0 || hollow(v.kind) || m.probing > 0 { why(m, sc, st, cat("a variant filter cannot be read: ", quoted(sc, st), "")); }
             else if (t == 1) == str_eq(p, "ignore") && !is_disabled(m, part(name, 0)) { option(m, "variants", "disabled", "+", "", part(name, 0)); }
         }
     }
@@ -1892,6 +2118,11 @@ fn components(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
     if !word(" onVariants beforeVariants ", h) || inner == 0 { return; }
     let t = sub(sc.s, sc.nodes[inner].a, extent(sc, inner));
     if str_eq(h, "beforeVariants") && t.contains("enable") { queue_filter(sc, inner, arg(sc, st, 0), m); }
+    if t.contains("addGeneratedSourceDirectory") && str_eq(h, "onVariants") && arg(sc, st, 0) == 0 {
+        let item = recv(46, "");
+        enter(sc, inner, &item, h, 46, "", m, e);
+        return;
+    }
     let apis = " addGeneratedSourceDirectory addStaticSourceDirectory registerJavaGeneratingTask registerResGeneratingTask registerGeneratedResFolders transformClassesWith toTransform resValues manifestPlaceholders versionCode.set versionName.set ";
     let mut start: usize = 1;
     while start < len(apis) {
@@ -2298,6 +2529,18 @@ fn task_rooted(sc: &gradle_syntax.Script, st: usize, m: &Mod) -> bool {
 // model. What can: compiler options set on compile tasks, and other tasks
 // hooked into the tasks that build the app.
 fn tasks(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
+    if kind(sc, st) == 6 && kind(sc, child(sc, st, 0)) == 5 && str_eq(path(sc, child(sc, child(sc, st, 0), 0)), "tasks") {
+        // A function of the build logic written for the task container.
+        let f = find_fn(e, text(sc, child(sc, st, 0)), count(sc, st) - 1, false, false);
+        if f < e.fnn.len() {
+            let fsc = e.scripts[e.fns[f] as usize];
+            if (fsc.nodes[e.fnd[f]].flag & 1) != 0 && str_eq(tail(text(&fsc, child(&fsc, e.fnd[f], 2))), "TaskContainer") {
+                let base = recv(52, "");
+                invoke_fn(sc, st, f, &base, m, e, false);
+                return;
+            }
+        }
+    }
     let mut n = st;
     let mut ty = "";
     let mut named_task = "";
@@ -2466,7 +2709,7 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
     if (str_eq(h, "configure") || str_eq(h, "extensions.configure")) && arg(sc, st, 0) != 0 {
         // configure<Lint>(Lint::configure): the action is a function reference.
         let target = by_type(type_name(sc, arg(sc, st, 0)), m);
-        if target.kind == 22 { return; }
+        if hollow(target.kind) { return; }
         let action = arg(sc, st, 1);
         if target.kind == 20 && action != 0 && kind(sc, action) == 27 {
             let f = find_fn(e, text(sc, action), 0, false, false);
@@ -2481,7 +2724,7 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
         // A chain through calls: extensions.getByType<X>().sourceSets.named("main") { }
         let target = child(sc, st, 0);
         let base = eval(sc, child(sc, target, 0), m, e);
-        if base.kind == 22 { return; }
+        if hollow(base.kind) { return; }
         if base.kind == 20 && base.flag != 0 { dispatch(sc, st, base.flag, base.s, text(sc, target), m, e); return; }
         if base.kind != 0 && method(sc, st, &base, text(sc, target), m, e).kind != 0 { return; }
         why(m, sc, st, cat("build logic is not understood: ", quoted(sc, st), ""));
@@ -2565,6 +2808,8 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
         if str_eq(h, "room") { run(sc, inner, 81, "", m, e); }
         if str_eq(h, "protobuf") { proto(sc, inner, 0, m, e); }
         if str_eq(h, "composeCompiler") { compose_options(sc, inner, m, e); }
+        if has(&e.exts, h) { ext_block(sc, inner, str_concat("ext.", h), m, e); }
+        if str_eq(h, "buildConfig") && has(&m.plugins, "com.github.gmazzo.buildconfig") { run(sc, inner, 93, "", m, e); }
         if str_eq(h, "compose") {
             let mut s2 = sc.nodes[inner].first;
             while s2 != 0 {
@@ -2909,7 +3154,7 @@ fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut 
         let a = arg(sc, st, i);
         if a == 0 { break; }
         let v = eval(sc, a, m, e);
-        if v.kind == 22 {
+        if hollow(v.kind) {
             // Desktop artifacts of Compose Multiplatform never reach an Android build.
             if !path(sc, a).starts_with("compose.desktop.") { why(m, sc, st, cat(conf, " dependency is produced by build logic: ", quoted(sc, st))); }
         } else { add_dependency(sc, st, m, e, conf, &v, extra); }
@@ -3055,6 +3300,24 @@ pub fn finish(m: &mut Mod, e: &mut Env) {
         a += 1;
     }
     if has(&m.plugins, "androidx.baselineprofile") { baseline_profile(m); }
+    finish_tasks(m, e);
+    let mut d: usize = 0;
+    while d < m.keys.len() {
+        if m.keys[d].starts_with("kd.") {
+            let conf = if !has(&m.plugins, "org.jetbrains.kotlin.multiplatform") { "implementation" } else if targets_android(m) { "androidMainImplementation" } else { "jvmMainImplementation" };
+            m.dconf.push(conf);
+            m.djson.push(cat("\"kind\":\"project\",\"path\":", json.quote(sub(m.keys[d], 3, len(m.keys[d]))), ""));
+        }
+        if m.keys[d].starts_with("gb.f.") {
+            let held = unpack(rest_bar(m.vals[d]));
+            if held.kind == 34 {
+                let v = ext_value(&held, m, e);
+                if scalar(&v) { m.vals[d] = cat(lead_bar(m.vals[d]), "|", pack(&v)); }
+                else { unique(&mut m.reasons, cat(m.file, ": BuildConfig field cannot be read: ", v.s)); }
+            }
+        }
+        d += 1;
+    }
     if has(&m.plugins, "com.android.kotlin.multiplatform.library") {
         // Its Android target is a library with one variant, described in `kotlin { android { } }`.
         set(&mut m.keys, &mut m.vals, "namespace", get(&m.keys, &m.vals, "kmp.namespace"));
@@ -3396,6 +3659,9 @@ pub fn rindex(keys: &Vec<&str>, k: &str) -> usize {
     keys.len()
 }
 
+// Values that shape the model only where something asks for them by kind.
+fn hollow(kind: i32) -> bool { kind == 22 || kind == 33 || kind == 34 || kind == 35 }
+
 pub fn sink() -> Val { val(22, "") }
 
 pub fn recv(scope: i32, name: &str) -> Val {
@@ -3529,6 +3795,8 @@ fn type_scope(ty: &str) -> i32 {
     if str_eq(t, "PluginManager") { return 40; }
     if str_eq(t, "KspExtension") { return 80; }
     if str_eq(t, "RoomExtension") { return 81; }
+    if str_eq(t, "BuildConfigExtension") { return 93; }
+    if str_eq(t, "TaskContainer") { return 52; }
     -1
 }
 
@@ -3667,6 +3935,7 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
     if scope == 14 {
         if str_eq(name, "compilerOptions") { return recv(9, ""); }
         if str_eq(name, "sourceSets") { return recv(30, ""); }
+        if str_eq(name, "targets") { return sink(); }
         return val(0, "");
     }
     if scope == 60 {
@@ -3717,7 +3986,9 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if word(" compilerOptions kotlinOptions ", name) { return recv(9, ""); }
         return sink();
     }
-    if scope == 51 { return sink(); }
+    if scope == 51 || scope == 52 { return sink(); }
+    if scope == 90 { return recv(90, cat(sname, ".", name)); }
+    if scope == 49 && len(sname) == 0 { return recv(49, name); }
     if scope == 8 {
         if str_eq(name, "sourceCompatibility") || str_eq(name, "targetCompatibility") { return key_value(m, str_concat("co.", name)); }
         return val(0, "");
@@ -3743,6 +4014,7 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "buildConfigFields") { return recv(48, "bcf"); }
         if str_eq(name, "manifestPlaceholders") { return recv(48, "mp"); }
         if str_eq(name, "resValues") { return recv(48, "res"); }
+        if str_eq(name, "sources") { return recv(49, ""); }
         if word(" name buildType flavorName productFlavors applicationId minSdk targetSdk debuggable ", name) { return val(0, "a variant callback inspects the variant"); }
         return sink();
     }
@@ -3834,7 +4106,14 @@ fn object_member(q: &str, name: &str, m: &mut Mod, e: &mut Env) -> Val {
 }
 
 fn member(base: &Val, name: &str, m: &mut Mod, e: &mut Env) -> Val {
-    if base.kind == 22 { return sink(); }
+    if base.kind == 34 { return val(34, cat(base.s, if base.s.ends_with("|") { "" } else { "." }, name)); }
+    if base.kind == 33 {
+        let mut out = val(35, cat(base.s, "|", name));
+        if base.items.len() > 0 { out.items.push(base.items[0]); }
+        return out;
+    }
+    if base.kind == 35 { return copy(base); }
+    if hollow(base.kind) { return sink(); }
     if base.kind == 4 { return val(4, base.s); }
     if base.kind == 14 { return object_member(base.s, name, m, e); }
     if base.kind == 20 { return scope_member(base.flag, base.s, name, m, e); }
@@ -4141,7 +4420,7 @@ fn harmless(sc: &gradle_syntax.Script, a: usize, b: usize, scope: i32, name: &st
 
 fn expressive(k: i32) -> bool {
     k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7 || k == 8 || k == 12 || k == 14 || k == 15 ||
-        k == 16 || k == 19 || k == 21 || k == 22 || k == 27
+        k == 16 || k == 19 || k == 21 || k == 22 || k == 25 || k == 27
 }
 
 // Runs a block against a receiver. With `want`, the last expression is the value.
@@ -4199,7 +4478,7 @@ fn invoke_fn(sc: &gradle_syntax.Script, call: usize, f: usize, base: &Val, m: &m
 
 fn invoke_args(f: usize, pos: &Vec<&str>, nk: &Vec<&str>, nv: &Vec<&str>, ty: &str, trailing: &str, base: &Val, m: &mut Mod, e: &mut Env, want: bool) -> Val {
     if m.depth > 40 { return val(0, "build logic calls itself too deeply"); }
-    if base.kind == 22 { return sink(); }
+    if hollow(base.kind) { return sink(); }
     let fsc = e.scripts[e.fns[f] as usize];
     let fnode = e.fnd[f];
     if base.kind == 0 && (fsc.nodes[fnode].flag & 1) != 0 {
@@ -4309,7 +4588,7 @@ fn call_lambda(lam: &Val, args: &Vec<&str>, m: &mut Mod, e: &mut Env, want: bool
     if lam.s.starts_with("ref:") {
         if args.len() == 0 { return val(0, ""); }
         let a = unpack(args[0]);
-        if a.kind == 22 { return sink(); }
+        if hollow(a.kind) { return sink(); }
         return simple_method(&a, sub(lam.s, 4, len(lam.s)));
     }
     let colon = find(lam.s, 0, ":");
@@ -4432,7 +4711,12 @@ fn scope_method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: 
             while c != 0 {
                 if !(kind(sc, c) == 4 && sc.nodes[c].flag == 1) {
                     let v = eval(sc, c, m, e);
-                    if v.kind == 1 { unique(&mut e.exts, v.s); break; }
+                    if v.kind == 1 {
+                        unique(&mut e.exts, v.s);
+                        let ty = if typed { tail(eval(sc, first, m, e).s) } else if arg(sc, n, 1) != 0 { tail(scaffold.replace(scaffold.replace(lead(scaffold.replace(quoted(sc, arg(sc, n, 1)), "::", ".")), "`", ""), ".class", "")) } else { "" };
+                        if ob_index(e, ty) < e.obn.len() { return val(34, cat(v.s, "|", str_concat(ty, "|"))); }
+                        break;
+                    }
                 }
                 c = sc.nodes[c].next;
             }
@@ -4554,7 +4838,10 @@ fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut M
     let a0 = arg(sc, n, 0);
     let a1 = arg(sc, n, 1);
     let block = body(sc, n);
-    if base.kind == 22 { return sink(); }
+    if (base.kind == 33 || base.kind == 35) && word(" flatMap map ", name) && (a0 != 0 || block != 0) { return apply_fn(sc, n, pack(base), m, e); }
+    if base.kind == 35 && word(" dir file get asFile getAsFile ", name) { return copy(base); }
+    if base.kind == 33 && word(" get named also apply ", name) { return copy(base); }
+    if hollow(base.kind) { return sink(); }
     if base.kind == 0 { return copy(base); }
     if str_eq(name, "orEmpty") && a0 == 0 { return if base.kind == 4 { val(1, "") } else { copy(base) }; }
     if block != 0 && word(" let also run apply takeIf takeUnless ", name) {
@@ -4825,7 +5112,7 @@ fn bare(sc: &gradle_syntax.Script, n: usize, name: &str, m: &mut Mod, e: &mut En
     if block != 0 && a0 == 0 && word(" lazy provider run ", name) { return run_value(sc, block, m.scope, m.rname, m, e, true); }
     if str_eq(name, "with") && a0 != 0 && block != 0 {
         let base = eval(sc, a0, m, e);
-        if base.kind == 22 || base.kind == 0 { return base; }
+        if hollow(base.kind) || base.kind == 0 { return base; }
         let mark = m.vk.len();
         let mut scope = m.scope;
         let mut sname = m.rname;
@@ -4984,7 +5271,7 @@ fn operator(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Va
         if c < 0 { return val(0, if a.kind == 0 { a.s } else { b.s }); }
         return boolean((c == 1) == (byte(op, 0) == 61));
     }
-    if a.kind == 22 || b.kind == 22 { return sink(); }
+    if hollow(a.kind) || hollow(b.kind) { return sink(); }
     if str_eq(op, "in") {
         if b.kind == 5 { return boolean(has(&b.items, pack(&a)) != negated); }
         if scalar(&a) && scalar(&b) { return boolean(b.s.contains(a.s) != negated); }
@@ -5077,7 +5364,7 @@ fn bind_run(sc: &gradle_syntax.Script, block: usize, scope: i32, name: &str, ite
 
 // `x.apply { }`, `with(x) { }`, `list.forEach { }`, `buildTypes.all { }`.
 fn enter(sc: &gradle_syntax.Script, block: usize, base: &Val, how: &str, scope: i32, name: &str, m: &mut Mod, e: &mut Env) -> bool {
-    if base.kind == 22 { return true; }
+    if hollow(base.kind) { return true; }
     if base.kind == 0 { return false; }
     let each = word(" configureEach all forEach each whenObjectAdded ", how);
     if base.kind == 20 {
@@ -5158,7 +5445,7 @@ fn for_loop(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, m: &mu
     let items_node = child(sc, st, if pair { 2 } else { 1 });
     let block = child(sc, st, if pair { 3 } else { 2 });
     let items = eval(sc, items_node, m, e);
-    if items.kind == 22 { return; }
+    if hollow(items.kind) { return; }
     if items.kind != 5 && items.kind != 13 && items.kind != 10 {
         why(m, sc, st, cat("a loop runs over something that is computed: ", quoted(sc, st), ""));
         return;
@@ -5219,12 +5506,12 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         if tk == 14 {
             if str_eq(prop(head(sc, st)), "testInstrumentationRunnerArguments") { return false; }
             let held = eval(sc, child(sc, target, 0), m, e);
-            return held.kind == 22;
+            return hollow(held.kind);
         }
         if tk != 5 { return false; }
         if !rooted(leftmost(sc, target), scope, m, e) { return false; }
         let base = eval(sc, child(sc, target, 0), m, e);
-        if base.kind == 22 { return true; }
+        if hollow(base.kind) { return true; }
         if base.kind != 20 { return false; }
         dispatch(sc, st, base.flag, base.s, text(sc, target), m, e);
         return true;
@@ -5241,8 +5528,8 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         if i < m.vk.len() {
             let f = unpack(m.vv[i]);
             // `val fullDebugImplementation by configurations.creating`, then fullDebugImplementation(...)
-            if f.kind == 22 && (scope == 12 || scope == 32) && configuration(cname) { return false; }
-            if f.kind == 22 { return true; }
+            if hollow(f.kind) && (scope == 12 || scope == 32) && configuration(cname) { return false; }
+            if hollow(f.kind) { return true; }
             if f.kind == 21 {
                 let mut pos: Vec<&str> = Vec.new();
                 let mut nk: Vec<&str> = Vec.new();
@@ -5254,6 +5541,8 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         }
         if (scope == 12 || scope == 32) && configuration(cname) { return false; }
         if str_eq(cname, "configure") && scope != 0 { script(sc, st, h, m, e); return true; }
+        // `properties.apply { file.reader().use { load(it) } }`
+        if str_eq(cname, "load") && arg(sc, st, 0) != 0 && load_into(sc, "this", arg(sc, st, 0), m, e) { return true; }
         if reserved(cname) { return false; }
         let f = find_fn(e, cname, count(sc, st) - 1, false, true);
         if f < e.fnn.len() {
@@ -5273,7 +5562,7 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
         if owner.kind == 20 && owner.flag == 9 { text_list(sc, st, str_concat("kt.", text(sc, rnode)), str_concat("Kotlin ", text(sc, rnode)), m, e); return true; }
     }
     let base = eval(sc, rnode, m, e);
-    if base.kind == 22 { return true; }
+    if hollow(base.kind) { return true; }
     if scoped {
         if enter(sc, block, &base, cname, scope, name, m, e) { return true; }
         if base.kind == 0 { return false; }
@@ -5309,7 +5598,7 @@ fn reroute(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, m: &mut
     let target = child(sc, st, 0);
     if kind(sc, target) != 5 { return false; }
     let base = eval(sc, child(sc, target, 0), m, e);
-    if base.kind == 22 { return true; }
+    if hollow(base.kind) { return true; }
     if base.kind != 20 || (base.flag == scope && str_eq(base.s, name)) { return false; }
     dispatch(sc, st, base.flag, base.s, text(sc, target), m, e);
     true
@@ -5331,7 +5620,7 @@ fn statement(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, m: &m
     if k == 16 {
         let c = eval(sc, child(sc, st, 0), m, e);
         let t = truth(&c);
-        if t < 0 || c.kind == 22 {
+        if t < 0 || hollow(c.kind) {
             if harmless(sc, child(sc, st, 1), child(sc, st, 2), scope, name, m, e) { return; }
             why(m, sc, st, cat("condition cannot be evaluated: ", quoted(sc, child(sc, st, 0)), if len(c.s) > 0 { cat(" (", c.s, ")") } else { "" }));
             return;

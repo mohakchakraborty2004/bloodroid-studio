@@ -726,6 +726,21 @@ fn class_node(p: &mut Script) -> usize {
     node
 }
 
+// `try { }` with its body only: the handlers run nothing the reader follows.
+fn try_node(p: &mut Script) -> usize {
+    let t = p.toks[p.pos];
+    let node = add(p, 25, t.start, t.end, t.line);
+    p.pos += 1;
+    let body = branch(p);
+    link(p, node, body);
+    while is(p, p.pos, "catch") || is(p, p.pos, "finally") {
+        p.pos += 1;
+        if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
+        if is(p, p.pos, "{") { skip_pair(p, "{", "}"); } else { p.bad = true; break; }
+    }
+    return node;
+}
+
 fn primary(p: &mut Script, command: bool) -> usize {
     let k = kind(p, p.pos);
     let mut node: usize = 0;
@@ -734,6 +749,7 @@ fn primary(p: &mut Script, command: bool) -> usize {
         if k == 7 { flag(p, node, 1); }
     } else if k == 3 { node = leaf(p, 3); }
     else if k == 1 && is(p, p.pos, "if") && is(p, p.pos + 1, "(") { node = if_node(p); }
+    else if k == 1 && is(p, p.pos, "try") && is(p, p.pos + 1, "{") { node = try_node(p); }
     else if k == 1 && is(p, p.pos, "when") && (is(p, p.pos + 1, "(") || is(p, p.pos + 1, "{")) { node = when_node(p); }
     else if k == 1 && (is(p, p.pos, "throw") || is(p, p.pos, "return")) && !is(p, p.pos + 1, "=") && !is(p, p.pos + 1, ".") {
         let jump = leaf(p, if is(p, p.pos, "throw") { 28 } else { 24 });
@@ -1031,19 +1047,7 @@ fn simple(p: &mut Script) -> usize {
     if is(p, start, "if") && is(p, start + 1, "(") { return primary(p, false); }
     if is(p, start, "when") && (is(p, start + 1, "(") || is(p, start + 1, "{")) { return primary(p, false); }
     if is(p, start, "for") && is(p, start + 1, "(") { return for_node(p, first); }
-    if is(p, start, "try") && is(p, start + 1, "{") {
-        let t = p.toks[start];
-        let node = add(p, 25, t.start, t.end, t.line);
-        p.pos += 1;
-        let body = branch(p);
-        link(p, node, body);
-        while is(p, p.pos, "catch") || is(p, p.pos, "finally") {
-            p.pos += 1;
-            if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
-            if is(p, p.pos, "{") { skip_pair(p, "{", "}"); } else { p.bad = true; break; }
-        }
-        return node;
-    }
+    if is(p, start, "try") && is(p, start + 1, "{") { return try_node(p); }
     if is(p, start, "return") || is(p, start, "throw") { return primary(p, false); }
     if is(p, start, "typealias") && kind(p, start + 1) == 1 { skip(p); return 0; }
     if word(p, start, " while do switch break continue ") && !is(p, start + 1, "=") && !is(p, start + 1, ".") { return code(p, first); }

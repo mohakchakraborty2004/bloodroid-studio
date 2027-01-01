@@ -1135,6 +1135,60 @@ pub fn option_rows(out: &mut String, m: &gradle_model.Mod) {
     out.push_str("]");
 }
 
+// What the build logic of the project adds to the sources: tasks that write
+// them, constants, and Kotlin compiler plugins.
+fn made(out: &mut String, m: &gradle_model.Mod) {
+    let mut i: usize = 0;
+    while i < m.made_to.len() && i < 32 {
+        let id = cat("made.", int_to_string(i as i32), ".");
+        out.push_str(if i == 0 { ",\"generated\":[{" } else { ",{" });
+        text(out, "into", m.made_to[i], true);
+        out.push_str(",");
+        item(out, m, "task", str_concat(id, "type"));
+        out.push_str(",");
+        item(out, m, "file", str_concat(id, "file"));
+        out.push_str(",");
+        item(out, m, "output", str_concat(id, "out"));
+        out.push_str(",\"properties\":{");
+        let mut k: usize = 0;
+        let mut first = true;
+        let lead = str_concat(id, "p.");
+        while k < m.keys.len() {
+            if m.keys[k].starts_with(lead) {
+                out.push_str(cat(if first { "" } else { "," }, json.quote(sys.slice(m.keys[k], str_len(lead) as usize, len(m.keys[k]))), str_concat(":", m.vals[k])));
+                first = false;
+            }
+            k += 1;
+        }
+        out.push_str("}}");
+        i += 1;
+    }
+    if i > 0 { out.push_str("]"); }
+    let mut plugins = String.new();
+    let mut fields = String.new();
+    i = 0;
+    while i < m.keys.len() {
+        if m.keys[i].starts_with("kp.") {
+            plugins.push_str(cat(if len(plugins.as_str()) > 0 { ",{\"" } else { "{\"" }, m.vals[i], cat("\":", json.quote(sys.slice(m.keys[i], 3, len(m.keys[i]))), "}")));
+        }
+        if m.keys[i].starts_with("gb.f.") {
+            let bar = scaffold.find(m.vals[i], 0, "|");
+            let v = gradle_model.unpack(sys.slice(m.vals[i], bar + 1, len(m.vals[i])));
+            fields.push_str(cat(if len(fields.as_str()) > 0 { ",{\"type\":" } else { "{\"type\":" }, json.quote(sys.slice(m.vals[i], 0, bar)),
+                cat(",\"name\":", json.quote(sys.slice(m.keys[i], 5, len(m.keys[i]))), cat(",\"value\":", json.quote(v.s), "}"))));
+        }
+        i += 1;
+    }
+    if len(plugins.as_str()) > 0 { out.push_str(cat(",\"compilerPlugins\":[", plugins.as_str(), "]")); }
+    if len(fields.as_str()) > 0 {
+        out.push_str(",\"constants\":{");
+        item(out, m, "package", "gb.packageName");
+        out.push_str(",");
+        item(out, m, "class", "gb.className");
+        out.push_str(cat(",\"fields\":[", fields.as_str(), "]}"));
+    }
+}
+
 // The source sets that one target of a multiplatform module compiles, the
 // common one first, and the settings of its Compose resources.
 fn multiplatform(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
@@ -1164,12 +1218,7 @@ fn multiplatform(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
 // The package the Compose plugin picks: group and project name.
 fn resource_package(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     let at = last_colon(m.path);
-    let mut group = gradle_model.get(&m.keys, &m.vals, "group");
-    if len(group) == 0 {
-        let root = if len(e.name) > 0 { e.name } else { sys.slice(e.root, last_slash(e.root), len(e.root)) };
-        group = if at > 1 { cat(root, ".", scaffold.replace(sys.slice(m.path, 1, at - 1), ":", ".")) } else { root };
-    }
-    let whole = cat(group, ".", sys.slice(m.path, at, len(m.path)));
+    let whole = cat(group_of(m, e), ".", sys.slice(m.path, at, len(m.path)));
     let mut out = String.new();
     let mut i: usize = 0;
     while i < len(whole) {
@@ -1180,6 +1229,15 @@ fn resource_package(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     }
     out.push_str(".generated.resources");
     out.as_str()
+}
+
+// The group of a project: written in its script, or the path above it.
+fn group_of(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
+    let given = gradle_model.get(&m.keys, &m.vals, "group");
+    if len(given) > 0 { return given; }
+    let at = last_colon(m.path);
+    let root = if len(e.name) > 0 { e.name } else { sys.slice(e.root, last_slash(e.root), len(e.root)) };
+    if at > 1 { cat(root, ".", scaffold.replace(sys.slice(m.path, 1, at - 1), ":", ".")) } else { root }
 }
 
 fn last_colon(s: &str) -> usize {
@@ -1261,7 +1319,11 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
         if len(gradle_model.get(&m.keys, &m.vals, "pb.local")) > 0 { out.push_str(",\"localCompiler\":true"); }
         out.push_str("}");
     }
+    if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.multiplatform") || gradle_model.has(&m.plugins, "org.jetbrains.kotlin.jvm") {
+        out.push_str(cat(",\"group\":", json.quote(group_of(m, e)), ""));
+    }
     if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.multiplatform") { multiplatform(&mut out, m, e); }
+    made(&mut out, m);
     // What the Kotlin compiler and its Compose plugin are told.
     rules(&mut out, m, "compilerArgs", "kt.freeCompilerArgs");
     rules(&mut out, m, "optIn", "kt.optIn");
