@@ -88,7 +88,7 @@ test('Android agreement review and one-time consent in Blood', {
   })
 
   await t.test('each SDK component requires its own review and literal booleans', async () => {
-    for (const component of ['java', 'kotlin', 'gradle']) {
+    for (const component of ['java', 'kotlin', 'processors', 'native', 'gradle']) {
       const result = await review(component)
       assert.match(result.text, /Download fixture[\s\S]*Package terms\n$/)
       assert.match(result.review, /^[a-f0-9]{64}$/)
