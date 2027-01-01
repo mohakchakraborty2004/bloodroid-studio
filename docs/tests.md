@@ -38,6 +38,8 @@ ends with the run:
 - merged resources, assets and manifest for Robolectric with
   `unitTests.includeAndroidResources`.
 - test dependencies before those of the app, in Gradle's order.
+- resource folders the build file adds to a test source set. Added folders
+  of test code still need Gradle.
 
 If the project uses JUnit 5 without the platform launcher, Studio adds the
 launcher of the same version, as Gradle does.

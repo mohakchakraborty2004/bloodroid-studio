@@ -2016,7 +2016,7 @@ fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
 }
 
 // Why Studio cannot compile the tests of a module itself, or "".
-fn odd_tests(m: &str, deps: &str) -> &str {
+fn odd_tests(m: &str, prefix: &str, deps: &str) -> &str {
     let unread = setting(m, "tests.unread");
     if len(unread) > 0 { return cat(val(m, "path"), ": ", unread); }
     if deps.contains("\"configuration\":\"kapt\"") || deps.contains("\"configuration\":\"ksp\"") { return cat(val(m, "path"), ": ", "Kotlin annotation processors of tests need Gradle"); }
@@ -2024,10 +2024,35 @@ fn odd_tests(m: &str, deps: &str) -> &str {
     let custom = items(json.field(json.field(m, "android"), "sourceSets"));
     let mut i: usize = 0;
     while i < custom.len() {
-        if test_conf(val(custom[i], "name")) { return cat(val(m, "path"), ": ", "custom source sets of tests need Gradle"); }
+        // Java resources of local tests only join the class path: see test_resources.
+        let plain = str_eq(prefix, "test") && str_eq(val(custom[i], "type"), "resources");
+        if val(custom[i], "name").starts_with(prefix) && !plain { return cat(val(m, "path"), ": ", "custom source sets of tests need Gradle"); }
         i += 1;
     }
     ""
+}
+
+// The Java resource folders of one source set of the local tests. The model
+// names them all when the build file changes them, and marks a folder outside
+// the module, which is relative to the project, with "//".
+fn test_resources(g: &Graph, set: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let custom = items(json.field(json.field(g.models[0], "android"), "sourceSets"));
+    let mut i: usize = 0;
+    while i < custom.len() {
+        if str_eq(val(custom[i], "type"), "resources") && str_eq(sys.join(sys.join(g.dirs[0], "src"), val(custom[i], "name")), set) {
+            let dirs = strings(json.field(custom[i], "dirs"));
+            let mut k: usize = 0;
+            while k < dirs.len() {
+                out.push(if dirs[k].starts_with("//") { sys.join(g.root, sys.slice(dirs[k], 2, len(dirs[k]))) } else { sys.join(g.dirs[0], dirs[k]) });
+                k += 1;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    out.push(sys.join(set, "resources"));
+    out
 }
 
 fn find_module(mods: &Vec<&str>, path: &str) -> &str {
@@ -2123,7 +2148,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let engine = sys.join(dir, "engine");
     let known = sys.read(engine, 64);
     let mut needs = test_deps(t.model, "test", g.flavors[0]);
-    let odd = odd_tests(t.model, needs);
+    let odd = odd_tests(t.model, "test", needs);
     if len(odd) > 0 { return refused(odd); }
     if len(known) > 0 {
         needs = cat(sys.slice(needs, 0, len(needs) - 1), ",{\"configuration\":\"runtimeOnly\",\"kind\":\"module\",\"group\":\"org.junit.platform\",\"name\":\"junit-platform-launcher\",\"version\":",
@@ -2188,7 +2213,12 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     cp.push(sys.join(home(&g, 1), "classes"));
     let sets = source_sets(&g, 1);
     i = sets.len();
-    while i > 0 { i -= 1; add_dir(&mut cp, sys.join(sets[i], "resources")); }
+    while i > 0 {
+        i -= 1;
+        let dirs = test_resources(&g, sets[i]);
+        let mut k: usize = 0;
+        while k < dirs.len() { add_dir(&mut cp, dirs[k]); k += 1; }
+    }
     let projects = items(json.field(reply, "projects"));
     add_dir(&mut cp, sys.join(home(&g, 0), "classes"));
     add_dir(&mut cp, sys.join(g.dirs[0], "src/main/resources"));
@@ -2316,7 +2346,7 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     if !str_eq(sys.read(g.manifest, 65536), xml.as_str()) && !put(g.manifest, xml.as_str()) { return refused("Cannot write the test manifest"); }
     // The test APK is an app of its own whose sources are src/androidTest.
     let deps = test_deps(t.model, "androidTest", pick_flavors(android, ""));
-    let odd = odd_tests(t.model, deps);
+    let odd = odd_tests(t.model, "androidTest", deps);
     if len(odd) > 0 { return refused(odd); }
     let min = val(android, "minSdk");
     let mut model = String.new();
