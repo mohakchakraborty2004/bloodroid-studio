@@ -1,0 +1,34 @@
+namespace bs.jdwp
+
+test "JDWP uses the negotiated ID widths and big-endian wire order" {
+    let vm = offline()
+    vm.field = 4
+    vm.method = 2
+    let r = Rd { data: [0xff, 0xff, 0xff, 0xff, 0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 2], pos: 0, bad: false }
+    assert rfield(vm, mut r) == 4294967295
+    assert rmethod(vm, mut r) == 0x1234
+    assert robj(vm, mut r) == 4294967298
+    assert !r.bad && r.pos == r.data.len()
+    let b = bs.mem.new(0)
+    wfield(vm, mut b, 4294967295)
+    wmethod(vm, mut b, 0x1234)
+    wobj(vm, mut b, 4294967298)
+    assert bs.mem.order(b, r.data) == 0
+}
+
+test "a truncated or negative JDWP string length stops the reader" {
+    let short = Rd { data: [0, 0, 0, 4, 65], pos: 0, bad: false }
+    assert rstr(mut short) == ""
+    assert short.bad && short.pos == 4
+    assert r8(mut short) == 0
+    let negative = Rd { data: [255, 255, 255, 255], pos: 0, bad: false }
+    assert rstr(mut negative) == ""
+    assert negative.bad
+}
+
+test "Android modified UTF-8 joins a surrogate pair and preserves the next field" {
+    let r = Rd { data: [0, 0, 0, 6, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 42], pos: 0, bad: false }
+    assert rstr(mut r) == "😀"
+    assert r8(mut r) == 42
+    assert !r.bad
+}

@@ -1,0 +1,101 @@
+// What the Logcat panel keeps outside a stream: the user's saved filters and
+// the application ID that "package:mine" stands for.
+namespace bs.logcat_store
+
+priv const MAX_FILTERS: u64 = 32
+
+fn storage() -> str needs { bs.sys.Host } { bs.sys.join(bs.sys.env("BS_DATA"), "logcat-filters.json") }
+
+// One filter as it is stored, or "" when it is malformed.
+fn item(entry: str) -> str {
+    let name = bs.json.field(entry, "name")
+    let query = bs.json.field(entry, "query")
+    if !bs.json.is_object(entry) || bs.json.keys(entry).len() != 2 || !name.starts_with("\"") || !query.starts_with("\"") { return "" }
+    let label = bs.json.unquote(name)
+    let text = bs.json.unquote(query)
+    let label = bs.device_text.trim(label)
+    let text = bs.device_text.trim(text)
+    if label.is_empty() || label.len() > 64 || text.is_empty() || text.len() > 512 { return "" }
+    "{\"name\":${bs.json.quote(label)},\"query\":${bs.json.quote(text)}}"
+}
+
+// Rebuilds a stored or submitted list. Empty when any item is malformed.
+fn list(array: str) -> str {
+    if !array.starts_with("[") || !bs.json.valid(array) { return "" }
+    let out = "{\"filters\":["
+    for i in 0..=MAX_FILTERS {
+        let entry = bs.json.at(array, i)
+        if entry.is_empty() { break }
+        if i == MAX_FILTERS { return "" }
+        let clean = item(entry)
+        if clean.is_empty() { return "" }
+        if i > 0 { out.push(",") }
+        out.push(clean)
+    }
+    out.push("]}")
+    out
+}
+
+pub fn filters(req: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.env("BS_DATA").starts_with("/") { return bs.json.error("Studio session is not configured") }
+    let action = bs.json.get(req, "action")
+    if action == "list" {
+        let saved = bs.sys.read(storage(), 65536)
+        let stored = list(bs.json.field(saved, "filters"))
+        return if stored.is_empty() { "{\"filters\":[]}" } else { stored }
+    }
+    if action != "save" { return bs.json.error("Unknown filter action") }
+    let next = list(bs.json.field(req, "filters"))
+    if next.is_empty() {
+        return bs.json.error("Use up to 32 filters, each with a name of up to 64 and a query of up to 512 characters")
+    }
+    if !bs.sys.mkdirs(bs.sys.env("BS_DATA")) || !bs.sys.atomic(storage(), next) {
+        return bs.json.error("Could not save Logcat filters")
+    }
+    next
+}
+
+fn part(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+// The quoted application ID that follows a keyword. Empty when the keyword is
+// missing or the value is not an ID.
+fn quoted(text: [u8], word: str) -> Vec<u8> {
+    let n = text.len()
+    let at = bs.mem.find(text, 0, word)
+    while at < n {
+        let i = at + word.len()
+        while i < n && (text[i] == ' ' || text[i] == '=' || text[i] == '(' || text[i] == '\t') { i += 1 }
+        if i < n && (text[i] == '"' || text[i] == '\'') {
+            let end = i + 1
+            while end < n && part(text[end]) { end += 1 }
+            let id = text[i + 1..end]
+            if end < n && text[end] == text[i] && id.len() < 256 && bs.mem.until(id, 0, '.') < id.len() { return id.to_vec() }
+        }
+        at = bs.mem.find(text, at + 1, word)
+    }
+    []
+}
+
+// The package of the last build, else the one the project declares. Empty
+// when there is none.
+pub fn mine() -> Vec<u8> needs { bs.sys.Host } {
+    let session = bs.sys.env("BS_SESSION")
+    let root = bs.sys.env("BS_PROJECT")
+    let text = bs.mem.new(0)
+    if session.starts_with("/") && bs.mem.load(mut text, bs.sys.join(session, "artifact.json"), 2097152) {
+        let id = quoted(text, "\"package\":")
+        if id.len() > 0 { return id }
+    }
+    if !root.starts_with("/") { return [] }
+    for name in ["app/build.gradle", "app/build.gradle.kts"] {
+        if !bs.mem.load(mut text, bs.sys.join(root, name), 1048576) { continue }
+        for word in ["applicationId", "namespace"] {
+            let id = quoted(text, word)
+            if id.len() > 0 { return id }
+        }
+    }
+    if bs.mem.load(mut text, bs.sys.join(root, "app/src/main/AndroidManifest.xml"), 1048576) { return quoted(text, "package=") }
+    []
+}

@@ -1,0 +1,337 @@
+// Incremental reader for "adb logcat -v long", which keeps a multi-line
+// message such as a stack trace in one entry. Lines in threadtime format
+// are accepted as well. Bytes are never interpreted as text here: a message
+// may hold NULs, escape sequences or broken UTF-8.
+//
+//   [ 12-31 21:59:01.123  1234: 5678 E/AndroidRuntime ]
+//   FATAL EXCEPTION: main
+//   java.lang.IllegalStateException: boom
+//   <blank line>
+//
+// An entry ends at the blank line before the next header, so the last entry
+// of a burst is released by flush() once the stream has gone quiet.
+namespace bs.logcat_parse
+
+priv const MAX_TEXT: u64 = 8192
+priv const MAX_TAG: u64 = 255
+priv const WINDOW: u64 = 65536
+
+// Seconds since boot or the epoch are kept apart from calendar times.
+pub const COUNTER: i64 = 1125899906842624
+
+pub struct Entry {
+    pub stamp: i64
+    pub pid: i32
+    pub tid: i32
+    pub level: u8
+    pub cut: bool
+    pub tag: std.bytes.Bytes
+    pub text: std.bytes.Bytes
+}
+
+// The entry being read, and the finished one for the caller.
+struct Reading {
+    entry: Entry
+    done: Entry
+    open: bool
+    // A message that goes on after flush() released its start.
+    orphan: bool
+    fresh: bool
+    blank: u64
+}
+
+pub struct Parser {
+    input: Vec<u8>
+    used: u64
+    pos: u64
+    reading: Reading
+}
+
+fn empty() -> Entry {
+    Entry {
+        stamp: 0, pid: 0, tid: 0, level: 0, cut: false,
+        tag: std.bytes.Bytes.with_capacity(MAX_TAG), text: std.bytes.Bytes.with_capacity(MAX_TEXT),
+    }
+}
+
+pub fn create() -> Parser {
+    Parser {
+        input: Vec.filled<u8>(WINDOW, 0), used: 0, pos: 0,
+        reading: Reading { entry: empty(), done: empty(), open: false, orphan: false, fresh: true, blank: 0 },
+    }
+}
+
+// Forget a half-read entry when the stream restarts.
+pub fn Parser.reset(mut p: Parser) {
+    p.used = 0
+    p.pos = 0
+    p.reading.open = false
+    p.reading.orphan = false
+    p.reading.blank = 0
+}
+
+// Read what the stream has. False when it has ended.
+pub fn Parser.fill(mut p: Parser, fd: i32) -> bool needs { bs.sys.C } {
+    if p.pos > 0 {
+        if p.used > p.pos { p.input.copy_within(0, p.pos, p.used - p.pos) }
+        p.used -= p.pos
+        p.pos = 0
+    }
+    let n = bs.sys.C.read(fd, mut p.input.slice_mut(p.used, WINDOW))
+    if n <= 0 { return false }
+    p.used += n.to_u64()
+    true
+}
+
+pub fn Parser.entry(p: Parser) -> view Entry { p.reading.done }
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// Two digits as a number, or -1.
+fn pair(t: [u8], i: u64) -> i64 {
+    if !digit(t[i]) || !digit(t[i + 1]) { return -1 }
+    (t[i] - '0').to_i64() * 10 + (t[i + 1] - '0').to_i64()
+}
+
+// The value of a time and where it ends. An end of 0 means there is none.
+@derive(Copy)
+struct Time { stamp: i64, end: u64 }
+
+priv const NONE: Time = Time { stamp: 0, end: 0 }
+
+// "12-31 21:59:01.123", with an optional year and extra fraction digits, or
+// "1234.567" on devices that print a counter.
+fn time(t: [u8], start: u64) -> Time {
+    let n = t.len()
+    let i = start
+    if i + 5 <= n && pair(t, i) >= 0 && pair(t, i + 2) >= 0 && t[i + 4] == '-' { i += 5 }
+    if i + 18 <= n && t[i + 2] == '-' && t[i + 5] == ' ' && t[i + 8] == ':' && t[i + 11] == ':' && t[i + 14] == '.' {
+        let month = pair(t, i)
+        let day = pair(t, i + 3)
+        let hour = pair(t, i + 6)
+        let minute = pair(t, i + 9)
+        let second = pair(t, i + 12)
+        let rest = pair(t, i + 16)
+        if month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 { return NONE }
+        if second < 0 || second > 60 || !digit(t[i + 15]) || rest < 0 { return NONE }
+        let seconds = (((month * 32 + day) * 24 + hour) * 60 + minute) * 60 + second
+        return Time { stamp: seconds * 1000 + (t[i + 15] - '0').to_i64() * 100 + rest, end: numerals(t, i + 18) }
+    }
+    i = numerals(t, start)
+    if i == start || i - start > 12 || i + 4 > n || t[i] != '.' || !digit(t[i + 1]) || pair(t, i + 2) < 0 { return NONE }
+    let stamp = COUNTER + bs.mem.decimal(t, start, i).to_i64() * 1000 + (t[i + 1] - '0').to_i64() * 100 + pair(t, i + 2)
+    Time { stamp, end: numerals(t, i + 4) }
+}
+
+fn priority(c: u8) -> u8 {
+    match c {
+        'V' => 2
+        'D' => 3
+        'I' => 4
+        'W' => 5
+        'E' => 6
+        'F' | 'A' => 7
+        _ => 0
+    }
+}
+
+fn numerals(t: [u8], start: u64) -> u64 {
+    let i = start
+    while i < t.len() && digit(t[i]) { i += 1 }
+    i
+}
+
+fn blanks(t: [u8], start: u64) -> u64 {
+    let i = start
+    while i < t.len() && t[i] == ' ' { i += 1 }
+    i
+}
+
+// The end of a process, thread or user ID of up to ten digits.
+fn id(t: [u8], start: u64) -> u64 {
+    let end = numerals(t, start)
+    if end > start + 10 { start + 10 } else { end }
+}
+
+// What a header says, with the tag as offsets into its line.
+@derive(Copy)
+struct Header { stamp: i64, pid: i32, tid: i32, level: u8, tag: u64, tag_end: u64, text: u64 }
+
+// "[ time pid:tid L/tag ]". A numeric user ID may come before the PID.
+fn header(line: [u8]) -> Option<Header> {
+    let n = line.len()
+    if n < 14 || line[0] != '[' || line[1] != ' ' || line[n - 1] != ']' || line[n - 2] != ' ' { return .None }
+    let t = line[..n - 2]
+    let end = t.len()
+    let when = time(t, blanks(t, 2))
+    if when.end == 0 { return .None }
+    let i = blanks(t, when.end)
+    let stop = id(t, i)
+    if stop == i || stop >= end || t[stop] != ':' { return .None }
+    let pid = bs.mem.decimal(t, i, stop).to_i32()
+    i = blanks(t, stop + 1)
+    stop = id(t, i)
+    if stop == i { return .None }
+    let tid = bs.mem.decimal(t, i, stop).to_i32()
+    if stop < end && t[stop] == ':' {
+        i = blanks(t, stop + 1)
+        stop = id(t, i)
+        if stop == i { return .None }
+        pid = tid
+        tid = bs.mem.decimal(t, i, stop).to_i32()
+    }
+    if stop >= end || t[stop] != ' ' { return .None }
+    i = blanks(t, stop)
+    if i + 2 > end || t[i + 1] != '/' { return .None }
+    let level = priority(t[i])
+    if level == 0 { return .None }
+    .Some(Header { stamp: when.stamp, pid, tid, level, tag: i + 2, tag_end: trimmed(t, i + 2, end), text: n })
+}
+
+// The end of t[from..to] without trailing spaces.
+fn trimmed(t: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && t[end - 1] == ' ' { end -= 1 }
+    end
+}
+
+// "time pid tid L tag: message" on one line.
+fn single(t: [u8]) -> Option<Header> {
+    let n = t.len()
+    let when = time(t, blanks(t, 0))
+    if when.end == 0 || when.end >= n || t[when.end] != ' ' { return .None }
+    let i = blanks(t, when.end)
+    let stop = id(t, i)
+    if stop == i || stop >= n || t[stop] != ' ' { return .None }
+    let pid = bs.mem.decimal(t, i, stop).to_i32()
+    i = blanks(t, stop)
+    stop = id(t, i)
+    if stop == i || stop + 3 > n || t[stop] != ' ' { return .None }
+    let tid = bs.mem.decimal(t, i, stop).to_i32()
+    i = blanks(t, stop)
+    if i + 2 > n || t[i + 1] != ' ' { return .None }
+    let level = priority(t[i])
+    if level == 0 { return .None }
+    let from = i + 2
+    let colon = bs.mem.find(t, from, ": ")
+    let text = colon + 2
+    if colon >= n {
+        if t[n - 1] != ':' { return .None }
+        colon = n - 1
+        text = n
+    }
+    .Some(Header { stamp: when.stamp, pid, tid, level, tag: from, tag_end: trimmed(t, from, colon), text })
+}
+
+// "--------- beginning of crash" and "--------- switch to main".
+fn divider(t: [u8]) -> bool {
+    bs.mem.starts(t, "--------- beginning of ") || bs.mem.starts(t, "--------- switch to ")
+}
+
+fn Reading.begin(mut r: Reading, h: Header, line: [u8]) {
+    r.entry.stamp = h.stamp
+    r.entry.pid = h.pid
+    r.entry.tid = h.tid
+    r.entry.level = h.level
+    r.entry.cut = false
+    r.entry.tag.clear()
+    r.entry.tag.push_bytes(bs.mem.part(line[h.tag..h.tag_end], 0, MAX_TAG))
+    r.entry.text.clear()
+    r.fresh = true
+    r.blank = 0
+    r.open = true
+    r.orphan = false
+}
+
+fn Reading.add(mut r: Reading, line: [u8]) {
+    if !r.fresh { if r.entry.text.len() < MAX_TEXT { r.entry.text.push_byte('\n') } else { r.entry.cut = true } }
+    r.fresh = false
+    let free = MAX_TEXT - r.entry.text.len()
+    if line.len() > free { r.entry.cut = true }
+    r.entry.text.push_bytes(bs.mem.part(line, 0, free))
+}
+
+fn Reading.append(mut r: Reading, line: [u8]) {
+    // Blank lines inside a message are part of it.
+    while r.blank > 0 {
+        r.add(b"")
+        r.blank -= 1
+    }
+    r.add(line)
+}
+
+fn Reading.finish(mut r: Reading) {
+    std.mem.swap(mut r.entry, mut r.done)
+    // Lines that follow without a header belong to the same source.
+    r.entry.stamp = r.done.stamp
+    r.entry.pid = r.done.pid
+    r.entry.tid = r.done.tid
+    r.entry.level = r.done.level
+    r.entry.cut = false
+    r.entry.tag.clear()
+    r.entry.tag.push_bytes(r.done.tag)
+    r.entry.text.clear()
+    r.fresh = true
+    r.blank = 0
+}
+
+// Takes one line. True when it completes an entry.
+fn Reading.take(mut r: Reading, line: [u8]) -> bool {
+    if line.len() == 0 {
+        if r.open { r.blank += 1 }
+        return false
+    }
+    if !r.open || r.blank > 0 {
+        let had = r.open
+        if header(line) is .Some(h) {
+            if had { r.finish() }
+            r.begin(h, line)
+            return had
+        }
+        if divider(line) {
+            if had { r.finish() }
+            r.open = false
+            r.orphan = false
+            return had
+        }
+    }
+    if !r.open {
+        if single(line) is .Some(h) {
+            r.begin(h, line)
+            r.add(line[h.text..])
+            r.finish()
+            r.open = false
+            return true
+        }
+        if !r.orphan { return false }
+        r.open = true
+        r.orphan = false
+    }
+    r.append(line)
+    false
+}
+
+// Reads lines until one entry is complete. False when more input is needed.
+pub fn Parser.next(mut p: Parser) -> bool {
+    while p.pos < p.used {
+        let start = p.pos
+        let end = std.bytes.find_byte(p.input, start, p.used, '\n')
+        // A line longer than the window is split there.
+        if end == p.used && end - start < WINDOW { return false }
+        p.pos = if end < p.used { end + 1 } else { end }
+        let stop = if end > start && p.input[end - 1] == '\r' { end - 1 } else { end }
+        if p.reading.take(p.input.view_of()[start..stop]) { return true }
+    }
+    false
+}
+
+// An entry whose closing blank line has arrived, with nothing after it.
+pub fn Parser.pending(p: Parser) -> bool { p.reading.open && p.reading.blank > 0 && p.pos == p.used }
+
+pub fn Parser.flush(mut p: Parser) -> bool {
+    if !p.pending() { return false }
+    p.reading.finish()
+    p.reading.open = false
+    p.reading.orphan = true
+    true
+}
