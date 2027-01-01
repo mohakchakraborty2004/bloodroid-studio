@@ -1,0 +1,336 @@
+// One process per IPC request. The caller supplies only the operation and
+// payload. Worker names, project identity, paths and environment are owned here.
+namespace bs.router
+
+// A session without random bytes gets no token, and no token opens nothing.
+fn key() -> str needs { std.sys.Random } {
+    try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => "" }
+}
+
+fn state(file: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_SESSION"), file) }
+
+fn failed(response: str) -> bool { bs.json.field(response, "error").len() > 0 }
+
+fn ok(response: str) -> bool { bs.json.boolval(response, "ok") }
+
+fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
+    let seconds: i64 = match operation {
+        "build" => 720
+        "execute" => 660
+        _ => 110
+    }
+    let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), name), "$operation"]
+    let result = bs.sys.run_group(args, bs.sys.env("BS_APP"), req, seconds * 1000, 33554432)
+    if result.timed_out { return bs.json.error("$name timed out") }
+    if result.truncated { return bs.json.error("$name response too large") }
+    if !result.out.starts_with("{") || !bs.json.valid(result.out) {
+        return bs.json.error("Invalid response from $name worker for $operation")
+    }
+    if result.code != 0 && !failed(result.out) { return bs.json.error("$name failed") }
+    result.out
+}
+
+// A session directory that never held a debugger has nothing to close.
+fn close_debugger() needs { bs.sys.Host } {
+    if bs.sys.exists(state("debug.lock")) { let _ = call("debugger", "close", "{}") }
+}
+
+// Apply the tools worker's environment. Returns "" or an error response.
+fn configure() -> str needs { bs.sys.Host } {
+    // Only the tools worker may select compiler and standard library jars.
+    if !bs.sys.setenv("BS_KOTLIN_CP", "") || !bs.sys.setenv("BS_KOTLIN_STDLIB", "") {
+        return bs.json.error("Cannot reset Kotlin tools")
+    }
+    let env = call("tools", "env", "{}")
+    if failed(env) { return env }
+    // Never apply arbitrary environment keys returned by a subprocess.
+    for name in ["PATH", "JAVA_HOME", "GRADLE_USER_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_GRADLE"] {
+        let value = bs.json.get(env, name)
+        if value.len() > 0 { bs.sys.setenv(name, value) }
+    }
+    ""
+}
+
+fn welcome(token: str) -> str needs { std.sys.Env } {
+    let projects = bs.sys.join(bs.sys.env("HOME"), "BloodroidProjects")
+    "{\"root\":null,\"files\":[],\"key\":${bs.json.quote(token)},\"projects\":${bs.json.quote(projects)}}"
+}
+
+fn activate(root: str, token: str) -> bool needs { bs.sys.C } {
+    bs.sys.setenv("BS_PROJECT", root) && bs.sys.setenv("BS_KEY", token)
+}
+
+fn remember(root: str, token: str) -> bool needs { bs.sys.Host } {
+    bs.sys.atomic(state("project.json"), "{\"key\":${bs.json.quote(token)},\"root\":${bs.json.quote(root)}}")
+}
+
+fn switch_project(path: str, create: bool, req: str) -> str needs { bs.sys.Host } {
+    let root = if path.starts_with("~/") { "${bs.sys.env("HOME")}${path[1..]}" } else { "$path" }
+    if !root.starts_with("/") || root == "/" { return bs.json.error("Use an absolute project folder path") }
+    let token = key()
+    if create {
+        let language = bs.json.field(req, "language")
+        if !bs.json.field(req, "name").starts_with("\"") || !bs.json.field(req, "package").starts_with("\"") || (language.len() > 0 && !language.starts_with("\"")) {
+            return bs.json.error("Project name, package and language must be strings")
+        }
+        let data = "{\"root\":${bs.json.quote(root)}"
+        for name in ["name", "package", "language"] { data.push(",\"$name\":${bs.json.quote(bs.json.get(req, name))}") }
+        data.push("}")
+        let created = call("builder", "create", data)
+        if !ok(created) { return created }
+    }
+    let old = bs.sys.env("BS_PROJECT")
+    let previous = bs.sys.env("BS_KEY")
+    if !activate(root, token) { return bs.json.error("Cannot prepare project") }
+    let info = call("workspace", "open", "{\"root\":${bs.json.quote(root)}}")
+    if failed(info) { return info }
+    let canonical = bs.json.get(info, "root")
+    if !bs.sys.is_dir(canonical) || canonical == "/" || canonical != bs.sys.real(root) || bs.json.get(info, "key") != token {
+        return bs.json.error("Select a project folder")
+    }
+    if old.len() > 0 {
+        activate(old, previous)
+        configure()
+        close_debugger()
+    }
+    bs.sys.remove(state("artifact.json"))
+    if !remember(canonical, token) { return bs.json.error("Cannot save project session") }
+    info
+}
+
+fn guest_ready(status: str) -> bool { bs.json.get(status, "state") == "ready" }
+
+fn inventory() -> str needs { bs.sys.Host } {
+    let list = call("device", "devices", "{}")
+    if failed(list) { return list }
+    let guest = call("guest", "status", "{}")
+    if failed(guest) { return guest }
+    let devices = bs.json.field(list, "devices")
+    if !devices.starts_with("[") { return bs.json.error("Invalid device list") }
+    let out = "{\"devices\":"
+    if guest_ready(guest) {
+        out.push("[{\"serial\":\"@studio\",\"model\":\"Android 9 · Studio\",\"state\":\"device\"}")
+        out.push(if bs.json.first(devices) == 0 { "]" } else { "," })
+        if bs.json.first(devices) > 0 { out.push(devices[1..]) }
+    } else { out.push(devices) }
+    out.push(",\"virtual\":$guest")
+    for name in bs.json.keys(list) {
+        if name != "devices" && name != "virtual" { out.push(",${bs.json.quote(name)}:${bs.json.field(list, name)}") }
+    }
+    out.push("}")
+    out
+}
+
+fn ready(req: str) -> bool needs { bs.sys.Host } {
+    bs.json.get(req, "serial") != "@studio" || guest_ready(call("guest", "status", "{}"))
+}
+
+// Set up the tools for an operation on the selected device. Returns "" or an
+// error response.
+fn prepare(req: str) -> str needs { bs.sys.Host } {
+    let problem = configure()
+    if problem.len() > 0 { return problem }
+    if ready(req) { "" } else { bs.json.error("Virtual device is not ready") }
+}
+
+// Refuse to start while a setup download runs. Returns "" or an error response.
+fn settled(task: str) -> str needs { bs.sys.Host } {
+    let progress = call("tools", "progress", "{}")
+    if failed(progress) { return progress }
+    if bs.json.boolval(progress, "active") { bs.json.error("Wait for setup to finish or cancel it before $task") } else { "" }
+}
+
+fn execute(req: str) -> str needs { bs.sys.Host } {
+    let action = bs.json.get(req, "action")
+    let build = action is "build" | "run" | "debug" | "apply"
+    let emulator = action is "emulator" | "emulator-connect" | "emulator-stop"
+    if !build && !emulator && !(action is "attach" | "logcat" | "stop") { return bs.json.error("Unknown action") }
+    if build && !bs.json.boolval(req, "trust") {
+        return bs.json.error("Confirm that you trust this project's build scripts")
+    }
+    let problem = settled("building")
+    if problem.len() > 0 { return problem }
+    problem = if emulator || action == "build" { configure() } else { prepare(req) }
+    if problem.len() > 0 { return problem }
+    let path = state("artifact.json")
+    let artifact = ""
+    if build {
+        bs.sys.remove(path)
+        artifact = call("builder", "build", req)
+        if !ok(artifact) { return artifact }
+        if !bs.sys.atomic(path, artifact) { return bs.json.error("Could not remember the built APK") }
+        if action == "build" { return artifact }
+    } else if !emulator && !bs.sys.is_file(path) { return bs.json.error("Build or run the app first") }
+    // Attach leaves the running app alone. Everything else replaces or stops it.
+    if action == "attach" { return call("debugger", "attach", req) }
+    let debug = action == "debug"
+    if !emulator && action != "logcat" { close_debugger() }
+    if debug {
+        // The debugger is in place first, so the app waits for it at startup.
+        let armed = call("debugger", "arm", req)
+        if !ok(armed) { return armed }
+    }
+    let result = call("device", "execute", req)
+    let notes = bs.json.get(result, "log")
+    if debug {
+        let session = call("debugger", "debug", "{\"command\":\"state\"}")
+        let held = bs.json.get(session, "status") == "stopped"
+        if failed(result) || (!ok(result) && !held) {
+            close_debugger()
+            return result
+        }
+        // A breakpoint during startup keeps Android from confirming the launch.
+        if held { notes = "Installed. The app stopped at a breakpoint while starting." }
+        result = call("debugger", "result", "{}")
+        notes.push("\n${bs.json.get(result, "log")}")
+        if !ok(result) { close_debugger() }
+    }
+    if !build || failed(result) { return result }
+    let out = "{\"ok\":${bs.json.field(result, "ok").to_owned()},\"log\":${bs.json.quote("${bs.json.get(artifact, "log")}\n$notes")}"
+    for name in ["apk", "package", "activity"] { out.push(",\"$name\":${bs.json.quote(bs.json.get(artifact, name))}") }
+    out.push("}")
+    out
+}
+
+fn device_serial(req: str) -> bool {
+    let serial = bs.json.get(req, "serial")
+    serial == "@studio" || bs.device_text.serial(serial)
+}
+
+// Hand this process over to a streaming worker.
+fn stream(worker: str, op: str, req: str) -> str needs { bs.sys.Host } {
+    if !device_serial(req) { return bs.json.error("Select a device by serial first.") }
+    let problem = prepare(req)
+    if problem.len() > 0 { return problem }
+    bs.sys.replace_worker(bs.sys.join(bs.sys.env("BS_BIN"), worker), op, bs.json.get(req, "serial"))
+    bs.json.error(if worker == "device" { "Could not launch the device worker" } else { "Could not launch the Logcat worker" })
+}
+
+fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
+    let change = op is "open" | "create"
+    let first = op == "info"
+    // Locks are scoped to this request process. Child workers close inherited
+    // descriptors before exec, so daemon lifetimes never extend a lock.
+    if (change || op == "execute") && bs.sys.lock(state("busy.lock"), true, false) < 0 {
+        return bs.json.error("Wait for the current task to finish")
+    }
+    let project = bs.sys.lock(state("project.lock"), change || first, true)
+    if project < 0 { return bs.json.error("Cannot lock project session") }
+    let identity = bs.sys.read(state("project.json"), 65536)
+    let root = bs.json.get(identity, "root")
+    let token = bs.json.get(identity, "key")
+    if !activate(root, token) { return bs.json.error("Cannot activate session") }
+    if first {
+        if token.len() == 0 {
+            let args = bs.sys.args()
+            if args.len() == 2 { return switch_project(args[1], false, req) }
+            let initial = key()
+            if !remember("", initial) { return bs.json.error("Cannot create session") }
+            return welcome(initial)
+        }
+        if root.len() == 0 { return welcome(token) }
+        return call("workspace", "info", req)
+    }
+    if token.len() == 0 || bs.json.get(req, "key") != token { return bs.json.error("Project changed. Reload to continue.") }
+    if change { return switch_project(bs.json.get(req, "root"), op == "create", req) }
+    if root.len() == 0 { return bs.json.error("Create or open an Android project first") }
+    if bs.sys.real(root) != root { return bs.json.error("Project path changed. Reopen the project.") }
+    match op {
+        "refresh" | "list" | "read" | "save" => {
+            if op == "save" && bs.sys.lock(state("writer.lock"), true, true) < 0 { return bs.json.error("Cannot lock editor changes") }
+            call("workspace", op, req)
+        }
+        "analyze" | "index" | "search" | "code" => {
+            if op == "analyze" && bs.json.get(req, "text").len() > 524288 { return bs.json.error("Document exceeds 512 KiB") }
+            call("analysis", op, req)
+        }
+        "execute" => execute(req)
+        // Reading build files runs no project code and needs no trust confirmation.
+        "model" => call("model", "read", "{}")
+        "debug" => {
+            // Waiting for the app to stop can take a long time. Never hold the
+            // project while it does. The session already owns its ADB settings.
+            bs.sys.unlock(project)
+            call("debugger", op, req)
+        }
+        "screen" | "profileSample" => {
+            let problem = prepare(req)
+            if problem.len() > 0 { return problem }
+            call(if op == "screen" { "device" } else { "profiler" }, op, req)
+        }
+        "mirror" => {
+            if req.len() > 1024 || !bs.json.field(req, "serial").starts_with("\"") { return bs.json.error("Select a device by serial first.") }
+            stream("device", op, req)
+        }
+        "logcat" => stream("logcat", "stream", req)
+        "logcatFilters" => {
+            if req.len() > 65536 { return bs.json.error("Invalid Logcat filters") }
+            call("logcat", "filters", req)
+        }
+        "vcs" | "diagnostics" | "wireless" => {
+            if !bs.json.boolval(req, "trust") { return bs.json.error("Explicit confirmation required") }
+            if op == "vcs" { return call("vcs", op, req) }
+            if op == "wireless" && req.len() > 512 { return bs.json.error("Invalid wireless request") }
+            if op == "diagnostics" && bs.json.get(req, "text").len() > 524288 { return bs.json.error("Document exceeds 512 KiB") }
+            let problem = configure()
+            if problem.len() > 0 { return problem }
+            call(if op == "wireless" { "device" } else { "diagnostics" }, op, req)
+        }
+        _ => bs.json.error("Unknown operation")
+    }
+}
+
+fn route(op: str, req: str) -> str needs { bs.sys.Host } {
+    let session = bs.sys.env("BS_SESSION")
+    if !session.starts_with("/") || !bs.sys.is_dir(session) || !bs.sys.env("BS_BIN").starts_with("/") || !bs.sys.env("BS_APP").starts_with("/") || !bs.sys.env("BS_DATA").starts_with("/") {
+        return bs.json.error("Studio session is not configured")
+    }
+    if req.len() > 8388608 || req.contains("\0") || !bs.json.request(req) { return bs.json.error("Invalid or oversized JSON request") }
+    match op {
+        "shutdown" => {
+            let identity = bs.sys.read(state("project.json"), 65536)
+            activate(bs.json.get(identity, "root"), bs.json.get(identity, "key"))
+            configure()
+            close_debugger()
+            call("tools", "close", "{}")
+            call("guest", "close", "{}")
+            "{\"ok\":true}"
+        }
+        "tools" | "license" | "install" | "cancel" | "progress" => {
+            if op == "install" && bs.sys.lock(state("busy.lock"), true, false) < 0 { return bs.json.error("Finish the current task before setup") }
+            call("tools", op, req)
+        }
+        "devices" | "virtual" => {
+            let problem = configure()
+            if problem.len() > 0 { return problem }
+            if op == "devices" { inventory() } else { call("guest", "virtual", req) }
+        }
+        _ => scoped(op, req)
+    }
+}
+
+// The request on stdin, or "" when it is not UTF-8 text of an accepted size.
+fn request() -> str needs { bs.sys.C } {
+    let input = bs.sys.read_fd_bytes(0, 8388609)
+    std.text.from_utf8(input) catch { std.Malformed { .. } => "" }
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let op = if args.len() > 0 { args[0].clone() } else { "" }
+        // The Logcat stream keeps its input open for commands, so its request
+        // comes in the environment instead.
+        let req = if op == "logcat" {
+            "{\"key\":${bs.json.quote(bs.sys.env("BS_LOGCAT_KEY"))},\"serial\":${bs.json.quote(bs.sys.env("BS_LOGCAT_SERIAL"))}}"
+        } else { request() }
+        let result = route(op, req)
+        // A successful mirror has already replaced this process. Its stdout is
+        // exclusively a framed binary stream, including during startup failures.
+        if op is "mirror" | "logcat" {
+            bs.sys.write_fd(2, bs.json.get(result, "error"))
+            return 1
+        }
+        if bs.sys.write_fd(1, result) { 0 } else { 1 }
+    }
+}
