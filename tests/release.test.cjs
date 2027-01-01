@@ -262,17 +262,19 @@ test('unused resource constants stay out of R8 and the app is the same', real, t
     fs.writeFileSync(file, text)
     return file
   }
+  const longName = 'resource_' + 'x'.repeat(128)
   const field = (name, value) => `public static final int ${name} = ${value};`
   // The field of `used` is read from a class compiled against another value,
   // so the reference stays, as with the constants of modules.
   const sources = [
     write('src/a/R.java', `package a; public final class R { public static final class string {
-      ${field('used', '2130000001')} ${field('unused', '2130000002')} ${field('reflected', '2130000003')} ${field('asked', '2130000004')}
+      ${field('used', '2130000001')} ${field('unused', '2130000002')} ${field('reflected', '2130000003')} ${field(longName, '2130000009')} ${field('asked', '2130000004')}
       ${field('declared', '2130000005')} ${field('byName', '2130000006')} ${field('define_lib', '2130000007')} ${field('library_lib', '2130000008')} }
       public static final class styleable { public static final int[] Row = {1, 2}; ${field('Row_gone', '0')} } }`),
     write('src/b/R.java', `package b; public final class R { public static final class id { ${field('keptOne', '7')} ${field('other', '8')} } }`),
     write('src/a/Main.java', `package a; public class Main { public static void main(String[] args) throws Exception {
       System.out.println(R.string.used + R.styleable.Row.length + R.string.class.getField("reflected").getInt(null));
+      System.out.println(R.string.class.getField("${longName}").getInt(null));
       System.out.println(R.string.class.getDeclaredField("declared").getInt(null));
       System.out.println(Class.forName("a.R$string").getField("byName").getInt(null));
       for (java.lang.reflect.Field f : R.string.class.getFields()) System.out.println(f.getName()); } }
@@ -308,8 +310,9 @@ test('unused resource constants stay out of R8 and the app is the same', real, t
   assert.match(all.usage, /int unused/)
   assert.match(all.usage, /int Row_gone/)
   assert.doesNotMatch(less.usage, /int (unused|Row_gone)/)
+  assert.doesNotMatch(less.usage, new RegExp('int ' + longName))
   const text = less.dex.toString('latin1')
-  for (const name of ['reflected', 'declared', 'byName', 'define_lib', 'library_lib', 'keptOne']) assert.ok(text.includes(name), name)
+  for (const name of [longName, 'reflected', 'declared', 'byName', 'define_lib', 'library_lib', 'keptOne']) assert.ok(text.includes(name), name)
   assert.ok(!text.includes('other'))
   assert.ok(less.dex.equals(all.dex))
   assert.equal(less.mapping, all.mapping)

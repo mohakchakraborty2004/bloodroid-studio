@@ -643,6 +643,18 @@ public final class ForgeShrink {
             int ref(int i, int offset) { return data.getChar(at[i] + offset); }
             String text(int i) { return new String(data.array(), at[i] + 3, data.getChar(at[i] + 1), StandardCharsets.UTF_8); }
 
+            // A field name may be longer than a typical string literal.
+            // Discard strings that cannot name an identifier before allocating
+            // them. Keep non-ASCII bytes for comparison with the class file.
+            boolean fieldName(int i) {
+                int from = at[i] + 3, to = from + data.getChar(at[i] + 1);
+                for (int o = from; o < to; o++) {
+                    byte c = data.get(o);
+                    if (c >= 0 && !Character.isJavaIdentifierPart(c)) return false;
+                }
+                return from != to;
+            }
+
             // Whether the text at `i` has "/R$" in it, without making a string.
             boolean resources(int i) {
                 int from = at[i] + 3, to = from + data.getChar(at[i] + 1) - 2;
@@ -661,8 +673,7 @@ public final class ForgeShrink {
                     used.add(pool.text(pool.ref(pool.ref(i, 1), 1)) + "." + pool.text(pool.ref(pool.ref(i, 3), 1)));
                 } else if (tag == 8) {
                     int text = pool.ref(i, 1);
-                    int length = pool.ref(text, 1);
-                    if (length > 0 && length < 128) strings.add(pool.text(text));
+                    if (pool.fieldName(text)) strings.add(pool.text(text));
                 }
             }
         }
