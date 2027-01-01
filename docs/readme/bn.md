@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**প্রোজেক্টটিকে সহায়তা করুন** · **[Buy Me a Coffee][coffee]** · **[Discord-এ আমাদের সঙ্গে যোগ দিন][discord]**
+
 **বাংলা** · [English][en] · **[সব 21টি ভাষা][languages]**
 
 Bloodroid Studio হলো Android অ্যাপ তৈরির একটি ডেস্কটপ IDE। এর Electron ইন্টারফেস স্যান্ডবক্সে চলে এবং Blood ভাষায় লেখা নেটিভ ব্যাকএন্ডের সঙ্গে সংযোগ স্থাপন করে।
@@ -10,18 +14,56 @@ Android SDK ছাড়াও অফলাইনে Java, Kotlin ও XML ফা
 
 | প্ল্যাটফর্ম | ডাউনলোড | ইনস্টলেশন |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | ফাইলটি [App Center][install] দিয়ে খুলুন। প্রাথমিক Java প্রোজেক্টটি অফলাইনে বিল্ড করার জন্য প্রয়োজনীয় টুলগুলো Ubuntu ইনস্টল করে দেয়। |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | ফাইলটি [App Center][install] দিয়ে খুলুন। প্রাথমিক Java প্রোজেক্টটি অফলাইনে বিল্ড করার জন্য প্রয়োজনীয় টুলগুলো Ubuntu ইনস্টল করে দেয়।<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | আর্কাইভ থেকে ফাইলগুলো বের করে **Bloodroid Studio.app** টেনে Applications ফোল্ডারে রাখুন। |
 | Windows · x64 · পোর্টেবল · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | পুরো আর্কাইভটি `C:\Bloodroid`-এর মতো ছোট কোনো স্থানীয় পাথে এক্সট্র্যাক্ট করুন যেখানে শুধু ASCII অক্ষর রয়েছে। প্রোজেক্টের পাথেও শুধু ASCII অক্ষর ব্যবহার করুন। `Bloodroid Studio.exe` চালু করুন। |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [সোর্স কোড (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [সোর্স কোড (0.3.2 tar.gz)][source]
 
-[GitHub Releases][releases] থেকে ম্যানুয়ালি আপডেট করুন। Ubuntu ও macOS-এর জন্য 0.3.1 সংস্করণে যাচাই করা বিল্ড ধাপ পুনর্ব্যবহার, ডিভাইসের স্ক্রিন মিররিং, উন্নত ডিপ্লয়মেন্ট, কোড নেভিগেশন, Compose প্রিভিউ ও স্থানীয় Git কমিটের সুবিধা রয়েছে। Bash টার্মিনাল শুধু Linux-এ পাওয়া যায়। Windows বিল্ড নতুন বড়-প্রোজেক্ট ইঞ্জিন সমর্থন না করা পর্যন্ত Windows 0.2.0 সংস্করণেই থাকবে।
+[GitHub Releases][releases] থেকে ম্যানুয়ালি আপডেট করুন। Ubuntu ও macOS-এর জন্য 0.3.2 সংস্করণে যাচাই করা বিল্ড ধাপ পুনর্ব্যবহার, ডিভাইসের স্ক্রিন মিররিং, উন্নত ডিপ্লয়মেন্ট, কোড নেভিগেশন, Compose প্রিভিউ ও স্থানীয় Git কমিটের সুবিধা রয়েছে। Bash টার্মিনাল শুধু Linux-এ পাওয়া যায়। Windows বিল্ড নতুন বড়-প্রোজেক্ট ইঞ্জিন সমর্থন না করা পর্যন্ত Windows 0.2.0 সংস্করণেই থাকবে।
 
 **প্রিভিউ সংস্করণ।** [macOS অ্যাপগুলোতে][mac] অ্যাড হক স্বাক্ষর রয়েছে। Apple এগুলো নোটারাইজ করেনি, তাই Gatekeeper এগুলো চালু হতে বাধা দিতে পারে। Windows বিল্ডটি স্বাক্ষরবিহীন এবং কেবল Wine-এ পরীক্ষা করা হয়েছে। শুধু বিশ্বস্ত বিল্ড খুলুন।
 
 ![Orbit-এর XML লেআউট সম্পাদনার সময় পাশেই দেখা যাচ্ছে লাইভ প্রিভিউ][workspace]
+
+## আরও দ্রুত বিল্ড · [Bloodroid Studio 0.3.2][release-032]
+
+0.3.2 সংস্করণে Kotlin ও Java অ্যাপ আরও দ্রুত বিল্ড হয়। Kotlin একটি স্বল্পস্থায়ী বিল্ড হেল্পারে ইনক্রিমেন্টালভাবে কম্পাইল হয়, যা বিল্ড শেষ হলেই বন্ধ হয়ে যায়। রিসোর্স aapt2 দিয়ে লিংক হয়, Gradle বিল্ড ফাইল সরাসরি পড়া হয় এবং একাধিক মডিউলের অ্যাপ Gradle ছাড়াই বিল্ড হয়।
+
+| পরিমাপ | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin অ্যাপ: কোড সম্পাদনার পর রিবিল্ড | 5.43 s | 4.03 s |
+| Kotlin অ্যাপ: ক্লিন বিল্ড | 5.41 s | 4.32 s |
+| Kotlin অ্যাপ: প্রথম বিল্ড | 9.21 s | 8.39 s |
+| Kotlin অ্যাপ: কম্পাইলারের ক্লাস আর্কাইভ ছাড়া প্রথম বিল্ড | 9.21 s | 9.89 s |
+| Java অ্যাপ: কোড সম্পাদনার পর রিবিল্ড | 1.37 s | 1.16 s |
+| Kotlin অ্যাপ: XML সম্পাদনার পর রিবিল্ড | 914 ms | 403 ms |
+| কোনো পরিবর্তন ছাড়া বিল্ড | 99 ms | 13 ms |
+| বিল্ড টুলের সর্বোচ্চ মেমরি (Kotlin সম্পাদনা) | 270 MiB | 246 MiB |
+| প্রোজেক্ট খোলা অবস্থায় নিষ্ক্রিয় মেমরি | 238.5 MiB | 238.7 MiB |
+| বিল্ডের পর মেমরিতে থেকে যাওয়া বিল্ড টুল | কিছুই না | কিছুই না |
+
+একই বিল্ড, 2টি CPU কোর ও 4 GiB মেমরির সীমায়:
+
+| পরিমাপ | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin অ্যাপ: কোড সম্পাদনার পর রিবিল্ড | 5.72 s | 4.03 s |
+| Kotlin অ্যাপ: ক্লিন বিল্ড | 5.78 s | 4.38 s |
+| Kotlin অ্যাপ: প্রথম বিল্ড | 10.40 s | 9.20 s |
+| Kotlin অ্যাপ: কম্পাইলারের ক্লাস আর্কাইভ ছাড়া প্রথম বিল্ড | 10.40 s | 10.59 s |
+| Java অ্যাপ: কোড সম্পাদনার পর রিবিল্ড | 1.42 s | 1.23 s |
+| Kotlin অ্যাপ: XML সম্পাদনার পর রিবিল্ড | 904 ms | 405 ms |
+| কোনো পরিবর্তন ছাড়া বিল্ড | 97 ms | 13 ms |
+| বিল্ড টুলের সর্বোচ্চ মেমরি (Kotlin সম্পাদনা) | 284 MiB | 245 MiB |
+| প্রোজেক্ট খোলা অবস্থায় নিষ্ক্রিয় মেমরি | 238.9 MiB | 239.5 MiB |
+| বিল্ডের পর মেমরিতে থেকে যাওয়া বিল্ড টুল | কিছুই না | কিছুই না |
+
+চার কোরের একটি Linux VM-এ, তৈরি করা নমুনা অ্যাপ দিয়ে, পালাক্রমে চালানো পাঁচ রাউন্ডের গড়। Windows 0.2.0-এ এই পরিবর্তনগুলো নেই। [পরীক্ষার পদ্ধতি ও ফলাফল][perf] · 2027-01-01
+
+Studio, JDK বা Kotlin আপডেটের পর সেটআপ কোনো কম্পোনেন্ট ইনস্টল করলে কম্পাইলারের ক্লাস আর্কাইভ আবার তৈরি হয়। আর্কাইভ ছাড়া নতুন Kotlin প্রকল্পের প্রথম বিল্ড ধীর হয়। ফলাফলগুলি Linux-এ ছোট নমুনা অ্যাপের জন্য।
+
+আরও নতুন: লাইভ Logcat প্যানেল, Kotlin ও Java-র জন্য নেটিভ ডিবাগার, এবং এমন ডিপ্লয়মেন্ট যা ইনস্টল থাকা সংস্করণ যাচাই করে ও একবারই ইনস্টল করে।
 
 ## বড় প্রোজেক্ট · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [পরীক্ষার পূর্বশর্ত][tests] · [ডেস্কটপ অ্যাপের স্থাপত্য ও প্যাকেজিং][desktop] · [নেটিভ রাউটার][router]
 
+## লাইসেন্স
+
+Bloodroid Studio [Apache License 2.0][license]-এর অধীনে লাইসেন্সকৃত। প্যাকেজগুলোতে [তৃতীয় পক্ষের নোটিশ][notices] অন্তর্ভুক্ত আছে। সাহায্য করতে চান? [অবদান নির্দেশিকা][contributing] পড়ুন।
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

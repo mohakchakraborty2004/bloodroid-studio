@@ -1,22 +1,42 @@
-mod sys;
-mod json;
+namespace bs.json
 
-fn main() -> i32 {
-    let data = " {\"name\":\"é\\uD83D\\ude00\",\"xs\":[-1.2e3,null,{},false],\"active\":true} ";
-    if !json.valid(data) || !json.boolval(data, "active") { return 1; }
-    if !str_eq(json.get(data, "name"), "é😀") { return 2; }
-    let xs = json.field(data, "xs");
-    if !str_eq(json.at(xs, 0), "-1.2e3") || !str_eq(json.at(xs, 3), "false") { return 3; }
-    if json.valid("[]xx") || json.valid("{\"a\":1,}") || json.valid("[01]") { return 4; }
-    if json.valid("\"\\ud800\"") || json.valid("\"\\u0000\"") || json.valid("\"\\q\"") { return 5; }
-    if json.boolval("{\"yes\":\"true\"}", "yes") || json.valid("1e-") { return 6; }
-    let names = json.keys(data);
-    if names.len() != 3 || !str_eq(names[1], "xs") { return 7; }
-    let path = "Library/Application Support/🚀 \"Orbit\"\n\\";
-    if !str_eq(json.unquote(json.quote(path)), path) { return 8; }
-    let mut nested = "true";
-    for i in 0..70 { nested = json.cat("[", nested, "]"); }
-    if json.valid(nested) { return 9; }
-    println_str("JSON tests passed");
-    0
+test "json reads, rejects and round-trips" {
+    let data = " {\"name\":\"é\\uD83D\\ude00\",\"xs\":[-1.2e3,null,{},false],\"active\":true} "
+    assert valid(data) && boolval(data, "active")
+    assert get(data, "name") == "é😀"
+    let xs = field(data, "xs")
+    assert at(xs, 0) == "-1.2e3" && at(xs, 3) == "false" && at(xs, 4) == "" && at("[]", 0) == ""
+    assert !valid("[]xx") && !valid("{\"a\":1,}") && !valid("[01]")
+    assert !valid("\"\\ud800\"") && !valid("\"\\u0000\"") && !valid("\"\\q\"")
+    assert !boolval("{\"yes\":\"true\"}", "yes") && !valid("1e-")
+    let names = keys(data)
+    assert names.len() == 3 && names[1] == "xs"
+    let path = "Library/Application Support/🚀 \"Orbit\"\n\\"
+    assert unquote(quote(path)) == path
+    assert quote("\u{1}é\"") == "\"\\u0001é\\\"\""
+    let nested = "true"
+    for _ in 0..70 { nested = cat("[", nested, "]") }
+    assert !valid(nested)
+}
+
+test "json keys compare after decoding" {
+    assert get("{\"a\\u0062\":\"x\"}", "ab") == "x"
+    assert field("{\"a\":{\"b\":[1,2]},\"b\":3}", "b") == "3"
+    assert request("{\"a\":1,\"b\":2}") && !request("{\"a\":1,\"\\u0061\":2}") && !request("[1]")
+    let wide = "{"
+    for i in 0..33 { wide.push("${if i > 0 { "," } else { "" }}\"k$i\":1") }
+    wide.push("}")
+    assert valid(wide) && !request(wide)
+}
+
+test "json walks arrays" {
+    let list = "[ 1 , \"a,]\" ,{} ]"
+    let i = first(list)
+    let seen = ""
+    while i > 0 {
+        let end = stop(list, i)
+        seen.push("<${slice(list, i, end)}>")
+        i = after(list, end)
+    }
+    assert seen == "<1><\"a,]\"><{}>"
 }

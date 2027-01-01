@@ -1,167 +1,171 @@
+namespace bs.model_store
+
 // Cached project model. Build files are only ever read; nothing of the project runs.
-fn len(s: &str) -> usize { str_len(s) as usize }
-fn cat(a: &str, b: &str, c: &str) -> &str { json.cat(a, b, c) }
+@overflow(wrap)
+fn len(s: str) -> u64 { s.len() }
+fn cat(a: str, b: str, c: str) -> str { bs.json.cat(a, b, c) }
 
 // One file per project root, named by the path itself.
-fn record_path(root: &str, suffix: &str) -> &str {
-    let mut name = String.new();
-    let hex = "0123456789abcdef";
-    let mut i: usize = 0;
+fn record_path(root: str, suffix: str) -> str needs { bs.sys.Host } {
+    let name = ""
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
     while i < len(root) {
-        let c = gradle_syntax.byte(root, i);
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { name.push(c as char); }
+        let c = bs.text.byte(root, i)
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { bs.text.put(mut name, c) }
         else {
-            name.push(95 as char);
-            name.push(gradle_syntax.byte(hex, (c / 16) as usize) as char);
-            name.push(gradle_syntax.byte(hex, (c % 16) as usize) as char);
+            bs.text.put(mut name, 95)
+            bs.text.put(mut name, bs.text.byte(hex, (c / 16).to_u64()))
+            bs.text.put(mut name, bs.text.byte(hex, (c % 16).to_u64()))
         }
-        i += 1;
+        i += 1
     }
-    let mut key = name.as_str();
-    if len(key) > 180 { key = sys.slice(key, len(key) - 180, len(key)); }
-    sys.join(sys.join(sys.env("BS_DATA"), "project-model"), str_concat(key, suffix))
+    let key = name
+    if len(key) > 180 { key = bs.text.sub(key, len(key) - 180, len(key)) }
+    bs.sys.join(bs.sys.join(bs.sys.env("BS_DATA"), "project-model"), bs.text.cat2(key, suffix))
 }
 
-fn strings(array: &str, out: &mut Vec<&str>) {
-    let mut i = json.first(array);
+fn strings(array: str, mut out: Vec<str>) {
+    let i = bs.json.first(array)
     while i != 0 {
-        let end = json.stop(array, i);
-        if end == 0 { return; }
-        out.push(json.unquote(sys.slice(array, i, end)));
-        i = json.after(array, end);
+        let end = bs.json.stop(array, i)
+        if end == 0 { return }
+        out.push(bs.json.unquote(bs.text.sub(array, i, end)))
+        i = bs.json.after(array, end)
     }
 }
 
-fn list(items: &Vec<&str>) -> &str {
-    let mut out = String.new();
-    out.push_str("[");
-    let mut i: usize = 0;
+fn list(items: Vec<str>) -> str {
+    let out = ""
+    out.push("[")
+    let i: u64 = 0
     while i < items.len() {
-        if i > 0 { out.push_str(","); }
-        out.push_str(json.quote(items[i]));
-        i += 1;
+        if i > 0 { out.push(",") }
+        out.push(bs.json.quote(items[i]))
+        i += 1
     }
-    out.push_str("]");
-    out.as_str()
+    out.push("]")
+    out
 }
 
 // The UI line and the per-project list, computed once per record.
 // A project is "native" when its build files were fully understood, otherwise
 // "unread" with the reason. There is no other way to obtain a model.
-fn summary(paths: &Vec<&str>, states: &Vec<&str>, whys: &Vec<&str>, hash: &str) -> &str {
-    let mut native = 0;
-    let mut unread = 0;
-    let mut reason = "";
-    let mut first = "";
-    let mut rows = String.new();
-    let mut i: usize = 0;
+fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str {
+    let native: i32 = 0
+    let unread: i32 = 0
+    let reason = ""
+    let first = ""
+    let rows = ""
+    let i: u64 = 0
     while i < paths.len() {
-        if str_eq(states[i], "native") { native += 1; }
+        if states[i] == "native" { native += 1 }
         else {
-            unread += 1;
-            if len(reason) == 0 { reason = whys[i]; first = paths[i]; }
+            unread += 1
+            if len(reason) == 0 { reason = whys[i]; first = paths[i] }
         }
-        if i > 0 { rows.push_str(","); }
-        rows.push_str(cat("{\"path\":", json.quote(paths[i]), ",\"status\":"));
-        rows.push_str(cat(json.quote(states[i]), ",\"reason\":", json.quote(whys[i])));
-        rows.push_str("}");
-        i += 1;
+        if i > 0 { rows.push(",") }
+        rows.push(cat("{\"path\":", bs.json.quote(paths[i]), ",\"status\":"))
+        rows.push(cat(bs.json.quote(states[i]), ",\"reason\":", bs.json.quote(whys[i])))
+        rows.push("}")
+        i += 1
     }
-    let state = if unread == 0 { "native" } else if native > 0 { "partial" } else { "unread" };
-    let mut line = "Read natively";
-    if unread == 1 { line = cat(first, " cannot be built: ", reason); }
-    else if unread > 1 { line = cat(int_to_string(unread), " projects cannot be built. ", cat(first, ": ", reason)); }
-    let mut out = String.new();
-    out.push_str(cat("{\"state\":", json.quote(state), ",\"summary\":"));
-    out.push_str(cat(json.quote(line), ",\"reason\":", json.quote(reason)));
-    out.push_str(cat(",\"native\":", int_to_string(native), ",\"unread\":"));
-    out.push_str(int_to_string(unread));
-    out.push_str(cat(",\"hash\":", json.quote(hash), ",\"projects\":["));
-    out.push_str(rows.as_str());
-    out.push_str("]}");
-    out.as_str()
+    let state = if unread == 0 { "native" } else if native > 0 { "partial" } else { "unread" }
+    let line = "Read natively"
+    if unread == 1 { line = cat(first, " cannot be built: ", reason) }
+    else if unread > 1 { line = cat(bs.text.int(unread), " projects cannot be built. ", cat(first, ": ", reason)) }
+    let out = ""
+    out.push(cat("{\"state\":", bs.json.quote(state), ",\"summary\":"))
+    out.push(cat(bs.json.quote(line), ",\"reason\":", bs.json.quote(reason)))
+    out.push(cat(",\"native\":", bs.text.int(native), ",\"unread\":"))
+    out.push(bs.text.int(unread))
+    out.push(cat(",\"hash\":", bs.json.quote(hash), ",\"projects\":["))
+    out.push(rows)
+    out.push("]}")
+    out
 }
 
-fn record(root: &str, hash: &str, inputs: &Vec<&str>, sum: &str, modules: &str) -> &str {
-    let mut out = String.new();
-    out.push_str(cat("{\"version\":8,\"root\":", json.quote(root), ",\"hash\":"));
-    out.push_str(cat(json.quote(hash), ",\"inputs\":", list(inputs)));
-    out.push_str(cat(",\"summary\":", sum, ",\"modules\":"));
-    out.push_str(modules);
-    out.push_str("}");
-    out.as_str()
+fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str {
+    let out = ""
+    out.push(cat("{\"version\":8,\"root\":", bs.json.quote(root), ",\"hash\":"))
+    out.push(cat(bs.json.quote(hash), ",\"inputs\":", list(inputs)))
+    out.push(cat(",\"summary\":", sum, ",\"modules\":"))
+    out.push(modules)
+    out.push("}")
+    out
 }
 
-fn fresh(root: &str) -> &str {
-    let p = project_model.load(root);
-    let hash = project_model.fingerprint(root, &p.env.inputs);
-    let mut paths: Vec<&str> = Vec.new();
-    let mut states: Vec<&str> = Vec.new();
-    let mut whys: Vec<&str> = Vec.new();
-    let mut modules = String.new();
-    modules.push_str("[");
-    let mut i: usize = 0;
+fn fresh(root: str) -> str needs { bs.sys.Host } {
+    let p = bs.project_model.load(root)
+    let hash = bs.project_model.fingerprint(root, p.env.inputs)
+    let paths: Vec<str> = []
+    let states: Vec<str> = []
+    let whys: Vec<str> = []
+    let modules = ""
+    modules.push("[")
+    let i: u64 = 0
     while i < p.rows.len() {
-        let reasons = project_model.reasons(&p.rows[i], &p.env);
-        paths.push(p.rows[i].path);
-        states.push(if reasons.len() > 0 { "unread" } else { "native" });
-        whys.push(if reasons.len() > 0 { reasons[0] } else { "" });
-        if i > 0 { modules.push_str(","); }
-        modules.push_str(cat("{\"status\":", json.quote(states[i]), ",\"reasons\":"));
-        modules.push_str(cat(list(&reasons), ",", p.rows[i].json));
-        modules.push_str("}");
-        i += 1;
+        let reasons = bs.project_model.reasons(p.rows[i], p.env)
+        paths.push(p.rows[i].path.clone())
+        states.push(if reasons.len() > 0 { "unread" } else { "native" })
+        whys.push(if reasons.len() > 0 { reasons[0].clone() } else { "" })
+        if i > 0 { modules.push(",") }
+        modules.push(cat("{\"status\":", bs.json.quote(states[i]), ",\"reasons\":"))
+        modules.push(cat(list(reasons), ",", p.rows[i].json))
+        modules.push("}")
+        i += 1
     }
-    modules.push_str("]");
-    record(root, hash, &p.env.inputs, summary(&paths, &states, &whys, hash), modules.as_str())
+    modules.push("]")
+    record(root, hash, p.env.inputs, summary(paths, states, whys, hash), modules)
 }
 
-fn usable(dir: &str) -> bool { dir.starts_with("/") && !sys.is_link(dir) }
+fn usable(dir: str) -> bool needs { bs.sys.Host } { dir.starts_with("/") && !bs.sys.is_link(dir) }
 
 // The cached record when every recorded input is unchanged, otherwise a new one.
-fn current(root: &str, cached: &mut Vec<bool>) -> &str {
-    let file = record_path(root, ".json");
-    let data = sys.env("BS_DATA");
+fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
+    let file = record_path(root, ".json")
+    let data = bs.sys.env("BS_DATA")
     if usable(data) {
-        let old = sys.read(file, 33554432);
-        if len(old) > 0 && json.valid(old) && str_eq(json.get(old, "root"), root) && str_eq(json.field(old, "version"), "8") {
-            let mut inputs: Vec<&str> = Vec.new();
-            strings(json.field(old, "inputs"), &mut inputs);
-            let hash = project_model.fingerprint(root, &inputs);
-            if len(hash) == 64 && str_eq(hash, json.get(old, "hash")) {
-                cached.push(true);
-                return old;
+        let old = bs.sys.read(file, 33554432)
+        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "8" {
+            let inputs: Vec<str> = []
+            strings(bs.json.field(old, "inputs"), mut inputs)
+            let hash = bs.project_model.fingerprint(root, inputs)
+            if len(hash) == 64 && hash == bs.json.get(old, "hash") {
+                cached.push(true)
+                return old
             }
         }
     }
-    let made = fresh(root);
-    if usable(data) && sys.mkdirs(sys.parent(file)) { sys.atomic(file, made); }
+    let made = fresh(root)
+    if usable(data) && bs.sys.mkdirs(bs.sys.parent(file).to_owned()) { bs.sys.atomic(file, made) }
     made
 }
 
-fn respond(rec: &str, cached: bool, start: i64, full: bool, log: &str) -> &str {
-    let sum = json.field(rec, "summary");
-    let mut out = String.new();
-    out.push_str(cat("{\"ok\":true,\"cached\":", if cached { "true" } else { "false" }, ",\"ms\":"));
-    out.push_str(int_to_string((sys.now_ms() - start) as i32));
-    if len(log) > 0 { out.push_str(str_concat(",\"log\":", json.quote(log))); }
-    if full { out.push_str(str_concat(",\"modules\":", json.field(rec, "modules"))); }
-    out.push_str(",");
-    out.push_str(sys.slice(sum, 1, len(sum)));
-    out.as_str()
+@overflow(wrap)
+fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str needs { bs.sys.Host } {
+    let sum = bs.json.field(rec, "summary")
+    let out = ""
+    out.push(cat("{\"ok\":true,\"cached\":", if cached { "true" } else { "false" }, ",\"ms\":"))
+    out.push(bs.text.int((bs.sys.now_ms() - start).to_i32()))
+    if len(log) > 0 { out.push(bs.text.cat2(",\"log\":", bs.json.quote(log))) }
+    if full { out.push(bs.text.cat2(",\"modules\":", bs.json.field(rec, "modules"))) }
+    out.push(",")
+    out.push(bs.text.sub(sum, 1, len(sum)))
+    out
 }
 
-fn project_root() -> &str {
-    let root = sys.env("BS_PROJECT");
-    if !root.starts_with("/") || !sys.is_dir(root) { return ""; }
+fn project_root() -> str needs { bs.sys.Host } {
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return "" }
     root
 }
 
-pub fn read(req: &str) -> &str {
-    let start = sys.now_ms();
-    let root = project_root();
-    if len(root) == 0 { return json.error("Open an Android project first"); }
-    let mut cached: Vec<bool> = Vec.new();
-    let rec = current(root, &mut cached);
-    respond(rec, cached.len() > 0, start, json.boolval(req, "full"), "")
+pub fn read(req: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let root = project_root()
+    if len(root) == 0 { return bs.json.error("Open an Android project first") }
+    let cached: Vec<bool> = []
+    let rec = current(root, mut cached)
+    respond(rec, cached.len() > 0, start, bs.json.boolval(req, "full"), "")
 }

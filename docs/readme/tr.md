@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**Projeyi destekleyin** · **[Buy Me a Coffee][coffee]** · **[Discord’da bize katılın][discord]**
+
 **Türkçe** · [English][en] · **[Tüm diller (21)][languages]**
 
 Bloodroid Studio, Android uygulamaları geliştirmek için kullanılan bir masaüstü IDE’sidir. Korumalı alanda çalışan Electron arayüzü, Blood ile yazılmış yerel arka uçla iletişim kurar.
@@ -10,18 +14,56 @@ Bloodroid Studio, Android uygulamaları geliştirmek için kullanılan bir masa�
 
 | Platform | İndirme | Kurulum |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | Paketi [App Center][install] ile açın. Ubuntu, örnek Java projesini çevrimdışı derlemek için gereken araçları kurar. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Paketi [App Center][install] ile açın. Ubuntu, örnek Java projesini çevrimdışı derlemek için gereken araçları kurar.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
 | Windows · x64 · Taşınabilir · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Arşivin tamamını `C:\Bloodroid` gibi kısa ve yalnızca ASCII karakterlerinden oluşan bir yerel yola çıkarın. Proje yollarında da yalnızca ASCII karakterleri kullanın. `Bloodroid Studio.exe` dosyasını çalıştırın. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Kaynak kodu (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Kaynak kodu (0.3.2 tar.gz)][source]
 
-Güncellemeleri [GitHub Releases][releases] üzerinden elle yükleyin. Ubuntu ve macOS için 0.3.1 sürümü doğrulanmış derleme aşamalarını yeniden kullanma, cihaz ekranını yansıtma, gelişmiş dağıtım, kodda gezinme, Compose önizlemeleri ve yerel Git commit desteği sunar. Bash terminali yalnızca Linux’ta kullanılabilir. Windows derlemesi yeni büyük proje motorunu destekleyene kadar Windows 0.2.0 sürümünde kalacak.
+Güncellemeleri [GitHub Releases][releases] üzerinden elle yükleyin. Ubuntu ve macOS için 0.3.2 sürümü doğrulanmış derleme aşamalarını yeniden kullanma, cihaz ekranını yansıtma, gelişmiş dağıtım, kodda gezinme, Compose önizlemeleri ve yerel Git commit desteği sunar. Bash terminali yalnızca Linux’ta kullanılabilir. Windows derlemesi yeni büyük proje motorunu destekleyene kadar Windows 0.2.0 sürümünde kalacak.
 
 **Önizleme sürümleri.** [macOS uygulamaları][mac] ad hoc yöntemiyle imzalanmıştır ve Apple tarafından noter onayı verilmemiştir. Gatekeeper bu uygulamaların açılmasını engelleyebilir. Windows sürümü imzasızdır ve yalnızca Wine altında test edilmiştir. Yalnızca güvendiğiniz sürümleri çalıştırın.
 
 ![Orbit’in ekran düzenine ait XML kodu ve hemen yanında değişikliklerin canlı önizlemesi][workspace]
+
+## Daha hızlı derlemeler · [Bloodroid Studio 0.3.2][release-032]
+
+Kotlin ve Java uygulamaları 0.3.2 sürümünde daha hızlı derlenir. Kotlin, derleme bitince kapanan kısa ömürlü bir derleme yardımcısında artımlı olarak derlenir, kaynaklar aapt2 ile bağlanır, Gradle derleme dosyaları yerel olarak okunur ve birden çok modüllü uygulamalar Gradle olmadan derlenir.
+
+| Ölçüm | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin uygulaması: kod değişikliğinden sonra yeniden derleme | 5.43 s | 4.03 s |
+| Kotlin uygulaması: temiz derleme | 5.41 s | 4.32 s |
+| Kotlin uygulaması: ilk derleme | 9.21 s | 8.39 s |
+| Kotlin uygulaması: derleyici sınıf arşivi olmadan ilk derleme | 9.21 s | 9.89 s |
+| Java uygulaması: kod değişikliğinden sonra yeniden derleme | 1.37 s | 1.16 s |
+| Kotlin uygulaması: XML değişikliğinden sonra yeniden derleme | 914 ms | 403 ms |
+| Hiçbir değişiklik olmadan derleme | 99 ms | 13 ms |
+| Derleme araçlarının en yüksek bellek kullanımı (Kotlin değişikliği) | 270 MiB | 246 MiB |
+| Proje açıkken boşta bellek | 238.5 MiB | 238.7 MiB |
+| Derlemeden sonra bellekte kalan derleme araçları | Yok | Yok |
+
+Aynı derlemeler, 2 CPU çekirdeği ve 4 GiB bellek sınırıyla:
+
+| Ölçüm | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin uygulaması: kod değişikliğinden sonra yeniden derleme | 5.72 s | 4.03 s |
+| Kotlin uygulaması: temiz derleme | 5.78 s | 4.38 s |
+| Kotlin uygulaması: ilk derleme | 10.40 s | 9.20 s |
+| Kotlin uygulaması: derleyici sınıf arşivi olmadan ilk derleme | 10.40 s | 10.59 s |
+| Java uygulaması: kod değişikliğinden sonra yeniden derleme | 1.42 s | 1.23 s |
+| Kotlin uygulaması: XML değişikliğinden sonra yeniden derleme | 904 ms | 405 ms |
+| Hiçbir değişiklik olmadan derleme | 97 ms | 13 ms |
+| Derleme araçlarının en yüksek bellek kullanımı (Kotlin değişikliği) | 284 MiB | 245 MiB |
+| Proje açıkken boşta bellek | 238.9 MiB | 239.5 MiB |
+| Derlemeden sonra bellekte kalan derleme araçları | Yok | Yok |
+
+Dört çekirdekli tek bir Linux sanal makinesinde, oluşturulan örnek uygulamalarla, sırayla çalıştırılan beş turun ortalamaları. Windows 0.2.0 bu değişiklikleri içermez. [Yöntem ve sonuçlar][perf] · 2027-01-01
+
+Studio, JDK veya Kotlin güncellendikten sonra derleyicinin sınıf arşivi, kurulum aracı bir bileşen yüklediğinde yeniden kullanılabilir. Arşiv olmadan yeni bir Kotlin projesinin ilk derlemesi daha uzun sürer. Ölçümler Linux üzerinde küçük örnek uygulamalarla yapıldı.
+
+Diğer yenilikler: canlı Logcat paneli, Kotlin ve Java için yerel hata ayıklayıcı ve yüklü olanı denetleyip yalnızca bir kez yükleyen dağıtım.
 
 ## Büyük projeler · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [Testler için ön koşullar][tests] · [Masaüstü uygulamasının mimarisi ve paketlenmesi][desktop] · [Yerel yönlendirici][router]
 
+## Lisans
+
+Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler [üçüncü taraf bildirimlerini][notices] içerir. Yardım etmek ister misiniz? [Katkı rehberini][contributing] okuyun.
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

@@ -1,28 +1,27 @@
-// Shared by the verified build receipt and the device worker.
-pub fn checksum() -> Vec<&str> {
-    let mut args: Vec<&str> = Vec.new();
-    if !sys.mac() { args.push("/usr/bin/sha256sum"); return args; }
-    args.push("/usr/bin/shasum");
-    args.push("-a"); args.push("256");
-    args
+// SHA-256 of data and files. Shared by the verified build receipt and the device worker.
+namespace bs.artifact_digest
+
+pub fn hash(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+// The digest of a regular file, or "" if it cannot be read in full.
+pub fn content(path: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.is_file(path) || bs.sys.is_link(path) { return "" }
+    let fd = bs.sys.open(path, std.os.O_RDONLY | std.os.o_nofollow())
+    if fd < 0 { return "" }
+    let digest = std.crypto.Sha256.new()
+    let chunk = Vec.filled<u8>(262144, 0)
+    let n: i64 = 0
+    loop {
+        n = bs.sys.C.read(fd, mut chunk)
+        if n <= 0 { break }
+        digest.update(chunk.view_of()[..n.to_u64()])
+    }
+    bs.sys.close(fd)
+    if n < 0 { return "" }
+    std.enc.hex_str(digest.finish())
 }
 
-fn digest(args: &Vec<&str>, data: &str) -> &str {
-    let result = sys.run(args, "", data, 30000, 8192);
-    if result.code != 0 || result.timed_out || result.truncated || str_len(result.out) < 64 { return ""; }
-    // GNU sha256sum prefixes escaped filenames with a backslash.
-    if result.out.starts_with("\\") { return sys.slice(result.out, 1, 65); }
-    sys.slice(result.out, 0, 64)
-}
-
-pub fn hash(data: &str) -> &str {
-    let args = checksum();
-    digest(&args, data)
-}
-
-pub fn content(path: &str) -> &str {
-    if !sys.is_file(path) || sys.is_link(path) { return ""; }
-    let mut args = checksum();
-    args.push(path);
-    digest(&args, "")
+// The platform's checksum tool, for hashing many files in one process.
+pub fn checksum() -> Vec<str> {
+    if bs.sys.mac() { ["/usr/bin/shasum", "-a", "256"] } else { ["/usr/bin/sha256sum"] }
 }

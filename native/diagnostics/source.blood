@@ -1,0 +1,74 @@
+/// Source path policy and descriptor-pinned lookup, from `native/files.blood`.
+namespace bs.diagnostics.source
+
+/// Valid UTF-8 without NUL.
+pub fn is_text(s: [u8]) -> bool {
+    for b in s { if b == 0 { return false } }
+    try { std.bytes.validate_utf8(s)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// The name after the last slash.
+pub fn basename(path: [u8]) -> [u8] {
+    let i = path.len()
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    path[i..]
+}
+
+fn allowed(dir: [u8]) -> bool {
+    dir.len() > 0 && dir[0] != '.' && !std.bytes.eq(dir, "build") && !std.bytes.eq(dir, "node_modules") &&
+        !std.bytes.eq(dir, "dist") && !std.bytes.eq(dir, "__pycache__")
+}
+
+pub fn is_kotlin(path: [u8]) -> bool { path.ends_with(b".kt") }
+
+/// A project path that is safe to show to a compiler: no traversal, hidden or generated
+/// folders, control characters, `\` or `:`.
+pub fn is_safe(path: [u8]) -> bool {
+    if path.len() > 4096 || !is_text(path) { return false }
+    for b in path { if b < ' ' || b is 127 | '\\' | ':' { return false } }
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path[i] == '/' {
+            if !allowed(path[start..i]) { return false }
+            start = i + 1
+        }
+    }
+    let name = path[start..]
+    (name.len() > 5 && name.ends_with(b".java")) || (name.len() > 3 && is_kotlin(name))
+}
+
+fn step(move dir: std.os.DirFd, name: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.DirFd.close_quiet(move dir)
+    if name.len() == 0 || std.bytes.eq(name, ".") || std.bytes.eq(name, "..") {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    dir.open_dir_at_nofollow_bytes(name)?
+}
+
+// Open every folder of `path` in turn, refusing links at each one.
+fn descend(move from: std.os.DirFd, path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = move from
+    let start: u64 = 0
+    while true {
+        let end = path.find_byte(start, path.len(), '/')
+        dir = step(move dir, path[start..end])?
+        if end == path.len() { break }
+        start = end + 1
+    }
+    dir
+}
+
+/// Whether `path` is a regular file under `root` with no link anywhere on the way.
+pub fn exists(root: [u8], path: [u8]) -> bool needs { std.os.Libc } {
+    if root.len() < 2 || root[0] != '/' || !is_text(root) { return false }
+    try {
+        let dir = descend(std.os.DirFd.open_dir_nofollow("/")?, root[1..])?
+        let name = basename(path)
+        if name.len() < path.len() {
+            dir = descend(move dir, path[..path.len() - name.len() - 1])?
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+        std.sys.stat_mode(st) & 61440 == 32768
+    } catch { std.os.Errno { .. } => false }
+}

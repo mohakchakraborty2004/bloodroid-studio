@@ -1,79 +1,60 @@
 // Personal SDK emulators use the user's normal ADB inventory. The isolated
 // Linux guest and wireless transports never pass the console serial check.
-pub fn executable() -> &str {
-    let configured = sys.env("BS_EMULATOR");
+namespace bs.avd
+
+pub fn executable() -> str needs { bs.sys.Host } {
+    let configured = bs.sys.env("BS_EMULATOR")
     if configured.starts_with("/") {
-        let app = sys.which(configured);
-        if !app.is_empty() { return app; }
+        let app = bs.sys.which(configured)
+        if app.len() > 0 { return app }
     }
-    let os = sys.env("BS_OS");
     // The SDK with an emulator can differ from the SDK used to build.
-    let mut roots: Vec<&str> = Vec.new();
-    roots.push(sys.env("ANDROID_HOME"));
-    roots.push(sys.env("ANDROID_SDK_ROOT"));
-    let home = sys.env("HOME");
-    if os == "mac" || sys.mac() {
-        roots.push(sys.join(home,"Library/Android/sdk"));
-    }
-    roots.push(sys.join(home,"Android/Sdk"));
-    for i in 0..roots.len() {
-        if roots[i].starts_with("/") {
-            let app = sys.which(sys.join(sys.join(roots[i],"emulator"),"emulator"));
-            if !app.is_empty() { return app; }
+    let home = bs.sys.env("HOME")
+    let roots: Vec<str> = [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT")]
+    if bs.sys.env("BS_OS") == "mac" || bs.sys.mac() { roots.push(bs.sys.join(home, "Library/Android/sdk")) }
+    roots.push(bs.sys.join(home, "Android/Sdk"))
+    for root in roots {
+        if root.starts_with("/") {
+            let app = bs.sys.which(bs.sys.join(root, "emulator/emulator"))
+            if app.len() > 0 { return app }
         }
     }
-    sys.which("emulator")
+    bs.sys.which("emulator")
 }
 
-pub fn console(serial: &str) -> bool {
-    if !serial.starts_with("emulator-") || str_len(serial) != 13 { return false; }
-    let port = sys.slice(serial,9,13);
-    if !device_text.number(port,5682,false) { return false; }
-    let mut n: i32 = 0;
-    for i in 0..4 { n = n * 10 + port.as_bytes()[i as usize] as i32 - 48; }
+pub fn console(serial: str) -> bool {
+    if !serial.starts_with("emulator-") || serial.len() != 13 { return false }
+    let port = bs.sys.slice(serial, 9, 13)
+    if !bs.device_text.number(port, 5682, false) { return false }
+    let n = bs.mem.decimal(port, 0, 4)
     n >= 5554 && n % 2 == 0
 }
 
-fn target(adb: &str, serial: &str) -> Vec<&str> {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(adb);
-    args.push("-s");
-    args.push(serial);
-    args
-}
-
-pub fn name(adb: &str, serial: &str) -> &str {
-    if adb.is_empty() || !console(serial) { return ""; }
-    let mut args = target(adb,serial);
-    args.push("emu"); args.push("avd"); args.push("name");
-    let r = sys.run(&args,"","",1500,4096);
-    if r.code != 0 || r.truncated { return ""; }
-    let rows = device_text.split(r.out,true);
-    if rows.len() == 0 || rows.len() > 2 || (rows.len() == 2 && rows[1] != "OK") { return ""; }
-    if rows[0] == "OK" || !device_text.avd(rows[0]) { return ""; }
-    rows[0]
+pub fn name(adb: str, serial: str) -> str needs { bs.sys.Host } {
+    if adb.len() == 0 || !console(serial) { return "" }
+    let r = bs.sys.run(["$adb", "-s", "$serial", "emu", "avd", "name"], "", "", 1500, 4096)
+    if r.code != 0 || r.truncated { return "" }
+    let rows = bs.device_text.split(r.out, true)
+    if rows.len() == 0 || rows.len() > 2 || (rows.len() == 2 && rows[1] != "OK") { return "" }
+    if rows[0] == "OK" || !bs.device_text.avd(rows[0]) { return "" }
+    rows[0].clone()
 }
 
 // The caller has already checked that exactly one online device matches.
 // Query the console again just before acting because ports are reused.
-pub fn control(adb: &str, serial: &str, wanted: &str, stop: bool) -> &str {
-    if !device_text.avd(wanted) || name(adb,serial) != wanted {
-        return "Emulator identity changed or could not be verified. Refresh devices.";
+pub fn control(adb: str, serial: str, wanted: str, stop: bool) -> str needs { bs.sys.Host } {
+    if !bs.device_text.avd(wanted) || name(adb, serial) != wanted {
+        return "Emulator identity changed or could not be verified. Refresh devices."
     }
-    let mut args = target(adb,serial);
+    let args: Vec<str> = if stop { ["$adb", "-s", "$serial", "emu", "kill"] } else { ["$adb", "-s", "$serial", "shell", "getprop", "sys.boot_completed"] }
+    let r = bs.sys.run(args, "", "", 5000, 4096)
+    if r.timed_out { return "Emulator timed out. Refresh devices." }
+    if r.code != 0 || r.truncated { return "Could not reach the emulator. Refresh devices." }
+    let answer = bs.device_text.trim(r.out)
     if stop {
-        args.push("emu"); args.push("kill");
-    } else {
-        args.push("shell"); args.push("getprop"); args.push("sys.boot_completed");
+        if answer == "OK" || answer.starts_with("OK: killing emulator") { return "" }
+        return "Emulator did not confirm shutdown. Refresh devices."
     }
-    let r = sys.run(&args,"","",5000,4096);
-    if r.timed_out { return "Emulator timed out. Refresh devices."; }
-    if r.code != 0 || r.truncated { return "Could not reach the emulator. Refresh devices."; }
-    let answer = device_text.trim(r.out);
-    if stop {
-        if answer == "OK" || answer.starts_with("OK: killing emulator") { return ""; }
-        return "Emulator did not confirm shutdown. Refresh devices.";
-    }
-    if answer != "1" { return "Android is still booting. Try Connect again shortly."; }
+    if answer != "1" { return "Android is still booting. Try Connect again shortly." }
     ""
 }
