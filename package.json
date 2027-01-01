@@ -12,6 +12,7 @@
     "test:mirror": "electron tests/mirror-desktop.cjs",
     "test:desktop": "electron tests/electron-smoke.cjs",
     "build:native": "sh build.sh",
+    "check:native": "sh packaging/check.sh",
     "package:linux": "npm run build:native && node electron/package-linux.cjs",
     "package:mac": "node packaging/macos/package.cjs",
     "package:deb": "npm run build:native && node electron/package-deb.cjs"
