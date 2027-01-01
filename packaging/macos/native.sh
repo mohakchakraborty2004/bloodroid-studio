@@ -1,25 +1,57 @@
 #!/bin/sh
-# Compile shared Blood IR once, then link the selected macOS targets.
+# Cross-build the macOS workers on Linux, for macOS 13 and newer.
+# Usage: packaging/macos/native.sh WORK_DIR arm64|x64...
+#
+# The pinned compiler emits LLVM IR for each target. Clang and the Zig linker
+# finish the build. The compiler itself supports macOS 14.4 and newer, because
+# its locks wait with os_sync_wait_on_address. macOS 13 has the same wait as
+# __ulock_wait in the same library, so the calls are switched in the IR. The
+# build stops if any other os_sync call is left.
 set -eu
 cd "$(dirname "$0")/../.."
-root=$1
-work=$2
-shift 2
-mkdir -p "$work/ir"
-while read -r source; do
-    case "$source" in guest/*) continue ;; esac
-    name=${source##*/}
-    perf/native.sh "$root" "$source.blood" "$work/ir/$name.bc" </dev/null
-    for arch do
-        case "$arch" in
-            arm64) target=aarch64 ;;
-            x64) target=x86_64 ;;
-            *) exit 2 ;;
-        esac
-        mkdir -p "$work/$arch"
-        clang-18 -target "$target-apple-macos13.0" -Wno-override-module -O2 -c \
-            "$work/ir/$name.bc" -o "$work/ir/$name.o"
-        zig cc -target "$target-macos.13.0" -Os -Wl,-headerpad,0x1000 \
-            "$work/ir/$name.o" packaging/macos/nosuspend.c -o "$work/$arch/$name"
+work=$1
+shift
+root=$(packaging/toolchain.sh)
+unset BLOOD_DB BLOOD_STD_STORE BLOOD_PKG_CACHE BLOOD_TOOLCHAIN_REPO
+export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_CPU=generic BLOOD_CC="${BLOOD_CC:-clang-18}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.tools/cache}"
+jobs=${JOBS:-2}
+mkdir -p "$work" "$XDG_CACHE_HOME"
+work=$(cd "$work" && pwd)
+
+# op 1 compares 32 bits and waits; 0x100 wakes every waiter. The results are unused.
+cat > "$work/macos13.sed" <<'SED'
+s/call i32 @os_sync_wait_on_address(ptr \(%[a-z0-9_]*\), i64 \(%[a-z0-9_]*\), i64 4, i32 0)/call i32 @__ulock_wait2(i32 1, ptr \1, i64 \2, i64 0, i64 0)/
+s/call i32 @os_sync_wake_by_address_all(ptr \(%[a-z0-9_]*\), i64 4, i32 0)/call i32 @__ulock_wake(i32 257, ptr \1, i64 0)/
+s/call i32 @os_sync_wake_by_address_any(ptr \(%[a-z0-9_]*\), i64 4, i32 0)/call i32 @__ulock_wake(i32 1, ptr \1, i64 0)/
+s/^declare i32 @os_sync_wait_on_address(.*)/declare i32 @__ulock_wait2(i32, ptr, i64, i64, i64)/
+s/^declare i32 @os_sync_wake_by_address_[a-z]*(.*)/declare i32 @__ulock_wake(i32, ptr, i64)/
+SED
+
+for arch do
+    case "$arch" in
+        arm64) triple=arm64 zig=aarch64 ;;
+        x64) triple=x86_64 zig=x86_64 ;;
+        *) echo "native.sh: unknown architecture $arch" >&2; exit 2 ;;
+    esac
+    mkdir -p "$work/$arch"
+    for worker in $(cat packaging/native.list); do
+        case "$worker" in guest|image|provision|runner) continue ;; esac
+        ir=$work/ir/$arch/$worker
+        rm -rf "$ir"
+        mkdir -p "$ir"
+        (cd native && "$root/blood" build "bs.$worker.main" --emit=ir --target="macos-$arch" -o "$ir/src")
+        for source in "$ir"/src/*.ll; do
+            # A file that declares both wakes would declare __ulock_wake twice.
+            sed -f "$work/macos13.sed" "$source" |
+                awk '/^declare i32 @__ulock_/ && seen[$0]++ { next } { print }' > "$ir/$(basename "$source")"
+        done
+        if grep -n os_sync_ "$ir"/*.ll | grep -v 'c"' >&2; then
+            echo "native.sh: $worker needs a call that macOS 13 does not have" >&2
+            exit 1
+        fi
+        ls "$ir"/*.ll | xargs -P "$jobs" -I {} clang-18 -target "$triple-apple-macosx13.0" \
+            -O2 -ffp-contract=off -ffunction-sections -fdata-sections -Wno-override-module -c {} -o {}.o
+        zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$work/$arch/$worker"
     done
-done < packaging/native.list
+done
