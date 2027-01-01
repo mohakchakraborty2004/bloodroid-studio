@@ -1,0 +1,55 @@
+namespace bs.tree
+
+fn rule_hits(rules: str, path: str, name: str) -> bool { listed(path, parse(rules), name) }
+
+test "ignore rules" {
+    assert rule_hits("", "app/", "src") && !rule_hits("", "app/", "out") && rule_hits("", "app/src/main/", "out") && rule_hits("", "src/", "out")
+    assert !rule_hits("", "", "build") && !rule_hits("!build", "", "build") && !rule_hits("", "", ".git")
+    assert !rule_hits("# note\n  tools/ \r\n", "a/", "tools") && rule_hits("tools\n!tools", "", "tools") && !rule_hits("!tools\ntools", "", "tools")
+    assert !rule_hits("/app/res", "app/", "res") && rule_hits("app/res", "b/app/", "res") && rule_hits("!out", "a/", "out")
+    assert parse("\n#x\n/\n!\n!/\n ! a").len() == 1
+}
+
+fn visit(mut w: Walk) -> str needs { bs.sys.Host } {
+    let out = ""
+    while next(mut w) {
+        out.push("[${bs.mem.text(w.path)}]")
+        for i in 0..count(w) { out.push(" ${file_name(w, i)}") }
+    }
+    close(mut w)
+    out
+}
+
+fn from(root: str, cursor: str, inclusive: bool) -> str needs { bs.sys.Host } {
+    let w = open(root, false)
+    resume(mut w, cursor, inclusive)
+    visit(mut w)
+}
+
+test "walk order, resources and cursors" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-tree")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = bs.sys.real(t.path())
+        for path in ["b.kt", "B.kt", "a.png", "a/z.xml", "a/c/1.md", "a-b/q.c", "out/x.kt", "res/raw/a.bin", "é/ü.kt"] {
+            assert bs.sys.mkdirs(bs.sys.parent("$root/$path")) && bs.sys.write("$root/$path", "text")
+        }
+        std.os.symlink("$root/a", "$root/link")?
+        std.os.symlink("b.kt", "$root/l.kt")?
+        let all = "[] B.kt b.kt[a/] z.xml[a/c/] 1.md[a-b/] q.c[res/][res/raw/][é/] ü.kt"
+        assert visit(mut open(root, false)) == all
+        assert visit(mut open(root, true)) == "[] B.kt b.kt[a/] z.xml[a/c/] 1.md[a-b/] q.c[res/][res/raw/] a.bin[é/] ü.kt"
+        assert from(root, "", false) == all && from(root, "/", true) == all && from(root, "/", false) == all[12..]
+        assert from(root, "/a/", false) == "[a/c/] 1.md[a-b/] q.c[res/][res/raw/][é/] ü.kt"
+        assert from(root, "/a/c/", false) == "[a-b/] q.c[res/][res/raw/][é/] ü.kt"
+        assert from(root, "/a/c/", true) == "[a/c/] 1.md[a-b/] q.c[res/][res/raw/][é/] ü.kt"
+        assert from(root, "/b/gone/", false) == "[res/][res/raw/][é/] ü.kt" && from(root, "/é/", false) == ""
+        assert paths(root, 2) == ["B.kt", "b.kt", "a/z.xml"] && paths(root, 50).len() == 6 && paths("$root/none", 5).len() == 0
+        let w = open(root, false)
+        let src = bs.mem.new(16)
+        assert next(mut w) && file_size(w, 0) == 4 && bs.mem.text(file_stamp(w, 1)) == bs.files.stamp(root, "b.kt")
+        assert load(mut src, dir_fd(w), "b.kt") == 0 && bs.mem.is(src, "text") && load(mut src, dir_fd(w), "l.kt") == 1
+        assert dirs(w).len() == 4 && dirs(w)[1] == "a-b"
+        close(mut w)
+    }
+}

@@ -1,3 +1,15 @@
 diagnostics
 router
+vcs
+terminal
+tools
+guest
+image
+provision
+runner
+device
+profiler
+workspace
 model
+deps
+builder

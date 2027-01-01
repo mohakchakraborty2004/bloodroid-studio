@@ -1,0 +1,264 @@
+// Keeps the Android-x86 guest and its own ADB server in the foreground.
+// Children receive SIGKILL if this runner disappears. Linux only.
+namespace bs.runner
+
+pub extern service Launcher {
+    fn getuid() -> u32 = "getuid"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+layer Host = { bs.child.Host, Launcher }
+
+fn start(args: [str], output: str) -> i32 needs { bs.child.Host } {
+    let fd = bs.sys.open(output, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.o_nofollow())
+    if fd < 0 { return -1 }
+    let pid = bs.child.launch(args, 0, fd, 9)
+    bs.sys.close(fd)
+    pid
+}
+
+fn alive(pid: i32) -> bool needs { bs.sys.C } {
+    let status: i32 = 0
+    pid > 0 && bs.sys.C.waitpid(pid, mut status, 1) == 0
+}
+
+fn stop(pid: i32) needs { bs.sys.C } {
+    if !alive(pid) { return }
+    bs.sys.C.kill(pid, 15)
+    for _ in 0..20 {
+        bs.sys.sleep_ms(100)
+        if !alive(pid) { return }
+    }
+    bs.sys.C.kill(pid, 9)
+    let status: i32 = 0
+    let _ = bs.sys.C.waitpid(pid, mut status, 0)
+}
+
+fn command(args: [str], output: str, seconds: u64) -> bool needs { bs.child.Host } {
+    let pid = start(args, output)
+    if pid < 1 { return false }
+    let status: i32 = 0
+    for _ in 0..seconds * 10 {
+        let done = bs.sys.C.waitpid(pid, mut status, 1)
+        if done != 0 { return done == pid && status == 0 }
+        bs.sys.sleep_ms(100)
+    }
+    stop(pid)
+    false
+}
+
+fn sleep(seconds: u32) needs { bs.sys.C } { for _ in 0..seconds { bs.sys.sleep_ms(1000) } }
+
+fn mode() -> str needs { std.sys.Env } {
+    let args = bs.sys.args()
+    if args.len() == 1 { args[0].clone() } else { "" }
+}
+
+// Keep real smoke tests separate from the interactive Studio transport.
+fn target() -> str needs { std.sys.Env } { if mode() == "--verify" { "127.0.0.1:15556" } else { "127.0.0.1:15555" } }
+
+fn adb(move args: Vec<str>, output: str, seconds: u64) -> bool needs { bs.child.Host } {
+    let line: Vec<str> = ["adb", "-s", target()]
+    line.append_move(move args)
+    command(line, output, seconds)
+}
+
+fn output(path: str) -> str needs { bs.sys.Host } { bs.sys.read(path, 16777216) }
+
+fn boot(vm: i32, server: i32, parent: i32) -> bool needs { bs.child.Host } {
+    let begin = bs.sys.now_ms()
+    let connected = false
+    let retry = begin + 5000
+    while bs.sys.now_ms() - begin < 1200000 {
+        if connected { sleep(2) }
+        if bs.sys.exists(".stop") || bs.child.Process.getppid() != parent || !alive(vm) || !alive(server) { return false }
+        sleep(1)
+        if bs.sys.now_ms() >= retry {
+            command(["adb", "connect", target()], "connect.log", 6)
+            retry = bs.sys.now_ms() + 15000
+            connected = true
+        }
+        if connected && adb(["shell", "getprop", "sys.boot_completed"], "boot.log", 5) && output("boot.log") == "1\n" {
+            bs.child.say("Android boot completed in seconds\n${(bs.sys.now_ms() - begin) / 1000}")
+            return alive(vm) && alive(server)
+        }
+    }
+    false
+}
+
+fn vm_args(target: str, bios: bool) -> Vec<str> {
+    let args: Vec<str> = ["qemu-system-x86_64"]
+    if bios { args.append_move(["-L", "tools/usr/share/qemu", "-L", "tools/usr/share/seabios"]) }
+    args.append_move([
+        "-machine", "pc,accel=kvm:tcg", "-cpu", "max", "-smp", "4", "-m", "4096",
+        "-display", "none", "-monitor", "none", "-serial", "file:serial.log", "-no-reboot", "-vga", "std",
+        "-netdev", "user,id=isolated,restrict=on,hostfwd=tcp:$target-:5555",
+        "-device", "e1000,netdev=isolated,romfile=",
+        "-drive", "file=android.img,if=ide,format=raw,snapshot=on", "-kernel", "kernel", "-initrd", "initrd.img",
+        "-append", "root=/dev/ram0 SRC=/android androidboot.hardware=android_x86_64 console=ttyS0,115200n8 nomodeset vga=0x344 VIRT_WIFI=0",
+    ])
+    args
+}
+
+fn environment() -> bool needs { bs.sys.Host } {
+    let home = bs.sys.cwd()
+    home.len() > 0 && bs.sys.setenv("HOME", home) && bs.sys.setenv("ADB_SERVER_SOCKET", "localfilesystem:./guest-adb.sock") && bs.sys.setenv("ADB_MDNS_AUTO_CONNECT", "0") && bs.sys.setenv("ADB_LOCAL_TRANSPORT_MAX_PORT", "5554")
+}
+
+fn session(vm: i32, server: i32, parent: i32, verify: bool) -> u8 needs { bs.child.Host } {
+    bs.child.say("Booting Android-x86 on a disposable disk snapshot...")
+    if !boot(vm, server, parent) {
+        if bs.sys.exists(".stop") { return 0 }
+        bs.child.say("Boot failed. Check serial.log and connect.log.")
+        return 6
+    }
+    if !adb(["shell", "svc", "power", "stayon", "true"], "power.log", 30) { bs.child.say("Could not keep guest display awake.") }
+    if verify { return verify_orbit() }
+    if !bs.sys.write(".ready", "127.0.0.1:15555\n") { return 7 }
+    bs.child.say("Ready on 127.0.0.1:15555")
+    while bs.child.Process.getppid() == parent && !bs.sys.exists(".stop") {
+        if !alive(vm) || !alive(server) { return 8 }
+        sleep(1)
+    }
+    0
+}
+
+fn status(busy: bool) -> str needs { bs.sys.Host } { if !busy { "stopped" } else if bs.sys.exists(".ready") { "ready" } else { "starting" } }
+
+fn run(mode: str) -> u8 needs { Host } {
+    if mode == "--self-test" {
+        let failed = self_test()
+        if failed == 0 { bs.child.say("Orbit UI checks passed.") }
+        return failed
+    }
+    if Launcher.getuid() == 0 { return refuse(1, "Run as a normal user.") }
+    if mode != "--start" && mode != "--verify" && mode != "--status" && mode != "--stop" {
+        return refuse(1, "Usage: runner --start | --status | --stop | --verify | --self-test")
+    }
+    Launcher.umask(63)
+    // The lock belongs to this process alone. No stored PIDs.
+    let lock = bs.sys.open(".runner.lock", std.os.O_RDONLY | std.os.O_CREAT | std.os.o_nofollow())
+    if lock < 0 { return refuse(2, "Cannot open guest lock.") }
+    let busy = bs.sys.C.flock(lock, std.os.LOCK_EX | std.os.LOCK_NB) != 0
+    if mode == "--status" { return refuse(0, status(busy)) }
+    if mode == "--stop" { return if busy && !bs.sys.write(".stop", "stop\n") { 2 } else { 0 } }
+    if busy { return refuse(2, "Guest already running.") }
+    let parent = bs.child.Process.getppid()
+    bs.sys.remove(".ready")
+    bs.sys.remove(".stop")
+    if !bs.sys.exists("kernel") || !bs.sys.exists("initrd.img") || !bs.sys.exists("android.img") { return refuse(3, "Missing guest image files.") }
+    let verify = mode == "--verify"
+    if verify && !bs.sys.exists("orbit.apk") { return refuse(3, "Missing orbit.apk.") }
+    if !environment() { return 3 }
+    if !command(["qemu-system-x86_64", "--version"], "qemu-version.log", 4) { return refuse(4, "QEMU unavailable.") }
+    if !command(["adb", "version"], "adb-version.log", 4) { return refuse(5, "ADB unavailable.") }
+    let server = start(["adb", "--one-device", "BS-guest-only", "server", "nodaemon"], "server.log")
+    let vm = start(vm_args(target(), bs.sys.exists("tools/usr/share/seabios/bios.bin")), "qemu.log")
+    let result = session(vm, server, parent, verify)
+    bs.sys.remove(".ready")
+    stop(vm)
+    stop(server)
+    bs.sys.remove("guest-adb.sock")
+    bs.sys.remove(".stop")
+    result
+}
+
+fn refuse(code: u8, message: str) -> u8 needs { bs.sys.C } {
+    bs.child.say(message)
+    code
+}
+
+pub fn main() -> u8 {
+    provide { Host } { run(mode()) }
+}
+
+fn screenshot(path: str) -> bool needs { bs.child.Host } {
+    adb(["exec-out", "screencap", "-p"], path, 45) && bs.sys.read_bytes(path, 1000).len() == 1000
+}
+
+fn tap(move position: Vec<str>, log: str) -> bool needs { bs.child.Host } {
+    if position.len() == 0 { return false }
+    let args: Vec<str> = ["shell", "input", "tap"]
+    args.append_move(move position)
+    adb(move args, log, 30)
+}
+
+fn capture(stage: str, paused: bool, next: str) -> bool needs { bs.child.Host } {
+    let xml = "orbit-$stage.xml"
+    let remote = "/data/local/tmp/$xml"
+    if !screenshot("orbit-$stage.png") || !adb(["shell", "uiautomator", "dump", "$remote"], "dump.log", 90) || !adb(["exec-out", "cat", "$remote"], xml, 20) { return false }
+    let tree = output(xml)
+    if !ui_state(tree, paused) { return false }
+    bs.child.say("Verified $stage")
+    next == "" || tap(coordinates(tree, next), "$next.log")
+}
+
+fn verify_orbit() -> u8 needs { bs.child.Host } {
+    if !adb(["shell", "getprop", "ro.build.fingerprint"], "android.log", 15) { return 10 }
+    bs.child.say("Installing orbit.apk...")
+    if !adb(["install", "-r", "orbit.apk"], "install.log", 480) || !output("install.log").contains("Success") { return 11 }
+    if !adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], "wake.log", 20) { return 12 }
+    if !adb(["shell", "am", "start", "-W", "-n", "com.example.orbit/.MainActivity"], "launch.log", 90) || !output("launch.log").contains("Status: ok") { return 13 }
+    sleep(3)
+    if !capture("start", false, "start") { return 14 }
+    sleep(3)
+    // A live CountDownTimer prevents UIAutomator from reaching idle.
+    // Capture the running screen first, then pause on the same button.
+    if !screenshot("orbit-running.png") || !tap(coordinates(output("orbit-start.xml"), "start"), "pause.log") { return 15 }
+    sleep(2)
+    if !capture("paused", true, "reset") { return 15 }
+    sleep(2)
+    if !capture("reset", false, "") { return 16 }
+    if !adb(["logcat", "-d", "-t", "500", "ActivityManager:I", "AndroidRuntime:E", "*:S"], "activity.log", 30) { return 17 }
+    bs.child.say("Orbit launch, countdown and reset verified.")
+    0
+}
+
+// UIAutomator emits text before resource-id. Bind both checks to the actual
+// Orbit nodes so unrelated timer text cannot pass a test.
+fn node(text: str, id: str) -> str { "text=\"$text\" resource-id=\"com.example.orbit:id/$id\"" }
+
+fn ui_state(xml: str, paused: bool) -> bool {
+    if !paused { return xml.contains(node("Start session", "start")) && xml.contains(node("25:00", "timer")) }
+    if !xml.contains(node("Resume", "start")) { return false }
+    for seconds in 0u64..60 {
+        if xml.contains(node(if seconds < 10 { "24:0$seconds" } else { "24:$seconds" }, "timer")) { return true }
+    }
+    false
+}
+
+// The center of a button as x and y, or nothing. Only accept a nonempty
+// rectangle inside the 1024x768 guest.
+fn coordinates(xml: str, button: str) -> Vec<str> {
+    let b: [u8] = xml
+    let marker = "resource-id=\"com.example.orbit:id/$button\""
+    let at = bs.mem.find(b, 0, marker)
+    if at == b.len() { return [] }
+    let tag = b[at + marker.len()..bs.mem.until(b, at, '>')]
+    let open = "bounds=\"["
+    let i = bs.mem.find(tag, 0, open) + open.len()
+    let edges: Vec<u64> = []
+    for end in [",", "][", ",", "]\""] {
+        let start = i
+        while bs.mem.byte(tag, i) >= '0' && bs.mem.byte(tag, i) <= '9' { i += 1 }
+        if i == start || i - start > 9 || !bs.mem.starts(tag[i..], end) { return [] }
+        edges.push(bs.mem.decimal(tag, start, i))
+        i += end.len()
+    }
+    if edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > 1024 || edges[3] > 768 { return [] }
+    ["${(edges[0] + edges[2]) / 2}", "${(edges[1] + edges[3]) / 2}"]
+}
+
+// The number of the first failed check, or 0.
+fn self_test() -> u8 {
+    let idle = "<node text=\"25:00\" resource-id=\"com.example.orbit:id/timer\"/><node text=\"Start session\" resource-id=\"com.example.orbit:id/start\" bounds=\"[48,400][976,456]\"/>"
+    let paused = "<node text=\"24:57\" resource-id=\"com.example.orbit:id/timer\"/><node text=\"Resume\" resource-id=\"com.example.orbit:id/start\"/>"
+    if !ui_state(idle, false) || ui_state(idle, true) { return 1 }
+    if !ui_state(paused, true) || ui_state(paused, false) { return 2 }
+    if coordinates(idle, "start") != ["512", "428"] { return 3 }
+    if coordinates(idle, "reset").len() != 0 { return 4 }
+    if coordinates(idle, "timer").len() != 0 { return 5 }
+    if coordinates("<node resource-id=\"other:id/start\" bounds=\"[0,0][12,12]\"/>", "start").len() != 0 { return 6 }
+    if coordinates("<node resource-id=\"com.example.orbit:id/start\" bounds=\"[0,0][1234,780]\"/>", "start").len() != 0 { return 7 }
+    0
+}

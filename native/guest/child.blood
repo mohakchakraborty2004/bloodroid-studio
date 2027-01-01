@@ -1,0 +1,42 @@
+// Child processes of the guest workers. Each one receives a signal when its
+// parent disappears, so nothing outlives a cancelled setup or runner. Linux only.
+namespace bs.child
+
+pub extern service Process {
+    fn execvp(@ptr file: [u8], @ptr argv: [u64]) -> i32 = "execvp"
+    fn getpid() -> i32 = "getpid"
+    fn getppid() -> i32 = "getppid"
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+}
+
+pub layer Host = { bs.sys.Host, Process }
+
+// Starts a literal argument vector, never shell input. The child shares
+// stderr and every descriptor that is not close-on-exec.
+pub fn launch(args: [str], input: i32, output: i32, signal: u64) -> i32 needs { Host } {
+    provide { std.mem.Arena } {
+        let argv: Vec<u64> = []
+        for arg in args { argv.push((std.ffi.CStr.from_str(arg) catch { std.Malformed { .. } => return -1 }).as_ptr()) }
+        argv.push(0)
+        let program = bs.sys.c(args[0])
+        let parent = Process.getpid()
+        let pid = bs.sys.C.fork()
+        if pid != 0 { return pid }
+        // PR_SET_PDEATHSIG, unless the parent is already gone.
+        if Process.prctl(1, signal, 0, 0, 0) != 0 || Process.getppid() != parent || bs.sys.C.dup2(input, 0) < 0 || bs.sys.C.dup2(output, 1) < 0 {
+            bs.sys.C.exit(126)
+        }
+        Process.execvp(program, argv)
+        bs.sys.C.exit(127)
+        -1
+    }
+}
+
+// Runs a tool to its end with our output. True if it succeeds.
+pub fn run(args: [str], input: i32) -> bool needs { Host } {
+    let pid = launch(args, input, 1, 15)
+    let status: i32 = 1
+    pid > 0 && bs.sys.C.waitpid(pid, mut status, 0) == pid && status == 0
+}
+
+pub fn say(message: str) needs { bs.sys.C } { let _ = bs.sys.write_fd(1, "$message\n") }
