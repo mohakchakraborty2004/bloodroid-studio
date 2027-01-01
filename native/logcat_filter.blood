@@ -1,0 +1,413 @@
+// Android Studio's Logcat query language, compiled once and evaluated
+// against stored entries in the worker.
+//
+//   package:mine level:warn tag:Foo            every term must match
+//   tag:Foo tag:Bar                            the same key twice means either
+//   -tag:Noise  tag~:^Net.*  tag=:Exact        negated, regular expression, exact
+//   message:"two words" is:crash age:5m        quoted value, crashes, recent
+//   (tag:a | tag:b) & timeout                  grouping, or, and, plain text
+//
+// Text matches ignore ASCII case unless the key is exact.
+namespace bs.logcat_filter
+
+priv const MAX_TERMS: u64 = 32
+priv const MAX_PATTERNS: u64 = 8
+priv const MAX_DEPTH: u64 = 8
+priv const TOO_LONG: str = "Filter is too long"
+
+// A regex_t is 64 bytes with glibc and 32 on Darwin.
+pub extern service Regex {
+    fn compile(@ptr mut re: [u64], @ptr pattern: [u8], flags: i32) -> i32 = "regcomp"
+    fn run(@ptr re: [u64], @ptr text: [u8], count: u64, @ptr mut span: [u64], flags: i32) -> i32 = "regexec"
+    fn free(@ptr mut re: [u64]) = "regfree"
+}
+
+@derive(Copy, Eq)
+enum Field { Line, Tag, Package, Process, Message }
+
+enum Match {
+    // Lower case.
+    Contains { text: Vec<u8> },
+    Exact { text: Vec<u8> },
+    // An index into the filter's patterns.
+    Pattern { index: u64 },
+    Mine,
+}
+
+enum Rule {
+    Level { least: u8 },
+    Flag { mask: u8 },
+    Age { within: i64 },
+    Text { field: Field, how: Match },
+}
+
+enum Node {
+    Term { rule: Rule, negated: bool },
+    All { of: Vec<Node> },
+    Any { of: Vec<Node> },
+}
+
+pub struct Filter {
+    root: Option<Node>
+    patterns: Vec<[u64; 32]>
+    // Process names and the project's application ID take part.
+    pub by_process: bool
+    pub by_mine: bool
+    // What "package:mine" stands for. Empty matches nothing.
+    pub mine: Vec<u8>
+}
+
+// What is wrong with a query, and where.
+pub struct Problem { pub message: str, pub at: u64 }
+
+fn empty() -> Filter { Filter { root: .None, patterns: [], by_process: false, by_mine: false, mine: [] } }
+
+pub fn create() -> Filter { empty() }
+
+pub fn Filter.release(mut f: Filter) needs { Regex } {
+    for re in mut f.patterns { Regex.free(mut re) }
+    f.patterns.clear()
+}
+
+// A query being read, and the filter it becomes.
+struct Query { text: Vec<u8>, pos: u64, depth: u64, terms: u64, filter: Filter }
+
+fn Query.peek(q: Query, i: u64) -> u8 { bs.mem.byte(q.text, i) }
+fn Query.more(q: Query) -> bool { q.pos < q.text.len() }
+fn Query.skip(mut q: Query) { while q.more() && q.text[q.pos] <= ' ' { q.pos += 1 } }
+
+// A quoted value ends at its quote. A bare one ends at white space or at a
+// parenthesis that closes a group, so a pattern may hold balanced ones.
+fn Query.value(mut q: Query) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let quote = q.peek(q.pos)
+    if quote == '"' || quote == '\'' {
+        let open = q.pos
+        q.pos += 1
+        while true {
+            if !q.more() { fail Problem { message: "Missing closing quote", at: open } }
+            let c = q.text[q.pos]
+            q.pos += 1
+            if c == quote { break }
+            if c == '\\' && q.peek(q.pos) == quote {
+                out.push(quote)
+                q.pos += 1
+            } else { out.push(c) }
+        }
+        return out
+    }
+    let depth: u64 = 0
+    while q.more() {
+        let c = q.text[q.pos]
+        if c <= ' ' { break }
+        if c == '\\' && q.peek(q.pos + 1) == ' ' {
+            out.push(' ')
+            q.pos += 2
+            continue
+        }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        out.push(c)
+        q.pos += 1
+    }
+    out
+}
+
+fn lowered(value: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(value.len())
+    for c in value { out.push(std.text.ascii_lower(c)) }
+    out
+}
+
+fn one_of(value: [u8], names: [str]) -> bool {
+    for name in names { if bs.mem.is(value, name) { return true } }
+    false
+}
+
+fn level(value: [u8]) -> u8 {
+    if one_of(value, ["verbose", "v"]) { return 2 }
+    if one_of(value, ["debug", "d"]) { return 3 }
+    if one_of(value, ["info", "i"]) { return 4 }
+    if one_of(value, ["warn", "warning", "w"]) { return 5 }
+    if one_of(value, ["error", "e"]) { return 6 }
+    if one_of(value, ["assert", "fatal", "a", "f"]) { return 7 }
+    0
+}
+
+// Milliseconds, or -1.
+fn age(value: [u8]) -> i64 {
+    if value.len() < 2 || value.len() > 10 { return -1 }
+    let total: i64 = 0
+    for c in value[..value.len() - 1] {
+        if c < '0' || c > '9' { return -1 }
+        total = total * 10 + (c - '0').to_i64()
+    }
+    match value[value.len() - 1] {
+        's' => total * 1000
+        'm' => total * 60000
+        'h' => total * 3600000
+        'd' => total * 86400000
+        _ => -1
+    }
+}
+
+// POSIX extended syntax. \d and \D are spelled out for C libraries without
+// them. Returns the index of the compiled pattern.
+fn Query.pattern(mut q: Query, value: [u8], start: u64) -> u64 needs { Regex } fails { Problem } {
+    if q.filter.patterns.len() >= MAX_PATTERNS { fail Problem { message: TOO_LONG, at: start } }
+    let text: Vec<u8> = []
+    let set = false
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value[i]
+        let after = bs.mem.byte(value, i + 1)
+        if c == '\\' && !set && !bs.sys.mac() && (after == 'd' || after == 'D') {
+            text.push_bytes(if after == 'd' { "[0-9]" } else { "[^0-9]" })
+            i += 2
+            continue
+        }
+        if c == '\\' && after != 0 {
+            text.push(c)
+            text.push(after)
+            i += 2
+            continue
+        }
+        if c == 0 { fail Problem { message: "Invalid regular expression", at: start } }
+        if c == '[' { set = true }
+        if c == ']' { set = false }
+        text.push(c)
+        i += 1
+    }
+    text.push(0)
+    // REG_EXTENDED | REG_ICASE | REG_NOSUB, and REG_ENHANCED on Darwin.
+    let flags: i32 = if bs.sys.mac() { 1 + 2 + 4 + 256 } else { 1 + 2 + 8 }
+    let re: [u64; 32] = [0; 32]
+    if Regex.compile(mut re, text, flags) != 0 { fail Problem { message: "Invalid regular expression", at: start } }
+    q.filter.patterns.push(re)
+    q.filter.patterns.len() - 1
+}
+
+fn Query.term(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let start = q.pos
+    let i = start
+    let negated = q.peek(i) == '-'
+    if negated { i += 1 }
+    let name = i
+    while q.peek(i) >= 'a' && q.peek(i) <= 'z' { i += 1 }
+    let key = bs.mem.text(q.text.view_of()[name..i])
+    let mode = q.peek(i)
+    if mode == '~' || mode == '=' { i += 1 }
+    if q.peek(i) == ':' && one_of(key, ["line", "tag", "package", "process", "message", "level", "age", "is"]) { q.pos = i + 1 } else {
+        key = "line"
+        mode = 0
+        negated = false
+    }
+    let value = q.value()?
+    if q.terms >= MAX_TERMS { fail Problem { message: TOO_LONG, at: start } }
+    q.terms += 1
+    let low = lowered(value)
+    if key == "level" {
+        let least = level(low)
+        if least == 0 { fail Problem { message: "Unknown level. Use verbose, debug, info, warn, error or assert", at: start } }
+        return .Term { rule: .Level { least }, negated }
+    }
+    if key == "age" {
+        let within = age(low)
+        if within < 0 { fail Problem { message: "Invalid age. Use a number and s, m, h or d, such as age:5m", at: start } }
+        return .Term { rule: .Age { within }, negated }
+    }
+    if key == "is" {
+        let crash = bs.mem.is(low, "crash")
+        if !crash && !bs.mem.is(low, "stacktrace") { fail Problem { message: "Use is:crash or is:stacktrace", at: start } }
+        return .Term { rule: .Flag { mask: if crash { bs.logcat_ring.CRASH } else { bs.logcat_ring.STACK } }, negated }
+    }
+    let field: Field = match key {
+        "tag" => .Tag
+        "package" => .Package
+        "process" => .Process
+        "message" => .Message
+        _ => .Line
+    }
+    // Plain text is looked for in the process name as well.
+    if field != .Tag && field != .Message { q.filter.by_process = true }
+    let mine = mode != '~' && mode != '=' && field == .Package && bs.mem.is(low, "mine")
+    if mine { q.filter.by_mine = true }
+    let how: Match = if mine { .Mine } else {
+        match mode {
+            '~' => .Pattern { index: q.pattern(value, start)? }
+            '=' => .Exact { text: move value }
+            _ => .Contains { text: move low }
+        }
+    }
+    .Term { rule: .Text { field, how: move how }, negated }
+}
+
+// A positive tag, package, process or message term. Two of the same kind
+// side by side widen the match instead of narrowing it.
+fn widens(node: Node, wanted: Field) -> bool {
+    match node {
+        .Term { rule: .Text { field, .. }, negated } => field == wanted && !negated
+        _ => false
+    }
+}
+
+// One node for several. A single one stays as it is, so a term in parentheses
+// can still widen its neighbour.
+fn joined(move items: Vec<Node>, any: bool) -> Node {
+    if items.len() == 1 { return items.pop() ?? .All { of: [] } }
+    if any { .Any { of: move items } } else { .All { of: move items } }
+}
+
+fn Query.sequence(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let items: Vec<Node> = []
+    while true {
+        q.skip()
+        let c = q.peek(q.pos)
+        if !q.more() || c == ')' || c == '|' { break }
+        if c == '&' {
+            q.pos += 1
+            continue
+        }
+        if c != '(' {
+            items.push(q.term()?)
+            continue
+        }
+        let open = q.pos
+        q.pos += 1
+        q.depth += 1
+        if q.depth > MAX_DEPTH { fail Problem { message: TOO_LONG, at: open } }
+        items.push(q.choice()?)
+        q.skip()
+        if q.peek(q.pos) != ')' { fail Problem { message: "Unbalanced parenthesis", at: open } }
+        q.pos += 1
+        q.depth -= 1
+    }
+    if items.len() == 0 { fail Problem { message: "Expected a filter term", at: q.pos } }
+    for field in [Field.Tag, Field.Package, Field.Process, Field.Message] {
+        let count: u64 = 0
+        for item in items { if widens(item, field) { count += 1 } }
+        if count < 2 { continue }
+        let same: Vec<Node> = []
+        let rest: Vec<Node> = []
+        for item in move items { if widens(item, field) { same.push(move item) } else { rest.push(move item) } }
+        rest.push(joined(move same, true))
+        items = move rest
+    }
+    joined(move items, false)
+}
+
+fn Query.choice(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let items: Vec<Node> = [q.sequence()?]
+    while true {
+        q.skip()
+        if q.peek(q.pos) != '|' { break }
+        q.pos += 1
+        items.push(q.sequence()?)
+    }
+    joined(move items, true)
+}
+
+pub fn compile(text: [u8]) -> Filter needs { Regex } fails { Problem } {
+    let q = Query { text: text.to_vec(), pos: 0, depth: 0, terms: 0, filter: empty() }
+    try {
+        q.skip()
+        if q.more() {
+            q.filter.root = .Some(q.choice()?)
+            q.skip()
+            if q.more() { fail Problem { message: "Unbalanced parenthesis", at: q.pos } }
+        }
+    } catch { Problem { message, at } => {
+        q.filter.release()
+        fail Problem { message, at }
+    } }
+    std.mem.replace(mut q.filter, empty())
+}
+
+fn contains(text: [u8], wanted: [u8]) -> bool {
+    let m = wanted.len()
+    if m == 0 { return true }
+    if m > text.len() { return false }
+    let low = wanted[0]
+    let high = if low >= 'a' && low <= 'z' { low - 32 } else { low }
+    let end = text.len() - m + 1
+    let i: u64 = 0
+    while i < end {
+        i = std.bytes.find_byte2(text, i, end, low, high)
+        if i == end { return false }
+        let j: u64 = 1
+        while j < m && std.text.ascii_lower(text[i + j]) == wanted[j] { j += 1 }
+        if j == m { return true }
+        i += 1
+    }
+    false
+}
+
+fn Filter.found(f: Filter, how: Match, text: [u8]) -> bool needs { Regex } {
+    match how {
+        .Contains { text: wanted } => contains(text, wanted)
+        .Exact { text: wanted } => bs.mem.is(text, wanted)
+        .Mine => f.mine.len() > 0 && bs.mem.is(text, f.mine)
+        .Pattern { index } => {
+            // REG_STARTEND takes the range from the first span, so NUL is
+            // ordinary. Offsets are 64 bits wide on Darwin and 32 elsewhere.
+            let n = text.len()
+            let span: [u64; 2] = if bs.sys.mac() { [0, n] } else { [n << 32, 0] }
+            let subject: [u8] = if n == 0 { b"\0" } else { text }
+            Regex.run(f.patterns[index], subject, 1, mut span, 4) == 0
+        }
+    }
+}
+
+// Milliseconds on a plain calendar, so ages work across the end of a month.
+fn calendar(stamp: i64) -> i64 {
+    if stamp >= bs.logcat_parse.COUNTER { return stamp - bs.logcat_parse.COUNTER }
+    let date = stamp / 86400000
+    let before: i64 = 0
+    for m in 1..date / 32 { before += if m == 2 { 28 } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+    (before + date % 32) * 86400000 + stamp % 86400000
+}
+
+// How long before "now" an entry was logged. Log times have no year, so an
+// entry that seems to come from the future is from the year before.
+pub fn elapsed(stamp: i64, now: i64) -> i64 {
+    let gap = calendar(now) - calendar(stamp)
+    if stamp < bs.logcat_parse.COUNTER && gap < -15768000000 { gap += 31536000000 }
+    gap
+}
+
+fn Filter.holds(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64, rule: Rule) -> bool needs { Regex } {
+    match rule {
+        .Level { least } => e.level >= least
+        .Flag { mask } => (e.flags & mask) != 0
+        .Age { within } => elapsed(e.time, now) <= within
+        .Text { field, how } => {
+            if field == .Tag { return f.found(how, r.tag(e)) }
+            if field == .Message { return f.found(how, r.message(e)) }
+            let name = p.name(e.process)
+            if field == .Package { name = name[..bs.mem.until(name, 0, ':')] }
+            if field == .Line && (f.found(how, r.message(e)) || f.found(how, r.tag(e))) { return true }
+            name.len() > 0 && f.found(how, name)
+        }
+    }
+}
+
+fn Filter.check(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64, node: Node) -> bool needs { Regex } {
+    match node {
+        .Term { rule, negated } => f.holds(r, p, e, now, rule) != negated
+        .All { of } => {
+            for item in of { if !f.check(r, p, e, now, item) { return false } }
+            true
+        }
+        .Any { of } => {
+            for item in of { if f.check(r, p, e, now, item) { return true } }
+            false
+        }
+    }
+}
+
+pub fn Filter.matches(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64) -> bool needs { Regex } {
+    if f.root is .Some(root) { f.check(r, p, e, now, root) } else { true }
+}

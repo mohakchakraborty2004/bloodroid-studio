@@ -1,0 +1,280 @@
+// What one session child does: attach, react to one VM event, or answer one
+// editor request. The monitor forks a child for each and keeps no state of
+// the app itself.
+namespace bs.debug_session
+
+fn text(req: str, name: str) -> str {
+    let v = bs.json.field(req, name)
+    if v.starts_with("\"") { bs.json.unquote(v) } else { "" }
+}
+
+fn whole(req: str, name: str) -> i32 {
+    let v = bs.json.field(req, name)
+    if bs.device_text.number(v, 2147483647, true) { bs.debug_core.num(v).to_i32() } else { 0 }
+}
+
+pub fn attach(mut c: bs.debug_core.Ctx) needs { bs.sys.Host } {
+    let r = bs.jdwp.simple(mut c.vm, 1, 1)
+    bs.jdwp.rspan(mut r)
+    bs.jdwp.r32(mut r)
+    bs.jdwp.r32(mut r)
+    bs.jdwp.rspan(mut r)
+    let machine = bs.jdwp.rstr(mut r)
+    c.st.art = machine.contains("Dalvik") || machine.contains("ART")
+    // Hold every thread until the breakpoints are in place.
+    bs.jdwp.simple(mut c.vm, 1, 8)
+    bs.debug_break.sync(mut c)
+    c.st.status = "running"
+    c.st.message = ""
+    bs.jdwp.simple(mut c.vm, 1, 9)
+    c.changed = true
+    bs.debug_core.log("Attached to ${c.st.package} (PID ${c.st.pid}, $machine)")
+}
+
+fn where_text(at: bs.debug_core.Place) -> str { "${at.file}:${at.line} in ${at.method}" }
+
+fn stop(mut c: bs.debug_core.Ctx, reason: str, thread: i64, at: bs.debug_core.Place, holding: bool) needs { bs.sys.Host } {
+    if holding { c.st.holds += 1 }
+    c.dirty = true
+    bs.debug_break.finish_step(mut c)
+    if c.st.status == "stopped" {
+        bs.debug_core.log("Another thread reached ${where_text(at)}")
+        return
+    }
+    c.st.status = "stopped"
+    c.st.reason = reason.clone()
+    c.st.thread = thread
+    c.st.at = bs.debug_core.place_json(at)
+    c.changed = true
+}
+
+// Lets the app go on after an event that stops nothing.
+fn release(mut c: bs.debug_core.Ctx, policy: i32, thread: i64) needs { bs.sys.C } {
+    if policy == 2 { bs.jdwp.simple(mut c.vm, 1, 9) }
+    if policy == 1 { let _ = bs.debug_core.inquire(mut c, 11, 3, thread) }
+}
+
+// Returns true when the app should stay stopped at this breakpoint.
+fn breakpoint(mut c: bs.debug_core.Ctx, id: i32, thread: i64, at: bs.debug_core.Place) -> bool needs { bs.sys.Host } {
+    let owner = bs.debug_break.owner(c, id)
+    if owner.len() == 0 { return false }
+    let wanted = bs.debug_break.condition(bs.debug_break.desired(), owner)
+    if wanted.len() > 0 {
+        let verdict = bs.debug_eval.holds(mut c, thread, wanted)
+        if verdict == "false" { return false }
+        if verdict.len() > 0 { bs.debug_core.log("Condition could not be checked at ${where_text(at)}: $verdict") }
+    }
+    bs.debug_core.log("Breakpoint at ${where_text(at)}")
+    true
+}
+
+fn depth_of(kind: str) -> i32 { if kind == "into" { 0 } else if kind == "out" { 2 } else { 1 } }
+
+// Returns true when the step is finished and the app should stay stopped.
+fn stepped(mut c: bs.debug_core.Ctx, id: i32, thread: i64, at: bs.debug_core.Place) -> bool needs { bs.sys.C } {
+    if id == 0 || id != c.st.step { return false }
+    bs.debug_break.finish_step(mut c)
+    c.dirty = true
+    let depth = depth_of(c.st.step_kind)
+    let again: i32 = -1
+    // Code without line numbers is not something the user can read.
+    if at.line <= 0 { again = 2 } else if at.file == c.st.step_file && at.line == c.st.step_line && depth != 2 { again = depth }
+    // Stepping over a call to an inline function passes through its body.
+    else if depth == 1 && at.inlined && !c.st.step_inlined { again = 1 }
+    if again >= 0 && c.st.step_count < 64 {
+        c.st.step_count += 1
+        return !bs.debug_break.step(mut c, thread, again)
+    }
+    true
+}
+
+fn exception(mut c: bs.debug_core.Ctx, object: i64, handled: bool, at: bs.debug_core.Place) needs { bs.sys.Host } {
+    let name = "Exception"
+    if bs.debug_core.object_class(mut c, object) is .Some(ci) { name = bs.debug_core.type_name(c.classes[ci].sig) }
+    let full = bs.debug_eval.exception_text(mut c, object)
+    let message = bs.debug_inspect.clip(bs.sys.slice(full, name.len() + 2, full.len()).to_owned(), 2000)
+    c.st.exception = "{\"type\":${bs.json.quote(name)},\"message\":${bs.json.quote(message)},\"caught\":$handled,\"ref\":\"$object\"}"
+    bs.debug_core.log("${if handled { "Exception" } else { "Uncaught exception" }} $full at ${where_text(at)}")
+}
+
+// One command packet from the VM. Anything but a composite event is ignored.
+pub fn event(mut c: bs.debug_core.Ctx, mut r: bs.jdwp.Rd) needs { bs.sys.Host } {
+    r.pos = 8
+    let flags = bs.jdwp.r8(mut r)
+    let set = bs.jdwp.r8(mut r)
+    let command = bs.jdwp.r8(mut r)
+    if r.bad || (flags & 128) != 0 || set != 64 || command != 100 { return }
+    let policy = bs.jdwp.r8(mut r)
+    let keep = false
+    let thread: i64 = 0
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let kind = bs.jdwp.r8(mut r)
+        let id = bs.jdwp.r32(mut r)
+        if r.bad { break }
+        if kind == 99 {
+            c.over = true
+            bs.debug_core.log("The app exited")
+            return
+        }
+        if kind == 9 {
+            bs.jdwp.rspan(mut r)
+            continue
+        }
+        thread = bs.jdwp.robj(c.vm, mut r)
+        if kind is 90 | 6 | 7 { continue }
+        if kind == 8 {
+            let tag = bs.jdwp.r8(mut r)
+            let class = bs.jdwp.rtype(c.vm, mut r)
+            let sig = bs.jdwp.rstr(mut r)
+            bs.jdwp.r32(mut r)
+            if !r.bad { bs.debug_break.prepared(mut c, class, tag, sig) }
+            continue
+        }
+        if !(kind is 1 | 2 | 4) { break }
+        let tag = bs.jdwp.r8(mut r)
+        let class = bs.jdwp.rtype(c.vm, mut r)
+        let method = bs.jdwp.rmethod(c.vm, mut r)
+        let index = bs.jdwp.r64(mut r)
+        let thrown: i64 = 0
+        let handled = false
+        if kind == 4 {
+            thrown = bs.jdwp.rvalue(c.vm, mut r).bits
+            bs.jdwp.r8(mut r)
+            handled = bs.jdwp.rtype(c.vm, mut r) != 0
+            bs.jdwp.rmethod(c.vm, mut r)
+            bs.jdwp.r64(mut r)
+        }
+        if r.bad { break }
+        let at = bs.debug_core.place(mut c, tag, class, method, index)
+        let holding = policy == 2 && !keep
+        if kind == 2 && breakpoint(mut c, id, thread, at) {
+            stop(mut c, "breakpoint", thread, at, holding)
+            keep = true
+        }
+        if kind == 1 && stepped(mut c, id, thread, at) {
+            stop(mut c, "step", thread, at, holding)
+            keep = true
+        }
+        if kind == 4 {
+            let fresh = c.st.status != "stopped"
+            stop(mut c, "exception", thread, at, holding)
+            if fresh { exception(mut c, thrown, handled, at) }
+            keep = true
+        }
+    }
+    if !keep { release(mut c, policy, thread) }
+}
+
+fn verified(installed: str) -> str {
+    let rows: Vec<str> = []
+    for item in bs.debug_core.items(installed) {
+        let set = bs.json.get(item, "ids").len() > 0
+        rows.push("{\"key\":${bs.json.field(item, "key")},\"verified\":$set,\"note\":${bs.json.field(item, "note")}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+// What the editor shows. Built from files, so it needs no VM round trip.
+pub fn snapshot(active: bool) -> str needs { bs.sys.Host } {
+    let st = bs.debug_core.load()
+    let live = active && st.status != "ended"
+    let out = "{\"active\":$live,\"seq\":${st.seq},\"status\":${bs.json.quote(if live { st.status } else { "ended" })}"
+    out.push(",\"reason\":${bs.json.quote(st.reason)},\"thread\":\"${st.thread}\"")
+    out.push(",\"at\":${if live && st.at.len() > 0 { st.at } else { "null" }}")
+    out.push(",\"exception\":${if live && st.exception.len() > 0 { st.exception } else { "null" }}")
+    out.push(",\"message\":${bs.json.quote(st.message)},\"package\":${bs.json.quote(st.package)}")
+    out.push(",\"breakpoints\":${if live { verified(st.installed) } else { "[]" }}")
+    out.push(",\"log\":${bs.json.quote(bs.sys.tail(bs.debug_core.path("debug.log"), 16384))}}")
+    out
+}
+
+fn pause(mut c: bs.debug_core.Ctx) needs { bs.sys.Host } {
+    bs.jdwp.simple(mut c.vm, 1, 8)
+    c.st.holds += 1
+    let thread = bs.debug_inspect.main_thread(mut c)
+    let f = bs.debug_inspect.frame(mut c, thread, 0)
+    let at = bs.debug_core.Place { file: "", dir: "", line: 0, class: "", method: "", inlined: false }
+    if f.ok { at = bs.debug_core.place(mut c, f.tag, f.class, f.method, f.index) }
+    c.st.status = "stopped"
+    c.st.reason = "pause"
+    c.st.thread = thread
+    c.st.at = bs.debug_core.place_json(at)
+    c.changed = true
+    bs.debug_core.log("Paused")
+}
+
+fn go(mut c: bs.debug_core.Ctx) needs { bs.sys.C } {
+    bs.debug_core.resume_all(mut c)
+    bs.debug_core.running(mut c)
+}
+
+// Returns a problem, or "" once the app runs again.
+fn step(mut c: bs.debug_core.Ctx, move how: str) -> str needs { bs.sys.C } {
+    let thread = c.st.thread
+    if thread == 0 { return "No thread is stopped" }
+    if c.st.reason == "pause" && bs.debug_inspect.frame_count(mut c, thread) < 1 { return "This thread has no frames to step through" }
+    let depth = depth_of(how)
+    c.st.step_kind = how
+    c.st.step_file = bs.json.get(c.st.at, "file")
+    c.st.step_line = bs.debug_core.num(bs.json.field(c.st.at, "line")).to_i32()
+    c.st.step_inlined = bs.json.boolval(c.st.at, "inlined")
+    c.st.step_count = 0
+    if !bs.debug_break.step(mut c, thread, depth) { return bs.jdwp.problem(c.vm.err) }
+    go(mut c)
+    ""
+}
+
+priv const DONE: str = "{\"ok\":true}"
+
+pub fn request(mut c: bs.debug_core.Ctx, req: str) -> str needs { bs.sys.Host, bs.debug_core.C } {
+    let command = text(req, "command")
+    if command == "exit" {
+        if c.vm.fd >= 0 { bs.jdwp.simple(mut c.vm, 1, 6) }
+        c.over = true
+        return DONE
+    }
+    if c.vm.fd < 0 { return bs.json.error("The app is not attached yet") }
+    let stopped = c.st.status == "stopped"
+    match command {
+        "sync" => {
+            bs.debug_break.sync(mut c)
+            return DONE
+        }
+        "pause" => {
+            if c.st.status == "running" { pause(mut c) }
+            return DONE
+        }
+        "threads" => return bs.debug_inspect.threads(mut c)
+        "resume" => {
+            if stopped {
+                bs.debug_break.finish_step(mut c)
+                go(mut c)
+            }
+            return DONE
+        }
+        _ => ()
+    }
+    if !stopped { return bs.json.error("The app is running. Pause it or wait for a breakpoint.") }
+    if command == "step" {
+        let problem = step(mut c, text(req, "kind"))
+        return if problem.len() > 0 { bs.json.error(problem) } else { DONE }
+    }
+    let thread = bs.debug_core.num(text(req, "thread"))
+    if thread == 0 { thread = c.st.thread }
+    if thread == 0 { return bs.json.error("No thread is selected") }
+    match command {
+        "frames" => bs.debug_inspect.frames(mut c, thread, whole(req, "start"), whole(req, "count"))
+        "locals" => bs.debug_inspect.locals(mut c, thread, whole(req, "frame"))
+        "children" => {
+            let object = bs.debug_core.num(text(req, "ref"))
+            if object == 0 { return bs.json.error("Nothing to expand") }
+            bs.debug_inspect.children(mut c, object, whole(req, "start"), whole(req, "count"))
+        }
+        "eval" => {
+            let source = text(req, "expression")
+            if bs.json.boolval(req, "compile") { return bs.debug_snippet.evaluate(mut c, thread, whole(req, "frame"), source) }
+            bs.debug_eval.evaluate(mut c, thread, whole(req, "frame"), source)
+        }
+        _ => bs.json.error("Unknown debug command")
+    }
+}
