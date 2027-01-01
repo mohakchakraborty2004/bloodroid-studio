@@ -351,4 +351,3 @@ data class Card(val title: String)
   assert.equal(lost.ok, false)
   assert.match(lost.log, /google-services\.json has no client for the package com\.example\.multi\.other\.debug/)
 })
-
