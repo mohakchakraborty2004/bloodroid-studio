@@ -496,7 +496,7 @@ fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
     if !unclear.is_empty() { return unclear }
     let first = admit(mut g, mods[app])
     if !first.is_empty() { return first }
-    // admit can append transitive dependencies as we walk the graph.
+    // Each admitted project may add more dependencies to visit.
     let at: u64 = 0
     while at < g.paths.len() {
         let deps = items(bs.json.field(g.models[at], "dependencies"))
