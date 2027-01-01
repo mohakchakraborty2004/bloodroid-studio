@@ -1,0 +1,1732 @@
+namespace bs.gradle_model
+
+// Declarative reader for Gradle build scripts. It understands the fixed
+// vocabulary below and records a reason for everything else. No script,
+// plugin or expression is ever executed.
+pub struct Val { pub kind: i32, pub s: str, pub items: Vec<str>, pub flag: i32 }
+
+// kind: 0 unknown (s explains), 1 text, 3 boolean, 4 null, 5 list, 6 project,
+// 7 library "group:name:version", 9 files (flag is the call), 10 bundle,
+// 11 plugin "id:version", 13 map as key/value pairs.
+
+pub struct Env {
+    pub root: str,
+    pub pk: Vec<str>, pub pv: Vec<str>,
+    pub xk: Vec<str>, pub xv: Vec<str>,
+    pub cats: Vec<bs.gradle_toml.Catalog>,
+    pub paths: Vec<str>, pub dirs: Vec<str>, pub files: Vec<str>,
+    pub accessors: bool,
+    pub builds: Vec<str>,
+    pub conv: Vec<str>, pub conv_from: Vec<str>,
+    pub inputs: Vec<str>, pub texts: Vec<str>,
+    pub global: Vec<str>,
+    pub name: str,
+}
+
+pub struct Mod {
+    pub path: str, pub dir: str, pub file: str,
+    pub plugins: Vec<str>, pub reasons: Vec<str>,
+    pub keys: Vec<str>, pub vals: Vec<str>,
+    pub types: Vec<str>, pub flavors: Vec<str>, pub dims: Vec<str>,
+    pub fscope: Vec<str>, pub fkind: Vec<str>, pub ftype: Vec<str>, pub fname: Vec<str>, pub fvalue: Vec<str>,
+    pub dconf: Vec<str>, pub djson: Vec<str>,
+    pub sname: Vec<str>, pub stype: Vec<str>, pub sop: Vec<str>, pub spath: Vec<str>,
+    pub vk: Vec<str>, pub vv: Vec<str>,
+    pub blocks: Vec<str>, pub block_why: Vec<str>,
+    // Reasons that can reach other projects when this is the root project.
+    pub wide: Vec<str>, pub confined: bool,
+    pub depth: i32,
+}
+
+pub fn new_module(path: str, dir: str, file: str) -> Mod {
+    Mod { path: path.clone(), dir: dir.clone(), file: file.clone(), plugins: [], reasons: [], keys: [], vals: [],
+        types: [], flavors: [], dims: [], fscope: [], fkind: [], ftype: [],
+        fname: [], fvalue: [], dconf: [], djson: [], sname: [], stype: [],
+        sop: [], spath: [], vk: [], vv: [], blocks: [], block_why: [], wide: [], confined: false, depth: 0 }
+}
+
+@overflow(wrap)
+pub fn byte(s: str, i: u64) -> i32 { bs.text.byte(s, i) }
+pub fn len(s: str) -> u64 { s.len() }
+pub fn sub(s: str, a: u64, b: u64) -> str { bs.text.sub(s, a, b) }
+pub fn cat(a: str, b: str, c: str) -> str { bs.json.cat(a, b, c) }
+pub fn find(s: str, start: u64, needle: str) -> u64 { bs.text.find(s, start, needle) }
+fn computed() -> str { "<computed>" }
+
+pub fn word(list: str, w: str) -> bool { len(w) > 0 && list.contains(cat(" ", w, " ")) }
+
+pub fn tail(s: str) -> str {
+    let i = len(s)
+    while i > 0 && byte(s, i - 1) != 46 { i -= 1 }
+    sub(s, i, len(s))
+}
+
+pub fn lead(s: str) -> str { sub(s, 0, find(s, 0, ".")) }
+
+pub fn rest(s: str) -> str {
+    let i = find(s, 0, ".")
+    if i >= len(s) { return "" }
+    sub(s, i + 1, len(s))
+}
+
+fn upper(c: i32) -> bool { c >= 65 && c <= 90 }
+
+fn lower_first(s: str) -> str {
+    if !upper(byte(s, 0)) { return s.clone() }
+    let out = ""
+    bs.text.put(mut out, (byte(s, 0) + 32))
+    out.push(sub(s, 1, len(s)))
+    out
+}
+
+@overflow(wrap)
+fn upper_first(s: str) -> str {
+    let c = byte(s, 0)
+    if c < 97 || c > 122 { return s.clone() }
+    let out = ""
+    bs.text.put(mut out, (c - 32))
+    out.push(sub(s, 1, len(s)))
+    out
+}
+
+pub fn has(list: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == s { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn unique(mut list: Vec<str>, s: str) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == s { return }
+        i += 1
+    }
+    list.push(s.clone())
+}
+
+pub fn set(mut keys: Vec<str>, mut vals: Vec<str>, k: str, v: str) {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == k { vals[i] = v.clone(); return }
+        i += 1
+    }
+    keys.push(k.clone())
+    vals.push(v.clone())
+}
+
+pub fn index(keys: Vec<str>, k: str) -> u64 {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == k { return i }
+        i += 1
+    }
+    keys.len()
+}
+
+pub fn get(keys: Vec<str>, vals: Vec<str>, k: str) -> str {
+    let i = index(keys, k)
+    if i == keys.len() { return "" }
+    vals[i].clone()
+}
+
+pub fn val(kind: i32, s: str) -> Val { Val { kind: kind, s: s.clone(), items: [], flag: 0 } }
+pub fn scalar(v: Val) -> bool { v.kind == 1 || v.kind == 3 }
+
+fn kts(sc: bs.gradle_syntax.Script) -> bool { sc.file.ends_with(".kts") }
+pub fn kind(sc: bs.gradle_syntax.Script, n: u64) -> i32 { sc.nodes[n].kind }
+pub fn text(sc: bs.gradle_syntax.Script, n: u64) -> str { bs.gradle_syntax.text(sc, n) }
+pub fn child(sc: bs.gradle_syntax.Script, n: u64, i: u64) -> u64 { bs.gradle_syntax.child(sc, n, i) }
+pub fn count(sc: bs.gradle_syntax.Script, n: u64) -> u64 { bs.gradle_syntax.count(sc, n) }
+
+// "libs.versions.kotlin" for a chain of plain names, otherwise "".
+pub fn path(sc: bs.gradle_syntax.Script, n: u64) -> str {
+    let k = kind(sc, n)
+    if k == 4 { return text(sc, n) }
+    if k == 5 {
+        let base = path(sc, child(sc, n, 0))
+        if len(base) == 0 { return "" }
+        return cat(base, ".", text(sc, n))
+    }
+    ""
+}
+
+pub fn leftmost(sc: bs.gradle_syntax.Script, node: u64) -> str {
+    let n = node
+    while true {
+        let k = kind(sc, n)
+        if (k == 5 || k == 6 || k == 14 || k == 10) && child(sc, n, 0) != 0 { n = child(sc, n, 0) }
+        else { break }
+    }
+    if kind(sc, n) == 4 { return text(sc, n) }
+    ""
+}
+
+// What a statement sets or calls: `defaultConfig.minSdk`, `java.srcDirs`.
+pub fn head(sc: bs.gradle_syntax.Script, st: u64) -> str {
+    let n = child(sc, st, 0)
+    if kind(sc, st) != 6 && kind(sc, st) != 10 { n = st }
+    if kind(sc, n) == 14 { n = child(sc, n, 0) }
+    if kind(sc, n) == 2 { return text(sc, n) }
+    path(sc, n)
+}
+
+pub fn why(mut m: Mod, sc: bs.gradle_syntax.Script, n: u64, what: str) {
+    if m.reasons.len() >= 16 { return }
+    let place = cat(sc.file, " line ", bs.text.int(sc.nodes[n].line))
+    unique(mut m.reasons, cat(place, ": ", what))
+    if !m.confined { unique(mut m.wide, cat(place, ": ", what)) }
+}
+
+pub fn quoted(sc: bs.gradle_syntax.Script, n: u64) -> str {
+    cat("`", bs.gradle_syntax.snippet(sc, n), "`")
+}
+
+pub fn blame(mut m: Mod, sc: bs.gradle_syntax.Script, n: u64, label: str, v: Val) {
+    if len(v.s) > 0 { why(mut m, sc, n, cat(label, " needs Gradle: ", v.s)) }
+    else { why(mut m, sc, n, cat(label, " is computed by ", quoted(sc, n))) }
+}
+
+fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < len(s) {
+        let c = byte(s, i)
+        if c == 92 && i + 1 < len(s) {
+            i += 1
+            let d = byte(s, i)
+            if d == 110 { bs.text.put(mut out, 10) }
+            else if d == 116 { bs.text.put(mut out, 9) }
+            else if d == 114 { bs.text.put(mut out, 13) }
+            else { bs.text.put(mut out, d) }
+        } else { bs.text.put(mut out, c) }
+        i += 1
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn stored(name: str, value: str) -> Val {
+    if value == computed() { return val(0, cat("'", name, "' is computed by code")) }
+    if value.starts_with("<dep ") && byte(value, 6) == 32 {
+        let end = find(value, 7, "> ")
+        let out = val(byte(value, 5) - 48, sub(value, end + 2, len(value)))
+        let flag: i32 = 0
+        let i: u64 = 7
+        while i < end { flag = flag * 10 + byte(value, i) - 48; i += 1 }
+        out.flag = flag
+        return out
+    }
+    val(1, value)
+}
+
+pub fn lookup(mut m: Mod, mut e: Env, name: str) -> Val {
+    let i = index(m.vk, name)
+    if i < m.vk.len() { return stored(name, m.vv[i]) }
+    i = index(e.xk, name)
+    if i < e.xk.len() { return stored(name, e.xv[i]) }
+    i = index(e.pk, name)
+    if i < e.pk.len() { return val(1, e.pv[i]) }
+    val(0, cat("'", name, "' is not defined in the build scripts"))
+}
+
+pub fn define(mut m: Mod, mut e: Env, name: str, v: Val, shared: bool) {
+    let value = computed()
+    if scalar(v) { value = v.s.clone() }
+    if v.kind == 6 || v.kind == 7 {
+        value = cat(cat("<dep ", bs.text.int(v.kind), " "), bs.text.int(v.flag), cat("> ", v.s, ""))
+    }
+    if v.kind == 13 {
+        let i: u64 = 0
+        while i + 1 < v.items.len() {
+            let key = cat(name, ".", v.items[i])
+            set(mut m.vk, mut m.vv, key, v.items[i + 1])
+            if shared && m.path == ":" { set(mut e.xk, mut e.xv, key, v.items[i + 1]) }
+            i += 2
+        }
+    }
+    set(mut m.vk, mut m.vv, name, value)
+    if shared && m.path == ":" { set(mut e.xk, mut e.xv, name, value) }
+}
+
+fn java_version(s: str) -> str {
+    let v = s.clone()
+    if v.starts_with("VERSION_") { v = sub(v, 8, len(v)) }
+    if v.starts_with("JVM_") { v = sub(v, 4, len(v)) }
+    v = bs.text.replace(v, "_", ".")
+    if len(v) == 1 && byte(v, 0) >= 49 && byte(v, 0) <= 57 { return bs.text.cat2("1.", v) }
+    if v == "10" { return "1.10" }
+    v.clone()
+}
+
+// `projects.core.dataTest` names the project `:core:data-test`.
+@overflow(wrap)
+fn accessor(mut e: Env, wanted: str) -> str {
+    let i: u64 = 0
+    while i < e.paths.len() {
+        let p = e.paths[i]
+        let out = ""
+        let j: u64 = 1
+        let raise = false
+        while j < len(p) {
+            let c = byte(p, j)
+            if c == 58 { bs.text.put(mut out, 46) }
+            else if c == 45 || c == 95 { raise = true }
+            else if raise && c >= 97 && c <= 122 { bs.text.put(mut out, (c - 32)); raise = false }
+            else { bs.text.put(mut out, c); raise = false }
+            j += 1
+        }
+        if out == wanted { return p.clone() }
+        i += 1
+    }
+    ""
+}
+
+fn resolve(mut m: Mod, mut e: Env, p: str) -> Val {
+    if word(" rootDir project.rootDir rootProject.rootDir rootProject.projectDir ", p) { return val(1, e.root) }
+    if word(" projectDir project.projectDir ", p) { return val(1, if len(m.dir) == 0 { e.root } else { bs.sys.join(e.root, m.dir) }) }
+    let first = lead(p)
+    let r = rest(p)
+    if (first == "rootProject" || first == "project") && len(rest(r)) > 0 {
+        first = lead(r)
+        r = rest(r)
+    }
+    let i: u64 = 0
+    while i < e.cats.len() {
+        if e.cats[i].name == first && len(r) > 0 {
+            if r.starts_with("versions.") {
+                let v = bs.gradle_toml.version(e.cats[i], sub(r, 9, len(r)))
+                if v == "<missing>" { return val(0, cat("the version catalog has no version '", sub(r, 9, len(r)), "'")) }
+                return val(1, v)
+            }
+            if r.starts_with("plugins.") {
+                let v = bs.gradle_toml.plugin(e.cats[i], sub(r, 8, len(r)))
+                if len(v) == 0 { return val(0, cat("the version catalog has no plugin '", sub(r, 8, len(r)), "'")) }
+                return val(11, v)
+            }
+            if r.starts_with("bundles.") {
+                let out = val(10, "")
+                if !bs.gradle_toml.bundle(e.cats[i], sub(r, 8, len(r)), mut out.items) {
+                    return val(0, cat("the version catalog has no bundle '", sub(r, 8, len(r)), "'"))
+                }
+                return out
+            }
+            let v = bs.gradle_toml.library(e.cats[i], r)
+            if len(v) == 0 { return val(0, cat("the version catalog has no library '", r, "'")) }
+            return val(7, v)
+        }
+        i += 1
+    }
+    if first == "projects" && e.accessors && len(r) > 0 {
+        let target = accessor(mut e, r)
+        if len(target) > 0 { return val(6, target) }
+        return val(0, cat("no included project matches 'projects.", r, "'"))
+    }
+    if first == "JavaVersion" || first == "JvmTarget" || p.contains(".JvmTarget.JVM_") || p.contains(".JavaVersion.VERSION_") {
+        return val(1, java_version(tail(p)))
+    }
+    let name = p.clone()
+    while true {
+        let known = lookup(mut m, mut e, name)
+        if known.kind != 0 || known.s.contains("computed") { return known }
+        let l = lead(name)
+        if !word(" rootProject project ext extra properties ", l) || len(rest(name)) == 0 { break }
+        name = rest(name)
+    }
+    val(0, cat("'", p, "' is not defined in the build scripts"))
+}
+
+@overflow(wrap)
+fn interpolate(sc: bs.gradle_syntax.Script, n: u64, mut m: Mod, mut e: Env) -> Val {
+    let given = text(sc, n)
+    let out = ""
+    let i: u64 = 0
+    while i < len(given) {
+        let c = byte(given, i)
+        if c == 92 && i + 1 < len(given) {
+            out.push(unescape(sub(given, i, i + 2)))
+            i += 2
+            continue
+        }
+        if c != 36 { bs.text.put(mut out, c); i += 1; continue }
+        let inner = val(0, "")
+        if byte(given, i + 1) == 123 {
+            let end = i + 2
+            let depth: i32 = 1
+            while end < len(given) {
+                if byte(given, end) == 123 { depth += 1 }
+                if byte(given, end) == 125 { depth -= 1; if depth == 0 { break } }
+                end += 1
+            }
+            let part = bs.gradle_syntax.parse(sub(given, i + 2, end), sc.file)
+            let first = part.nodes[1].first
+            if first != 0 && part.nodes[first].next == 0 && m.depth < 8 {
+                m.depth += 1
+                inner = eval(part, first, mut m, mut e)
+                m.depth -= 1
+            }
+            i = end + 1
+        } else {
+            let end = i + 1
+            while true {
+                let d = byte(given, end)
+                let name = (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || d == 95 || (d >= 48 && d <= 57 && end > i + 1)
+                // Groovy also follows properties: "$versions.kotlin".
+                let dot = d == 46 && !kts(sc) && end > i + 1 && byte(given, end + 1) >= 97 && byte(given, end + 1) <= 122
+                if name || dot { end += 1 } else { break }
+            }
+            if end == i + 1 { bs.text.put(mut out, 36); i += 1; continue }
+            inner = resolve(mut m, mut e, sub(given, i + 1, end))
+            i = end
+        }
+        if !scalar(inner) {
+            if len(inner.s) == 0 || inner.kind != 0 { return val(0, "") }
+            return inner
+        }
+        out.push(inner.s)
+    }
+    val(1, out)
+}
+
+@overflow(wrap)
+fn number(sc: bs.gradle_syntax.Script, n: u64) -> str {
+    let t = bs.text.replace(text(sc, n), "_", "")
+    let last = byte(t, len(t) - 1)
+    if last == 76 || last == 108 { t = sub(t, 0, len(t) - 1) }
+    if sc.nodes[n].flag == 1 { return bs.text.cat2("-", t) }
+    t
+}
+
+pub fn named(sc: bs.gradle_syntax.Script, call: u64, name: str) -> u64 {
+    let c = child(sc, call, 1)
+    while c != 0 {
+        if kind(sc, c) == 9 && text(sc, c) == name { return child(sc, c, 0) }
+        c = sc.nodes[c].next
+    }
+    0
+}
+
+// The nth positional argument, skipping named ones and the trailing block.
+pub fn arg(sc: bs.gradle_syntax.Script, call: u64, at: u64) -> u64 {
+    let c = child(sc, call, 1)
+    let i: u64 = 0
+    while c != 0 {
+        let k = kind(sc, c)
+        if k != 9 && k != 1 {
+            if i == at { return c }
+            i += 1
+        }
+        c = sc.nodes[c].next
+    }
+    0
+}
+
+pub fn body(sc: bs.gradle_syntax.Script, call: u64) -> u64 {
+    if kind(sc, call) != 6 { return 0 }
+    let last = sc.nodes[call].last
+    if last != 0 && last != sc.nodes[call].first && kind(sc, last) == 1 { return last }
+    0
+}
+
+fn call(sc: bs.gradle_syntax.Script, n: u64, mut m: Mod, mut e: Env) -> Val {
+    let callee = child(sc, n, 0)
+    let ck = kind(sc, callee)
+    if ck != 4 && ck != 5 { return val(0, "") }
+    let name = text(sc, callee)
+    let recv = if ck == 5 { child(sc, callee, 0) } else { 0 }
+    let rp = if recv != 0 { path(sc, recv) } else { "" }
+    let a0 = arg(sc, n, 0)
+    let a1 = arg(sc, n, 1)
+    if recv != 0 && a0 == 0 && word(" get toInt toString toInteger toLong asProvider trim toBoolean getOrNull getAsString ", name) {
+        return eval(sc, recv, mut m, mut e)
+    }
+    if recv != 0 && a0 != 0 && (name == "getOrElse" || name == "orElse") {
+        let base = eval(sc, recv, mut m, mut e)
+        if base.kind != 0 { return base }
+        return eval(sc, a0, mut m, mut e)
+    }
+    if name == "project" && (recv == 0 || rp == "dependencies") {
+        let target = a0
+        if target == 0 { target = named(sc, n, "path") }
+        if target == 0 { return val(0, "") }
+        let p = eval(sc, target, mut m, mut e)
+        if !scalar(p) { return p }
+        let out = val(6, p.s)
+        let conf = if a1 != 0 { a1 } else { named(sc, n, "configuration") }
+        if conf != 0 {
+            let c = eval(sc, conf, mut m, mut e)
+            if !scalar(c) { return val(0, "") }
+            out.items.push(c.s)
+        }
+        return out
+    }
+    if (name == "platform" || name == "enforcedPlatform" || name == "testFixtures") && a0 != 0 &&
+       (recv == 0 || rp == "dependencies") {
+        let inner = eval(sc, a0, mut m, mut e)
+        if inner.kind == 1 { inner.kind = 7 }
+        if inner.kind != 7 && inner.kind != 6 { return inner }
+        inner.flag = inner.flag | (if name == "platform" { 1 } else if name == "enforcedPlatform" { 2 } else { 4 })
+        return inner
+    }
+    if name == "kotlin" && recv == 0 && a0 != 0 {
+        let lib = eval(sc, a0, mut m, mut e)
+        if !scalar(lib) { return lib }
+        let version = ""
+        if a1 != 0 {
+            let v = eval(sc, a1, mut m, mut e)
+            if !scalar(v) { return v }
+            version = v.s
+        }
+        return val(7, cat(bs.text.cat2("org.jetbrains.kotlin:kotlin-", lib.s), ":", version))
+    }
+    if word(" files fileTree ", name) && (recv == 0 || word(" project rootProject ", rp)) {
+        let out = val(9, name)
+        out.flag = n.to_i32()
+        return out
+    }
+    if word(" listOf mutableListOf setOf mutableSetOf arrayOf listOfNotNull arrayListOf ", name) && recv == 0 {
+        let out = val(5, "")
+        let c = child(sc, n, 1)
+        while c != 0 {
+            let item = eval(sc, c, mut m, mut e)
+            if !scalar(item) { return val(0, item.s) }
+            out.items.push(item.s)
+            c = sc.nodes[c].next
+        }
+        return out
+    }
+    if name == "mapOf" && recv == 0 {
+        let out = val(13, "")
+        let c = child(sc, n, 1)
+        while c != 0 {
+            let item = eval(sc, c, mut m, mut e)
+            if item.kind != 13 || item.items.len() != 2 { return val(0, "") }
+            out.items.push(item.items[0].clone())
+            out.items.push(item.items[1].clone())
+            c = sc.nodes[c].next
+        }
+        return out
+    }
+    if a0 != 0 && a1 == 0 && word(" JavaVersion JvmTarget JavaLanguageVersion Integer String ", rp) &&
+       word(" toVersion fromTarget of valueOf parseInt ", name) {
+        let v = eval(sc, a0, mut m, mut e)
+        if scalar(v) && !word(" Integer String ", rp) { return val(1, java_version(v.s)) }
+        return v
+    }
+    if a0 != 0 && recv == 0 && word(" release extra ", name) { return eval(sc, a0, mut m, mut e) }
+    let property = word(" findProperty property getProperty ", name) && (recv == 0 || word(" project rootProject ", rp))
+    let extra = name == "get" && word(" ext extra rootProject.ext rootProject.extra project.ext project.extra properties project.properties ", rp)
+    if a0 != 0 && (property || extra || name == "gradleProperty") {
+        let key = eval(sc, a0, mut m, mut e)
+        if !scalar(key) { return val(0, "") }
+        if name == "gradleProperty" {
+            let i = index(e.pk, key.s)
+            if i < e.pk.len() { return val(1, e.pv[i]) }
+            return val(0, cat("Gradle property '", key.s, "' is not set in gradle.properties"))
+        }
+        return lookup(mut m, mut e, key.s)
+    }
+    val(0, "")
+}
+
+pub fn eval(sc: bs.gradle_syntax.Script, n: u64, mut m: Mod, mut e: Env) -> Val {
+    if n == 0 { return val(0, "") }
+    let k = kind(sc, n)
+    if k == 2 {
+        if sc.nodes[n].flag == 1 { return interpolate(sc, n, mut m, mut e) }
+        return val(1, unescape(text(sc, n)))
+    }
+    if k == 3 { return val(1, number(sc, n)) }
+    if k == 4 {
+        let t = text(sc, n)
+        if sc.nodes[n].flag == 1 { return val(1, t) }
+        if t == "true" || t == "false" { return val(3, t) }
+        if t == "null" { return val(4, "") }
+        return lookup(mut m, mut e, t)
+    }
+    if k == 5 {
+        let p = path(sc, n)
+        if len(p) > 0 { return resolve(mut m, mut e, p) }
+        // libs.plugins.spotless.get().pluginId
+        if text(sc, n) == "pluginId" {
+            let inner = eval(sc, child(sc, n, 0), mut m, mut e)
+            if inner.kind == 11 { return val(1, sub(inner.s, 0, find(inner.s, 0, ":"))) }
+        }
+        return val(0, "")
+    }
+    if k == 6 { return call(sc, n, mut m, mut e) }
+    if k == 15 {
+        let a = eval(sc, child(sc, n, 0), mut m, mut e)
+        if !scalar(a) { return val(0, a.s) }
+        let b = eval(sc, child(sc, n, 1), mut m, mut e)
+        if !scalar(b) { return val(0, b.s) }
+        return val(1, bs.text.cat2(a.s, b.s))
+    }
+    if k == 12 && text(sc, n) == "to" {
+        let a = eval(sc, child(sc, n, 0), mut m, mut e)
+        let b = eval(sc, child(sc, n, 1), mut m, mut e)
+        if !scalar(a) || !scalar(b) { return val(0, "") }
+        let out = val(13, "")
+        out.items.push(a.s)
+        out.items.push(b.s)
+        return out
+    }
+    if k == 7 {
+        let out = val(5, "")
+        let c = sc.nodes[n].first
+        while c != 0 {
+            let item = eval(sc, c, mut m, mut e)
+            if !scalar(item) { return val(0, item.s) }
+            out.items.push(item.s)
+            c = sc.nodes[c].next
+        }
+        return out
+    }
+    if k == 8 {
+        let out = val(13, "")
+        let c = sc.nodes[n].first
+        while c != 0 {
+            let item = eval(sc, child(sc, c, 0), mut m, mut e)
+            if !scalar(item) { return val(0, item.s) }
+            out.items.push(text(sc, c))
+            out.items.push(item.s)
+            c = sc.nodes[c].next
+        }
+        return out
+    }
+    if k == 14 {
+        let base = path(sc, child(sc, n, 0))
+        let key = eval(sc, child(sc, n, 1), mut m, mut e)
+        if scalar(key) && word(" ext extra rootProject.ext rootProject.extra project.ext project.extra properties project.properties ", base) {
+            return lookup(mut m, mut e, key.s)
+        }
+    }
+    val(0, "")
+}
+
+// Plugins the reader understands, with the blocks each one adds. A known
+// plugin changes nothing in the model beyond what its block declares.
+fn plugin_blocks(id: str) -> str {
+    if id.starts_with("com.android.") {
+        if word(" com.android.application com.android.library com.android.test com.android.dynamic-feature ", id) { return " android " }
+        if id == "com.android.lint" { return " lint " }
+        return ""
+    }
+    if id == "org.jetbrains.kotlin.android" || id == "org.jetbrains.kotlin.jvm" { return " kotlin " }
+    if id == "org.jetbrains.kotlin.kapt" { return " kapt " }
+    if id == "org.jetbrains.kotlin.plugin.compose" { return " composeCompiler " }
+    if id == "org.jetbrains.kotlin.plugin.parcelize" || id == "org.jetbrains.kotlin.plugin.serialization" { return " " }
+    if id == "com.google.devtools.ksp" { return " ksp " }
+    if id == "com.google.dagger.hilt.android" { return " hilt " }
+    if id == "java" || id == "java-library" { return " java " }
+    if id == "androidx.navigation.safeargs" || id == "androidx.navigation.safeargs.kotlin" { return " " }
+    if id == "com.google.gms.google-services" { return " " }
+    if id == "androidx.room" { return " room " }
+    if id == "checkstyle" { return " checkstyle " }
+    if id == "maven-publish" { return " publishing " }
+    if id == "signing" { return " signing " }
+    if id == "jacoco" { return " jacoco " }
+    if id == "org.jlleitschuh.gradle.ktlint" { return " ktlint " }
+    if id == "io.gitlab.arturbosch.detekt" { return " detekt " }
+    if id == "com.diffplug.spotless" { return " spotless " }
+    if id == "com.github.ben-manes.versions" || id == "io.github.ben-manes.versions" { return " dependencyUpdates " }
+    if id == "nl.littlerobots.version-catalog-update" { return " versionCatalogUpdate " }
+    if id == "com.google.android.libraries.mapsplatform.secrets-gradle-plugin" { return " secrets " }
+    ""
+}
+
+// Plugins that shape what is built. Only these appear in the model: linters,
+// formatters and publishing are understood but never change it.
+pub fn known_plugins() -> str {
+    "com.android.application com.android.library com.android.test com.android.dynamic-feature com.android.lint org.jetbrains.kotlin.android org.jetbrains.kotlin.jvm org.jetbrains.kotlin.kapt org.jetbrains.kotlin.plugin.compose org.jetbrains.kotlin.plugin.parcelize org.jetbrains.kotlin.plugin.serialization com.google.devtools.ksp com.google.dagger.hilt.android java java-library androidx.navigation.safeargs androidx.navigation.safeargs.kotlin com.google.gms.google-services androidx.room"
+}
+
+pub fn listed(id: str) -> bool { word(cat(" ", known_plugins(), " "), id) }
+
+fn canonical(id: str) -> str {
+    if id == "kotlin-android" { return "org.jetbrains.kotlin.android" }
+    if id == "kotlin-kapt" { return "org.jetbrains.kotlin.kapt" }
+    if id == "kotlin-parcelize" { return "org.jetbrains.kotlin.plugin.parcelize" }
+    if id == "kotlin" { return "org.jetbrains.kotlin.jvm" }
+    if id == "kotlinx-serialization" { return "org.jetbrains.kotlin.plugin.serialization" }
+    if id == "dagger.hilt.android.plugin" { return "com.google.dagger.hilt.android" }
+    if id == "android" { return "com.android.application" }
+    if id == "android-library" { return "com.android.library" }
+    id.clone()
+}
+
+fn apply_plugin(mut m: Mod, mut e: Env, sc: bs.gradle_syntax.Script, n: u64, given: str) {
+    let id = canonical(given)
+    if len(plugin_blocks(id)) > 0 {
+        unique(mut m.plugins, id)
+        if id == "java-library" || id == "org.jetbrains.kotlin.jvm" { unique(mut m.plugins, "java") }
+        return
+    }
+    let i = index(e.conv, id)
+    if i < e.conv.len() {
+        why(mut m, sc, n, cat(cat("convention plugin '", id, "' from "), e.conv_from[i], " is build logic"))
+    } else if id == "org.jetbrains.kotlin.multiplatform" {
+        why(mut m, sc, n, "Kotlin Multiplatform plugin is not read natively")
+    } else { why(mut m, sc, n, cat("plugin '", id, "' is not understood by the native reader")) }
+}
+
+fn plugin_entry(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env) {
+    let n = st
+    let apply = true
+    // Groovy puts the infix chain inside the command call: id 'x' version '1' apply false.
+    let outer: u64 = 0
+    if kind(sc, n) == 6 && sc.nodes[n].flag == 1 && kind(sc, child(sc, n, 1)) == 12 {
+        outer = n
+        n = child(sc, n, 1)
+    }
+    while kind(sc, n) == 12 {
+        if text(sc, n) == "apply" && text(sc, child(sc, n, 1)) == "false" { apply = false }
+        n = child(sc, n, 0)
+    }
+    let id = val(0, "")
+    if outer != 0 || kind(sc, n) == 6 {
+        let call = if outer != 0 { outer } else { n }
+        let name = path(sc, child(sc, call, 0))
+        let a = if outer != 0 { n } else { arg(sc, call, 0) }
+        if a != 0 && word(" id alias kotlin ", name) {
+            id = eval(sc, a, mut m, mut e)
+            if name == "kotlin" && scalar(id) { id = val(1, bs.text.cat2("org.jetbrains.kotlin.", id.s)) }
+        }
+    } else if kind(sc, n) == 4 { id = val(1, text(sc, n)) }
+    if id.kind == 11 { id = val(1, sub(id.s, 0, find(id.s, 0, ":"))) }
+    if !scalar(id) {
+        blame(mut m, sc, st, "plugin", id)
+        return
+    }
+    if apply { apply_plugin(mut m, mut e, sc, st, id.s) }
+}
+
+// A property name without Kotlin's `is` or a setter prefix.
+@overflow(wrap)
+pub fn prop(name: str) -> str {
+    let p = tail(name)
+    if p == "set" || p == "add" || p == "addAll" || p == "put" || p == "putAll" {
+        p = tail(sub(name, 0, len(name) - len(p) - 1))
+    }
+    if p.starts_with("is") && upper(byte(p, 2)) { p = lower_first(sub(p, 2, len(p))) }
+    else if p.starts_with("set") && upper(byte(p, 3)) { p = lower_first(sub(p, 3, len(p))) }
+    if p == "minSdkVersion" { return "minSdk" }
+    if p == "targetSdkVersion" { return "targetSdk" }
+    if p == "compileSdkVersion" { return "compileSdk" }
+    p
+}
+
+fn value_node(sc: bs.gradle_syntax.Script, st: u64) -> u64 {
+    if kind(sc, st) == 10 { return child(sc, st, 1) }
+    arg(sc, st, 0)
+}
+
+fn store(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env, key: str, label: str) {
+    let v = eval(sc, value_node(sc, st), mut m, mut e)
+    if v.kind == 4 { return }
+    if !scalar(v) { blame(mut m, sc, st, label, v); return }
+    set(mut m.keys, mut m.vals, key, v.s)
+}
+
+fn field(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env, scope: str, what: str) {
+    let a = eval(sc, arg(sc, st, 0), mut m, mut e)
+    let b = eval(sc, arg(sc, st, 1), mut m, mut e)
+    let c = eval(sc, arg(sc, st, 2), mut m, mut e)
+    if !scalar(a) || !scalar(b) { why(mut m, sc, st, cat(what, " is computed by ", quoted(sc, st))); return }
+    if !scalar(c) { blame(mut m, sc, st, cat(what, " ", b.s), c); return }
+    let i: u64 = 0
+    while i < m.fname.len() {
+        if m.fscope[i] == scope && m.fkind[i] == what && m.fname[i] == b.s {
+            m.ftype[i] = a.s
+            m.fvalue[i] = c.s
+            return
+        }
+        i += 1
+    }
+    m.fscope.push(scope.clone())
+    m.fkind.push(what.clone())
+    m.ftype.push(a.s)
+    m.fname.push(b.s)
+    m.fvalue.push(c.s)
+}
+
+fn ignored_variant(p: str) -> bool {
+    word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
+}
+
+// defaultConfig and product flavors share these properties.
+fn variant(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env, prefix: str, scope: str, label: str) {
+    let p = prop(h)
+    let first = prop(lead(h))
+    if word(" applicationId minSdk targetSdk versionCode versionName applicationIdSuffix versionNameSuffix dimension ", p) && !h.contains(".") {
+        store(sc, st, mut m, mut e, bs.text.cat2(prefix, p), cat(label, ".", p))
+        return
+    }
+    if p == "buildConfigField" || p == "resValue" { field(sc, st, mut m, mut e, scope, p); return }
+    if first == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if ignored_variant(first) || ignored_variant(p) { return }
+    why(mut m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)))
+}
+
+fn init_with(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, name: str) {
+    let a = arg(sc, st, 0)
+    let from = ""
+    if kind(sc, a) == 4 || kind(sc, a) == 5 { from = tail(path(sc, a)) }
+    if kind(sc, a) == 6 && kind(sc, arg(sc, a, 0)) == 2 { from = text(sc, arg(sc, a, 0)) }
+    if kind(sc, a) == 14 && kind(sc, child(sc, a, 1)) == 2 { from = text(sc, child(sc, a, 1)) }
+    // debug and release always exist, declared or not.
+    if len(from) == 0 || (!has(m.types, from) && !word(" debug release ", from)) {
+        why(mut m, sc, st, cat("initWith source is not a declared build type: ", quoted(sc, st), ""))
+        return
+    }
+    let src = cat("bt.", from, ".")
+    let dst = cat("bt.", name, ".")
+    if from == "debug" && len(get(m.keys, m.vals, "bt.debug.debuggable")) == 0 {
+        set(mut m.keys, mut m.vals, bs.text.cat2(dst, "debuggable"), "true")
+    }
+    let n = m.keys.len()
+    let i: u64 = 0
+    while i < n {
+        if m.keys[i].starts_with(src) {
+            let key = bs.text.cat2(dst, sub(m.keys[i], len(src), len(m.keys[i])))
+            let value = m.vals[i].clone()
+            set(mut m.keys, mut m.vals, key, value)
+        }
+        i += 1
+    }
+    let scope = bs.text.cat2("buildType:", from)
+    let target = bs.text.cat2("buildType:", name)
+    let fields = m.fname.len()
+    i = 0
+    while i < fields {
+        if m.fscope[i] == scope {
+            m.fscope.push(target.clone())
+            m.fkind.push(m.fkind[i].clone())
+            m.ftype.push(m.ftype[i].clone())
+            m.fname.push(m.fname[i].clone())
+            m.fvalue.push(m.fvalue[i].clone())
+        }
+        i += 1
+    }
+}
+
+fn build_type(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env, name: str) {
+    let p = prop(h)
+    let label = bs.text.cat2("buildTypes.", name)
+    if word(" minifyEnabled shrinkResources debuggable applicationIdSuffix versionNameSuffix ", p) {
+        store(sc, st, mut m, mut e, cat(cat("bt.", name, "."), p, ""), cat(label, ".", p))
+        return
+    }
+    if p == "initWith" { init_with(sc, st, mut m, name); return }
+    if p == "buildConfigField" || p == "resValue" { field(sc, st, mut m, mut e, bs.text.cat2("buildType:", name), p); return }
+    if prop(lead(h)) == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if ignored_variant(prop(lead(h))) || ignored_variant(p) || p == "postprocessing" { return }
+    why(mut m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)))
+}
+
+fn add_type(mut m: Mod, name: str) {
+    if has(m.types, name) { return }
+    m.types.push(name.clone())
+}
+
+// `release { }`, `create("staging") { }`, `getByName("debug") { }` or
+// `val staging by creating { }`. Returns the element name or "".
+fn element(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env) -> str {
+    if kind(sc, st) == 11 && sc.nodes[st].flag == 1 {
+        let how = leftmost(sc, child(sc, st, 0))
+        if word(" getting creating registering existing ", how) { return text(sc, st) }
+        return ""
+    }
+    if kind(sc, st) != 6 { return "" }
+    let name = path(sc, child(sc, st, 0))
+    if word(" create getByName named register maybeCreate ", name) {
+        let v = eval(sc, arg(sc, st, 0), mut m, mut e)
+        if scalar(v) && arg(sc, st, 1) == 0 { return v.s }
+        return ""
+    }
+    if word(" all configureEach forEach each whenObjectAdded matching withType ", name) || name.contains(".") { return "" }
+    if count(sc, st) == 2 && body(sc, st) != 0 { return name }
+    ""
+}
+
+fn element_body(sc: bs.gradle_syntax.Script, st: u64) -> u64 {
+    if kind(sc, st) == 11 { return body(sc, child(sc, st, 0)) }
+    body(sc, st)
+}
+
+fn source_dir(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env, name: str, kind_name: str) {
+    let p = tail(h)
+    let assign = kind(sc, st) == 10
+    let replace = (assign && sc.nodes[st].flag == 0) || p == "setSrcDirs" || p == "srcFile"
+    if p == "srcFile" || p == "srcDirs" || p == "srcDir" || p == "setSrcDirs" {
+        if replace {
+            m.sname.push(name.clone()); m.stype.push(kind_name.clone()); m.sop.push("="); m.spath.push("")
+        }
+        let c = if assign { child(sc, st, 1) } else { child(sc, st, 1) }
+        while c != 0 {
+            let v = eval(sc, c, mut m, mut e)
+            if scalar(v) {
+                m.sname.push(name.clone()); m.stype.push(kind_name.clone()); m.sop.push("+"); m.spath.push(v.s)
+            } else if v.kind == 5 {
+                let i: u64 = 0
+                while i < v.items.len() {
+                    m.sname.push(name.clone()); m.stype.push(kind_name.clone()); m.sop.push("+"); m.spath.push(v.items[i].clone())
+                    i += 1
+                }
+            } else {
+                blame(mut m, sc, st, cat(cat("sourceSets.", name, "."), kind_name, ""), v)
+                return
+            }
+            c = if assign { 0 } else { sc.nodes[c].next }
+        }
+        return
+    }
+    why(mut m, sc, st, cat(cat("sourceSets.", name, "."), h, cat(" is not understood: ", quoted(sc, st), "")))
+}
+
+fn source_kind(s: str) -> bool {
+    word(" java kotlin res assets aidl jniLibs resources renderscript shaders manifest baselineProfiles mlModels ", s)
+}
+
+fn source_set(sc: bs.gradle_syntax.Script, block: u64, mut m: Mod, mut e: Env, name: str) {
+    let st = sc.nodes[block].first
+    while st != 0 {
+        let h = head(sc, st)
+        let k = lead(h)
+        if (kind(sc, st) == 6 || kind(sc, st) == 10) && source_kind(k) {
+            let inner = body(sc, st)
+            if inner != 0 && !h.contains(".") {
+                let s2 = sc.nodes[inner].first
+                while s2 != 0 {
+                    let h2 = head(sc, s2)
+                    if len(h2) > 0 && (kind(sc, s2) == 6 || kind(sc, s2) == 10) { source_dir(sc, s2, h2, mut m, mut e, name, k) }
+                    else { why(mut m, sc, s2, cat("sourceSets.", name, cat(" has logic: ", quoted(sc, s2), ""))) }
+                    s2 = sc.nodes[s2].next
+                }
+            } else { source_dir(sc, st, h, mut m, mut e, name, k) }
+        } else { why(mut m, sc, st, cat("sourceSets.", name, cat(" has logic: ", quoted(sc, st), ""))) }
+        st = sc.nodes[st].next
+    }
+}
+
+fn java_level(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env, key: str, label: str) {
+    let v = eval(sc, value_node(sc, st), mut m, mut e)
+    if !scalar(v) { blame(mut m, sc, st, label, v); return }
+    set(mut m.keys, mut m.vals, key, java_version(v.s))
+}
+
+fn ignored_android(p: str) -> bool {
+    word(" lint lintOptions packaging packagingOptions testOptions signingConfigs composeOptions androidResources aaptOptions dexOptions dependenciesInfo bundle splits publishing adbOptions installation buildToolsVersion ndkVersion testNamespace testBuildType useLibrary enableKotlin resourcePrefix experimentalProperties dynamicFeatures assetPacks privacySandbox testFixtures compileSdkExtension targetProjectPath ", p)
+}
+
+// scope: 0 script, 1 android, 2 defaultConfig, 3 buildTypes, 4 build type,
+// 5 productFlavors, 6 flavor, 7 buildFeatures, 8 compileOptions,
+// 9 Kotlin options, 10 sourceSets, 12 dependencies, 13 plugins,
+// 14 kotlin, 15 java, 16 ext, 17 java toolchain, 18 binding.
+@overflow(wrap)
+pub fn run(sc: bs.gradle_syntax.Script, block: u64, scope: i32, name: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    if block == 0 { return }
+    if sc.nodes[block].flag != 0 { why(mut m, sc, block, cat("block with parameters is code: ", quoted(sc, block), "")); return }
+    m.depth += 1
+    let st = sc.nodes[block].first
+    while st != 0 && m.depth < 40 {
+        statement(sc, st, scope, name, mut m, mut e)
+        st = sc.nodes[st].next
+    }
+    m.depth -= 1
+}
+
+fn code_kind(sc: bs.gradle_syntax.Script, st: u64) -> str {
+    let t = text(sc, st)
+    if t.starts_with("if") { return "conditional logic" }
+    if t.starts_with("for") || t.starts_with("while") || t.starts_with("do") { return "a loop" }
+    if t.starts_with("try") { return "a try block" }
+    "custom code"
+}
+
+fn declares(sc: bs.gradle_syntax.Script, st: u64) -> bool {
+    let t = text(sc, st)
+    t.starts_with("fun ") || t.starts_with("class ") || t.starts_with("object ") || t.starts_with("interface ") ||
+        t.starts_with("enum ") || t.starts_with("data class") || t.starts_with("private fun") || t.starts_with("typealias") ||
+        (t.starts_with("def ") && find(t, 0, "(") < find(t, 0, "=") && find(t, 0, "(") < find(t, 0, "\n"))
+}
+
+fn statement(sc: bs.gradle_syntax.Script, st: u64, scope: i32, name: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let k = kind(sc, st)
+    if k == 13 {
+        // A function or class does nothing until something calls it.
+        if declares(sc, st) { return }
+        if scope == 12 { why(mut m, sc, st, cat("dependencies are chosen by ", code_kind(sc, st), cat(": ", quoted(sc, st), ""))) }
+        else { why(mut m, sc, st, cat(code_kind(sc, st), ": ", quoted(sc, st))) }
+        return
+    }
+    if k == 11 {
+        if scope == 3 || scope == 5 || scope == 10 {
+            let item = element(sc, st, mut m, mut e)
+            if len(item) > 0 { container(sc, st, scope, item, mut m, mut e); return }
+        }
+        if sc.nodes[st].flag == 1 {
+            // `val x: String by project` reads a Gradle property.
+            let from = path(sc, child(sc, st, 0))
+            if from == "project" || from == "settings" || from == "rootProject.extra" || from == "extra" {
+                let v = lookup(mut m, mut e, text(sc, st))
+                define(mut m, mut e, text(sc, st), v, false)
+                return
+            }
+        }
+        let v = eval(sc, child(sc, st, 0), mut m, mut e)
+        define(mut m, mut e, text(sc, st), v, sc.nodes[st].flag == 1)
+        return
+    }
+    if scope == 13 { plugin_entry(sc, st, mut m, mut e); return }
+    if k != 6 && k != 10 {
+        why(mut m, sc, st, cat("statement is not declarative: ", quoted(sc, st), ""))
+        return
+    }
+    let h = head(sc, st)
+    if scope == 12 { dependency(sc, st, h, mut m, mut e); return }
+    if len(h) == 0 {
+        script(sc, st, h, mut m, mut e)
+        return
+    }
+    if scope == 0 { script(sc, st, h, mut m, mut e) }
+    else if scope == 1 { android(sc, st, h, mut m, mut e) }
+    else if scope == 2 { variant(sc, st, h, mut m, mut e, "dc.", "defaultConfig", "defaultConfig") }
+    else if scope == 3 || scope == 5 || scope == 10 {
+        let item = element(sc, st, mut m, mut e)
+        if len(item) > 0 { container(sc, st, scope, item, mut m, mut e) }
+        else if scope == 10 && source_kind(lead(rest(h))) && len(rest(rest(h))) > 0 {
+            source_dir(sc, st, rest(h), mut m, mut e, lead(h), lead(rest(h)))
+        } else {
+            let what = if scope == 3 { "buildTypes" } else if scope == 5 { "productFlavors" } else { "sourceSets" }
+            why(mut m, sc, st, cat(what, " are configured by code: ", quoted(sc, st)))
+        }
+    }
+    else if scope == 4 { build_type(sc, st, h, mut m, mut e, name) }
+    else if scope == 6 { variant(sc, st, h, mut m, mut e, cat("fl.", name, "."), bs.text.cat2("flavor:", name), bs.text.cat2("productFlavors.", name)) }
+    else if scope == 7 {
+        let v = eval(sc, value_node(sc, st), mut m, mut e)
+        if v.kind != 3 && !(v.kind == 1 && (v.s == "true" || v.s == "false")) { blame(mut m, sc, st, bs.text.cat2("buildFeatures.", prop(h)), v) }
+        else { set(mut m.keys, mut m.vals, bs.text.cat2("bf.", prop(h)), v.s) }
+    }
+    else if scope == 8 {
+        let p = prop(h)
+        if p == "sourceCompatibility" || p == "targetCompatibility" { java_level(sc, st, mut m, mut e, bs.text.cat2("co.", p), bs.text.cat2("compileOptions.", p)) }
+        else if p == "coreLibraryDesugaringEnabled" { store(sc, st, mut m, mut e, "co.desugar", "compileOptions.coreLibraryDesugaringEnabled") }
+        else if !word(" encoding incremental ", p) { why(mut m, sc, st, cat("compileOptions.", h, " is not understood")) }
+    }
+    else if scope == 9 {
+        let p = prop(h)
+        if p == "jvmTarget" { java_level(sc, st, mut m, mut e, "kt.jvmTarget", "Kotlin jvmTarget") }
+        else if !word(" freeCompilerArgs allWarningsAsErrors languageVersion apiVersion optIn suppressWarnings progressiveMode javaParameters moduleName extraWarnings ", p) {
+            why(mut m, sc, st, cat("Kotlin option ", h, " is not understood"))
+        }
+    }
+    else if scope == 14 {
+        let p = prop(h)
+        if p == "jvmToolchain" {
+            let v = eval(sc, value_node(sc, st), mut m, mut e)
+            if scalar(v) { set(mut m.keys, mut m.vals, "java.toolchain", v.s) }
+            else { why(mut m, sc, st, cat("Kotlin toolchain is configured by code: ", quoted(sc, st), "")) }
+        }
+        else if h == "compilerOptions" { run(sc, body(sc, st), 9, "", mut m, mut e) }
+        else if h.starts_with("compilerOptions.") { statement_at(sc, st, 9, rest(h), mut m, mut e) }
+        else if !word(" explicitApi explicitApiWarning ", p) { why(mut m, sc, st, cat("kotlin.", h, cat(" is not understood: ", quoted(sc, st), ""))) }
+    }
+    else if scope == 15 {
+        let p = prop(h)
+        if p == "sourceCompatibility" || p == "targetCompatibility" { java_level(sc, st, mut m, mut e, bs.text.cat2("java.", p), bs.text.cat2("java.", p)) }
+        else if h == "toolchain" { run(sc, body(sc, st), 17, "", mut m, mut e) }
+        else if prop(h) == "languageVersion" { java_level(sc, st, mut m, mut e, "java.toolchain", "java.toolchain") }
+        else if !word(" withSourcesJar withJavadocJar ", p) { why(mut m, sc, st, cat("java.", h, " is not understood")) }
+    }
+    else if scope == 17 {
+        if prop(h) == "languageVersion" { java_level(sc, st, mut m, mut e, "java.toolchain", "java.toolchain") }
+        else if !word(" vendor implementation ", prop(h)) { why(mut m, sc, st, cat("java.toolchain.", h, " is not understood")) }
+    }
+    else if scope == 16 {
+        if k == 10 {
+            let v = eval(sc, child(sc, st, 1), mut m, mut e)
+            define(mut m, mut e, h, v, true)
+        } else if k == 6 && h == "set" && arg(sc, st, 1) != 0 {
+            let key = eval(sc, arg(sc, st, 0), mut m, mut e)
+            let v = eval(sc, arg(sc, st, 1), mut m, mut e)
+            if scalar(key) { define(mut m, mut e, key.s, v, true) }
+        } else { why(mut m, sc, st, cat("ext block has logic: ", quoted(sc, st), "")) }
+    }
+    else if scope == 18 {
+        if prop(h) == "enabled" || prop(h) == "enable" { store(sc, st, mut m, mut e, bs.text.cat2("bf.", name), bs.text.cat2(name, ".enabled")) }
+        else if !word(" addKtx addDefaultAdapters version ", prop(h)) { why(mut m, sc, st, cat(name, ".", cat(h, " is not understood", ""))) }
+    }
+}
+
+// Re-enter a scope for dotted statements such as `defaultConfig.minSdk = 21`.
+fn statement_at(sc: bs.gradle_syntax.Script, st: u64, scope: i32, h: str, mut m: Mod, mut e: Env) {
+    if scope == 2 { variant(sc, st, h, mut m, mut e, "dc.", "defaultConfig", "defaultConfig") }
+    else if scope == 7 {
+        let v = eval(sc, value_node(sc, st), mut m, mut e)
+        if v.kind != 3 { blame(mut m, sc, st, bs.text.cat2("buildFeatures.", prop(h)), v) }
+        else { set(mut m.keys, mut m.vals, bs.text.cat2("bf.", prop(h)), v.s) }
+    }
+    else if scope == 8 {
+        let p = prop(h)
+        if p == "sourceCompatibility" || p == "targetCompatibility" { java_level(sc, st, mut m, mut e, bs.text.cat2("co.", p), bs.text.cat2("compileOptions.", p)) }
+        else if p == "coreLibraryDesugaringEnabled" { store(sc, st, mut m, mut e, "co.desugar", "compileOptions.coreLibraryDesugaringEnabled") }
+    }
+    else if scope == 9 {
+        if prop(h) == "jvmTarget" { java_level(sc, st, mut m, mut e, "kt.jvmTarget", "Kotlin jvmTarget") }
+    }
+}
+
+fn container(sc: bs.gradle_syntax.Script, st: u64, scope: i32, item: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let inner = element_body(sc, st)
+    if scope == 3 {
+        add_type(mut m, item)
+        run(sc, inner, 4, item, mut m, mut e)
+    } else if scope == 5 {
+        unique(mut m.flavors, item)
+        run(sc, inner, 6, item, mut m, mut e)
+    } else if inner != 0 {
+        if sc.nodes[inner].flag != 0 { why(mut m, sc, inner, "sourceSets block with parameters is code") }
+        else { source_set(sc, inner, mut m, mut e, item) }
+    }
+}
+
+fn dimensions(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env) {
+    if kind(sc, st) == 10 && sc.nodes[st].flag == 0 { m.dims.clear() }
+    let c = child(sc, st, 1)
+    while c != 0 {
+        let v = eval(sc, c, mut m, mut e)
+        if scalar(v) { unique(mut m.dims, v.s) }
+        else if v.kind == 5 {
+            let i: u64 = 0
+            while i < v.items.len() { unique(mut m.dims, v.items[i]); i += 1 }
+        } else { blame(mut m, sc, st, "flavorDimensions", v) }
+        c = if kind(sc, st) == 10 { 0 } else { sc.nodes[c].next }
+    }
+}
+
+fn android(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let first = lead(h)
+    let inner = body(sc, st)
+    let dotted = h.contains(".")
+    if first == "defaultConfig" { if dotted { statement_at(sc, st, 2, rest(h), mut m, mut e) } else { run(sc, inner, 2, "", mut m, mut e) }; return }
+    if h == "buildTypes" { run(sc, inner, 3, "", mut m, mut e); return }
+    if h == "productFlavors" { run(sc, inner, 5, "", mut m, mut e); return }
+    if first == "buildFeatures" { if dotted { statement_at(sc, st, 7, rest(h), mut m, mut e) } else { run(sc, inner, 7, "", mut m, mut e) }; return }
+    if first == "compileOptions" { if dotted { statement_at(sc, st, 8, rest(h), mut m, mut e) } else { run(sc, inner, 8, "", mut m, mut e) }; return }
+    if first == "kotlinOptions" { if dotted { statement_at(sc, st, 9, rest(h), mut m, mut e) } else { run(sc, inner, 9, "", mut m, mut e) }; return }
+    if h == "sourceSets" { run(sc, inner, 10, "", mut m, mut e); return }
+    if first == "sourceSets" && source_kind(lead(rest(rest(h)))) {
+        source_dir(sc, st, rest(rest(h)), mut m, mut e, lead(rest(h)), lead(rest(rest(h))))
+        return
+    }
+    if first == "dataBinding" || first == "viewBinding" {
+        if dotted {
+            if prop(h) == "enabled" || prop(h) == "enable" { store(sc, st, mut m, mut e, bs.text.cat2("bf.", first), h) }
+        } else { run(sc, inner, 18, first, mut m, mut e) }
+        return
+    }
+    let p = prop(h)
+    if p == "namespace" && !dotted { store(sc, st, mut m, mut e, "namespace", "namespace"); return }
+    if p == "compileSdk" && !dotted {
+        if inner != 0 {
+            // compileSdk { version = release(36) }
+            let s2 = sc.nodes[inner].first
+            while s2 != 0 {
+                if prop(head(sc, s2)) == "version" { store(sc, s2, mut m, mut e, "compileSdk", "compileSdk") }
+                else { why(mut m, sc, s2, cat("compileSdk block is not understood: ", quoted(sc, s2), "")) }
+                s2 = sc.nodes[s2].next
+            }
+            return
+        }
+        store(sc, st, mut m, mut e, "compileSdk", "compileSdk")
+        return
+    }
+    if p == "compileSdkPreview" { store(sc, st, mut m, mut e, "compileSdk", "compileSdk"); return }
+    if p == "compileSdkMinor" && !dotted { store(sc, st, mut m, mut e, "compileSdkMinor", "compileSdkMinor"); return }
+    if first == "flavorDimensions" { dimensions(sc, st, mut m, mut e); return }
+    if first == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if ignored_android(first) { return }
+    script(sc, st, h, mut m, mut e)
+}
+
+fn include_script(sc: bs.gradle_syntax.Script, st: u64, target: u64, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let v = eval(sc, target, mut m, mut e)
+    let file = ""
+    if scalar(v) { file = v.s }
+    let base = bs.sys.parent(sc.file)
+    if base == "." { base = "" }
+    if kind(sc, target) == 6 {
+        // rootProject.file("x.gradle") and file("x.gradle")
+        let callee = path(sc, child(sc, target, 0))
+        let inner = eval(sc, arg(sc, target, 0), mut m, mut e)
+        if scalar(inner) && (callee == "rootProject.file" || callee == "file" || callee == "project.file") {
+            file = inner.s
+            if callee == "rootProject.file" { base = "" }
+        }
+    }
+    if len(file) == 0 || file.contains("://") {
+        why(mut m, sc, st, cat("applied script cannot be located: ", quoted(sc, st), ""))
+        return
+    }
+    let rel = normalize(if file.starts_with("/") { file } else { bs.sys.join(base, file) }, e.root)
+    if len(rel) == 0 || m.depth > 12 {
+        why(mut m, sc, st, cat("applied script is outside the project: ", quoted(sc, st), ""))
+        return
+    }
+    let source = read(mut e, rel)
+    if len(source) == 0 {
+        why(mut m, sc, st, cat("applied script ", rel, " is missing or too large"))
+        return
+    }
+    let part = bs.gradle_syntax.parse(source, rel)
+    run(part, 1, 0, "", mut m, mut e)
+}
+
+// Resolve "." and ".." and return a path relative to the project root.
+pub fn normalize(path: str, root: str) -> str {
+    let parts: Vec<str> = []
+    let p = path.clone()
+    if p.starts_with(root) && byte(p, len(root)) == 47 { p = sub(p, len(root) + 1, len(p)) }
+    else if p.starts_with("/") { return "" }
+    let start: u64 = 0
+    while start <= len(p) {
+        let end = find(p, start, "/")
+        let part = sub(p, start, end)
+        if part == ".." {
+            if parts.len() == 0 { return "" }
+            parts.truncate(parts.len() - 1)
+        } else if len(part) > 0 && part != "." { parts.push(part) }
+        start = end + 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { bs.text.put(mut out, 47) }
+        out.push(parts[i])
+        i += 1
+    }
+    out
+}
+
+// Every file read is part of the cache key, present or not.
+pub fn read(mut e: Env, rel: str) -> str needs { bs.sys.Host } {
+    let i = index(e.inputs, rel)
+    if i < e.inputs.len() { return e.texts[i].clone() }
+    let full = bs.sys.join(e.root, rel)
+    let data = ""
+    if bs.sys.is_file(full) && !bs.sys.is_link(full) {
+        data = bs.sys.read(full, 2097153)
+        if len(data) > 2097152 { data = "" }
+    }
+    e.inputs.push(rel.clone())
+    e.texts.push(data.clone())
+    data
+}
+
+fn type_name(sc: bs.gradle_syntax.Script, n: u64) -> str {
+    if n == 0 { return "" }
+    let k = kind(sc, n)
+    if k == 4 || k == 5 { return tail(bs.text.replace(path(sc, n), ".class", "")) }
+    ""
+}
+
+// Task wiring is build logic. Only the two harmless template forms pass.
+fn extent(sc: bs.gradle_syntax.Script, n: u64) -> u64 {
+    let end = sc.nodes[n].b
+    let c = sc.nodes[n].first
+    while c != 0 {
+        let inner = extent(sc, c)
+        if inner > end { end = inner }
+        c = sc.nodes[c].next
+    }
+    end
+}
+
+// Root task logic stays in the root project unless it names other projects.
+@overflow(wrap)
+fn reaches_out(sc: bs.gradle_syntax.Script, st: u64) -> bool {
+    let start = sc.nodes[st].a
+    while start > 0 && byte(sc.s, start - 1) != 10 { start -= 1 }
+    let t = sub(sc.s, start, extent(sc, st))
+    t.contains("subprojects") || t.contains("allprojects") || t.contains("project(") || t.contains("gradle.") ||
+        t.contains("childProjects") || t.contains("getProject")
+}
+
+fn tasks(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod) {
+    m.confined = !reaches_out(sc, st)
+    task_logic(sc, st, mut m)
+    m.confined = false
+}
+
+fn task_logic(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod) {
+    let n = st
+    let what = ""
+    let ty = ""
+    let label = ""
+    while true {
+        let k = kind(sc, n)
+        if k == 6 {
+            let callee = child(sc, n, 0)
+            let name = if kind(sc, callee) == 5 || kind(sc, callee) == 4 { text(sc, callee) } else { "" }
+            if name == "task" {
+                let a = arg(sc, n, 0)
+                what = "register"
+                label = if kind(sc, a) == 6 { text(sc, child(sc, a, 0)) } else { text(sc, a) }
+            }
+            if word(" withType register create named ", name) {
+                what = name.clone()
+                let a = arg(sc, n, 0)
+                let b = arg(sc, n, 1)
+                if name == "withType" { ty = type_name(sc, a) }
+                else {
+                    if kind(sc, a) == 2 { label = text(sc, a) }
+                    ty = type_name(sc, b)
+                    if len(ty) == 0 && kind(sc, a) == 4 { ty = type_name(sc, a) }
+                }
+            }
+        }
+        if (k == 5 || k == 6 || k == 14 || k == 10) && child(sc, n, 0) != 0 { n = child(sc, n, 0) }
+        else { break }
+    }
+    if what == "withType" && word(" Test Javadoc ", ty) { return }
+    // Reports of the dependency update plugins do not shape a build.
+    if what == "named" && word(" dependencyUpdates versionCatalogUpdate ", label) { return }
+    if what == "withType" && word(" DependencyUpdatesTask ", ty) { return }
+    if (what == "register" || what == "create") && (ty == "Delete" || label == "clean") { return }
+    if what == "withType" && len(ty) > 0 { why(mut m, sc, st, cat(cat("build logic configures ", ty, " tasks: "), quoted(sc, st), "")) }
+    else { why(mut m, sc, st, cat("custom task logic: ", quoted(sc, st), "")) }
+}
+
+@overflow(wrap)
+fn script(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let inner = body(sc, st)
+    let k = kind(sc, st)
+    let root = leftmost(sc, st)
+    if h == "plugins" { run(sc, inner, 13, "", mut m, mut e); return }
+    if h == "apply" && k == 6 {
+        let plugin = named(sc, st, "plugin")
+        let from = named(sc, st, "from")
+        if plugin != 0 {
+            let v = eval(sc, plugin, mut m, mut e)
+            if scalar(v) { apply_plugin(mut m, mut e, sc, st, v.s) }
+            else if kind(sc, plugin) == 4 || kind(sc, plugin) == 5 { why(mut m, sc, st, cat("plugin class ", text(sc, plugin), " is applied by code")) }
+            else { blame(mut m, sc, st, "plugin", v) }
+        }
+        if from != 0 { include_script(sc, st, from, mut m, mut e) }
+        // Kotlin: apply("file.gradle") is apply(from = "file.gradle").
+        let first = arg(sc, st, 0)
+        if plugin == 0 && from == 0 && first != 0 && kind(sc, first) != 9 && kind(sc, first) != 1 {
+            include_script(sc, st, first, mut m, mut e)
+            return
+        }
+        if plugin == 0 && from == 0 { why(mut m, sc, st, cat("plugin is applied by code: ", quoted(sc, st), "")) }
+        return
+    }
+    if (h == "plugins.apply" || h == "pluginManager.apply") && k == 6 && arg(sc, st, 0) != 0 {
+        let v = eval(sc, arg(sc, st, 0), mut m, mut e)
+        if v.kind == 11 { v = val(1, sub(v.s, 0, find(v.s, 0, ":"))) }
+        if scalar(v) { apply_plugin(mut m, mut e, sc, st, v.s) }
+        else { blame(mut m, sc, st, "plugin", v) }
+        return
+    }
+    if h == "android" { run(sc, inner, 1, "", mut m, mut e); return }
+    if (h == "configure" || h == "extensions.configure") && inner != 0 {
+        let ty = type_name(sc, arg(sc, st, 0))
+        if word(" ApplicationExtension LibraryExtension BaseExtension TestExtension BaseAppModuleExtension CommonExtension AppExtension DynamicFeatureExtension ", ty) {
+            run(sc, inner, 1, "", mut m, mut e)
+            return
+        }
+        if ty == "JavaPluginExtension" { run(sc, inner, 15, "", mut m, mut e); return }
+        if word(" KotlinAndroidProjectExtension KotlinJvmProjectExtension KotlinProjectExtension ", ty) { run(sc, inner, 14, "", mut m, mut e); return }
+        // Formatter and linter settings never change what is built.
+        if word(" SpotlessExtension DetektExtension KtlintExtension CheckstyleExtension ", ty) {
+            m.blocks.push(lower_first(sub(ty, 0, len(ty) - 9)))
+            m.block_why.push(cat(cat(sc.file, " line ", bs.text.int(sc.nodes[st].line)), ": ", cat(ty, " is configured without its plugin", "")))
+            return
+        }
+    }
+    if h == "dependencies" { run(sc, inner, 12, "", mut m, mut e); return }
+    if h == "kotlin" && inner != 0 { run(sc, inner, 14, "", mut m, mut e); return }
+    if h == "java" && inner != 0 { run(sc, inner, 15, "", mut m, mut e); return }
+    if h == "ext" && inner != 0 { run(sc, inner, 16, "", mut m, mut e); return }
+    if k == 10 && (lead(h) == "ext" || lead(h) == "extra" || h.starts_with("project.ext.") || h.starts_with("rootProject.ext.")) {
+        let target = child(sc, st, 0)
+        let v = eval(sc, child(sc, st, 1), mut m, mut e)
+        if kind(sc, target) == 14 {
+            let key = eval(sc, child(sc, target, 1), mut m, mut e)
+            if scalar(key) { define(mut m, mut e, key.s, v, true); return }
+        } else if len(rest(h)) > 0 {
+            define(mut m, mut e, tail(h), v, true)
+            return
+        }
+    }
+    if k == 6 && word(" ext.set extra.set project.ext.set project.extra.set rootProject.ext.set rootProject.extra.set ", h) && arg(sc, st, 1) != 0 {
+        let key = eval(sc, arg(sc, st, 0), mut m, mut e)
+        let v = eval(sc, arg(sc, st, 1), mut m, mut e)
+        if scalar(key) { define(mut m, mut e, key.s, v, true); return }
+    }
+    if h == "repositories" || h == "buildscript.repositories" { return }
+    if h == "buildscript" {
+        // Old-style plugin classpath and shared `ext` values.
+        let s2 = if inner != 0 { sc.nodes[inner].first } else { 0 }
+        while s2 != 0 {
+            let h2 = head(sc, s2)
+            let k2 = kind(sc, s2)
+            if h2 == "ext" && body(sc, s2) != 0 { run(sc, body(sc, s2), 16, "", mut m, mut e) }
+            else if k2 == 10 && lead(h2) == "ext" {
+                let v = eval(sc, child(sc, s2, 1), mut m, mut e)
+                define(mut m, mut e, tail(h2), v, true)
+            } else if k2 == 11 {
+                let v = eval(sc, child(sc, s2, 0), mut m, mut e)
+                define(mut m, mut e, text(sc, s2), v, false)
+            } else if !word(" repositories dependencies ", h2) || k2 != 6 {
+                why(mut m, sc, s2, cat("buildscript has logic: ", quoted(sc, s2), ""))
+            }
+            s2 = sc.nodes[s2].next
+        }
+        return
+    }
+    if k == 10 && word(" group version description ", h) { return }
+    if h == "allprojects" || h == "subprojects" {
+        // The project reader replays these blocks in every project.
+        if m.path != ":" || sc.file != m.file { why(mut m, sc, st, cat(h, " block outside the root build script", "")) }
+        return
+    }
+    if k == 6 && (h == "check" || h == "require") { return }
+    if root == "tasks" || root == "task" { tasks(sc, st, mut m); return }
+    if root == "afterEvaluate" || h.ends_with(".afterEvaluate") || root == "beforeEvaluate" {
+        why(mut m, sc, st, cat("afterEvaluate hook runs build logic: ", quoted(sc, st), ""))
+        return
+    }
+    if root == "gradle" { why(mut m, sc, st, cat("Gradle lifecycle hook: ", quoted(sc, st), "")); return }
+    if root == "configurations" { why(mut m, sc, st, cat("configurations are changed by build logic: ", quoted(sc, st), "")); return }
+    if root == "androidComponents" { why(mut m, sc, st, cat("androidComponents variant logic: ", quoted(sc, st), "")); return }
+    if inner != 0 && count(sc, st) == 2 && len(h) > 0 && !h.contains(".") {
+        // A block that belongs to a plugin. Checked once all plugins are known.
+        m.blocks.push(h.clone())
+        m.block_why.push(cat(cat(sc.file, " line ", bs.text.int(sc.nodes[st].line)), cat(": block '", h, "' "), "does not belong to an understood plugin"))
+        return
+    }
+    why(mut m, sc, st, cat("build logic is not understood: ", quoted(sc, st), ""))
+}
+
+pub fn configuration(name: str) -> bool {
+    let bases = " implementation api compileOnly runtimeOnly annotationProcessor kapt ksp coreLibraryDesugaring lintChecks lintPublish compileOnlyApi "
+    if word(bases, name) { return true }
+    if name.contains("Classpath") { return false }
+    if (name.starts_with("ksp") && upper(byte(name, 3))) || (name.starts_with("kapt") && upper(byte(name, 4))) { return true }
+    let i: u64 = 1
+    while i < len(name) {
+        if upper(byte(name, i)) && word(bases, lower_first(sub(name, i, len(name)))) { return true }
+        i += 1
+    }
+    false
+}
+
+fn text_item(mut out: str, key: str, value: str) {
+    out.push(cat(",\"", key, "\":"))
+    if len(value) == 0 { out.push("null") } else { out.push(bs.json.quote(value)) }
+}
+
+fn list_files(mut e: Env, dir: str, pattern: str, deep: bool, mut out: Vec<str>, depth: i32) needs { bs.sys.Host } {
+    let full = bs.sys.join(e.root, dir)
+    let names = bs.sys.list(full)
+    if !has(e.inputs, bs.text.cat2(dir, "/")) {
+        e.inputs.push(bs.text.cat2(dir, "/"))
+        e.texts.push("")
+    }
+    let i: u64 = 0
+    while i < names.len() {
+        let p = bs.sys.join(dir, names[i])
+        if bs.sys.is_dir(bs.sys.join(e.root, p)) {
+            if deep && depth < 6 && !bs.sys.is_link(bs.sys.join(e.root, p)) { list_files(mut e, p, pattern, deep, mut out, depth + 1) }
+        } else if names[i].ends_with(pattern) { out.push(p) }
+        i += 1
+    }
+}
+
+// files("a.jar") and fileTree(dir: "libs", include: ["*.jar"]) name files
+// without running anything. Paths are relative to the project root.
+fn file_set(sc: bs.gradle_syntax.Script, n: u64, mut m: Mod, mut e: Env, mut out: Vec<str>) -> bool needs { bs.sys.Host } {
+    let name = tail(path(sc, child(sc, n, 0)))
+    if name == "files" {
+        let c = child(sc, n, 1)
+        while c != 0 {
+            let v = eval(sc, c, mut m, mut e)
+            if !scalar(v) { return false }
+            let rel = normalize(bs.sys.join(m.dir, v.s), e.root)
+            if len(rel) == 0 { return false }
+            out.push(rel)
+            c = sc.nodes[c].next
+        }
+        return true
+    }
+    let dir = val(0, "")
+    let include = val(0, "")
+    let source = n
+    let first = arg(sc, n, 0)
+    // fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar")))
+    if first != 0 && kind(sc, first) == 6 && path(sc, child(sc, first, 0)) == "mapOf" {
+        let c = child(sc, first, 1)
+        while c != 0 {
+            if kind(sc, c) == 12 {
+                let key = eval(sc, child(sc, c, 0), mut m, mut e)
+                if key.s == "dir" { dir = eval(sc, child(sc, c, 1), mut m, mut e) }
+                else if key.s == "include" { include = eval(sc, child(sc, c, 1), mut m, mut e) }
+                else { return false }
+            }
+            c = sc.nodes[c].next
+        }
+    } else {
+        if first != 0 && kind(sc, first) == 8 { source = first }
+        let c = if source == n { child(sc, n, 1) } else { sc.nodes[source].first }
+        while c != 0 {
+            let k = kind(sc, c)
+            if k == 9 {
+                let key = text(sc, c)
+                if key == "dir" { dir = eval(sc, child(sc, c, 0), mut m, mut e) }
+                else if key == "include" || key == "includes" { include = eval(sc, child(sc, c, 0), mut m, mut e) }
+                else { return false }
+            } else if k == 1 {
+                let s2 = sc.nodes[c].first
+                while s2 != 0 {
+                    if head(sc, s2) != "include" || kind(sc, s2) != 6 { return false }
+                    include = eval(sc, arg(sc, s2, 0), mut m, mut e)
+                    if arg(sc, s2, 1) != 0 { return false }
+                    s2 = sc.nodes[s2].next
+                }
+            } else if source == n && dir.kind == 0 { dir = eval(sc, c, mut m, mut e) }
+            else { return false }
+            c = sc.nodes[c].next
+        }
+    }
+    if !scalar(dir) { return false }
+    let patterns: Vec<str> = []
+    if scalar(include) { patterns.push(include.s) }
+    else if include.kind == 5 {
+        let i: u64 = 0
+        while i < include.items.len() { patterns.push(include.items[i].clone()); i += 1 }
+    } else { return false }
+    let rel = normalize(bs.sys.join(m.dir, dir.s), e.root)
+    if len(rel) == 0 && len(m.dir) > 0 { return false }
+    let i: u64 = 0
+    while i < patterns.len() {
+        let p = patterns[i].clone()
+        let deep = p.starts_with("**/")
+        if deep { p = sub(p, 3, len(p)) }
+        if !p.starts_with("*.") || find(p, 1, "*") < len(p) || p.contains("/") { return false }
+        list_files(mut e, rel, sub(p, 1, len(p)), deep, mut out, 0)
+        i += 1
+    }
+    true
+}
+
+pub fn before(a: str, b: str) -> bool {
+    let n = if len(a) < len(b) { len(a) } else { len(b) }
+    let i: u64 = 0
+    while i < n {
+        let x = byte(a, i)
+        let y = byte(b, i)
+        if x != y { return x < y }
+        i += 1
+    }
+    len(a) < len(b)
+}
+
+@overflow(wrap)
+pub fn sort(mut list: Vec<str>) {
+    let i: u64 = 1
+    while i < list.len() {
+        let item = list[i].clone()
+        let j = i
+        while j > 0 && before(item, list[j - 1]) {
+            list[j] = list[j - 1].clone()
+            j -= 1
+        }
+        list[j] = item
+        i += 1
+    }
+}
+
+fn string_list(items: Vec<str>) -> str {
+    let out = ""
+    out.push("[")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push(",") }
+        out.push(bs.json.quote(items[i]))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn add_dependency(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env, conf: str, v: Val, extra: str) needs { bs.sys.Host } {
+    let out = ""
+    if v.kind == 1 || v.kind == 7 {
+        // group:name[:version[:classifier]][@ext]
+        let coord = v.s.clone()
+        let ext = ""
+        let at = find(coord, 0, "@")
+        if at < len(coord) { ext = sub(coord, at + 1, len(coord)); coord = sub(coord, 0, at) }
+        let a = find(coord, 0, ":")
+        let b = find(coord, a + 1, ":")
+        let c = find(coord, b + 1, ":")
+        if a == 0 || a >= len(coord) || b == a + 1 {
+            why(mut m, sc, st, cat("dependency notation is not group:name:version: ", quoted(sc, st), ""))
+            return
+        }
+        out.push("\"kind\":\"module\"")
+        text_item(mut out, "group", sub(coord, 0, a))
+        text_item(mut out, "name", sub(coord, a + 1, b))
+        text_item(mut out, "version", if b < len(coord) { sub(coord, b + 1, c) } else { "" })
+        if c < len(coord) { text_item(mut out, "classifier", sub(coord, c + 1, len(coord))) }
+        if len(ext) > 0 { text_item(mut out, "ext", ext) }
+    } else if v.kind == 6 {
+        out.push("\"kind\":\"project\"")
+        text_item(mut out, "path", v.s)
+        if v.items.len() > 0 { text_item(mut out, "targetConfiguration", v.items[0]) }
+        if (v.flag & 4) != 0 { out.push(",\"testFixtures\":true") }
+    } else if v.kind == 9 {
+        let files: Vec<str> = []
+        if !file_set(sc, v.flag.to_u64(), mut m, mut e, mut files) {
+            why(mut m, sc, st, cat("file dependency is not a plain list or pattern: ", quoted(sc, st), ""))
+            return
+        }
+        sort(mut files)
+        out.push("\"kind\":\"files\",\"files\":")
+        out.push(string_list(files))
+    } else if v.kind == 10 {
+        let i: u64 = 0
+        while i < v.items.len() {
+            let item = val(7, v.items[i])
+            item.flag = v.flag
+            add_dependency(sc, st, mut m, mut e, conf, item, extra)
+            i += 1
+        }
+        return
+    } else {
+        blame(mut m, sc, st, cat(conf, " dependency", ""), v)
+        return
+    }
+    if v.kind != 9 && (v.flag & 1) != 0 { out.push(",\"platform\":\"platform\"") }
+    if v.kind != 9 && (v.flag & 2) != 0 { out.push(",\"platform\":\"enforcedPlatform\"") }
+    out.push(extra)
+    m.dconf.push(conf.clone())
+    m.djson.push(out)
+}
+
+// exclude(group = "a", module = "b"), isTransitive = false, because("...").
+fn dependency_options(sc: bs.gradle_syntax.Script, block: u64, mut m: Mod, mut e: Env) -> str {
+    let excludes: Vec<str> = []
+    let transitive = true
+    if sc.nodes[block].flag != 0 { why(mut m, sc, block, "dependency is configured by code"); return "" }
+    let st = sc.nodes[block].first
+    while st != 0 {
+        let h = prop(head(sc, st))
+        if h == "exclude" && kind(sc, st) == 6 {
+            let group = named(sc, st, "group")
+            let name = named(sc, st, "module")
+            // exclude(mapOf("group" to "a")) and exclude([group: "a"]) are rare; keep them for Gradle.
+            let g = if group != 0 { eval(sc, group, mut m, mut e) } else { val(1, "") }
+            let n = if name != 0 { eval(sc, name, mut m, mut e) } else { val(1, "") }
+            if !scalar(g) || !scalar(n) || (group == 0 && name == 0) {
+                why(mut m, sc, st, cat("dependency exclusion is computed: ", quoted(sc, st), ""))
+            } else { excludes.push(cat(g.s, ":", n.s)) }
+            group = 0
+            name = 0
+        } else if h == "transitive" {
+            let v = eval(sc, value_node(sc, st), mut m, mut e)
+            if v.s == "false" { transitive = false }
+            else if v.s != "true" { why(mut m, sc, st, "dependency transitivity is computed") }
+        } else if h != "because" {
+            why(mut m, sc, st, cat("dependency is configured by code: ", quoted(sc, st), ""))
+        }
+        st = sc.nodes[st].next
+    }
+    let out = ""
+    if excludes.len() > 0 {
+        sort(mut excludes)
+        out.push(",\"excludes\":")
+        out.push(string_list(excludes))
+    }
+    if !transitive { out.push(",\"transitive\":false") }
+    out
+}
+
+fn dependency(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    if kind(sc, st) != 6 {
+        why(mut m, sc, st, cat("dependencies block has logic: ", quoted(sc, st), ""))
+        return
+    }
+    let conf = h.clone()
+    let skip: u64 = 0
+    if h == "add" || h == "dependencies.add" {
+        let c = eval(sc, arg(sc, st, 0), mut m, mut e)
+        if !scalar(c) { why(mut m, sc, st, cat("dependency configuration is computed: ", quoted(sc, st), "")); return }
+        conf = c.s
+        skip = 1
+    }
+    if word(" constraints modules components attributesSchema artifactTypes registerTransform ", conf) {
+        why(mut m, sc, st, cat("dependency ", conf, " rules need Gradle"))
+        return
+    }
+    if !configuration(conf) {
+        why(mut m, sc, st, cat("dependency configuration '", conf, cat("' is not understood: ", quoted(sc, st), "")))
+        return
+    }
+    let block = body(sc, st)
+    let extra = if block != 0 { dependency_options(sc, block, mut m, mut e) } else { "" }
+    // Groovy map notation: implementation group: 'a', name: 'b', version: 'c'
+    let group = named(sc, st, "group")
+    let name = named(sc, st, "name")
+    if group != 0 && name != 0 {
+        let g = eval(sc, group, mut m, mut e)
+        let n = eval(sc, name, mut m, mut e)
+        let version = named(sc, st, "version")
+        let v = if version != 0 { eval(sc, version, mut m, mut e) } else { val(1, "") }
+        if !scalar(g) || !scalar(n) || !scalar(v) { why(mut m, sc, st, cat("dependency is computed: ", quoted(sc, st), "")); return }
+        let dep = val(7, cat(cat(g.s, ":", n.s), ":", v.s))
+        add_dependency(sc, st, mut m, mut e, conf, dep, extra)
+        return
+    }
+    let i = skip
+    let any = false
+    while true {
+        let a = arg(sc, st, i)
+        if a == 0 { break }
+        let v = eval(sc, a, mut m, mut e)
+        add_dependency(sc, st, mut m, mut e, conf, v, extra)
+        any = true
+        i += 1
+    }
+    if !any { why(mut m, sc, st, cat("dependency is not understood: ", quoted(sc, st), "")) }
+}
+
+// Blocks are judged after the whole script, when every plugin is known.
+pub fn finish(mut m: Mod) {
+    let i: u64 = 0
+    while i < m.blocks.len() {
+        let owned = false
+        let j: u64 = 0
+        while j < m.plugins.len() {
+            if word(plugin_blocks(m.plugins[j]), m.blocks[i]) { owned = true }
+            j += 1
+        }
+        if !owned && m.reasons.len() < 16 {
+            unique(mut m.reasons, m.block_why[i])
+            unique(mut m.wide, m.block_why[i])
+        }
+        i += 1
+    }
+}
+
+pub fn is_android(m: Mod) -> bool {
+    has(m.plugins, "com.android.application") || has(m.plugins, "com.android.library") ||
+        has(m.plugins, "com.android.test") || has(m.plugins, "com.android.dynamic-feature")
+}

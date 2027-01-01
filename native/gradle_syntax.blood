@@ -1,0 +1,642 @@
+namespace bs.gradle_syntax
+
+// Tokens and a statement tree for Groovy and Kotlin Gradle scripts. The tree
+// only describes the text: nothing here evaluates or runs project code.
+@derive(Copy)
+pub struct Tok { pub kind: i32, pub start: u64, pub end: u64, pub line: i32 }
+
+// kind: 1 block, 2 string, 3 number, 4 name, 5 member, 6 call, 7 list, 8 map,
+// 9 named argument, 10 assignment, 11 variable, 12 infix, 13 code, 14 index,
+// 15 concatenation. a..b is a source range. Children form a linked list.
+pub struct Node {
+    pub kind: i32, pub a: u64, pub b: u64,
+    pub first: u64, pub last: u64, pub next: u64,
+    pub line: i32, pub flag: i32,
+}
+
+pub struct Script {
+    pub s: str,
+    pub file: str,
+    pub toks: Vec<Tok>,
+    pub nodes: Vec<Node>,
+    pub pos: u64,
+    pub bad: bool,
+    pub depth: i32,
+}
+
+pub fn byte(s: str, i: u64) -> i32 { bs.text.byte(s, i) }
+
+fn letter(c: i32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128 }
+fn digit(c: i32) -> bool { c >= 48 && c <= 57 }
+
+fn at(s: str, i: u64, word: str) -> bool {
+    let n = word.len()
+    let j: u64 = 0
+    while j < n {
+        if byte(s, i + j) != byte(word, j) { return false }
+        j += 1
+    }
+    true
+}
+
+fn put(mut toks: Vec<Tok>, kind: i32, start: u64, end: u64, line: i32) {
+    toks.push(Tok { kind: kind, start: start, end: end, line: line })
+}
+
+// A line break ends a statement unless the previous token leaves it open.
+@overflow(wrap)
+fn open_end(s: str, t: Tok) -> bool {
+    if t.kind == 5 { return true }
+    if t.kind != 4 { return false }
+    let c = byte(s, t.start)
+    let n = t.end - t.start
+    if n == 2 { return !at(s, t.start, "!!") && !at(s, t.start, "++") && !at(s, t.start, "--") }
+    c == 44 || c == 61 || c == 43 || c == 46 || c == 58 || c == 40 || c == 91 || c == 123 ||
+        c == 63 || c == 45 || c == 42 || c == 60
+}
+
+@overflow(wrap)
+fn drop_break(mut toks: Vec<Tok>) {
+    if toks.len() > 0 && toks[toks.len() - 1].kind == 5 { toks.truncate(toks.len() - 1) }
+}
+
+@overflow(wrap)
+pub fn lex(s: str, mut toks: Vec<Tok>) {
+    let n = s.len()
+    let stack: Vec<i32> = []
+    let i: u64 = 0
+    let line: i32 = 1
+    while i < n {
+        let c = byte(s, i)
+        if c == 10 || c == 59 {
+            if c == 10 { line += 1 }
+            i += 1
+            let inside = stack.len() == 0 || stack[stack.len() - 1] == 123
+            if inside && toks.len() > 0 && !open_end(s, toks[toks.len() - 1]) { put(mut toks, 5, i - 1, i, line) }
+            continue
+        }
+        if c == 32 || c == 9 || c == 13 { i += 1; continue }
+        if c == 47 && byte(s, i + 1) == 47 {
+            while i < n && byte(s, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 47 && byte(s, i + 1) == 42 {
+            i += 2
+            while i < n && !(byte(s, i) == 42 && byte(s, i + 1) == 47) {
+                if byte(s, i) == 10 { line += 1 }
+                i += 1
+            }
+            i += 2
+            continue
+        }
+        if letter(c) || c == 36 {
+            let start = i
+            while letter(byte(s, i)) || digit(byte(s, i)) || byte(s, i) == 36 { i += 1 }
+            if at(s, start, "else") && i - start == 4 { drop_break(mut toks) }
+            if at(s, start, "catch") && i - start == 5 { drop_break(mut toks) }
+            if at(s, start, "finally") && i - start == 7 { drop_break(mut toks) }
+            put(mut toks, 1, start, i, line)
+            continue
+        }
+        if c == 96 {
+            let start = i + 1
+            i += 1
+            while i < n && byte(s, i) != 96 && byte(s, i) != 10 { i += 1 }
+            put(mut toks, 1, start, i, line)
+            i += 1
+            continue
+        }
+        if digit(c) {
+            let start = i
+            while digit(byte(s, i)) || letter(byte(s, i)) || (byte(s, i) == 46 && digit(byte(s, i + 1))) { i += 1 }
+            put(mut toks, 3, start, i, line)
+            continue
+        }
+        if c == 34 || c == 39 {
+            let triple = byte(s, i + 1) == c && byte(s, i + 2) == c
+            let first = line
+            let kind: i32 = 2
+            i += if triple { 3 } else { 1 }
+            let start = i
+            while i < n {
+                let d = byte(s, i)
+                if d == 10 { if !triple { break }; line += 1 }
+                if d == 92 && !triple { i += 2; continue }
+                if d == 36 && c == 34 && (letter(byte(s, i + 1)) || byte(s, i + 1) == 123) { kind = 7 }
+                if d == c && (!triple || (byte(s, i + 1) == c && byte(s, i + 2) == c)) { break }
+                i += 1
+            }
+            let end = if i > n { n } else { i }
+            put(mut toks, kind, start, end, first)
+            i += if triple { 3 } else { 1 }
+            continue
+        }
+        let width: u64 = 1
+        if at(s, i, "?.") || at(s, i, "?:") || at(s, i, "+=") || at(s, i, "-=") || at(s, i, "==") ||
+           at(s, i, "!=") || at(s, i, "->") || at(s, i, "::") || at(s, i, "&&") || at(s, i, "||") ||
+           at(s, i, "<=") || at(s, i, ">=") || at(s, i, "!!") || at(s, i, "..") || at(s, i, "++") ||
+           at(s, i, "--") || at(s, i, "<<") { width = 2 }
+        if at(s, i, "===") || at(s, i, "!==") || at(s, i, "*.") && false { width = 3 }
+        if width == 1 {
+            if c == 40 || c == 91 || c == 123 { stack.push(c) }
+            if (c == 41 || c == 93 || c == 125) && stack.len() > 0 { stack.truncate(stack.len() - 1) }
+        }
+        // A chained call or a closing bracket continues the previous line.
+        if c == 46 || c == 41 || c == 93 || at(s, i, "?.") || at(s, i, "?:") || at(s, i, "&&") ||
+           at(s, i, "||") { drop_break(mut toks) }
+        put(mut toks, 4, i, i + width, line)
+        i += width
+    }
+    put(mut toks, 5, n, n, line)
+    put(mut toks, 6, n, n, line)
+}
+
+fn kind(mut p: Script, i: u64) -> i32 {
+    if i >= p.toks.len() { return 6 }
+    p.toks[i].kind
+}
+
+@overflow(wrap)
+fn is(mut p: Script, i: u64, word: str) -> bool {
+    if i >= p.toks.len() { return false }
+    let t = p.toks[i]
+    (t.kind == 1 || t.kind == 4) && t.end - t.start == word.len() && at(p.s, t.start, word)
+}
+
+@overflow(wrap)
+fn add(mut p: Script, kind: i32, a: u64, b: u64, line: i32) -> u64 {
+    p.nodes.push(Node { kind: kind, a: a, b: b, first: 0, last: 0, next: 0, line: line, flag: 0 })
+    p.nodes.len() - 1
+}
+
+fn link(mut p: Script, parent: u64, child: u64) {
+    if child == 0 { return }
+    let top = p.nodes[parent]
+    if top.first == 0 { top.first = child }
+    else {
+        let tail = p.nodes[top.last]
+        tail.next = child
+        p.nodes[top.last] = tail
+    }
+    top.last = child
+    p.nodes[parent] = top
+}
+
+fn flag(mut p: Script, node: u64, value: i32) {
+    let n = p.nodes[node]
+    n.flag = value
+    p.nodes[node] = n
+}
+
+fn leaf(mut p: Script, kind: i32) -> u64 {
+    let t = p.toks[p.pos]
+    p.pos += 1
+    add(mut p, kind, t.start, t.end, t.line)
+}
+
+@overflow(wrap)
+fn word(mut p: Script, i: u64, list: str) -> bool {
+    if kind(mut p, i) != 1 { return false }
+    let t = p.toks[i]
+    let n = t.end - t.start
+    let m = list.len()
+    let j: u64 = 0
+    while j + n + 1 < m {
+        if byte(list, j) == 32 && byte(list, j + n + 1) == 32 && at_range(p.s, t.start, list, j + 1, n) { return true }
+        j += 1
+    }
+    false
+}
+
+fn at_range(s: str, i: u64, list: str, j: u64, n: u64) -> bool {
+    let k: u64 = 0
+    while k < n {
+        if byte(s, i + k) != byte(list, j + k) { return false }
+        k += 1
+    }
+    true
+}
+
+// Words that join two expressions instead of starting an argument.
+fn joiner(mut p: Script, i: u64) -> bool { word(mut p, i, " to version apply as in is else by until downTo step ") }
+
+fn starts_value(mut p: Script, i: u64) -> bool {
+    let k = kind(mut p, i)
+    if k == 2 || k == 3 || k == 7 { return true }
+    if k == 1 { return !joiner(mut p, i) }
+    false
+}
+
+fn named(mut p: Script, i: u64) -> bool {
+    let k = kind(mut p, i)
+    if k != 1 && k != 2 { return false }
+    if is(mut p, i + 1, ":") { return true }
+    k == 1 && is(mut p, i + 1, "=")
+}
+
+fn arguments(mut p: Script, call: u64, close: str) {
+    while true {
+        if close.len() > 0 && is(mut p, p.pos, close) { p.pos += 1; return }
+        if close.len() == 0 && (kind(mut p, p.pos) == 5 || kind(mut p, p.pos) == 6 || is(mut p, p.pos, "}")) { return }
+        if kind(mut p, p.pos) == 6 { p.bad = true; return }
+        if named(mut p, p.pos) {
+            let entry = leaf(mut p, 9)
+            p.pos += 1
+            let value = expression(mut p)
+            link(mut p, entry, value)
+            link(mut p, call, entry)
+        } else if is(mut p, p.pos, "*") {
+            p.bad = true
+            p.pos += 1
+        } else {
+            let value = expression(mut p)
+            link(mut p, call, value)
+        }
+        if is(mut p, p.pos, ",") { p.pos += 1; continue }
+        if close.len() > 0 {
+            if is(mut p, p.pos, close) { p.pos += 1 } else { p.bad = true }
+        }
+        return
+    }
+}
+
+// `withType<Test>` carries its type as the first argument.
+fn generic(mut p: Script, start: u64) -> u64 {
+    if !is(mut p, start, "<") { return 0 }
+    let i = start + 1
+    while true {
+        if kind(mut p, i) == 1 || is(mut p, i, ".") || is(mut p, i, ",") || is(mut p, i, "*") || is(mut p, i, "?") { i += 1 }
+        else { break }
+    }
+    if i == start + 1 || !is(mut p, i, ">") { return 0 }
+    if is(mut p, i + 1, "(") || is(mut p, i + 1, "{") || is(mut p, i + 1, ".") || kind(mut p, i + 1) == 5 { return i + 1 }
+    0
+}
+
+@overflow(wrap)
+fn closure(mut p: Script) -> u64 {
+    let t = p.toks[p.pos]
+    let node = add(mut p, 1, t.start, t.end, t.line)
+    p.pos += 1
+    p.depth += 1
+    if p.depth > 120 { p.bad = true; p.depth -= 1; return node }
+    // Named parameters mean the block computes with its receiver.
+    let i = p.pos
+    while kind(mut p, i) == 5 { i += 1 }
+    let j = i
+    while kind(mut p, j) == 1 && is(mut p, j + 1, ",") { j += 2 }
+    if kind(mut p, j) == 1 && is(mut p, j + 1, "->") {
+        flag(mut p, node, 1)
+        p.pos = j + 2
+    }
+    while true {
+        while kind(mut p, p.pos) == 5 { p.pos += 1 }
+        if is(mut p, p.pos, "}") { p.pos += 1; break }
+        if kind(mut p, p.pos) == 6 { flag(mut p, node, 2); break }
+        let before = p.pos
+        let st = statement(mut p)
+        link(mut p, node, st)
+        if p.pos == before { p.pos += 1 }
+    }
+    p.depth -= 1
+    node
+}
+
+@overflow(wrap)
+fn primary(mut p: Script, command: bool) -> u64 {
+    let k = kind(mut p, p.pos)
+    let node: u64 = 0
+    if k == 2 || k == 7 {
+        node = leaf(mut p, 2)
+        if k == 7 { flag(mut p, node, 1) }
+    } else if k == 3 { node = leaf(mut p, 3) }
+    else if k == 1 {
+        if is(mut p, p.pos, "new") && kind(mut p, p.pos + 1) == 1 { p.pos += 1 }
+        node = leaf(mut p, 4)
+    } else if is(mut p, p.pos, "(") {
+        p.pos += 1
+        node = expression(mut p)
+        if is(mut p, p.pos, ")") { p.pos += 1 } else { p.bad = true }
+    } else if is(mut p, p.pos, "[") {
+        let t = p.toks[p.pos]
+        p.pos += 1
+        if is(mut p, p.pos, ":") && is(mut p, p.pos + 1, "]") {
+            p.pos += 2
+            node = add(mut p, 8, t.start, t.end, t.line)
+        } else {
+            let map = named(mut p, p.pos)
+            node = add(mut p, if map { 8 } else { 7 }, t.start, t.end, t.line)
+            arguments(mut p, node, "]")
+        }
+    } else if is(mut p, p.pos, "{") { node = closure(mut p) }
+    else if is(mut p, p.pos, "-") && kind(mut p, p.pos + 1) == 3 {
+        p.pos += 1
+        node = leaf(mut p, 3)
+        flag(mut p, node, 1)
+    } else {
+        p.bad = true
+        let t = p.toks[p.pos]
+        if k != 6 { p.pos += 1 }
+        return add(mut p, 13, t.start, t.end, t.line)
+    }
+    while true {
+        let base = p.nodes[node].kind
+        if (is(mut p, p.pos, ".") || is(mut p, p.pos, "?.")) && (kind(mut p, p.pos + 1) == 1 || kind(mut p, p.pos + 1) == 2) {
+            p.pos += 1
+            let member = leaf(mut p, 5)
+            link(mut p, member, node)
+            node = member
+            continue
+        }
+        if is(mut p, p.pos, "::") && kind(mut p, p.pos + 1) == 1 {
+            p.pos += 2
+            if is(mut p, p.pos, ".") && is(mut p, p.pos + 1, "java") { p.pos += 2 }
+            continue
+        }
+        if is(mut p, p.pos, "!!") { p.pos += 1; continue }
+        let typed = if base == 4 || base == 5 { generic(mut p, p.pos) } else { 0 }
+        if is(mut p, p.pos, "(") || typed > 0 {
+            let t = p.toks[p.pos]
+            let call = add(mut p, 6, t.start, t.end, p.nodes[node].line)
+            link(mut p, call, node)
+            if typed > 0 {
+                let ty = add(mut p, 4, p.toks[p.pos + 1].start, p.toks[typed - 2].end, t.line)
+                flag(mut p, ty, 1)
+                link(mut p, call, ty)
+                p.pos = typed
+            }
+            if is(mut p, p.pos, "(") {
+                p.pos += 1
+                arguments(mut p, call, ")")
+            }
+            if is(mut p, p.pos, "{") {
+                let block = closure(mut p)
+                link(mut p, call, block)
+            }
+            node = call
+            continue
+        }
+        if is(mut p, p.pos, "{") && (base == 4 || base == 5 || base == 2) {
+            let t = p.toks[p.pos]
+            let call = add(mut p, 6, t.start, t.end, p.nodes[node].line)
+            link(mut p, call, node)
+            let block = closure(mut p)
+            link(mut p, call, block)
+            node = call
+            continue
+        }
+        if is(mut p, p.pos, "[") && base != 3 {
+            let t = p.toks[p.pos]
+            p.pos += 1
+            let index = add(mut p, 14, t.start, t.end, t.line)
+            link(mut p, index, node)
+            let key = expression(mut p)
+            link(mut p, index, key)
+            if is(mut p, p.pos, "]") { p.pos += 1 } else { p.bad = true }
+            node = index
+            continue
+        }
+        // Groovy command call: `implementation project(':lib')`.
+        if command && (base == 4 || base == 5) && (starts_value(mut p, p.pos) || named(mut p, p.pos) && is(mut p, p.pos + 1, ":")) {
+            let t = p.toks[p.pos]
+            let call = add(mut p, 6, t.start, t.end, p.nodes[node].line)
+            flag(mut p, call, 1)
+            link(mut p, call, node)
+            arguments(mut p, call, "")
+            node = call
+        }
+        break
+    }
+    node
+}
+
+@overflow(wrap)
+fn expression(mut p: Script) -> u64 { operand(mut p, false) }
+
+fn operand(mut p: Script, command: bool) -> u64 {
+    p.depth += 1
+    if p.depth > 120 { p.bad = true; p.depth -= 1; return add(mut p, 13, 0, 0, 0) }
+    let left = primary(mut p, command)
+    while true {
+        if is(mut p, p.pos, "+") {
+            let t = p.toks[p.pos]
+            p.pos += 1
+            let sum = add(mut p, 15, t.start, t.end, t.line)
+            link(mut p, sum, left)
+            let right = primary(mut p, false)
+            link(mut p, sum, right)
+            left = sum
+            continue
+        }
+        if is(mut p, p.pos, "as") && kind(mut p, p.pos + 1) == 1 {
+            p.pos += 2
+            while is(mut p, p.pos, ".") && kind(mut p, p.pos + 1) == 1 { p.pos += 2 }
+            if is(mut p, p.pos, "?") { p.pos += 1 }
+            continue
+        }
+        if word(mut p, p.pos, " to version apply ") && kind(mut p, p.pos + 1) != 5 && !is(mut p, p.pos + 1, "=") &&
+           !is(mut p, p.pos + 1, "(") && !is(mut p, p.pos + 1, ".") {
+            let join = leaf(mut p, 12)
+            link(mut p, join, left)
+            let right = primary(mut p, false)
+            link(mut p, join, right)
+            left = join
+            continue
+        }
+        break
+    }
+    p.depth -= 1
+    left
+}
+
+// Stop at the end of the statement without entering it.
+@overflow(wrap)
+fn skip(mut p: Script) {
+    let depth: i32 = 0
+    while true {
+        let k = kind(mut p, p.pos)
+        if k == 6 { return }
+        if k == 5 && depth == 0 { return }
+        if k == 4 {
+            let c = byte(p.s, p.toks[p.pos].start)
+            let single = p.toks[p.pos].end - p.toks[p.pos].start == 1
+            if single && (c == 123 || c == 40 || c == 91) { depth += 1 }
+            if single && (c == 125 || c == 41 || c == 93) {
+                if depth == 0 { return }
+                depth -= 1
+            }
+        }
+        p.pos += 1
+    }
+}
+
+@overflow(wrap)
+fn code(mut p: Script, start: u64) -> u64 {
+    p.pos = start
+    p.bad = false
+    let t = p.toks[start]
+    skip(mut p)
+    if p.pos == start { p.pos += 1 }
+    let end = p.toks[p.pos - 1].end
+    add(mut p, 13, t.start, end, t.line)
+}
+
+fn finished(mut p: Script) -> bool {
+    kind(mut p, p.pos) == 5 || kind(mut p, p.pos) == 6 || is(mut p, p.pos, "}")
+}
+
+@overflow(wrap)
+fn statement(mut p: Script) -> u64 {
+    let start = p.pos
+    p.bad = false
+    if is(mut p, start, "import") || is(mut p, start, "package") {
+        skip(mut p)
+        return 0
+    }
+    // Annotations such as @Suppress("UnstableApiUsage") describe the next statement.
+    if is(mut p, start, "@") && kind(mut p, start + 1) == 1 {
+        p.pos = start + 2
+        while is(mut p, p.pos, ".") && kind(mut p, p.pos + 1) == 1 { p.pos += 2 }
+        if is(mut p, p.pos, "(") {
+            let depth: i32 = 0
+            while true {
+                if is(mut p, p.pos, "(") { depth += 1 }
+                if is(mut p, p.pos, ")") { depth -= 1 }
+                if kind(mut p, p.pos) == 6 { break }
+                p.pos += 1
+                if depth == 0 { break }
+            }
+        }
+        while kind(mut p, p.pos) == 5 { p.pos += 1 }
+        if kind(mut p, p.pos) == 6 || is(mut p, p.pos, "}") { return 0 }
+        return statement(mut p)
+    }
+    if word(mut p, start, " if for while do try switch when fun class object interface return throw static private public protected abstract enum typealias data sealed open internal override inline suspend ") {
+        return code(mut p, start)
+    }
+    let declared: u64 = 0
+    if word(mut p, start, " def val var ") && kind(mut p, start + 1) == 1 { declared = start + 1 }
+    else if is(mut p, start, "final") && kind(mut p, start + 1) == 1 && kind(mut p, start + 2) == 1 { declared = start + 2 }
+    else if kind(mut p, start) == 1 && kind(mut p, start + 1) == 1 && is(mut p, start + 2, "=") &&
+        word(mut p, start, " String int Integer boolean Boolean long Long File Object double float ") { declared = start + 1 }
+    if declared > 0 {
+        let t = p.toks[declared]
+        let node = add(mut p, 11, t.start, t.end, t.line)
+        p.pos = declared + 1
+        if is(mut p, p.pos, ":") {
+            p.pos += 1
+            while kind(mut p, p.pos) == 1 || is(mut p, p.pos, ".") || is(mut p, p.pos, "?") || is(mut p, p.pos, "<") ||
+                  is(mut p, p.pos, ">") || is(mut p, p.pos, ",") { p.pos += 1 }
+        }
+        if is(mut p, p.pos, "=") || is(mut p, p.pos, "by") {
+            if is(mut p, p.pos, "by") { flag(mut p, node, 1) }
+            p.pos += 1
+            let value = expression(mut p)
+            link(mut p, node, value)
+        }
+        if p.bad || !finished(mut p) { return code(mut p, start) }
+        return node
+    }
+    let node = operand(mut p, true)
+    if !p.bad && (is(mut p, p.pos, "=") || is(mut p, p.pos, "+=") || is(mut p, p.pos, "-=")) {
+        let t = p.toks[p.pos]
+        let assign = add(mut p, 10, t.start, t.end, p.nodes[node].line)
+        if is(mut p, p.pos, "+=") { flag(mut p, assign, 1) }
+        if is(mut p, p.pos, "-=") { flag(mut p, assign, 2) }
+        p.pos += 1
+        link(mut p, assign, node)
+        let value = expression(mut p)
+        link(mut p, assign, value)
+        node = assign
+    }
+    if p.bad || !finished(mut p) { return code(mut p, start) }
+    node
+}
+
+// Node 0 is "none" and node 1 is the script body.
+pub fn parse(text: str, file: str) -> Script {
+    let p = Script { s: text.clone(), file: file.clone(), toks: [], nodes: [], pos: 0, bad: false, depth: 0 }
+    lex(text, mut p.toks)
+    add(mut p, 13, 0, 0, 0)
+    let root = add(mut p, 1, 0, 0, 1)
+    while true {
+        while kind(mut p, p.pos) == 5 || is(mut p, p.pos, "}") { p.pos += 1 }
+        if kind(mut p, p.pos) == 6 { break }
+        let before = p.pos
+        let st = statement(mut p)
+        link(mut p, root, st)
+        if p.pos == before { p.pos += 1 }
+    }
+    p
+}
+
+pub fn text(p: Script, node: u64) -> str {
+    let n = p.nodes[node]
+    bs.text.sub(p.s, n.a, n.b)
+}
+
+pub fn child(p: Script, node: u64, index: u64) -> u64 {
+    let c = p.nodes[node].first
+    let i: u64 = 0
+    while c != 0 && i < index {
+        c = p.nodes[c].next
+        i += 1
+    }
+    c
+}
+
+pub fn count(p: Script, node: u64) -> u64 {
+    let c = p.nodes[node].first
+    let n: u64 = 0
+    while c != 0 {
+        c = p.nodes[c].next
+        n += 1
+    }
+    n
+}
+
+// One line of source for a reason shown to the user.
+@overflow(wrap)
+pub fn snippet(p: Script, node: u64) -> str {
+    let n = p.nodes[node]
+    let end = n.b
+    if n.kind != 13 && n.kind != 2 && n.kind != 3 && n.kind != 4 {
+        end = n.a
+        while end < p.s.len() && byte(p.s, end) != 10 { end += 1 }
+    }
+    let start = n.a
+    if n.kind == 5 || n.kind == 6 || n.kind == 10 || n.kind == 14 || n.kind == 15 || n.kind == 12 {
+        while start > 0 && byte(p.s, start - 1) != 10 { start -= 1 }
+    }
+    while start < end && (byte(p.s, start) == 32 || byte(p.s, start) == 9) { start += 1 }
+    let stop = start
+    while stop < end && byte(p.s, stop) != 10 && stop - start < 80 { stop += 1 }
+    while stop > start && (byte(p.s, stop - 1) == 32 || byte(p.s, stop - 1) == 13) { stop -= 1 }
+    bs.text.sub(p.s, start, stop)
+}
+
+fn dump_node(p: Script, node: u64, depth: u64, mut out: str) {
+    let n = p.nodes[node]
+    let i: u64 = 0
+    while i < depth { out.push("  "); i += 1 }
+    out.push(bs.text.int(n.kind))
+    if n.flag != 0 { out.push("!"); out.push(bs.text.int(n.flag)) }
+    if n.kind != 1 && n.kind != 6 && n.kind != 7 && n.kind != 8 && n.kind != 10 && n.kind != 14 && n.kind != 15 {
+        out.push(" ")
+        let t = text(p, node)
+        if t.len() > 60 { out.push(bs.text.sub(t, 0, 60)) } else { out.push(t) }
+    }
+    out.push("\n")
+    let c = n.first
+    while c != 0 {
+        dump_node(p, c, depth + 1, mut out)
+        c = p.nodes[c].next
+    }
+}
+
+// Indented tree for tests.
+pub fn dump(p: Script) -> str {
+    let out = ""
+    dump_node(p, 1, 0, mut out)
+    out
+}
