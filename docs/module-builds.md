@@ -28,6 +28,22 @@ external libraries.
   from the app's classpath and run inside the same `javac` process as the
   module's compile. A dependency that only carries annotations starts no
   processing.
+- Kotlin with the compiler version the project names, its compiler options
+  (`freeCompilerArgs`, `optIn`, language version) and the Compose,
+  serialization and parcelize compiler plugins. The Compose stability file
+  and feature flags are followed.
+- Symbol processors (`ksp`), such as Room, Moshi and Hilt. They run in KSP's
+  own process with at most 1 GiB of heap, before the module compiles. With
+  the Hilt plugin, each entry point then gets its generated base class, as
+  Gradle's transform does.
+- Core library desugaring. Each library is rewritten once and kept, and the
+  desugared Java library is one more DEX file.
+- Protobuf sources, Java and Kotlin, with the `protoc` version the project
+  names. It is downloaded once from Maven Central and checked against the
+  published checksum.
+- The resources that the Google Services, Crashlytics and OSS licences
+  plugins add to a debug build.
+- Files in `src/main/resources`.
 - Native libraries of Android libraries, stored uncompressed and aligned on
   16 KB pages.
 - Maven dependencies of every module, including Android libraries, through
@@ -38,8 +54,8 @@ external libraries.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
-source sets, Compose, data binding, AIDL, Kotlin annotation processors
-(kapt, KSP), core library desugaring, native libraries in the project
+source sets of the variant that is built, data binding, AIDL, kapt,
+Protobuf compiler plugins such as gRPC, native libraries in the project
 itself, packaging rules that merge files or change native libraries, file
 dependencies, a Java level above Studio's JDK, plugins the graph does not
 know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
@@ -89,7 +105,8 @@ one after the other. The scheduler starts another node only when both hold:
 - fewer nodes run than this process has cores (`taskset` and container
   limits count), and
 - the jobs fit in the memory for jobs. A Kotlin module counts as 768 MiB,
-  a Java module or the `R` classes as 384 MiB, the libraries as 640 MiB.
+  one with symbol processors as 1280 MiB, a Java module or the `R` classes as
+  384 MiB, the libraries as 640 MiB.
 
 The memory for jobs is what the system reports as available, inside every
 cgroup limit that applies, less 512 MiB for the editor and the system. On a
@@ -245,6 +262,12 @@ start on an Android 15 emulator and show the same first screen.
 - D8 runs per module without a merge. A class that D8 synthesizes for the
   whole program, such as a `java.lang.Record` stub below API 34, can appear
   in two DEX files.
+- Two plugins change classes in Gradle's debug build and do nothing here:
+  Firebase Performance (automatic network and `@AddTrace` timing; the build
+  log says so) and test coverage (the JaCoCo agent of
+  `enableAndroidTestCoverage`).
+- The Room plugin's schema files are not written to the project.
+- `allWarningsAsErrors` is not applied: warnings never stop a build here.
 - A project with more than 90 modules uses Gradle: it would need a DEX merge
   step, which is not there.
 - Libraries are merged into the manifest in the order the resolver lists

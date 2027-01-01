@@ -772,9 +772,24 @@ dependencies { api(libs.protobuf.kotlin.lite) }
   f.write('app/build.gradle.kts', `import com.android.build.api.variant.BuildConfigField
 import java.io.StringReader
 import java.util.Properties
-plugins { id("com.android.application"); alias(libs.plugins.ksp); id("androidx.room") version "2.8.3" }
+plugins { id("com.android.application"); alias(libs.plugins.ksp); id("androidx.room") version "2.8.3"; id("org.jetbrains.kotlin.plugin.compose") version "2.3.0" }
 android { namespace = "com.example.app"; compileSdk = 36 }
 ksp { arg("room.incremental", "true") }
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xconsistent-data-class-copy-visibility")
+        freeCompilerArgs.addAll("-Xa", "-Xb")
+        optIn.add("kotlin.ExperimentalStdlibApi")
+        languageVersion = KotlinVersion.KOTLIN_2_1
+        allWarningsAsErrors = true
+    }
+    compilerOptions.freeCompilerArgs.addAll(listOf("-Xc"))
+}
+composeCompiler {
+    reportsDestination = layout.buildDirectory.dir("reports")
+    stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("stable.conf"))
+    featureFlags = setOf(ComposeFeatureFlag.OptimizeNonSkippingGroups, ComposeFeatureFlag.StrongSkipping.disabled())
+}
 room { schemaDirectory("$projectDir/schemas"); generateKotlin = true }
 dependencies { ksp("androidx.room:room-compiler:2.8.3") }
 val backendUrl = providers.fileContents(isolated.rootProject.projectDirectory.file("local.properties")).asText.map { text ->
@@ -801,8 +816,28 @@ androidComponents {
   assert.equal(app.agpVersion, '9.3.2')
   assert.deepEqual(app.kspArgs, ['room.incremental=true', 'room.generateKotlin=true'])
   assert.equal(app.roomSchemaDirectory, path.join(f.root, 'app/schemas'))
+  // What decides the code the compilers write is never dropped.
+  assert.deepEqual(app.compilerArgs, ['-Xconsistent-data-class-copy-visibility', '-Xa', '-Xb', '-Xc'])
+  assert.deepEqual(app.optIn, ['kotlin.ExperimentalStdlibApi'])
+  assert.deepEqual(app.compilerOptions, { languageVersion: '2.1' })
+  assert.deepEqual(app.composeStability, [path.join(f.root, 'stable.conf')])
+  assert.deepEqual(app.composeFlags, ['OptimizeNonSkippingGroups', '-StrongSkipping'])
   // A field a variant callback adds, with the default of a provider that has no value.
   assert.deepEqual(app.android.buildConfigFields, [{ scope: 'variants', name: 'BACKEND_URL', type: 'String', value: '"http://example.com"' }])
+
+  // Groovy options of the older plugin, and a value that cannot be followed.
+  f.write('proto/build.gradle.kts', '')
+  fs.rmSync(path.join(f.root, 'proto/build.gradle.kts'))
+  const groovy = args => `plugins { id 'com.android.library' version '8.7.3'; id 'org.jetbrains.kotlin.android' version '2.1.0' }
+android { namespace 'com.example.proto'; compileSdk 35
+    kotlinOptions { freeCompilerArgs = ['-Xone']
+        ${args} } }
+`
+  f.write('proto/build.gradle', groovy("freeCompilerArgs += ['-Xtwo']\n        freeCompilerArgs = freeCompilerArgs + ['-Xthree']"))
+  assert.deepEqual(f.module(f.call(), ':proto').compilerArgs, ['-Xone', '-Xtwo', '-Xthree'])
+  f.write('proto/build.gradle', groovy('freeCompilerArgs += new File("flags").readLines()'))
+  assert.match(f.module(f.call(), ':proto').reasons.join(), /Kotlin freeCompilerArgs/)
+  fs.rmSync(path.join(f.root, 'proto/build.gradle'))
 
   // A compiler plugin such as gRPC is reported, so that the build can refuse it by name.
   f.write('proto/build.gradle.kts', `plugins { alias(libs.plugins.kotlin.jvm); alias(libs.plugins.protobuf) }

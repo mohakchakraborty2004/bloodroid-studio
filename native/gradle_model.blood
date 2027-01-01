@@ -1309,7 +1309,20 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
     else if scope == 9 {
         let p = prop(h);
         if str_eq(p, "jvmTarget") { java_level(sc, st, m, e, "kt.jvmTarget", "Kotlin jvmTarget"); }
-        else if !word(" freeCompilerArgs allWarningsAsErrors languageVersion apiVersion optIn suppressWarnings progressiveMode javaParameters moduleName extraWarnings ", p) {
+        else if str_eq(p, "freeCompilerArgs") || str_eq(p, "optIn") { text_list(sc, st, str_concat("kt.", p), str_concat("Kotlin ", p), m, e); }
+        else if word(" progressiveMode javaParameters moduleName ", p) { store(sc, st, m, e, str_concat("kt.", p), str_concat("Kotlin ", p)); }
+        else if str_eq(p, "languageVersion") || str_eq(p, "apiVersion") {
+            // `KotlinVersion.KOTLIN_2_1`, or "2.1" in the older options.
+            let t = quoted(sc, st);
+            let at = find(t, 0, "KOTLIN_") + 7;
+            if at < len(t) {
+                let mut end = at;
+                while end < len(t) && (byte(t, end) == 95 || (byte(t, end) >= 48 && byte(t, end) <= 57)) { end += 1; }
+                set(&mut m.keys, &mut m.vals, str_concat("kt.", p), scaffold.replace(sub(t, at, end), "_", "."));
+            } else { store(sc, st, m, e, str_concat("kt.", p), str_concat("Kotlin ", p)); }
+        }
+        // These only decide which warnings are shown or stop the build.
+        else if !word(" allWarningsAsErrors suppressWarnings extraWarnings verbose ", p) {
             why(m, sc, st, cat("Kotlin option ", h, " is not understood"));
         }
     }
@@ -1446,9 +1459,84 @@ fn configure(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) {
         else if str_eq(by, "java") { run(sc, inner, 15, "", m, e); }
         return;
     }
+    if str_eq(tail(type_name(sc, a)), "ComposeCompilerGradlePluginExtension") { compose_options(sc, inner, m, e); return; }
     let target = by_type(type_name(sc, a), m);
     if target.kind != 20 { return; }
     run(sc, inner, target.flag, target.s, m, e);
+}
+
+fn lines_into(text: &str, out: &mut Vec<&str>) {
+    let mut at: usize = 0;
+    while at < len(text) {
+        let end = find(text, at, "\n");
+        if end > at { out.push(sub(text, at, end)); }
+        at = end + 1;
+    }
+}
+
+// A list setting as lines under `key`: `x = listOf(..)`, `x += ".."`,
+// `x.add(..)` and `x.addAll(..)`.
+fn text_list(sc: &gradle_syntax.Script, st: usize, key: &str, label: &str, m: &mut Mod, e: &mut Env) {
+    let assigned = kind(sc, st) == 10;
+    let called = tail(head(sc, st));
+    let fresh = (assigned && sc.nodes[st].flag == 0) || str_eq(called, "set") || str_eq(called, "setAll");
+    let mut list = String.new();
+    if !fresh { list.push_str(get(&m.keys, &m.vals, key)); }
+    let mut c = child(sc, st, 1);
+    while c != 0 {
+        let v = eval(sc, c, m, e);
+        if scalar(&v) { list.push_str(cat(v.s, "\n", "")); }
+        else if v.kind == 5 {
+            let mut i: usize = 0;
+            while i < v.items.len() {
+                let item = unpack(v.items[i]);
+                if !scalar(&item) { blame(m, sc, st, label, &item); return; }
+                list.push_str(cat(item.s, "\n", ""));
+                i += 1;
+            }
+        } else if v.kind != 4 { blame(m, sc, st, label, &v); return; }
+        c = if assigned { 0 } else { sc.nodes[c].next };
+    }
+    set(&mut m.keys, &mut m.vals, key, list.as_str());
+}
+
+// The Compose compiler: what changes the code it writes is kept as options of
+// its plugin. Reports, metrics and helpers around them are passed over.
+fn compose_options(sc: &gradle_syntax.Script, block: usize, m: &mut Mod, e: &mut Env) {
+    let mut s = sc.nodes[block].first;
+    while s != 0 {
+        let h = head(sc, s);
+        let p = prop(h);
+        if str_eq(p, "stabilityConfigurationFile") || str_eq(p, "stabilityConfigurationFiles") {
+            text_list(sc, s, "cc.stability", "the Compose stability configuration", m, e);
+        }
+        else if word(" includeSourceInformation generateFunctionKeyMetaClasses includeTraceMarkers ", p) { store(sc, s, m, e, str_concat("cc.", p), str_concat("composeCompiler.", p)); }
+        else if str_eq(p, "featureFlags") || str_eq(p, "enableStrongSkippingMode") {
+            let t = sub(sc.s, sc.nodes[s].a, extent(sc, s));
+            if str_eq(p, "enableStrongSkippingMode") { why(m, sc, s, "composeCompiler.enableStrongSkippingMode is not understood"); }
+            let mut at = find(t, 0, "ComposeFeatureFlag.");
+            if at >= len(t) && str_eq(p, "featureFlags") { why(m, sc, s, cat("Compose feature flags are computed by ", quoted(sc, s), "")); }
+            let mut flags = String.new();
+            flags.push_str(get(&m.keys, &m.vals, "cc.flags"));
+            while at < len(t) {
+                let start = at + 19;
+                let mut end = start;
+                while end < len(t) && (upper(byte(t, end)) || (byte(t, end) >= 97 && byte(t, end) <= 122)) { end += 1; }
+                let off = sub(t, end, len(t)).starts_with(".disabled");
+                flags.push_str(cat(if off { "-" } else { "" }, sub(t, start, end), "\n"));
+                at = find(t, end, "ComposeFeatureFlag.");
+            }
+            set(&mut m.keys, &mut m.vals, "cc.flags", flags.as_str());
+        }
+        else {
+            // Something around a setting, such as a condition, would hide it.
+            let t = sub(sc.s, sc.nodes[s].a, extent(sc, s));
+            if t.contains("stabilityConfiguration") || t.contains("featureFlags") || t.contains("includeSourceInformation") {
+                why(m, sc, s, cat("the Compose compiler is configured by code: ", quoted(sc, s), ""));
+            }
+        }
+        s = sc.nodes[s].next;
+    }
 }
 
 // Variant callbacks cannot run natively. They are safe to skip unless they
@@ -1514,9 +1602,7 @@ fn statement_at(sc: &gradle_syntax.Script, st: usize, scope: i32, h: &str, m: &m
         if str_eq(p, "sourceCompatibility") || str_eq(p, "targetCompatibility") { java_level(sc, st, m, e, str_concat("co.", p), str_concat("compileOptions.", p)); }
         else if str_eq(p, "coreLibraryDesugaringEnabled") { store(sc, st, m, e, "co.desugar", "compileOptions.coreLibraryDesugaringEnabled"); }
     }
-    else if scope == 9 {
-        if str_eq(prop(h), "jvmTarget") { java_level(sc, st, m, e, "kt.jvmTarget", "Kotlin jvmTarget"); }
-    }
+    else if scope == 9 { dispatch(sc, st, 9, "", h, m, e); }
 }
 
 fn container(sc: &gradle_syntax.Script, st: usize, scope: i32, item: &str, m: &mut Mod, e: &mut Env) {
@@ -2114,6 +2200,7 @@ fn script(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut En
         if str_eq(h, "ksp") { run(sc, inner, 60, "", m, e); }
         if str_eq(h, "room") { run(sc, inner, 61, "", m, e); }
         if str_eq(h, "protobuf") { proto(sc, inner, 0, m, e); }
+        if str_eq(h, "composeCompiler") { compose_options(sc, inner, m, e); }
         // A block that belongs to a plugin. Checked once all plugins are known.
         m.blocks.push(h);
         m.block_why.push(cat(cat(sc.file, " line ", int_to_string(sc.nodes[st].line)), cat(": block '", h, "' "), "does not belong to a supported plugin"));
@@ -2968,6 +3055,11 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
     }
     if scope == 9 {
         if str_eq(name, "jvmTarget") { return key_value(m, "kt.jvmTarget"); }
+        if str_eq(name, "freeCompilerArgs") || str_eq(name, "optIn") {
+            let mut out = val(5, "");
+            lines_into(get(&m.keys, &m.vals, str_concat("kt.", name)), &mut out.items);
+            return out;
+        }
         return sink();
     }
     if scope == 50 {
@@ -4465,6 +4557,11 @@ fn general(sc: &gradle_syntax.Script, st: usize, h: &str, scope: i32, name: &str
     if str_eq(cname, "load") && kind(sc, rnode) == 4 && arg(sc, st, 0) != 0 && load_into(sc, text(sc, rnode), arg(sc, st, 0), m, e) { return true; }
     let scoped = block != 0 && word(" apply run also let configureEach all forEach each whenObjectAdded ", cname) && count(sc, st) == 2;
     if !scoped && !rooted(first, scope, m, e) { return false; }
+    // `options.freeCompilerArgs.add(..)` changes the list of its owner.
+    if kind(sc, rnode) == 5 && word(" freeCompilerArgs optIn ", text(sc, rnode)) && word(" add addAll set ", cname) {
+        let owner = eval(sc, child(sc, rnode, 0), m, e);
+        if owner.kind == 20 && owner.flag == 9 { text_list(sc, st, str_concat("kt.", text(sc, rnode)), str_concat("Kotlin ", text(sc, rnode)), m, e); return true; }
+    }
     let base = eval(sc, rnode, m, e);
     if base.kind == 22 { return true; }
     if scoped {

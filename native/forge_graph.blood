@@ -331,8 +331,8 @@ fn plugin_ok(id: &str) -> bool {
     // These add resources to the app: see plugin_res.
     str_eq(id, "com.google.gms.google-services") || str_eq(id, "com.google.firebase.crashlytics") ||
     str_eq(id, "com.google.android.gms.oss-licenses-plugin") ||
-    // These shape no debug build. Firebase Performance only times network
-    // calls it rewrites; without the rewrite the app runs the same.
+    // These shape no debug build, except that Firebase Performance times the
+    // network calls it rewrites. The build log says that this is left out.
     str_eq(id, "com.google.firebase.firebase-perf") ||
     str_eq(id, "com.android.lint") || str_eq(id, "androidx.baselineprofile")
 }
@@ -1710,6 +1710,9 @@ fn extras(g: &mut Graph, log: &mut String) -> &str {
             }
             d += 1;
         }
+        let stable = stability(&*g, i);
+        d = 0;
+        while d < stable.len() { text.push_str(cat(forge_helper.stat_id(stable[d]), "\n", "")); d += 1; }
         if uses_proto(&*g, i) {
             let key = protos(&*g, i, log);
             if key.starts_with("\x01") { return cat(g.paths[i], ": ", sys.slice(key, 1, len(key))); }
@@ -1763,7 +1766,10 @@ fn key(g: &Graph, i: usize) -> &str {
     out.push_str(g.code[i]);
     out.push_str(cat("\nlibraries ", g.libs[i], "\n"));
     out.push_str(cat("processors ", g.procs[i], "\n"));
-    if g.kotlin[i] { out.push_str(cat("kotlin ", g.kotlinc, cat("\n", plugin_jars(g, i), "\n"))); }
+    if g.kotlin[i] {
+        out.push_str(cat("kotlin ", g.kotlinc, cat("\n", plugin_jars(g, i), "\n")));
+        out.push_str(cat(joined(&kotlin_options(g, i), "\n"), "\n", val(json.field(g.models[i], "compilerOptions"), "moduleName")));
+    }
     if len(g.ksp[i]) > 0 {
         out.push_str(cat("ksp ", after(g.kjars, "ksp="), cat("\n", g.ksp[i], "\n")));
         out.push_str(cat(joined(&ksp_options(g, i), "\n"), "\n", ""));
@@ -1823,6 +1829,55 @@ fn ksp_options(g: &Graph, i: usize) -> Vec<&str> {
 }
 
 // The jars of the compiler plugins of a module, one per line.
+// What the build script tells the Kotlin compiler and the Compose plugin.
+fn kotlin_options(g: &Graph, i: usize) -> Vec<&str> {
+    let m = g.models[i];
+    let mut out: Vec<&str> = Vec.new();
+    let more = json.field(m, "compilerOptions");
+    if len(val(more, "languageVersion")) > 0 { out.push("-language-version"); out.push(val(more, "languageVersion")); }
+    if len(val(more, "apiVersion")) > 0 { out.push("-api-version"); out.push(val(more, "apiVersion")); }
+    if str_eq(val(more, "progressiveMode"), "true") { out.push("-progressive"); }
+    if str_eq(val(more, "javaParameters"), "true") { out.push("-java-parameters"); }
+    let opt = strings(json.field(m, "optIn"));
+    let mut k: usize = 0;
+    while k < opt.len() { out.push(str_concat("-opt-in=", opt[k])); k += 1; }
+    apk.extend(&mut out, &strings(json.field(m, "compilerArgs")));
+    if has(&words(g.plugs[i]), "compose") {
+        let id = "plugin:androidx.compose.compiler.plugins.kotlin:";
+        let compose = json.field(m, "composeCompiler");
+        // What the Kotlin Gradle plugin asks for unless the build says otherwise.
+        let info = val(compose, "sourceInformation");
+        out.push("-P"); out.push(cat(id, "sourceInformation=", if len(info) > 0 { info } else { "true" }));
+        let mut names: Vec<&str> = Vec.new();
+        names.push("generateFunctionKeyMetaClasses"); names.push("traceMarkersEnabled");
+        k = 0;
+        while k < names.len() {
+            if len(val(compose, names[k])) > 0 { out.push("-P"); out.push(cat(id, names[k], str_concat("=", val(compose, names[k])))); }
+            k += 1;
+        }
+        let files = stability(g, i);
+        k = 0;
+        while k < files.len() { out.push("-P"); out.push(cat(id, "stabilityConfigurationPath=", files[k])); k += 1; }
+        let flags = strings(json.field(m, "composeFlags"));
+        k = 0;
+        while k < flags.len() { out.push("-P"); out.push(cat(id, "featureFlag=", flags[k])); k += 1; }
+    }
+    out
+}
+
+// The Compose stability files of a module. Gradle passes over one that is missing.
+fn stability(g: &Graph, i: usize) -> Vec<&str> {
+    let files = strings(json.field(g.models[i], "composeStability"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut k: usize = 0;
+    while k < files.len() {
+        let file = if files[k].starts_with("/") { files[k] } else { sys.join(g.dirs[i], files[k]) };
+        if sys.is_file(file) { out.push(file); }
+        k += 1;
+    }
+    out
+}
+
 fn plugin_jars(g: &Graph, i: usize) -> &str {
     let names = words(g.plugs[i]);
     let mut out = String.new();
@@ -1858,6 +1913,8 @@ fn job(g: &Graph, i: usize) -> &str {
     let simple = sys.slice(path, last, len(path));
     // The Kotlin plugin names an Android module after its variant. The Android
     // plugin, which compiles Kotlin itself from version 9, uses the project name.
+    let named = val(json.field(g.models[i], "compilerOptions"), "moduleName");
+    if len(named) > 0 { out.push_str(cat("module=", named, "\n")); }
     out.push_str(cat("module=", simple, if kind == 2 || built_in_kotlin(g, i) { "\n" } else { "_debug\n" }));
     out.push_str(cat("jvm=", g.jvm[i], "\n"));
     push_lines(&mut out, "kt", &split(g.kt[i], "\n"));
@@ -1906,6 +1963,7 @@ fn job(g: &Graph, i: usize) -> &str {
     if g.kotlin[i] {
         out.push_str(cat("kotlinc=", g.kotlinc, "\n"));
         push_lines(&mut out, "kplugin", &split(plugin_jars(g, i), "\n"));
+        push_lines(&mut out, "kopt", &kotlin_options(g, i));
     }
     push_lines(&mut out, "cp", &split(g.libs[i], ":"));
     push_lines(&mut out, "dexcp", &g.runtime);
@@ -2144,6 +2202,9 @@ pub fn build(root: &str, output: &str) -> Outcome {
     let lock = sys.lock(sys.join(dir, "lock"), true, true);
     let mut log = String.new();
     log.push_str(cat("Module graph of ", digits(g.paths.len()), " modules from the project model.\n"));
+    if has(&strings(json.field(g.models[0], "plugins")), "com.google.firebase.firebase-perf") {
+        log.push_str("Not in this APK: the network and @AddTrace timing that Firebase Performance's Gradle plugin adds to classes. The app runs the same.\n");
+    }
     let failed = resolve(&mut g, val(rec, "hash"), &mut log);
     if len(failed) > 0 { sys.unlock(lock); return Outcome { result: "", reason: failed }; }
     let key_error = apk.ensure_key();
@@ -2527,13 +2588,9 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         let mut p: usize = 0;
         while p < plugins.len() {
             arg(&mut a, str_concat("-Xplugin=", plugins[p]));
-            // What the Kotlin Gradle plugin asks of the Compose compiler in a debug build.
-            if plugins[p].contains("kotlin-compose-compiler-plugin") {
-                arg(&mut a, "-P");
-                arg(&mut a, "plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation=true");
-            }
             p += 1;
         }
+        args(&mut a, &all(job, "kopt"));
         args(&mut a, &kt);
         args(&mut a, &java);
         args(&mut a, &roots);
@@ -2690,6 +2747,7 @@ fn desugar_rules(tmp: &str, job: &Vec<&str>) -> &str {
     let inside = "META-INF/desugar/d8/desugar.json";
     let out = sys.join(tmp, "desugar");
     if sys.is_file(sys.join(out, inside)) { return sys.join(out, inside); }
+    if !sys.mkdirs(out) { return "\x01Cannot stage the rules of the desugared library"; }
     let mut i: usize = 0;
     while i < jars.len() {
         let mut unzip = apk.command("/usr/bin/unzip");
