@@ -169,8 +169,8 @@ Place regular JAR files directly under `app/libs`. The builder calls `build/deps
 ## Developer checks
 
 ```sh
-perf/native.sh "$BLOOD_ROOT" native/deps.blood build/deps
-perf/native.sh "$BLOOD_ROOT" native/deps_tests.blood build/deps_tests && build/deps_tests
+sh build.sh deps
+npm run check:native
 printf '{}\n' | BS_PROJECT="$PWD/example" BS_DATA="$HOME/.local/share/bloodroid-studio" build/deps resolve
 BS_PROJECT="$PWD/example" BS_DATA="$HOME/.local/share/bloodroid-studio" build/deps graph < request.json
 node --test tests/deps.test.cjs tests/deps-graph.test.cjs

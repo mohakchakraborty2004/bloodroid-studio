@@ -12,9 +12,7 @@ Use `./build.sh` in the integrated checkout. To rebuild only the worker
 on Linux x86-64, use the project's pinned upstream Blood checkout.
 
 ```sh
-export BLOOD_ROOT=/path/to/blood
-mkdir -p build
-perf/native.sh "$BLOOD_ROOT" native/analysis.blood build/analysis
+sh build.sh analysis
 node --test native/analysis.test.cjs
 wc -c build/analysis
 RUNS=31 node perf/bench.cjs build/analysis

@@ -69,18 +69,15 @@ No `DATA` override or ISO drive is needed.
 
 ## Maintainer tests
 
-Compile the Blood files with the Studio native compiler driver or the
-jkindrix Blood seed at `3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2`.
-Name each executable after its source stem. Run tests in a private scratch
-directory outside the project.
+On Linux x86-64, run `npm run check:native` from the repository root.
+The offline checks force a loopback proxy failure and exercise opt-in,
+directory locking, stale links, cleanup and existing data protection.
+Missing and corrupt image inputs must leave no files behind.
 
-* Run `provision_tests` beside `provision` and `image`. It forces a loopback
-  proxy failure and checks opt-in, directory locking, stale links, cleanup
-  and existing data protection without contacting the mirror.
-* Run `image_tests` beside `image` and a verified reference ISO. The suite
-  requires `debugfs`. Expect a checksum warning for a corrupt fixture.
-  Tests build a disposable disk, write and read a probe through its data
-  directory, verify all payload hashes and reject overwrite attempts.
+* Set `BS_GUEST_ISO` to the absolute path of a verified reference ISO to
+  exercise full disk assembly. This requires `debugfs`, `e2fsck` and
+  scratch space. The test writes and reads a probe through the data
+  directory, checks all payload hashes and rejects overwrites.
 * For a live setup test, use an empty managed root. Check that status is
   initially 1, cancel a transfer and retry. After success both status and
   another install should return 0 without downloading again. Verify the

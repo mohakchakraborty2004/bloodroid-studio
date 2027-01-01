@@ -77,18 +77,13 @@ The runner allows 20 minutes for boot. Check `serial.log`, `connect.log`,
 
 ## Maintainer verification
 
-Compile `native/sys_tests.blood` and `native/guest_tests.blood` alongside
-`native/guest.blood`. Run each test executable in a fresh scratch directory.
-These offline tests check binary process I/O, timeouts, cancellation,
-file operations, guest status and rejected startup requests. They do
-not download or start Android.
-
-Studio's build compiles `guest/runner.blood` with its sibling module
-`guest/runner_tests.blood`. To build just this executable from the
-integrated repository with the pinned Blood toolchain, use
+Run `npm run check:native` from the repository root. The offline tests
+check binary process I/O, timeouts, cancellation, file operations, guest
+status and rejected startup requests without downloading or starting
+Android. To run just the UI self-test on Linux x86-64, use
 
 ```sh
-perf/native.sh "$BLOOD_ROOT" guest/runner.blood build/runner
+sh build.sh runner
 build/runner --self-test
 ```
 
