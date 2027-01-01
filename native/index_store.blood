@@ -1,0 +1,316 @@
+// Persistent project index. One record per source folder keeps each file's
+// stamp with its compact resource facts and declarations, so only changed
+// files are read again. Source text never enters the store.
+//
+// A record is the quoted folder, then one entry per file: a line with the
+// quoted name, its stamp and flags, lines of facts, and an empty line.
+//   "line":1,"column":2\t@string/name   a resource fact, see resources.Fact
+//   #package                            the package of the declarations below
+//   $name\tkind\t...                    a declaration, see code_model.store
+//
+// A pass walks the project in bounded steps. Each request continues from the
+// saved cursor and returns.
+namespace bs.index_store
+
+pub struct Index {
+    pub ok: bool
+    // Folder of the store with a trailing slash.
+    pub base: str
+    pub root: str
+    // Saved between steps. Phase 0 is idle, 1 scans and 2 links.
+    pub phase: u64
+    pub cursor: str
+    pub seen: u64
+    pub changed: u64
+    pub total: u64
+    pub listed: u64
+    pub valid: u64
+    pub folders: u64
+    // Folders finished in this step, appended to the pass list on save.
+    done: std.bytes.Bytes
+    // The state as stored, so an unchanged pass writes nothing.
+    stored: str
+    // The store could not be written. The pass ends with an error instead
+    // of asking the caller to repeat a step that can never be saved.
+    pub failed: bool
+}
+
+pub struct Budget {
+    pub deadline: i64
+    pub batch: u64
+    pub memory: u64
+    pub scanned: u64
+    pub folders: u64
+}
+
+pub fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let value = bs.sys.env(name)
+    if value.len() == 0 { fallback } else { bs.mem.decimal(value, 0, value.len()) }
+}
+
+pub fn budget() -> Budget needs { std.sys.Env } {
+    Budget {
+        deadline: bs.sys.now_ms() + setting("BS_INDEX_STEP_MS", 250).to_i64(), batch: setting("BS_INDEX_BATCH", 0),
+        memory: setting("BS_INDEX_MEMORY_MB", 96), scanned: 0, folders: 0,
+    }
+}
+
+// A step ends on its time slice or its memory ceiling, whichever comes
+// first. Tiny projects always finish in one step, whatever the clock says.
+fn spent(b: Budget) -> bool needs { bs.sys.C } {
+    if b.scanned == 0 { return false }
+    if b.batch > 0 { return b.scanned >= b.batch }
+    bs.mem.resident() >= b.memory || (b.scanned >= 64 && bs.sys.now_ms() >= b.deadline)
+}
+
+fn paused(b: Budget) -> bool needs { bs.sys.C } {
+    if spent(b) { return true }
+    if b.batch > 0 { b.folders >= b.batch * 4 } else { b.folders >= 512 && bs.sys.now_ms() >= b.deadline }
+}
+
+pub fn file(s: Index, name: str) -> str { "${s.base}$name" }
+
+// Records fan out over 256 folders by a hash of the project-relative path.
+pub fn record(s: Index, dir: [u8]) -> str {
+    let key = hash(dir)
+    "${s.base}d/${key[..2]}/$key"
+}
+
+pub fn hash(data: [u8]) -> str {
+    let key = bs.mem.new(16)
+    bs.mem.hash(mut key, data)
+    bs.mem.text(key)
+}
+
+const HEAD: str = "bloodroid-index 2"
+
+// The root named in a stored state, or "" if it is not one of ours.
+pub fn state_root(state: str) -> str {
+    let lines = state.split_views("\n")
+    if lines.len() > 2 && lines[0] == HEAD { bs.json.unquote(lines[1]) } else { "" }
+}
+
+pub fn reload(mut s: Index) needs { bs.sys.Host } {
+    let text = std.bytes.Bytes.new()
+    bs.mem.load(mut text, file(s, "state"), 65536)
+    s.stored = bs.mem.text(text)
+    let lines = s.stored.split_views("\n")
+    let known = lines.len() > 9 && state_root(s.stored) == s.root
+    s.phase = if known { bs.mem.decimal(lines[2], 0, lines[2].len()) } else { 0 }
+    s.cursor = if known { bs.json.unquote(lines[3]) } else { "" }
+    s.seen = if known { bs.mem.decimal(lines[4], 0, lines[4].len()) } else { 0 }
+    s.changed = if known { bs.mem.decimal(lines[5], 0, lines[5].len()) } else { 0 }
+    s.total = if known { bs.mem.decimal(lines[6], 0, lines[6].len()) } else { 0 }
+    s.listed = if known { bs.mem.decimal(lines[7], 0, lines[7].len()) } else { 0 }
+    s.valid = if known { bs.mem.decimal(lines[8], 0, lines[8].len()) } else { 0 }
+    s.folders = if known { bs.mem.decimal(lines[9], 0, lines[9].len()) } else { 0 }
+}
+
+pub fn flush(mut s: Index) -> bool needs { bs.sys.Host } {
+    if s.done.len() > 0 {
+        if !bs.mem.append(file(s, "dirs.new"), s.done) { s.failed = true; return false }
+        s.listed += s.done.len()
+        s.done.clear()
+    }
+    true
+}
+
+pub fn save(mut s: Index) -> bool needs { bs.sys.Host } {
+    if !flush(mut s) { return false }
+    let state = "$HEAD\n${bs.json.quote(s.root)}\n${s.phase}\n${bs.json.quote(s.cursor)}\n${s.seen}\n${s.changed}\n${s.total}\n${s.listed}\n${s.valid}\n${s.folders}\n"
+    if state == s.stored { return true }
+    if !bs.mem.publish(file(s, "state.tmp"), file(s, "state"), state) { s.failed = true; return false }
+    s.stored = state
+    true
+}
+
+pub fn open(root: str) -> Index needs { bs.sys.Host } {
+    let shared = bs.sys.env("BS_DATA")
+    let data = if shared.starts_with("/") { shared } else { bs.sys.env("BS_SESSION") }
+    let s = Index { ok: false, root: "$root", base: "$data/index/${hash(root)}/", phase: 0, cursor: "",
+        seen: 0, changed: 0, total: 0, listed: 0, valid: 0, folders: 0, done: bs.mem.new(4096), stored: "", failed: false }
+    if !data.starts_with("/") || root.is_empty() || !bs.sys.mkdirs(s.base) { return s }
+    bs.mem.mkdir(file(s, "d"))
+    s.ok = true
+    reload(mut s)
+    s
+}
+
+pub fn lock(mut s: Index, wait: bool) -> i32 needs { bs.sys.Host } {
+    let path = file(s, "lock")
+    if !bs.mem.append(path, "") { s.failed = true; return -1 }
+    bs.sys.lock(path, true, wait)
+}
+
+fn reason(code: i32) -> str {
+    match code {
+        2 => "Source exceeds 512 KiB"
+        3 => "NUL byte in source"
+        4 => "Invalid UTF-8 source"
+        _ => "Cannot read file"
+    }
+}
+
+fn facts(mut out: std.bytes.Bytes, path: str, text: str, check: bool) {
+    let found: Vec<bs.resources.Fact> = []
+    bs.resources.scan(mut found, path, text)
+    if check && path.ends_with(".xml") {
+        let err = bs.xml_check.validate(text)
+        if !err.message.is_empty() {
+            found.push(bs.resources.Fact { offset: err.offset, value: "!Invalid XML: ${err.message}" })
+        }
+    }
+    let cur = bs.coordinates.origin()
+    for fact in found {
+        bs.coordinates.advance(mut cur, text, fact.offset)
+        out.push_str("\"line\":${cur.line},\"column\":${cur.column}\t${fact.value}\n")
+    }
+}
+
+fn declarations(mut out: std.bytes.Bytes, path: str, move source: str) {
+    let text = bs.code_scan.normalize(move source)
+    let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+    let header = bs.code_model.header(scan.words)
+    let defs: Vec<bs.code_model.Symbol> = []
+    bs.code_model.declarations(path, header, scan.words, mut defs)
+    out.push_str("#${header.pkg}\n")
+    for sym in defs {
+        if bs.code_model.local(sym) { continue }
+        out.push_byte('$')
+        bs.code_model.store(mut out, sym)
+        out.push_byte('\n')
+    }
+}
+
+// Merge the sorted file list with the previous record. A partial scan
+// leaves a valid record, so the next step skips the work already done.
+fn sync(mut s: Index, w: bs.tree.Walk, mut b: Budget, mut old: std.bytes.Bytes, mut out: std.bytes.Bytes,
+        mut src: std.bytes.Bytes, mut key: std.bytes.Bytes) -> bool needs { bs.sys.Host } {
+    let dir = bs.mem.text(w.path)
+    let excluded = dir.starts_with("out/") || dir.starts_with("generated/") || dir.starts_with("target/") ||
+        dir.contains("/out/") || dir.contains("/generated/") || dir.contains("/target/")
+    let parts = dir.split_views("/")
+    let res_dir = parts.len() >= 3 && parts[parts.len()-3] == "res"
+    let raw = res_dir && (parts[parts.len()-2] == "raw" || parts[parts.len()-2].starts_with("raw-"))
+    out.clear()
+    bs.mem.quoted(mut out, dir)
+    out.push_byte('\n')
+    let head = out.len()
+    let path = record(s, dir)
+    let had = bs.mem.load(mut old, path, 268435456)
+    let o = if bs.mem.starts(old, out) { head } else { old.len() }
+    let complete = true
+    let count: u64 = 0
+    for i in 0..bs.tree.count(w) {
+        let name = bs.tree.file_name(w, i)
+        let xml = name.ends_with(".xml")
+        let code = bs.code_index.source(name)
+        let res = !excluded && !name.starts_with(".") && (xml || code || res_dir)
+        if !res && !code { continue }
+        let source = (xml || code) && !raw
+        let start = out.len()
+        bs.mem.quoted(mut out, name)
+        out.push_byte('\t')
+        if source { out.push_bytes(bs.tree.file_stamp(w, i)) } else { out.push_byte('-') }
+        out.push_byte('\t')
+        if res { out.push_byte('r') }
+        if source { out.push_byte('s') }
+        if code { out.push_byte('c') }
+        out.push_byte('\n')
+        let width = out.len() - start
+        let hit = false
+        while o < old.len() {
+            let stop = bs.mem.find(old, o, "\n\n")
+            if stop >= old.len() { o = old.len(); break }
+            if o + width <= stop + 1 && bs.mem.is(old.view_range(o, o + width), out.view_range(start, out.len())) {
+                out.push_bytes(old.view_range(o + width, stop + 2))
+                o = stop + 2
+                hit = true
+                break
+            }
+            key.clear()
+            bs.mem.unquote(mut key, old, o, old.len())
+            if bs.mem.order(key, name) > 0 { break }
+            o = stop + 2
+        }
+        if hit { count += 1; continue }
+        if source && spent(b) { complete = false; out.truncate(start); continue }
+        let failure: i32 = 0
+        if source {
+            failure = bs.tree.load(mut src, bs.tree.dir_fd(w), name)
+            b.scanned += 1
+        }
+        let full = "$dir$name"
+        if failure != 0 {
+            if res { out.push_str("\"line\":1,\"column\":1\t!${reason(failure)}\n") }
+            if code { out.push_str("#\n") }
+        } else {
+            let text = if source { bs.mem.text(src) } else { "" }
+            if res { facts(mut out, full, text, source) }
+            if code { declarations(mut out, full, move text) }
+        }
+        out.push_byte('\n')
+        count += 1
+    }
+    if complete { s.seen += count }
+    if out.len() == head {
+        if had { bs.sys.remove(path); s.changed = 1 }
+        return complete
+    }
+    if !bs.mem.is(out, old) {
+        let tmp = file(s, "record.tmp")
+        if !bs.mem.publish(tmp, path, out) {
+            bs.mem.mkdir(bs.sys.parent(path))
+            if !bs.mem.publish(tmp, path, out) { s.failed = true; return false }
+        }
+        s.changed = 1
+    }
+    if complete {
+        bs.mem.quoted(mut s.done, dir)
+        s.done.push_byte('\n')
+        s.folders += 1
+    }
+    complete
+}
+
+pub fn scan(mut s: Index, mut b: Budget) -> bool needs { bs.sys.Host } {
+    let w = bs.tree.open(s.root, true)
+    if !s.cursor.is_empty() { bs.tree.resume(mut w, s.cursor, false) }
+    let old = bs.mem.new(65536)
+    let out = bs.mem.new(65536)
+    let src = bs.mem.new(65536)
+    let key = bs.mem.new(512)
+    let finished = true
+    while bs.tree.next(mut w) {
+        if !sync(mut s, w, mut b, mut old, mut out, mut src, mut key) { finished = false; break }
+        s.cursor = "/${bs.mem.text(w.path)}"
+        b.folders += 1
+        if paused(b) { finished = false; break }
+    }
+    bs.tree.close(mut w)
+    finished
+}
+
+pub fn begin(mut s: Index) needs { bs.sys.Host } {
+    s.phase = 1
+    s.cursor = ""
+    s.seen = 0
+    s.listed = 0
+    s.folders = 0
+    s.done.clear()
+    let _ = bs.mem.truncate(file(s, "dirs.new"), 0)
+}
+
+pub fn recover(s: Index) needs { bs.sys.Host } {
+    if s.phase == 1 { let _ = bs.mem.truncate(file(s, "dirs.new"), s.listed) }
+}
+
+pub fn finish(s: Index) -> bool needs { bs.sys.Host } {
+    let fresh = bs.mem.new(65536)
+    let prior = bs.mem.new(65536)
+    bs.mem.load(mut fresh, file(s, "dirs.new"), 1073741824)
+    let had = bs.mem.load(mut prior, file(s, "dirs"), 1073741824)
+    let moved = !had || !bs.mem.is(fresh, prior)
+    if moved { bs.sys.rename(file(s, "dirs.new"), file(s, "dirs")) }
+    moved
+}

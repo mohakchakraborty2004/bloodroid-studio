@@ -1,0 +1,317 @@
+// JDWP wire protocol over one loopback socket.
+namespace bs.jdwp
+
+pub struct Vm {
+    pub fd: i32
+    pub next: i32
+    pub field: u64
+    pub method: u64
+    pub object: u64
+    pub kind: u64
+    pub frame: u64
+    pub err: i32
+    pub stash: i32
+    pub wait: i64
+    // A method call is running in the app for this request.
+    pub calling: bool
+}
+
+// One reply or event. Reads past the end set bad and give 0 or "".
+pub struct Rd {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub bad: bool
+}
+
+@derive(Copy)
+pub struct Value {
+    pub tag: i32
+    pub bits: i64
+}
+
+pub fn offline() -> Vm {
+    Vm { fd: -1, next: 1, field: 8, method: 8, object: 8, kind: 8, frame: 8, err: 0, stash: -1, wait: 10000, calling: false }
+}
+
+pub fn readable(fd: i32, ms: i64) -> bool needs { bs.sys.C } {
+    // struct pollfd { int fd; short events, revents; }, POLLIN.
+    let fds: [i32; 2] = [fd, 1]
+    bs.sys.C.poll(mut fds, 1, ms.to_i32()) > 0
+}
+
+// Fill dst before ms have passed.
+pub fn read_all(fd: i32, mut dst: [u8], ms: i64) -> bool needs { bs.sys.C } {
+    let pos: u64 = 0
+    let end = bs.sys.now_ms() + ms
+    while pos < dst.len() {
+        let left = end - bs.sys.now_ms()
+        if left <= 0 || !readable(fd, left) { return false }
+        let got = bs.sys.C.read(fd, mut dst[pos..])
+        if got <= 0 { return false }
+        pos += got.to_u64()
+    }
+    true
+}
+
+// Loopback TCP to the port ADB forwards to the app's JDWP transport.
+pub fn dial(port: i64) -> i32 needs { std.os.Libc } {
+    if port < 1 || port > 65535 { return -1 }
+    try { std.os.into_raw(std.os.tcp_connect(0x7f000001, port.to_u16(), .None)?) } catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn serve(path: str) -> i32 needs { std.os.Libc } {
+    try { std.os.into_raw(std.os.unix_listen(path, 8)?) } catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn accept(fd: i32) -> i32 needs { std.os.Libc } {
+    let listener = std.os.from_raw(fd)
+    let conn: i32 = try { std.os.into_raw(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => -1 }
+    let _ = std.os.into_raw(move listener)
+    conn
+}
+
+pub fn local(path: str) -> i32 needs { std.os.Libc } {
+    try { std.os.into_raw(std.os.unix_connect(path)?) } catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn half_close(fd: i32) needs { std.os.Libc } {
+    let conn = std.os.from_raw(fd)
+    std.os.shutdown_write(conn) catch { std.os.Errno { .. } => () }
+    let _ = std.os.into_raw(move conn)
+}
+
+pub fn handshake(fd: i32) -> bool needs { bs.sys.C } {
+    let hello = b"JDWP-Handshake"
+    if !bs.sys.write_fd(fd, hello) { return false }
+    let answer: [u8; 14] = [0; 14]
+    read_all(fd, mut answer, 5000) && answer == hello
+}
+
+// ---- writer -------------------------------------------------------------
+pub fn w8(mut b: std.bytes.Bytes, v: i32) { b.push_byte(v.to_u8()) }
+pub fn w32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_be(v.to_u32()) }
+pub fn w64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_be(v.to_u64()) }
+pub fn wn(mut b: std.bytes.Bytes, v: i64, size: u64) {
+    let i = size
+    while i > 0 {
+        i -= 1
+        b.push_byte((v >> (i * 8).to_i64()).to_u8())
+    }
+}
+pub fn wstr(mut b: std.bytes.Bytes, s: str) {
+    w32(mut b, s.len().to_i32())
+    b.push_str(s)
+}
+pub fn wobj(vm: Vm, mut b: std.bytes.Bytes, v: i64) { wn(mut b, v, vm.object) }
+pub fn wtype(vm: Vm, mut b: std.bytes.Bytes, v: i64) { wn(mut b, v, vm.kind) }
+pub fn wmethod(vm: Vm, mut b: std.bytes.Bytes, v: i64) { wn(mut b, v, vm.method) }
+pub fn wfield(vm: Vm, mut b: std.bytes.Bytes, v: i64) { wn(mut b, v, vm.field) }
+pub fn wframe(vm: Vm, mut b: std.bytes.Bytes, v: i64) { wn(mut b, v, vm.frame) }
+
+pub fn width(vm: Vm, tag: i32) -> u64 {
+    match tag {
+        'B' | 'Z' => 1
+        'C' | 'S' => 2
+        'I' | 'F' => 4
+        'J' | 'D' => 8
+        'V' => 0
+        _ => vm.object
+    }
+}
+
+pub fn wvalue(vm: Vm, mut b: std.bytes.Bytes, v: Value) {
+    w8(mut b, v.tag)
+    wn(mut b, v.bits, width(vm, v.tag))
+}
+
+// ---- reader -------------------------------------------------------------
+pub fn empty() -> Rd { Rd { data: [], pos: 0, bad: true } }
+
+pub fn rn(mut r: Rd, size: u64) -> i64 {
+    if r.bad || size > r.data.len() - r.pos {
+        r.bad = true
+        return 0
+    }
+    let v: i64 = 0
+    for i in r.pos..r.pos + size { v = (v << 8) | r.data[i].to_i64() }
+    r.pos += size
+    v
+}
+pub fn r8(mut r: Rd) -> i32 { rn(mut r, 1).to_i32() }
+pub fn r32(mut r: Rd) -> i32 { rn(mut r, 4).to_i32() }
+pub fn r64(mut r: Rd) -> i64 { rn(mut r, 8) }
+
+// The range of the next string in r.data. Empty at the end of the data.
+pub fn rspan(mut r: Rd) -> (u64, u64) {
+    let n = r32(mut r)
+    if r.bad || n < 0 || n.to_u64() > r.data.len() - r.pos {
+        r.bad = true
+        return (0, 0)
+    }
+    let start = r.pos
+    r.pos += n.to_u64()
+    (start, r.pos)
+}
+pub fn rstr(mut r: Rd) -> str {
+    let (start, end) = rspan(mut r)
+    text(r.data[start..end])
+}
+
+pub fn robj(vm: Vm, mut r: Rd) -> i64 { rn(mut r, vm.object) }
+pub fn rtype(vm: Vm, mut r: Rd) -> i64 { rn(mut r, vm.kind) }
+pub fn rmethod(vm: Vm, mut r: Rd) -> i64 { rn(mut r, vm.method) }
+pub fn rfield(vm: Vm, mut r: Rd) -> i64 { rn(mut r, vm.field) }
+pub fn rframe(vm: Vm, mut r: Rd) -> i64 { rn(mut r, vm.frame) }
+
+// ART sends modified UTF-8, where a character past U+FFFF is two
+// three-byte surrogates. Join them so that text compares and shows as UTF-8.
+fn text(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => joined(b) }
+}
+
+fn surrogate(b: [u8], i: u64, low: u32) -> u32 {
+    if i + 3 > b.len() || b[i] != 0xed || (b[i + 1] & 0xf0) != low.to_u8() || (b[i + 2] & 0xc0) != 0x80 { return 0 }
+    0xd000 | ((b[i + 1].to_u32() & 63) << 6) | (b[i + 2].to_u32() & 63)
+}
+
+fn joined(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        // High surrogates are ED A0..AF xx, low ones ED B0..BF xx.
+        let high = surrogate(b, i, 0xa0)
+        let low = if high == 0 { 0 } else { surrogate(b, i + 3, 0xb0) }
+        if low == 0 {
+            out.push_byte(b[i])
+            i += 1
+        } else {
+            out.push_str(std.text.from_scalar(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)))
+            i += 6
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn signed(v: i64, size: u64) -> i64 {
+    match size {
+        1 => v.to_i8().to_i64()
+        2 => v.to_i16().to_i64()
+        4 => v.to_i32().to_i64()
+        _ => v
+    }
+}
+
+pub fn runtagged(vm: Vm, mut r: Rd, tag: i32) -> Value {
+    let size = width(vm, tag)
+    let wire = rn(mut r, size)
+    // Characters and booleans are unsigned. Floats keep their raw bits.
+    Value { tag, bits: if tag == 'B' || tag == 'S' || tag == 'I' { signed(wire, size) } else { wire } }
+}
+pub fn rvalue(vm: Vm, mut r: Rd) -> Value {
+    let tag = r8(mut r)
+    runtagged(vm, mut r, tag)
+}
+
+// ---- packets ------------------------------------------------------------
+// Returns one whole packet including its 11-byte header.
+pub fn packet(vm: Vm, ms: i64) -> Rd needs { bs.sys.C } {
+    let r = Rd { data: Vec.filled<u8>(11, 0), pos: 0, bad: false }
+    if !read_all(vm.fd, mut r.data, ms) { return empty() }
+    let size = r32(mut r)
+    if size < 11 || size > 67108864 { return empty() }
+    if size > 11 {
+        let rest = Vec.filled<u8>(size.to_u64(), 0)
+        for i in 0..11 { rest[i] = r.data[i] }
+        if !read_all(vm.fd, mut rest[11..], 30000) { return empty() }
+        r.data = move rest
+    }
+    r.pos = 0
+    r
+}
+
+// A command sent by the VM while this child awaits a reply is an event for
+// the monitor. Append the raw packet so no stop is ever lost.
+fn keep(stash: i32, r: Rd) needs { bs.sys.C } {
+    if stash >= 0 { let _ = bs.sys.write_fd(stash, r.data) }
+}
+
+fn command(mut vm: Vm, set: i32, number: i32, body: [u8]) -> std.bytes.Bytes {
+    let out = bs.mem.new(body.len() + 11)
+    w32(mut out, (body.len() + 11).to_i32())
+    w32(mut out, vm.next)
+    vm.next += 1
+    w8(mut out, 0)
+    w8(mut out, set)
+    w8(mut out, number)
+    out.push_bytes(body)
+    out
+}
+
+pub fn call(mut vm: Vm, set: i32, number: i32, body: [u8]) -> Rd needs { bs.sys.C } {
+    let id = vm.next
+    let out = command(mut vm, set, number, body)
+    vm.err = -1
+    if vm.fd < 0 || !bs.sys.write_fd(vm.fd, out) { return empty() }
+    let end = bs.sys.now_ms() + vm.wait
+    while true {
+        let left = end - bs.sys.now_ms()
+        if left <= 0 { break }
+        let r = packet(vm, left)
+        if r.bad { break }
+        r.pos = 4
+        let got = r32(mut r)
+        let flags = r8(mut r)
+        if (flags & 128) == 0 {
+            if vm.calling && r.data.len() > 16 && r.data[9] == 64 && r.data[10] == 100 && r.data[11] == 2 {
+                // The called code reached a breakpoint, a step or a new class and
+                // the app stopped inside the call. Let it finish, as debuggers do.
+                // A new class is still handed on, marked as not holding the app.
+                let kind = r.data[16]
+                if kind != 1 && kind != 2 && kind != 4 {
+                    r.data[11] = 0
+                    keep(vm.stash, r)
+                }
+                bs.sys.write_fd(vm.fd, command(mut vm, 1, 9, []))
+                continue
+            }
+            keep(vm.stash, r)
+            continue
+        }
+        if got != id { continue }
+        vm.err = rn(mut r, 2).to_i32()
+        if vm.err != 0 { r.bad = true }
+        return r
+    }
+    empty()
+}
+
+pub fn simple(mut vm: Vm, set: i32, number: i32) -> Rd needs { bs.sys.C } { call(mut vm, set, number, []) }
+
+pub fn sizes(mut vm: Vm) -> bool needs { bs.sys.C } {
+    let r = simple(mut vm, 1, 7)
+    if r.bad { return false }
+    vm.field = r32(mut r).to_u64()
+    vm.method = r32(mut r).to_u64()
+    vm.object = r32(mut r).to_u64()
+    vm.kind = r32(mut r).to_u64()
+    vm.frame = r32(mut r).to_u64()
+    !r.bad && vm.field <= 8 && vm.method <= 8 && vm.object <= 8 && vm.kind <= 8 && vm.frame <= 8
+}
+
+pub fn problem(code: i32) -> str {
+    match code {
+        -1 => "The app stopped responding to the debugger"
+        10 => "Thread is no longer valid"
+        13 => "Thread is not suspended"
+        20 => "Object was collected"
+        21 => "Class is no longer loaded"
+        30 | 31 => "Stack frame is no longer valid"
+        32 => "No more frames"
+        33 => "Frame is not available here"
+        35 => "Variable is not available at this line"
+        99 => "Not supported by this Android version"
+        101 => "No debug information. Build a debug variant."
+        112 => "The app has exited"
+        _ => "Debugger error $code"
+    }
+}

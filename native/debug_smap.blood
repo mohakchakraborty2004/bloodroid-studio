@@ -1,0 +1,141 @@
+// JSR-45 source maps. Kotlin gives inlined bodies and lambdas JVM lines past
+// the end of their file and records where each one really came from.
+namespace bs.debug_smap
+
+pub struct Hit {
+    pub file: str
+    pub path: str
+    pub line: i32
+}
+
+// JVM lines output.. stand for repeat source lines from input of one file,
+// with step JVM lines for each.
+@derive(Copy)
+struct Row { input: i32, file: i32, repeat: i32, output: i32, step: i32 }
+
+struct File { id: i32, name: str, path: str }
+
+struct Table { files: Vec<File>, rows: Vec<Row> }
+
+fn digits(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    i
+}
+
+fn number(s: [u8], start: u64, end: u64) -> i32 {
+    if end <= start || end - start > 9 { return 0 }
+    bs.mem.decimal(s, start, end).to_i32()
+}
+
+fn lines(text: str) -> Vec<view str> {
+    let out = Vec.new<view str>()
+    let b: [u8] = text
+    let start: u64 = 0
+    while start <= b.len() && out.len() < 65536 {
+        let next = bs.mem.until(b, start, '\n')
+        let end = if next > start && b[next - 1] == '\r' { next - 1 } else { next }
+        out.push(text[start..end])
+        start = next + 1
+    }
+    out
+}
+
+fn section(list: Vec<view str>, name: str) -> u64 {
+    let wanted = "*S $name"
+    for i in 0..list.len() { if list[i] == wanted { return i + 1 } }
+    0
+}
+
+// Adds the mapping of one line section row. Returns the file it names, which
+// later rows inherit.
+fn line_row(mut t: Table, s: [u8], file: i32) -> i32 {
+    let i = digits(s, 0)
+    if i == 0 { return file }
+    let row = Row { input: number(s, 0, i), file, repeat: 1, output: 0, step: 1 }
+    if bs.mem.byte(s, i) == '#' {
+        let end = digits(s, i + 1)
+        row.file = number(s, i + 1, end)
+        i = end
+    }
+    if bs.mem.byte(s, i) == ',' {
+        let end = digits(s, i + 1)
+        row.repeat = number(s, i + 1, end)
+        i = end
+    }
+    if bs.mem.byte(s, i) != ':' { return row.file }
+    let end = digits(s, i + 1)
+    row.output = number(s, i + 1, end)
+    if bs.mem.byte(s, end) == ',' { row.step = number(s, end + 1, digits(s, end + 1)) }
+    if row.repeat > 0 && row.step > 0 && row.output > 0 { t.rows.push(row) }
+    row.file
+}
+
+fn parse(text: str) -> Table {
+    let t = Table { files: [], rows: [] }
+    if !text.starts_with("SMAP") || text.len() > 4194304 { return t }
+    let list = lines(text)
+    let i = section(list, "Kotlin")
+    if i == 0 && list.len() > 2 { i = section(list, list[2]) }
+    if i == 0 { return t }
+    while i < list.len() && list[i] != "*F" {
+        if list[i].starts_with("*S") || list[i] == "*E" { return t }
+        i += 1
+    }
+    i += 1
+    while i < list.len() && !list[i].starts_with("*") {
+        let s = list[i]
+        let plus = s.starts_with("+ ")
+        let start: u64 = if plus { 2 } else { 0 }
+        let end = digits(s, start)
+        if end > start && end < s.len() {
+            let path = ""
+            if plus && i + 1 < list.len() {
+                i += 1
+                path = list[i].to_owned()
+            }
+            t.files.push(File { id: number(s, start, end), name: bs.sys.slice(s, end + 1, s.len()).to_owned(), path })
+        }
+        i += 1
+    }
+    if i >= list.len() || list[i] != "*L" { return t }
+    i += 1
+    let file: i32 = 1
+    while i < list.len() && !list[i].starts_with("*") && t.rows.len() < 100000 {
+        file = line_row(mut t, list[i], file)
+        i += 1
+    }
+    t
+}
+
+fn file_index(t: Table, id: i32) -> Option<u64> {
+    for i in 0..t.files.len() { if t.files[i].id == id { return .Some(i) } }
+    .None
+}
+
+// Where a JVM line came from. A line of zero means the map has no answer.
+pub fn source(text: str, jvm: i32) -> Hit {
+    let t = parse(text)
+    for row in t.rows {
+        if jvm < row.output || (jvm - row.output).to_i64() >= row.repeat.to_i64() * row.step.to_i64() { continue }
+        if file_index(t, row.file) is .Some(f) {
+            return Hit { file: t.files[f].name.clone(), path: t.files[f].path.clone(), line: row.input + (jvm - row.output) / row.step }
+        }
+    }
+    Hit { file: "", path: "", line: 0 }
+}
+
+// Every JVM line that stands for one line of a source file. An inlined
+// function body appears once in each class that calls it.
+pub fn targets(text: str, file: str, line: i32) -> Vec<i32> {
+    let t = parse(text)
+    let out: Vec<i32> = []
+    for row in t.rows {
+        if line < row.input || line - row.input >= row.repeat { continue }
+        if file_index(t, row.file) is .Some(f) {
+            let at = row.output.to_i64() + (line - row.input).to_i64() * row.step.to_i64()
+            if t.files[f].name == file && at < 2147483647 { out.push(at.to_i32()) }
+        }
+    }
+    out
+}
