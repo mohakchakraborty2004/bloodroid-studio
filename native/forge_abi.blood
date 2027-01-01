@@ -1,0 +1,228 @@
+// What a module's classes promise to the modules that compile against them.
+// The signature index of the public API (native/deps_sig.blood) covers public
+// classes, members, generics and Kotlin metadata. This pass adds what a
+// dependent can also observe and the index leaves out:
+//   V  compile-time constants, which compilers copy into the dependent
+//   X  declared exceptions
+//   P  package-visible members and classes (a package can span modules)
+//   I  every byte of a class from a Kotlin file that has inline functions
+// A class that cannot be read counts with all its bytes.
+namespace bs.forge_abi
+
+pub struct Scan {
+    // Offsets of the constant pool entries of the current class.
+    cp: Vec<u64>
+    bad: bool
+    pub out: std.bytes.Bytes
+}
+
+pub fn scan() -> Scan { Scan { cp: [], bad: false, out: bs.mem.new(65536) } }
+
+fn u1(mut s: Scan, b: [u8], at: u64) -> u64 {
+    if at < b.len() { return b[at].to_u64() }
+    s.bad = true
+    0
+}
+fn u2(mut s: Scan, b: [u8], at: u64) -> u64 { u1(mut s, b, at) * 256 + u1(mut s, b, at + 1) }
+fn u4(mut s: Scan, b: [u8], at: u64) -> u64 { u2(mut s, b, at) * 65536 + u2(mut s, b, at + 2) }
+
+fn entry(mut s: Scan, index: u64) -> u64 {
+    if index > 0 && index < s.cp.len() { return s.cp[index] }
+    s.bad = true
+    0
+}
+
+fn bytes(mut s: Scan, b: [u8], at: u64, size: u64) {
+    if at + size > b.len() { s.bad = true } else { s.out.push_bytes(b[at..at + size]) }
+}
+
+fn utf(mut s: Scan, b: [u8], index: u64) {
+    let at = entry(mut s, index)
+    if s.bad || u1(mut s, b, at) != 1 { s.bad = true } else {
+        let size = u2(mut s, b, at + 1)
+        bytes(mut s, b, at + 3, size)
+    }
+}
+
+fn is_utf(mut s: Scan, b: [u8], index: u64, text: str) -> bool {
+    let at = entry(mut s, index)
+    if s.bad || u1(mut s, b, at) != 1 { return false }
+    let size = u2(mut s, b, at + 1)
+    at + 3 + size <= b.len() && bs.mem.is(b[at + 3..at + 3 + size], text)
+}
+
+fn class_name(mut s: Scan, b: [u8], index: u64) {
+    if index == 0 { return }
+    let at = entry(mut s, index)
+    if s.bad || u1(mut s, b, at) != 7 { s.bad = true } else {
+        let name = u2(mut s, b, at + 1)
+        utf(mut s, b, name)
+    }
+}
+
+fn constant(mut s: Scan, b: [u8], index: u64) {
+    let at = entry(mut s, index)
+    if s.bad { return }
+    let tag = u1(mut s, b, at)
+    s.out.push_u64(tag)
+    s.out.push_byte(' ')
+    match tag {
+        3 | 4 => bytes(mut s, b, at + 1, 4)
+        5 | 6 => bytes(mut s, b, at + 1, 8)
+        8 => {
+            let text = u2(mut s, b, at + 1)
+            utf(mut s, b, text)
+        }
+        _ => { s.bad = true }
+    }
+}
+
+// Fields or methods from `start`. `open` says the signature index lists the
+// public and protected ones. Returns the offset after the table.
+fn members(mut s: Scan, b: [u8], start: u64, letter: str, open: bool) -> u64 {
+    let count = u2(mut s, b, start)
+    let at = start + 2
+    for _ in 0..count {
+        if s.bad { break }
+        let access = u2(mut s, b, at)
+        let name = u2(mut s, b, at + 2)
+        let desc = u2(mut s, b, at + 4)
+        let attrs = u2(mut s, b, at + 6)
+        at += 8
+        // Neither private nor synthetic.
+        let visible = (access & 2) == 0 && (access & 4096) == 0
+        if visible && !(open && (access & 5) != 0) {
+            s.out.push_str("P$letter $access ")
+            utf(mut s, b, name)
+            s.out.push_byte(' ')
+            utf(mut s, b, desc)
+            s.out.push_byte('\n')
+        }
+        for _ in 0..attrs {
+            if s.bad { break }
+            let label = u2(mut s, b, at)
+            let size = u4(mut s, b, at + 2)
+            if visible && size == 2 && is_utf(mut s, b, label, "ConstantValue") {
+                s.out.push_str("V ")
+                utf(mut s, b, name)
+                s.out.push_byte(' ')
+                let value = u2(mut s, b, at + 6)
+                constant(mut s, b, value)
+                s.out.push_byte('\n')
+            } else if visible && is_utf(mut s, b, label, "Exceptions") {
+                s.out.push_str("X ")
+                utf(mut s, b, name)
+                utf(mut s, b, desc)
+                names(mut s, b, at + 6)
+                s.out.push_byte('\n')
+            }
+            at += 6 + size
+        }
+    }
+    at
+}
+
+// A counted list of classes, each after a space.
+fn names(mut s: Scan, b: [u8], at: u64) {
+    let count = u2(mut s, b, at)
+    for i in 0..count {
+        if s.bad { break }
+        s.out.push_byte(' ')
+        let item = u2(mut s, b, at + 2 + i * 2)
+        class_name(mut s, b, item)
+    }
+}
+
+fn whole(mut s: Scan, b: [u8], label: str, path: str) {
+    s.out.push_str("$label $path ")
+    bs.mem.hash(mut s.out, b)
+    s.out.push_u64(b.len())
+    s.out.push_byte('\n')
+}
+
+fn local(name: [u8]) -> bool {
+    // Anonymous and local classes: the last part of the name starts with a digit.
+    let i = name.len()
+    while i > 0 && name[i - 1] != '$' && name[i - 1] != '/' { i -= 1 }
+    i > 0 && i < name.len() && name[i - 1] == '$' && name[i] >= '0' && name[i] <= '9'
+}
+
+// Reads the constant pool and returns the offset after it.
+fn pool(mut s: Scan, b: [u8]) -> u64 {
+    let count = u2(mut s, b, 8)
+    let at: u64 = 10
+    s.cp.clear()
+    s.cp.push(0)
+    while s.cp.len() < count && !s.bad {
+        let tag = u1(mut s, b, at)
+        s.cp.push(at)
+        match tag {
+            1 => { at += 3 + u2(mut s, b, at + 1) }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { at += 5 }
+            5 | 6 => {
+                // Long and double constants take two entries.
+                at += 9
+                s.cp.push(0)
+            }
+            7 | 8 | 16 | 19 | 20 => { at += 3 }
+            15 => { at += 4 }
+            _ => { s.bad = true }
+        }
+    }
+    at
+}
+
+// One class file. `path` names it inside the module and `inline` lists the
+// Kotlin source files that declare inline functions.
+pub fn class(mut s: Scan, b: [u8], path: str, inline: [str]) {
+    s.bad = false
+    let mark = s.out.len()
+    if u4(mut s, b, 0) != 0xcafebabe { s.bad = true }
+    let p = pool(mut s, b)
+    if !s.bad { body(mut s, b, p, path, inline) }
+    if s.bad {
+        s.out.truncate(mark)
+        whole(mut s, b, "B", path)
+    }
+}
+
+fn body(mut s: Scan, b: [u8], p: u64, path: str, inline: [str]) {
+    let access = u2(mut s, b, p)
+    let own = u2(mut s, b, p + 2)
+    let parent = u2(mut s, b, p + 4)
+    let interfaces = u2(mut s, b, p + 6)
+    let hidden = (access & 4096) != 0 || local(path)
+    let open = (access & 1) != 0
+    if !hidden {
+        s.out.push_str("C ")
+        class_name(mut s, b, own)
+        s.out.push_byte('\n')
+        if !open {
+            s.out.push_str("PC $access ")
+            class_name(mut s, b, parent)
+            names(mut s, b, p + 6)
+            s.out.push_byte('\n')
+        }
+    }
+    let quiet = s.out.len()
+    let methods = members(mut s, b, p + 8 + interfaces * 2, "F", open)
+    let tail = members(mut s, b, methods, "M", open)
+    if hidden { s.out.truncate(quiet) }
+    let count = u2(mut s, b, tail)
+    let at = tail + 2
+    for _ in 0..count {
+        if s.bad { break }
+        let label = u2(mut s, b, at)
+        let length = u4(mut s, b, at + 2)
+        if length == 2 && inline.len() > 0 && is_utf(mut s, b, label, "SourceFile") {
+            let file = u2(mut s, b, at + 6)
+            for name in inline {
+                if is_utf(mut s, b, file, name) {
+                    whole(mut s, b, "I", path)
+                    break
+                }
+            }
+        }
+        at += 6 + length
+    }
+}

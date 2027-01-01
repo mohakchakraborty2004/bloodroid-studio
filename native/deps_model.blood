@@ -1,0 +1,232 @@
+// The resolver's input: the dependency part of a project model, from the
+// build-file reader, tests or benchmarks.
+//
+// {"schema":1, "root":":app",
+//  "variant":{"buildType":"debug","flavors":["demo"]},
+//  "catalog":"gradle/libs.versions.toml",
+//  "force":["group:name:version"],
+//  "kotlin":true,                 the root applies the Kotlin plugin (default)
+//  "consistentResolution":true,   compile versions follow runtime (default,
+//                                 as the Android plugin did before 9.0)
+//  "modules":{":app":{"exclude":[{"group":"g","module":"m"}],
+//    "dependencies":[
+//      {"scope":"implementation","module":"group:name:version"},
+//      {"configuration":"debugImplementation","group":"g","name":"n","version":"v"},
+//      {"scope":"api","project":":core:model"},
+//      {"scope":"implementation","catalog":"libs.androidx.core.ktx"},
+//      {"scope":"implementation","module":"g:bom:1","platform":true}]}}}
+//
+// scope is implementation, api, compileOnly, runtimeOnly or compileOnlyApi.
+// configuration is a Gradle configuration name, mapped through the variant.
+// Optional per dependency: platform (true or "enforced"), strictly,
+// transitive (false), exclude and constraint (true).
+namespace bs.deps_model
+
+pub struct Options {
+    pub root: u64 = 0
+    pub unpack: bool = true
+    pub predex: bool = false
+    pub signatures: bool = false
+    pub min_sdk: u64 = 24
+    pub consistent: bool = true
+    pub forced: Vec<(u64, u64, u64)> = []
+    // Lower-case prefixes of the configurations that feed the variant.
+    prefixes: Vec<str> = []
+}
+
+// Row flags of a lower-case scope, or 0.
+fn scoped(name: str) -> u64 {
+    match name {
+        "implementation" => 3
+        "api" => 7
+        "compileonly" => 2
+        "runtimeonly" => 1
+        "compileonlyapi" => 6
+        _ => 0
+    }
+}
+
+// Flags of a configuration name such as demoDebugImplementation, or 0 when
+// it does not feed this variant's classpaths (tests, annotation processors).
+fn configured(o: Options, name: str) -> u64 {
+    let lower = std.text.ascii_lower_str(name)
+    let flags = scoped(lower)
+    for prefix in o.prefixes {
+        if flags != 0 { break }
+        if prefix.len() > 0 && lower.starts_with(prefix) { flags = scoped(lower[prefix.len()..]) }
+    }
+    flags
+}
+
+fn lowered(mut w: bs.deps_data.World, doc: str, value: u64) -> str {
+    let id = bs.deps_module.string(mut w.pool, doc, value)
+    std.text.ascii_lower_str("${bs.deps_data.text(w, id)}")
+}
+
+fn variant(mut w: bs.deps_data.World, mut o: Options, doc: str, value: u64) {
+    let build = lowered(mut w, doc, bs.deps_module.member(doc, value, "buildType"))
+    let all = ""
+    let flavor = bs.deps_module.first(doc, bs.deps_module.member(doc, value, "flavors"))
+    while flavor != 0 {
+        let one = lowered(mut w, doc, flavor)
+        if one != "" {
+            all.push(one)
+            o.prefixes.push(one.clone())
+            o.prefixes.push("$one$build")
+        }
+        flavor = bs.deps_module.following(doc, flavor)
+    }
+    o.prefixes.push(build.clone())
+    o.prefixes.push(all.clone())
+    o.prefixes.push("$all$build")
+    // Kotlin Multiplatform source sets that an Android target compiles.
+    o.prefixes.push("commonmain")
+    o.prefixes.push("androidmain")
+    o.prefixes.push("android$build")
+}
+
+fn part(mut w: bs.deps_data.World, id: u64, index: u64) -> u64 {
+    let text = "${bs.deps_catalog.part(bs.deps_data.text(w, id), index)}"
+    // group:name:version@aar names the artifact type, which the library's
+    // own metadata already decides.
+    bs.deps_data.id(mut w, text[..bs.mem.until(text, 0, '@')])
+}
+
+fn catalog_row(mut w: bs.deps_data.World, cat: bs.deps_catalog.Catalog, key: u64, flags: u64, excl: u64) -> bool {
+    let .Some(lib) = cat.libs.lookup(key) else { return false }
+    let version = bs.deps_pom.plain(mut w, lib.version)
+    let strict = bs.deps_pom.plain(mut w, lib.strict)
+    w.rows.push(bs.deps_data.Row { group: lib.group, name: lib.name, version, strict, flags, excl })
+    true
+}
+
+// libs.androidx.core.ktx or libs.bundles.compose.
+fn catalog(mut w: bs.deps_data.World, cat: bs.deps_catalog.Catalog, reference: str, flags: u64, excl: u64) -> bool {
+    let dot = bs.mem.until(reference, 0, '.')
+    if dot >= reference.len() { return false }
+    let rest: view str = reference[dot + 1..]
+    if !rest.starts_with("bundles.") {
+        let key = bs.deps_catalog.alias(mut w.pool, rest)
+        return catalog_row(mut w, cat, key, flags, excl)
+    }
+    let key = bs.deps_catalog.alias(mut w.pool, rest[8..])
+    let .Some(items) = cat.bundles.get_view(key) else { return false }
+    for item in items { if !catalog_row(mut w, cat, item, flags, excl) { return false } }
+    true
+}
+
+fn dependency(mut w: bs.deps_data.World, o: Options, cat: bs.deps_catalog.Catalog, doc: str, dep: u64) {
+    let named = bs.deps_module.named(mut w.pool, doc, dep, "scope")
+    let flags: u64 = 0
+    if named != 0 {
+        flags = scoped(std.text.ascii_lower_str("${bs.deps_data.text(w, named)}"))
+        if flags == 0 { return bs.deps_data.fail(mut w, "unknown dependency scope ${bs.deps_data.text(w, named)}") }
+    } else {
+        flags = configured(o, bs.deps_data.text(w, bs.deps_module.named(mut w.pool, doc, dep, "configuration")))
+        if flags == 0 { return }
+    }
+    let platform = bs.deps_module.member(doc, dep, "platform")
+    if bs.deps_module.is(doc, platform, "enforced") { flags |= bs.deps_data.PLATFORM | bs.deps_data.ENFORCED }
+    else if starts(doc, platform, 't') || bs.deps_module.is(doc, platform, "platform") { flags |= bs.deps_data.PLATFORM }
+    if starts(doc, bs.deps_module.member(doc, dep, "constraint"), 't') { flags |= bs.deps_data.CONSTRAINT }
+    if starts(doc, bs.deps_module.member(doc, dep, "transitive"), 'f') { flags |= bs.deps_data.FLAT }
+    let excl = bs.deps_module.exclusions(mut w, doc, bs.deps_module.member(doc, dep, "exclude"))
+    let strictly = bs.deps_module.named(mut w.pool, doc, dep, "strictly")
+    let strict = bs.deps_pom.plain(mut w, strictly)
+    let path = bs.deps_module.named(mut w.pool, doc, dep, "project")
+    if path != 0 {
+        w.rows.push(bs.deps_data.Row { group: 0, name: path, version: 0, strict: 0, flags: flags | bs.deps_data.PROJECT, excl })
+        return
+    }
+    let listed = bs.deps_module.named(mut w.pool, doc, dep, "catalog")
+    if listed != 0 {
+        let reference = "${bs.deps_data.text(w, listed)}"
+        if !catalog(mut w, cat, reference, flags, excl) { bs.deps_data.fail(mut w, "unknown version catalog entry $reference") }
+        return
+    }
+    let whole = bs.deps_module.named(mut w.pool, doc, dep, "module")
+    let group = if whole != 0 { part(mut w, whole, 0) } else { bs.deps_module.named(mut w.pool, doc, dep, "group") }
+    let name = if whole != 0 { part(mut w, whole, 1) } else { bs.deps_module.named(mut w.pool, doc, dep, "name") }
+    let version = if whole != 0 { part(mut w, whole, 2) } else { bs.deps_module.named(mut w.pool, doc, dep, "version") }
+    if group == 0 || name == 0 {
+        if bs.deps_module.member(doc, dep, "files") != 0 { return bs.deps_data.note(mut w, "Skipped a local file dependency") }
+        return bs.deps_data.fail(mut w, "dependency without a coordinate, project or catalog entry")
+    }
+    let wanted = if version != 0 { bs.deps_pom.plain(mut w, version) } else { strict }
+    w.rows.push(bs.deps_data.Row { group, name, version: wanted, strict, flags, excl })
+}
+
+// True when the value at a position of the document, if any, starts with c.
+fn starts(b: [u8], value: u64, c: u8) -> bool { value != 0 && bs.mem.byte(b, value) == c }
+
+// Read the request into projects and rows.
+pub fn read(mut w: bs.deps_data.World, doc: str, project_root: str) -> Options needs { bs.sys.Host } {
+    let o = Options {}
+    let b: [u8] = doc
+    let top = bs.deps_module.ws(b, 0)
+    if bs.mem.byte(b, top) != '{' || bs.deps_module.skip(b, top) > b.len() {
+        bs.deps_data.fail(mut w, "expected a JSON object")
+        return o
+    }
+    variant(mut w, mut o, doc, bs.deps_module.top(b, top, "variant"))
+    if starts(b, bs.deps_module.top(b, top, "unpack"), 'f') { o.unpack = false }
+    if starts(b, bs.deps_module.top(b, top, "predex"), 't') { o.predex = true }
+    if starts(b, bs.deps_module.top(b, top, "signatures"), 't') { o.signatures = true }
+    if starts(b, bs.deps_module.top(b, top, "offline"), 't') { w.offline = true }
+    if starts(b, bs.deps_module.top(b, top, "kotlin"), 'f') { w.kotlin = false }
+    if starts(b, bs.deps_module.top(b, top, "consistentResolution"), 'f') { o.consistent = false }
+    let sdk = bs.deps_module.top(b, top, "minSdk")
+    if sdk != 0 && bs.deps_pool.digit(bs.mem.byte(b, sdk)) { o.min_sdk = bs.mem.decimal(b, sdk, bs.deps_module.skip(b, sdk)) }
+    let cat = bs.deps_catalog.empty()
+    let listed = bs.deps_module.string(mut w.pool, doc, bs.deps_module.top(b, top, "catalog"))
+    if listed != 0 {
+        let rel = "${bs.deps_data.text(w, listed)}"
+        if rel.starts_with("/") || rel.contains("..") || project_root == "" {
+            bs.deps_data.fail(mut w, "version catalog must be a path inside the project")
+            return o
+        }
+        cat = bs.deps_catalog.load(mut w.pool, bs.sys.join(project_root, rel))
+        if !cat.ok {
+            bs.deps_data.fail(mut w, "cannot read version catalog $rel")
+            return o
+        }
+    }
+    let forced = bs.deps_module.first(b, bs.deps_module.top(b, top, "force"))
+    while forced != 0 {
+        let whole = bs.deps_module.string(mut w.pool, doc, forced)
+        let group = part(mut w, whole, 0)
+        let name = part(mut w, whole, 1)
+        o.forced.push((group, name, part(mut w, whole, 2)))
+        forced = bs.deps_module.following(b, forced)
+    }
+    let modules = bs.deps_module.top(b, top, "modules")
+    if bs.mem.byte(b, modules) != '{' {
+        bs.deps_data.fail(mut w, "expected modules")
+        return o
+    }
+    let i = bs.deps_module.ws(b, modules + 1)
+    while bs.mem.byte(b, i) == '"' && !bs.deps_data.failed(w) {
+        let path = bs.deps_module.string(mut w.pool, doc, i)
+        let body = bs.deps_module.ws(b, bs.deps_module.ws(b, bs.deps_module.string_end(b, i)) + 1)
+        let stop = bs.deps_module.skip(b, body)
+        if path == 0 || stop > b.len() {
+            bs.deps_data.fail(mut w, "invalid module entry")
+            return o
+        }
+        let index = bs.deps_data.project(mut w, path)
+        w.projects[index].excl = bs.deps_module.exclusions(mut w, doc, bs.deps_module.member(b, body, "exclude"))
+        w.projects[index].row = w.rows.len()
+        let dep = bs.deps_module.first(b, bs.deps_module.member(b, body, "dependencies"))
+        while dep != 0 && !bs.deps_data.failed(w) {
+            dependency(mut w, o, cat, doc, dep)
+            dep = bs.deps_module.following(b, dep)
+        }
+        w.projects[index].row_end = w.rows.len()
+        i = bs.deps_module.ws(b, stop)
+        if bs.mem.byte(b, i) != ',' { break }
+        i = bs.deps_module.ws(b, i + 1)
+    }
+    let root = bs.deps_module.string(mut w.pool, doc, bs.deps_module.top(b, top, "root"))
+    if w.by_path.lookup(root) is .Some(found) { o.root = found } else { bs.deps_data.fail(mut w, "the root module is not in modules") }
+    o
+}

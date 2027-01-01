@@ -1,0 +1,55 @@
+namespace bs.forge_zip
+
+fn change(move data: Vec<u8>, at: u64, value: u8) -> Vec<u8> {
+    data[at] = value
+    data
+}
+
+test "zip archives are stored, joined and merged" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = bs.sys.real(t.path())
+        let a = "$dir/a.zip"
+        let b = "$dir/b.zip"
+        assert store(["x", "classes.dex"], [b"one", b"DEX"], a) == "" && store(["y/", "classes7.dex"], [b"", b"two"], b) == ""
+        assert store(["x"], [b"one"], a) == "Cannot write $a"
+        let data = bs.sys.read_bytes(a, 4096)
+        // The data of each entry starts on four bytes.
+        assert u32(data, 0) == 0x04034b50 && u32(data, 14) == std.hash.crc32(b"one").to_u64() && data[32..35] == b"one"
+        assert bs.sys.run(["/usr/bin/unzip", "-tq", "$a"], "", "", 5000, 4096).code == 0
+
+        let joined = "$dir/joined"
+        assert join(["$a", "$b"], joined) == "" && bs.sys.run(["/usr/bin/unzip", "-Z1", "$joined"], "", "", 5000, 4096).out == "x\nclasses.dex\ny/\nclasses7.dex\n"
+        assert join(["$a", "$a"], "$dir/twice") == "$a: duplicate ZIP entry x" && !bs.sys.exists("$dir/twice")
+        assert join(["$dir/none"], "$dir/twice") == "Missing archive $dir/none" && join(["$a"], joined) == "Cannot write $joined"
+
+        let merged = "$dir/merged"
+        assert merge(["$a", "$b", "$a"], [true, true, false], merged) == "" && merge(["$a", "$a"], [false, true], "$dir/twice") == "Unsupported archive $a"
+        assert bs.sys.run(["/usr/bin/unzip", "-Z1", "$merged"], "", "", 5000, 4096).out == "classes.dex\nclasses2.dex\nx\n"
+    }
+}
+
+test "zip damage is refused" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-zip")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = bs.sys.real(t.path())
+        let good = "$dir/good"
+        let bad = "$dir/bad"
+        assert store(["x"], [b"one"], good) == ""
+        let data = bs.sys.read_bytes(good, 4096)
+        let end = tail(data)
+        assert end == data.len() - 22 && tail(data[..end]) == end
+        let cases: Vec<(u64, u8, str)> = [
+            (end, 0, "not a ZIP archive"), (end + 4, 1, "unsupported ZIP layout"), (end + 12, 255, "unsupported ZIP layout"),
+            (35, 0, "damaged ZIP directory"), (35 + 8, 1, "unsupported ZIP entry"), (35 + 10, 9, "unsupported ZIP entry"),
+            (35 + 20, 9, "damaged ZIP entry"), (0, 0, "unsupported ZIP entry"), (35 + 30, 1, "unsupported ZIP entry"),
+        ]
+        for (at, value, why) in cases {
+            assert bs.sys.write(bad, change(data.clone(), at, value))
+            assert join(["$bad"], "$dir/out") == "$bad: $why"
+            assert merge(["$bad"], [false], "$dir/out") == "Unsupported archive $bad" && !bs.sys.exists("$dir/out")
+        }
+    }
+}
