@@ -116,7 +116,7 @@ function startHost(root, project) {
     while (queue.length && active.size < 8) {
       const { op, body, bytes, resolve, reject } = queue.shift()
       queuedBytes -= bytes
-      invoke(op, body, long.has(op) ? 1_680_000 : 120_000).then(resolve, reject)
+      invoke(op, body, long.has(op) ? 4_200_000 : 120_000).then(resolve, reject)
     }
   }
 
