@@ -388,7 +388,7 @@ fn plugin_ok(id: &str) -> bool {
 // project turns that off or the module still applies the Kotlin plugin.
 fn built_in(root: &str, m: &str) -> bool {
     let plugins = strings(json.field(m, "plugins"));
-    number(val(m, "agpVersion")) >= 9 && !has(&plugins, "org.jetbrains.kotlin.android") && !has(&plugins, "kotlin-android") &&
+    number(val(m, "agpVersion")) >= 9 && !str_eq(val(m, "enableKotlin"), "false") && !has(&plugins, "org.jetbrains.kotlin.android") && !has(&plugins, "kotlin-android") &&
         !sys.read(sys.join(root, "gradle.properties"), 1048576).contains("android.builtInKotlin=false")
 }
 
@@ -2746,8 +2746,33 @@ fn test_deps(m: &str, prefix: &str, build_type: &str, flavors: &str) -> &str {
         }
         round += 1;
     }
+    out.push_str(test_framework(&deps, prefix, build_type, flavors, val(m, "kotlinVersion")));
     out.push_str("]");
     out.as_str()
+}
+
+// The Kotlin plugin completes `kotlin-test` with its variant for the test
+// framework, which also brings the framework: JUnit 4 unless the tests name
+// Jupiter or TestNG. "" when there is nothing to add.
+fn test_framework(deps: &Vec<&str>, prefix: &str, build_type: &str, flavors: &str, kotlin: &str) -> &str {
+    let mut version = "";
+    let mut found = false;
+    let mut name = "kotlin-test-junit";
+    let mut i: usize = 0;
+    while i < deps.len() {
+        let d = deps[i];
+        i += 1;
+        let conf = val(d, "configuration");
+        if !conf.starts_with(prefix) || len(test_role(conf, prefix, build_type, flavors)) == 0 { continue; }
+        let id = cat(val(d, "group"), ":", val(d, "name"));
+        if id.starts_with("org.jetbrains.kotlin:kotlin-test-") { return ""; }
+        if str_eq(id, "org.jetbrains.kotlin:kotlin-test") { found = true; version = val(d, "version"); }
+        if id.starts_with("org.junit.jupiter:") { name = "kotlin-test-junit5"; }
+        if id.starts_with("org.testng:") { name = "kotlin-test-testng"; }
+    }
+    if len(version) == 0 { version = kotlin; }
+    if !found || len(version) == 0 { return ""; }
+    cat(cat(",{\"configuration\":\"implementation\",\"kind\":\"module\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"", name, "\",\"version\":"), json.quote(version), "}")
 }
 
 // Why Studio cannot compile the tests of a module itself, or "".

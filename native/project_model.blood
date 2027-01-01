@@ -1094,6 +1094,7 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     }
     if gradle_model.is_android(m) && len(gradle_model.agp_version(e)) > 0 {
         out.push_str(cat(",\"agpVersion\":", json.quote(gradle_model.agp_version(e)), ""));
+        if str_eq(gradle_model.get(&m.keys, &m.vals, "enableKotlin"), "false") { out.push_str(",\"enableKotlin\":false"); }
     }
     out.push_str(",\"dependencies\":[");
     let mut rows: Vec<&str> = Vec.new();

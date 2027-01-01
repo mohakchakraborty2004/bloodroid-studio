@@ -893,6 +893,12 @@ androidComponents {
   f.write('app/build.gradle.kts', script.replace('onVariants {', 'onVariants(selector().withBuildType("release")) {'))
   assert.match(f.module(f.call(), ':app').reasons.join(), /adds BuildConfig fields to some variants only/)
   f.write('app/build.gradle.kts', script)
+  // A module can turn the Android plugin's own Kotlin support off.
+  assert.equal(app.enableKotlin, undefined)
+  const kotlinOff = fs.readFileSync(path.join(f.root, 'app/build.gradle.kts'), 'utf8')
+  f.write('app/build.gradle.kts', kotlinOff + '\nandroid { enableKotlin = false }\n')
+  assert.equal(f.module(f.call(), ':app').enableKotlin, false)
+  f.write('app/build.gradle.kts', kotlinOff)
 
   // Groovy options of the older plugin, and a value that cannot be followed.
   f.write('proto/build.gradle.kts', '')

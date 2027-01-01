@@ -361,11 +361,12 @@ class CardTest {
     @org.junit.Test fun adapts() { CardJsonAdapter(com.squareup.moshi.Moshi.Builder().build()).fromJson("{}") }
 }
 `)
-  fs.appendFileSync(path.join(root, 'util/build.gradle'), "dependencies { testImplementation 'junit:junit:4.13.2' }\n")
+  fs.appendFileSync(path.join(root, 'util/build.gradle'), "dependencies { testImplementation 'org.jetbrains.kotlin:kotlin-test:2.1.21' }\n")
   write('util/src/test/java/com/example/util/NoteTest.kt', `package com.example.util
 
 class NoteTest {
-    @org.junit.Test fun holds() { org.junit.Assert.assertEquals(2, com.example.util.proto.note { stars = 2 }.stars) }
+    // JUnit comes with kotlin-test, as the Kotlin plugin adds it.
+    @org.junit.Test fun holds() { kotlin.test.assertTrue(true); org.junit.Assert.assertEquals(2, com.example.util.proto.note { stars = 2 }.stars) }
 }
 `)
   for (const [module, name] of [[':feature', 'com/example/feature/CardTest.class'], [':util', 'com/example/util/NoteTest.class']]) {
