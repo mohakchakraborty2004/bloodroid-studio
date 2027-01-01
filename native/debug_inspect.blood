@@ -1,0 +1,464 @@
+// Threads, frames and values. Every list is a bounded page, fetched only when
+// the editor opens that part of the tree.
+namespace bs.debug_inspect
+
+@derive(Copy)
+pub struct Frame {
+    pub id: i64
+    pub tag: i32
+    pub class: i64
+    pub method: i64
+    pub index: i64
+    pub ok: bool
+}
+
+pub struct Local {
+    pub name: str
+    pub sig: str
+    pub generic: str
+    pub slot: i32
+}
+
+pub struct Field {
+    pub id: i64
+    pub name: str
+    pub sig: str
+    pub generic: str
+    pub mods: i32
+    pub owner: i64
+}
+
+pub fn none() -> bs.jdwp.Value { bs.jdwp.Value { tag: 0, bits: 0 } }
+
+// Objects, strings, arrays, threads, thread groups, class loaders, classes.
+pub fn is_object(tag: i32) -> bool { tag is 'L' | 's' | '[' | 't' | 'g' | 'l' | 'c' }
+
+pub fn frame_count(mut c: bs.debug_core.Ctx, thread: i64) -> i32 needs { bs.sys.C } {
+    if thread == 0 {
+        c.vm.err = 10
+        return -1
+    }
+    let r = bs.debug_core.inquire(mut c, 11, 7, thread)
+    if r.bad { -1 } else { bs.jdwp.r32(mut r) }
+}
+
+fn frame_page(mut c: bs.debug_core.Ctx, thread: i64, start: i32, count: i32) -> Vec<Frame> needs { bs.sys.C } {
+    let out: Vec<Frame> = []
+    if thread == 0 {
+        c.vm.err = 10
+        return out
+    }
+    let body = bs.mem.new(16)
+    bs.jdwp.wobj(c.vm, mut body, thread)
+    bs.jdwp.w32(mut body, start)
+    bs.jdwp.w32(mut body, count)
+    let r = bs.jdwp.call(mut c.vm, 11, 6, body)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let id = bs.jdwp.rframe(c.vm, mut r)
+        let tag = bs.jdwp.r8(mut r)
+        let class = bs.jdwp.rtype(c.vm, mut r)
+        let method = bs.jdwp.rmethod(c.vm, mut r)
+        let index = bs.jdwp.r64(mut r)
+        if r.bad { break }
+        out.push(Frame { id, tag, class, method, index, ok: true })
+    }
+    out
+}
+
+pub fn frame(mut c: bs.debug_core.Ctx, thread: i64, index: i32) -> Frame needs { bs.sys.C } {
+    let page = frame_page(mut c, thread, index, 1)
+    if page.len() == 1 { page[0] } else { Frame { id: 0, tag: 0, class: 0, method: 0, index: 0, ok: false } }
+}
+
+fn thread_name(mut c: bs.debug_core.Ctx, thread: i64) -> str needs { bs.sys.C } {
+    if thread == 0 { return "" }
+    let r = bs.debug_core.inquire(mut c, 11, 1, thread)
+    bs.jdwp.rstr(mut r)
+}
+
+fn all_threads(mut c: bs.debug_core.Ctx) -> Vec<i64> needs { bs.sys.C } {
+    let out: Vec<i64> = []
+    let r = bs.jdwp.simple(mut c.vm, 1, 4)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let id = bs.jdwp.robj(c.vm, mut r)
+        if r.bad || out.len() >= 256 { break }
+        out.push(id)
+    }
+    out
+}
+
+pub fn main_thread(mut c: bs.debug_core.Ctx) -> i64 needs { bs.sys.C } {
+    let list = all_threads(mut c)
+    for id in list { if thread_name(mut c, id) == "main" { return id } }
+    if list.len() > 0 { list[0] } else { 0 }
+}
+
+pub fn threads(mut c: bs.debug_core.Ctx) -> str needs { bs.sys.C } {
+    let out = "{\"threads\":["
+    let first = true
+    for id in all_threads(mut c) {
+        let r = bs.debug_core.inquire(mut c, 11, 4, id)
+        let status = if r.bad { -1 } else { bs.jdwp.r32(mut r) }
+        let held = bs.jdwp.r32(mut r) == 1
+        let label = match status {
+            0 => "finished"
+            1 => "running"
+            2 => "sleeping"
+            3 => "blocked"
+            4 => "waiting"
+            _ => "unknown"
+        }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"id\":\"$id\",\"name\":${bs.json.quote(thread_name(mut c, id))},\"status\":\"$label\",\"suspended\":$held}")
+    }
+    out.push("],\"current\":\"${c.st.thread}\"}")
+    out
+}
+
+// The number of items in a page of at most most, from start of total.
+fn page_size(start: i32, limit: i32, total: i32, most: i32) -> i32 {
+    if start < 0 || start >= total { return 0 }
+    let count = if limit < 1 || limit > most { most } else { limit }
+    if count > total - start { total - start } else { count }
+}
+
+pub fn frames(mut c: bs.debug_core.Ctx, thread: i64, start: i32, limit: i32) -> str needs { bs.sys.C } {
+    let total = frame_count(mut c, thread)
+    if total < 0 { return bs.json.error(bs.jdwp.problem(c.vm.err)) }
+    let count = page_size(start, limit, total, 64)
+    let out = "{\"total\":$total,\"start\":$start,\"frames\":["
+    if count > 0 {
+        let first = true
+        for f in frame_page(mut c, thread, start, count) {
+            if !first { out.push(",") }
+            first = false
+            out.push(bs.debug_core.place_json(bs.debug_core.place(mut c, f.tag, f.class, f.method, f.index)))
+        }
+    }
+    out.push("]}")
+    out
+}
+
+// ---- values --------------------------------------------------------------
+pub fn f32_value(bits: i64) -> f64 { std.f32.from_bits(bits.to_u32()).to_f64() }
+pub fn f64_value(bits: i64) -> f64 { std.f64.from_bits(bits.to_u64()) }
+
+// Keep the debugger's six significant digits (%g). Round once before
+// choosing the notation so 999999.9, for example, renders as 1e+06.
+fn float_text(x: f64) -> str {
+    let sci = std.text.fmt_f64_sci(x, 5)
+    let mark = bs.mem.until(sci, 0, 'e')
+    if mark == sci.len() { return if sci == "NaN" { "nan" } else { sci } }
+    let sign = if sci.starts_with("-") { "-" } else { "" }
+    let exp = bs.debug_core.num(sci[mark + 2..])
+    if sci.byte(mark + 1) == '-' { exp = -exp }
+    let end = mark
+    while sci.byte(end - 1) == '0' { end -= 1 }
+    if sci.byte(end - 1) == '.' { end -= 1 }
+    if exp < -4 || exp >= 6 { return "${sci[..end]}${sci[mark..]}" }
+    let digits = sci[sign.len()..end].clone().replace(".", "")
+    if exp < 0 {
+        sign.push("0.")
+        for _ in 1..-exp { sign.push("0") }
+        return "$sign$digits"
+    }
+    let whole = exp.to_u64() + 1
+    if digits.len() > whole { return "$sign${digits[..whole]}.${digits[whole..]}" }
+    sign.push(digits)
+    for _ in digits.len()..whole { sign.push("0") }
+    sign
+}
+
+fn char_text(code: i64) -> str {
+    // Control characters and lone surrogates have no text of their own.
+    if code < 32 || (code >= 0xd800 && code < 0xe000) { return "'\\u$code'" }
+    "'${std.text.from_scalar(code.to_u32())}'"
+}
+
+pub fn primitive_text(v: bs.jdwp.Value) -> str {
+    match v.tag {
+        'Z' => if v.bits != 0 { "true" } else { "false" }
+        'C' => char_text(v.bits)
+        'F' => float_text(f32_value(v.bits))
+        'D' => float_text(f64_value(v.bits))
+        'V' => "void"
+        _ => "${v.bits}"
+    }
+}
+
+// Cut on a character boundary so the response stays valid text.
+pub fn clip(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    "${bs.sys.slice(s, 0, limit)}…"
+}
+
+pub fn fields(mut c: bs.debug_core.Ctx, class: i64) -> Vec<Field> needs { bs.sys.C } {
+    let out: Vec<Field> = []
+    let id = class
+    let depth: u64 = 0
+    while id != 0 && depth < 32 {
+        let r = bs.debug_core.ask(mut c, 2, 14, id)
+        let generic = !r.bad
+        if r.bad { r = bs.debug_core.ask(mut c, 2, 4, id) }
+        for _ in 0..bs.jdwp.r32(mut r) {
+            let field = bs.jdwp.rfield(c.vm, mut r)
+            let name = bs.jdwp.rstr(mut r)
+            let sig = bs.jdwp.rstr(mut r)
+            let wide = if generic { bs.jdwp.rstr(mut r) } else { "" }
+            let mods = bs.jdwp.r32(mut r)
+            if r.bad || out.len() >= 2048 { break }
+            out.push(Field { id: field, name, sig, generic: wide, mods, owner: id })
+        }
+        id = bs.debug_core.superclass(mut c, id)
+        depth += 1
+    }
+    out
+}
+
+pub fn fixed(f: Field) -> bool { (f.mods & 8) != 0 }
+
+pub fn field_value(mut c: bs.debug_core.Ctx, object: i64, f: Field) -> bs.jdwp.Value needs { bs.sys.C } {
+    if !fixed(f) && object == 0 { return none() }
+    let body = bs.mem.new(20)
+    if fixed(f) { bs.jdwp.wtype(c.vm, mut body, f.owner) } else { bs.jdwp.wobj(c.vm, mut body, object) }
+    bs.jdwp.w32(mut body, 1)
+    bs.jdwp.wfield(c.vm, mut body, f.id)
+    let r = if fixed(f) { bs.jdwp.call(mut c.vm, 2, 6, body) } else { bs.jdwp.call(mut c.vm, 9, 2, body) }
+    one_value(c, mut r)
+}
+
+// The only value of a counted list.
+fn one_value(c: bs.debug_core.Ctx, mut r: bs.jdwp.Rd) -> bs.jdwp.Value {
+    if r.bad { return none() }
+    bs.jdwp.r32(mut r)
+    bs.jdwp.rvalue(c.vm, mut r)
+}
+
+pub fn array_length(mut c: bs.debug_core.Ctx, id: i64) -> i32 needs { bs.sys.C } {
+    if id == 0 { return -1 }
+    let r = bs.debug_core.inquire(mut c, 13, 1, id)
+    if r.bad { -1 } else { bs.jdwp.r32(mut r) }
+}
+
+fn boxed(sig: str) -> bool {
+    sig is "Ljava/lang/Integer;" | "Ljava/lang/Long;" | "Ljava/lang/Boolean;" | "Ljava/lang/Double;" | "Ljava/lang/Float;" | "Ljava/lang/Short;" | "Ljava/lang/Byte;" | "Ljava/lang/Character;"
+}
+
+fn short_name(name: str) -> str {
+    let b: [u8] = name
+    let start = b.len()
+    while start > 0 && b[start - 1] != '.' {
+        // Nested classes read better without their owner. Anonymous ones keep it.
+        if b[start - 1] == '$' && start < b.len() && (b[start] < '0' || b[start] > '9') { break }
+        start -= 1
+    }
+    name[start..].clone()
+}
+
+// The wrapped value of a boxed primitive, or tag 0.
+pub fn unboxed(mut c: bs.debug_core.Ctx, id: i64, ci: u64) -> bs.jdwp.Value needs { bs.sys.C } {
+    if !boxed(c.classes[ci].sig) { return none() }
+    let class = c.classes[ci].id
+    for f in fields(mut c, class) { if f.name == "value" && !fixed(f) { return field_value(mut c, id, f) } }
+    none()
+}
+
+fn summary(mut c: bs.debug_core.Ctx, id: i64, ci: u64) -> str needs { bs.sys.C } {
+    let name = short_name(bs.debug_core.type_name(c.classes[ci].sig))
+    let inner = unboxed(mut c, id, ci)
+    if inner.tag != 0 { return primitive_text(inner) }
+    let class = c.classes[ci].id
+    for f in fields(mut c, class) {
+        if fixed(f) { continue }
+        if f.name == "size" && f.sig == "I" {
+            let v = field_value(mut c, id, f)
+            if v.tag == 'I' { return "$name (size = ${v.bits})" }
+        }
+        // Enum constants show their name.
+        if f.name == "name" && f.sig == "Ljava/lang/String;" {
+            let owner = bs.debug_core.class_of(mut c, f.owner, 1)
+            if c.classes[owner].sig == "Ljava/lang/Enum;" {
+                let v = field_value(mut c, id, f)
+                if v.tag == 's' && v.bits != 0 { return "$name.${bs.debug_core.string_value(mut c, v.bits)}" }
+            }
+        }
+    }
+    name
+}
+
+// One row of the variables tree.
+pub fn render(mut c: bs.debug_core.Ctx, name: str, v: bs.jdwp.Value, declared: str) -> str needs { bs.sys.C } {
+    let kind = "primitive"
+    let type_text = bs.debug_core.type_name(declared)
+    let text = ""
+    let linked = false
+    let count: i32 = -1
+    if v.tag == 0 {
+        kind = "unavailable"
+        text = "not available here"
+    } else if !is_object(v.tag) {
+        text = primitive_text(v)
+        if type_text.len() == 0 { type_text = bs.debug_core.type_name(std.text.from_scalar(v.tag.to_u32())) }
+    } else if v.bits == 0 {
+        kind = "null"
+        text = "null"
+    } else if v.tag == 's' {
+        kind = "string"
+        type_text = "java.lang.String"
+        text = clip(bs.debug_core.string_value(mut c, v.bits), 1000)
+        linked = true
+    } else {
+        linked = true
+        let found = bs.debug_core.object_class(mut c, v.bits)
+        if found is .Some(ci) { type_text = bs.debug_core.type_name(c.classes[ci].sig) }
+        if v.tag == '[' {
+            kind = "array"
+            count = array_length(mut c, v.bits)
+            let item = if type_text.ends_with("[]") { type_text[..type_text.len() - 2].clone() } else { "" }
+            text = "${short_name(item)}[$count]"
+        } else {
+            kind = "object"
+            text = if found is .Some(ci) { summary(mut c, v.bits, ci) } else { short_name(type_text) }
+        }
+    }
+    let out = "{\"name\":${bs.json.quote(name)},\"type\":${bs.json.quote(type_text)},\"value\":${bs.json.quote(text)},\"kind\":\"$kind\""
+    if linked { out.push(",\"ref\":\"${v.bits}\"") }
+    if count >= 0 { out.push(",\"count\":$count") }
+    out.push("}")
+    out
+}
+
+// ---- locals --------------------------------------------------------------
+fn variables(mut c: bs.debug_core.Ctx, f: Frame, number: i32) -> bs.jdwp.Rd needs { bs.sys.C } {
+    let body = bs.mem.new(16)
+    bs.jdwp.wtype(c.vm, mut body, f.class)
+    bs.jdwp.wmethod(c.vm, mut body, f.method)
+    bs.jdwp.call(mut c.vm, 6, number, body)
+}
+
+// Variables whose scope covers the frame's current instruction.
+pub fn visible(mut c: bs.debug_core.Ctx, f: Frame) -> Vec<Local> needs { bs.sys.C } {
+    let out: Vec<Local> = []
+    let r = variables(mut c, f, 5)
+    let wide = !r.bad
+    if r.bad { r = variables(mut c, f, 2) }
+    bs.jdwp.r32(mut r)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let start = bs.jdwp.r64(mut r)
+        let name = bs.jdwp.rstr(mut r)
+        let sig = bs.jdwp.rstr(mut r)
+        let generic = if wide { bs.jdwp.rstr(mut r) } else { "" }
+        let length = bs.jdwp.r32(mut r).to_i64()
+        let slot = bs.jdwp.r32(mut r)
+        if r.bad || out.len() >= 512 { break }
+        if f.index < start || f.index - start >= length { continue }
+        // Kotlin marks inlined scopes with synthetic variables.
+        // Code built without debug information reports nameless slots.
+        if name.len() == 0 || name.starts_with("$$i$$") || name.ends_with("$$iv") || name == "this" { continue }
+        out.push(Local { name, sig, generic, slot })
+    }
+    out
+}
+
+pub fn local_value(mut c: bs.debug_core.Ctx, thread: i64, f: Frame, l: Local) -> bs.jdwp.Value needs { bs.sys.C } {
+    if thread == 0 || !f.ok { return none() }
+    let body = bs.mem.new(32)
+    bs.jdwp.wobj(c.vm, mut body, thread)
+    bs.jdwp.wframe(c.vm, mut body, f.id)
+    bs.jdwp.w32(mut body, 1)
+    bs.jdwp.w32(mut body, l.slot)
+    bs.jdwp.w8(mut body, bs.mem.byte(l.sig, 0).to_i32())
+    let r = bs.jdwp.call(mut c.vm, 16, 1, body)
+    one_value(c, mut r)
+}
+
+pub fn this_object(mut c: bs.debug_core.Ctx, thread: i64, f: Frame) -> i64 needs { bs.sys.C } {
+    if thread == 0 || !f.ok { return 0 }
+    let body = bs.mem.new(16)
+    bs.jdwp.wobj(c.vm, mut body, thread)
+    bs.jdwp.wframe(c.vm, mut body, f.id)
+    let r = bs.jdwp.call(mut c.vm, 16, 3, body)
+    bs.jdwp.rvalue(c.vm, mut r).bits
+}
+
+pub fn locals(mut c: bs.debug_core.Ctx, thread: i64, index: i32) -> str needs { bs.sys.C } {
+    let f = frame(mut c, thread, index)
+    if !f.ok { return bs.json.error(bs.jdwp.problem(c.vm.err)) }
+    let out = "{\"vars\":["
+    let shown: u64 = 0
+    let me = this_object(mut c, thread, f)
+    if me != 0 {
+        out.push(render(mut c, "this", bs.jdwp.Value { tag: 'L', bits: me }, ""))
+        shown += 1
+    }
+    let list = visible(mut c, f)
+    if list.len() > 200 { list.truncate(200) }
+    for l in list {
+        let v = local_value(mut c, thread, f, l)
+        if shown > 0 { out.push(",") }
+        out.push(render(mut c, l.name, v, l.sig))
+        shown += 1
+    }
+    out.push("]}")
+    out
+}
+
+// Elements of an array. Empty and with vm.err set when the app refuses.
+fn elements(mut c: bs.debug_core.Ctx, id: i64, start: i32, count: i32) -> Vec<bs.jdwp.Value> needs { bs.sys.C } {
+    let out: Vec<bs.jdwp.Value> = []
+    let body = bs.mem.new(16)
+    bs.jdwp.wobj(c.vm, mut body, id)
+    bs.jdwp.w32(mut body, start)
+    bs.jdwp.w32(mut body, count)
+    let r = bs.jdwp.call(mut c.vm, 13, 2, body)
+    let tag = bs.jdwp.r8(mut r)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let v = if is_object(tag) { bs.jdwp.rvalue(c.vm, mut r) } else { bs.jdwp.runtagged(c.vm, mut r, tag) }
+        if r.bad { break }
+        out.push(v)
+    }
+    out
+}
+
+pub fn array_item(mut c: bs.debug_core.Ctx, id: i64, index: i32) -> bs.jdwp.Value needs { bs.sys.C } {
+    if id == 0 { return none() }
+    let found = elements(mut c, id, index, 1)
+    if found.len() == 1 { found[0] } else { none() }
+}
+
+// Fields of an object or one page of an array.
+pub fn children(mut c: bs.debug_core.Ctx, id: i64, start: i32, limit: i32) -> str needs { bs.sys.C } {
+    let .Some(ci) = bs.debug_core.object_class(mut c, id) else { return bs.json.error(bs.jdwp.problem(c.vm.err)) }
+    let sig = c.classes[ci].sig.clone()
+    let class = c.classes[ci].id
+    let rows: Vec<str> = []
+    let total: i32 = 0
+    if sig.starts_with("[") {
+        total = array_length(mut c, id)
+        let count = page_size(start, limit, total, 100)
+        if count > 0 {
+            let found = elements(mut c, id, start, count)
+            if c.vm.err != 0 { return bs.json.error(bs.jdwp.problem(c.vm.err)) }
+            let at = start
+            for v in found {
+                rows.push(render(mut c, "[$at]", v, sig[1..].clone()))
+                at += 1
+            }
+        }
+    } else {
+        let list = fields(mut c, class)
+        for f in list { if !fixed(f) { total += 1 } }
+        let end = start + page_size(start, limit, total, 100)
+        let at: i32 = 0
+        for f in list {
+            if fixed(f) { continue }
+            if at >= start && at < end {
+                let v = field_value(mut c, id, f)
+                rows.push(render(mut c, f.name, v, f.sig))
+            }
+            at += 1
+        }
+    }
+    "{\"vars\":[${std.text.join(rows, ",")}],\"total\":$total,\"start\":$start}"
+}
