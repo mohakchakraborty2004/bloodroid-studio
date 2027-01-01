@@ -341,7 +341,7 @@ fn plugin_ok(id: &str) -> bool {
 // project turns that off or the module still applies the Kotlin plugin.
 fn built_in(root: &str, m: &str) -> bool {
     let plugins = strings(json.field(m, "plugins"));
-    number(val(m, "agpVersion")) >= 9 && !has(&plugins, "org.jetbrains.kotlin.android") && !has(&plugins, "kotlin-android") &&
+    number(val(m, "agpVersion")) >= 9 && !str_eq(val(m, "enableKotlin"), "false") && !has(&plugins, "org.jetbrains.kotlin.android") && !has(&plugins, "kotlin-android") &&
         !sys.read(sys.join(root, "gradle.properties"), 1048576).contains("android.builtInKotlin=false")
 }
 

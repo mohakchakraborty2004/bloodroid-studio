@@ -825,6 +825,13 @@ androidComponents {
   // A field a variant callback adds, with the default of a provider that has no value.
   assert.deepEqual(app.android.buildConfigFields, [{ scope: 'variants', name: 'BACKEND_URL', type: 'String', value: '"http://example.com"' }])
 
+  // A module can turn the Android plugin's own Kotlin support off.
+  assert.equal(app.enableKotlin, undefined)
+  const kotlinOff = fs.readFileSync(path.join(f.root, 'app/build.gradle.kts'), 'utf8')
+  f.write('app/build.gradle.kts', kotlinOff + '\nandroid { enableKotlin = false }\n')
+  assert.equal(f.module(f.call(), ':app').enableKotlin, false)
+  f.write('app/build.gradle.kts', kotlinOff)
+
   // Groovy options of the older plugin, and a value that cannot be followed.
   f.write('proto/build.gradle.kts', '')
   fs.rmSync(path.join(f.root, 'proto/build.gradle.kts'))
