@@ -1,0 +1,66 @@
+// Packaging for an aapt2 build. The resource package stays as linked. DEX
+// entries are compressed once into dex.zip and reused until the code changes.
+// The two archives are joined and aligned natively, then signed and verified
+// by the helper JVM. Each step falls back to the SDK command it replaces.
+namespace bs.forge_pack
+
+// The helper leaves before compilers run and as soon as a build has signed,
+// so its memory never adds to theirs and nothing stays behind a build.
+pub fn rest() needs { bs.sys.Host } { let _ = bs.forge_helper.request(["quit"], bs.forge_helper.id(), 2000) }
+
+pub fn dex_zip(work: str) -> str needs { bs.sys.Host } { bs.apk.add_dex("dex.zip", work) }
+
+// Returns "" and the digest the helper verified in `attested`, or an error.
+// An empty digest means the command-line signer ran and nothing is attested.
+pub struct Packed {
+    pub error: str
+    pub attested: str
+}
+
+pub fn pack(work: str, mut log: str) -> Packed needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let archive = bs.sys.join(work, "dex.zip")
+    if !bs.sys.is_file(archive) { return Packed { error: bs.apk.pack(work, mut log), attested: "" } }
+    let aligned = bs.sys.join(work, "aligned.apk")
+    let joined = bs.forge_zip.join([bs.sys.join(work, "unsigned.apk"), archive], aligned)
+    if joined.len() > 0 {
+        // Unusual archives take the SDK tools.
+        bs.sys.remove(aligned)
+        log.push("Native packaging skipped. $joined\n")
+        return Packed { error: bs.apk.pack(work, mut log), attested: "" }
+    }
+    bs.apk.timing(mut log, "Package and align", start)
+    sign(work, mut log)
+}
+
+// Signs and verifies `aligned.apk` in `work` into `signed.apk`.
+pub fn sign(work: str, mut log: str) -> Packed needs { bs.sys.Host } {
+    let signing = bs.sys.now_ms()
+    let lines: Vec<str> = [
+        "sign", "ks=${bs.apk.key_path()}", "alias=androiddebugkey", "pass=android",
+        "in=${bs.sys.join(work, "aligned.apk")}", "out=${bs.sys.join(work, "signed.apk")}",
+    ]
+    let id = bs.forge_helper.id()
+    // Start the helper and wait for its socket. That is quicker than the two
+    // JVM starts of the command-line tools. Its classes are compiled after
+    // the first build has signed, never next to another JVM.
+    let end = signing + 1500
+    let ready = bs.forge_helper.compiled(id)
+    let reply = bs.forge_helper.request(lines, id, 120000)
+    if reply.state == 2 && ready { bs.forge_helper.start() }
+    while reply.state == 2 && bs.sys.now_ms() < end && ready {
+        bs.sys.sleep_ms(10)
+        reply = bs.forge_helper.request(lines, id, 120000)
+    }
+    if reply.state == 0 && reply.text.starts_with("sha256=") && reply.text.len() >= 71 {
+        if !bs.forge_helper.warm() { rest() }
+        bs.apk.timing(mut log, "Sign and verify", signing)
+        return Packed { error: "", attested: bs.sys.slice(reply.text, 7, 71).to_owned() }
+    }
+    if reply.state == 1 { log.push("Helper could not sign. ${bs.scaffold.trim(reply.text)}\n") }
+    bs.sys.remove(bs.sys.join(work, "signed.apk"))
+    let signed = bs.apk.sign(work)
+    bs.apk.timing(mut log, "Sign", signing)
+    if !ready { bs.forge_helper.stage() }
+    Packed { error: signed, attested: "" }
+}

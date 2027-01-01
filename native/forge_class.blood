@@ -1,0 +1,161 @@
+/// Gives a compiled class another superclass, which is what the Hilt Gradle
+/// plugin does to every class marked `@AndroidEntryPoint` or `@HiltAndroidApp`:
+/// `class Main : Activity()` becomes a subclass of the generated `Hilt_Main`,
+/// and its `super` calls go to that class.
+///
+/// The class file is changed the way the plugin changes it: the superclass is
+/// replaced, and every `invokespecial` whose owner was the old superclass gets
+/// the new one. New constants go to the end of the pool, so no index moves.
+namespace bs.forge_class
+
+fn u8at(p: [u8], i: u64) -> u64 { bs.mem.byte(p, i).to_u64() }
+fn u16at(p: [u8], i: u64) -> u64 { u8at(p, i) * 256 + u8at(p, i + 1) }
+fn u32at(p: [u8], i: u64) -> u64 { u16at(p, i) * 65536 + u16at(p, i + 2) }
+
+fn put16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((v / 256).to_u8())
+    b.push_byte((v % 256).to_u8())
+}
+
+fn set16(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = (v / 256).to_u8()
+    b[at + 1] = (v % 256).to_u8()
+}
+
+// The bytes one instruction takes at `pc`, or 0 when it is not known.
+fn width(p: [u8], code: u64, pc: u64, end: u64) -> u64 {
+    let op = u8at(p, code + pc)
+    if op == 16 || op == 18 || (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op == 169 || op == 188 { return 2 }
+    if op == 17 || op == 19 || op == 20 || op == 132 || (op >= 153 && op <= 168) || (op >= 178 && op <= 184) ||
+       op == 187 || op == 189 || op == 192 || op == 193 || op == 198 || op == 199 { return 3 }
+    if op == 197 { return 4 }
+    if op == 185 || op == 186 || op == 200 || op == 201 { return 5 }
+    if op == 196 { return if pc + 1 < end && u8at(p, code + pc + 1) == 132 { 6 } else { 4 } }
+    if op == 170 || op == 171 {
+        let pad = (4 - (pc + 1) % 4) % 4
+        let base = pc + 1 + pad
+        if base + 8 > end { return 0 }
+        if op == 171 { return 1 + pad + 8 + u32at(p, code + base + 4) * 8 }
+        if base + 12 > end { return 0 }
+        let low = u32at(p, code + base + 4)
+        let high = u32at(p, code + base + 8)
+        // The bounds are signed, and high is never below low.
+        let count = if high >= low { high - low + 1 } else { high + 4294967296 - low + 1 }
+        return 1 + pad + 12 + count * 4
+    }
+    if op > 201 { 0 } else { 1 }
+}
+
+// The size of a constant by its tag, or 0 for one that is not known.
+fn constant(p: [u8], at: u64) -> u64 {
+    match u8at(p, at) {
+        1 => 3 + u16at(p, at + 1),
+        3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 5,
+        5 | 6 => 9,
+        7 | 8 | 16 | 19 | 20 => 3,
+        15 => 4,
+        _ => 0,
+    }
+}
+
+/// A class file with `parent` (an internal name such as `com/app/Hilt_Main`)
+/// as its superclass, or what is wrong with it.
+pub fn changed(p: [u8], parent: str) -> Result<Vec<u8>, str> {
+    let n = p.len()
+    if n < 24 || u32at(p, 0) != 3405691582 { return .Err("Not a class file") }
+    let count = u16at(p, 8)
+    if count < 2 || parent.len() == 0 || parent.len() > 65535 { return .Err("Invalid class or superclass") }
+    // Where each constant starts; 0 for the unused slot after a long or a double.
+    let offs: Vec<u64> = [0]
+    let at: u64 = 10
+    while offs.len() < count {
+        if at + 3 > n { return .Err("Damaged class file") }
+        let size = constant(p, at)
+        if size == 0 { return .Err("Unknown constant") }
+        offs.push(at)
+        if u8at(p, at) is 5 | 6 { offs.push(0) }
+        at += size
+    }
+    let pool_end = at
+    if offs.len() != count || pool_end + 8 > n { return .Err("Damaged class file") }
+    let old = u16at(p, pool_end + 4)
+    if old == 0 || old >= count || offs[old] == 0 || u8at(p, offs[old]) != 7 { return .Err("Invalid superclass") }
+    // The new constants: the name, the class, and a copy of every method of
+    // the old superclass that names the new one instead.
+    let extra = std.bytes.Bytes.with_capacity(1024)
+    extra.push_byte(1)
+    put16(mut extra, parent.len())
+    extra.push_str(parent)
+    extra.push_byte(7)
+    put16(mut extra, count)
+    let class = count + 1
+    let next = count + 2
+    let moved_to: std.Map<u64, u64> = std.Map.new()
+    for i in 1..count {
+        if offs[i] == 0 || u8at(p, offs[i]) != 10 || u16at(p, offs[i] + 1) != old { continue }
+        extra.push_byte(10)
+        put16(mut extra, class)
+        put16(mut extra, u16at(p, offs[i] + 3))
+        moved_to.insert(i, next)
+        next += 1
+    }
+    if next > 65535 { return .Err("Too many constants") }
+    let data = std.bytes.Bytes.with_capacity(n + extra.len() + 16)
+    data.push_bytes(p[..8])
+    put16(mut data, next)
+    data.push_bytes(p[10..pool_end])
+    data.push_bytes(extra.view_of())
+    data.push_bytes(p[pool_end..])
+    let moved = extra.len()
+    let out = data.into_vec()
+    set16(mut out, pool_end + moved + 4, class)
+    // Fields and methods: every `invokespecial` of an old method in a Code attribute.
+    at = pool_end + 6
+    at += 2 + u16at(p, at) * 2
+    for round in 0..2 {
+        if at + 2 > n { return .Err("Damaged class file") }
+        let members = u16at(p, at)
+        at += 2
+        for _m in 0..members {
+            if at + 8 > n { return .Err("Damaged class file") }
+            let attrs = u16at(p, at + 6)
+            at += 8
+            for _a in 0..attrs {
+                if at + 6 > n { return .Err("Damaged class file") }
+                let name = u16at(p, at)
+                let size = u32at(p, at + 2)
+                if at + 6 + size > n { return .Err("Damaged class file") }
+                let named = name > 0 && name < count && offs[name] > 0 && u8at(p, offs[name]) == 1 &&
+                    bs.mem.is(bs.mem.part(p, offs[name] + 3, offs[name] + 3 + u16at(p, offs[name] + 1)), "Code")
+                if round == 1 && named {
+                    if size < 12 { return .Err("Damaged class file") }
+                    let length = u32at(p, at + 10)
+                    let code = at + 14
+                    if code + length + 4 > at + 6 + size { return .Err("Damaged class file") }
+                    let pc: u64 = 0
+                    while pc < length {
+                        let w = width(p, code, pc, length)
+                        if w == 0 || pc + w > length { return .Err("Unknown bytecode") }
+                        if u8at(p, code + pc) == 183 && moved_to.get_view(u16at(p, code + pc + 1)) is .Some(to) {
+                            set16(mut out, code + pc + 1 + moved, to)
+                        }
+                        pc += w
+                    }
+                }
+                at += 6 + size
+            }
+        }
+    }
+    if at + 2 > n { return .Err("Damaged class file") }
+    .Ok(out)
+}
+
+/// Changes the class file at `path` in place. Returns an error, or "".
+pub fn reparent(path: str, parent: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.read_bytes(path, 67108864)
+    if data.len() == 0 { return "Cannot read $path" }
+    match changed(data, parent) {
+        .Err(why) => "$why: $path",
+        .Ok(out) => if bs.mem.publish("$path.new", path, out) { "" } else { "Cannot write $path" },
+    }
+}

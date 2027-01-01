@@ -1,0 +1,59 @@
+namespace bs.mirror_frames
+
+const SPS: str = "\0\0\0\u{1}gS"
+const PPS: str = "\0\0\u{1}hP"
+const IDR: [u8; 7] = b"\0\0\x01\x65\x88ab"
+const DELTA: [u8; 6] = b"\0\0\x01\x41\x99c"
+
+// Parse a stream in reads of the given size and return what was sent.
+fn sent(stream: [u8], read: u64, mut ok: bool) -> Vec<u8> needs { bs.sys.Host } {
+    let ends: [i32; 2] = [-1, -1]
+    bs.sys.C.pipe(mut ends)
+    let p = create(ends[1])
+    p.width = 258
+    p.height = 3
+    ok = true
+    let at: u64 = 0
+    while ok && at < stream.len() {
+        let end = if stream.len() - at < read { stream.len() } else { at + read }
+        p.data.push_bytes(stream[at..end])
+        ok = parse(mut p)
+        at = end
+    }
+    ok = ok && flush(mut p)
+    bs.sys.close(ends[1])
+    let out = bs.sys.read_fd_bytes(ends[0], 65536)
+    bs.sys.close(ends[0])
+    out
+}
+
+fn joined(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+test "mirror frames hold one whole picture however the stream is split" {
+    provide { bs.sys.Host } {
+        let more = b"\0\0\x01\x41\x22d"
+        let stream = joined([SPS, PPS, IDR, DELTA, more, IDR])
+        // The second key frame had no parameter sets of its own.
+        let want = joined([b"\0\0\0\x12\x01\x01\x02\0\x03", SPS, PPS, IDR, b"\0\0\0\x0c\0\x01\x02\0\x03", DELTA, more, b"\0\0\0\x12\x01\x01\x02\0\x03", SPS, PPS, IDR])
+        for read in [1u64, 2, 3, 5, 7, 99] {
+            let ok = false
+            assert sent(stream, read, mut ok) == want && ok
+        }
+    }
+}
+
+test "mirror frames refuse a broken stream" {
+    provide { bs.sys.Host } {
+        let ok = true
+        // Text before the stream, a delta first, a missing PPS, a continuation
+        // without its picture, a forbidden bit and a reserved unit type.
+        for stream in [joined([b"x", SPS, PPS, IDR, DELTA]), joined([SPS, PPS, DELTA]), joined([SPS, IDR]), joined([SPS, PPS, b"\0\0\x01\x65\x22ab"]), b"\0\0\x01\xe7abc".to_vec(), b"\0\0\x01\x18abc".to_vec()] {
+            assert sent(stream, 99, mut ok).len() == 0 && !ok
+        }
+        assert sent("no start code", 99, mut ok).len() == 0 && ok
+    }
+}

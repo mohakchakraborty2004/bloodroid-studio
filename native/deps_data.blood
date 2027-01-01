@@ -1,0 +1,176 @@
+// Tables shared by the dependency resolver. Names are identifiers of the
+// pool, so a graph of thousands of libraries costs a few bytes per fact.
+namespace bs.deps_data
+
+// Dependency row flags.
+pub const RUNTIME: u64 = 1       // on the owner's runtime classpath
+pub const COMPILE: u64 = 2       // on the owner's own compile classpath
+pub const EXPORT: u64 = 4        // on the compile classpath of consumers (api)
+pub const CONSTRAINT: u64 = 8    // a version constraint, not an edge
+pub const PLATFORM: u64 = 16     // targets the platform (BOM) variant
+pub const ENFORCED: u64 = 32     // enforced platform, or a forced version
+pub const FLAT: u64 = 64         // transitive = false
+pub const PROJECT: u64 = 128     // name is a project path
+pub const API: u64 = 7           // RUNTIME | COMPILE | EXPORT
+
+@derive(Copy, Eq)
+pub enum State { New, Pending, Loaded, Failed }
+
+@derive(Copy, Eq)
+pub enum Kind { None, Jar, Aar }
+
+@derive(Copy)
+pub struct Row { pub group: u64, pub name: u64, pub version: u64, pub strict: u64, pub flags: u64, pub excl: u64 }
+
+// One group:name:version. Row ranges are half open.
+@derive(Copy)
+pub struct Component {
+    pub group: u64
+    pub name: u64
+    pub version: u64
+    pub state: State = .New
+    pub row: u64 = 0
+    pub row_end: u64 = 0
+    // Rows that count when the component is used as a platform.
+    pub plat: u64 = 0
+    pub plat_end: u64 = 0
+    pub kind: Kind = .None
+    // The artifact: cache directory, file name and expected SHA-256.
+    pub dir: u64 = 0
+    pub file: u64 = 0
+    pub sha: u64 = 0
+    pub error: u64 = 0
+    // Read from Gradle module metadata, not from a POM.
+    pub module: bool = false
+    pub variant: u64 = 0
+}
+
+// A local project.
+@derive(Copy)
+pub struct Project { pub path: u64, pub row: u64 = 0, pub row_end: u64 = 0, pub excl: u64 = 0 }
+
+// A file to download. sha is its expected SHA-256, or 0.
+@derive(Copy)
+pub struct Wanted { pub dir: u64, pub file: u64, pub group: u64, pub sha: u64, pub done: bool = false }
+
+pub struct World {
+    pub pool: bs.deps_pool.Pool
+    pub log: str = ""
+    pub error: str = ""
+    pub dir: str
+    pub offline: bool
+    pub kotlin: bool = true
+    pub jvm: bool = false
+    pub deadline: i64
+    pub rows: Vec<Row> = []
+    // Exclusion sets: sorted (group, name) pairs where either side can be
+    // "*". Equal sets share one index, so contexts compare by index, and set
+    // 0 is the empty one.
+    pub sets: Map<Vec<(u64, u64)>, ()>
+    pub components: Vec<Component> = []
+    pub by_gav: Map<(u64, u64, u64), u64>
+    // Libraries, one per group:name.
+    pub units: Vec<(u64, u64)> = []
+    pub by_ga: Map<(u64, u64), u64>
+    pub projects: Vec<Project> = []
+    pub by_path: Map<u64, u64>
+    pub queue: Vec<Wanted> = []
+    pub queued: Map<(u64, u64), u64>
+    // Directory and file of each cached file this run read or returns, in
+    // order. They are checked against their pins.
+    pub used: Map<(u64, u64), ()>
+    pub downloads: u64 = 0
+    pub hits: u64 = 0
+    pub star: u64
+}
+
+pub fn world(dir: str, offline: bool, deadline: i64) -> World {
+    let pool = bs.deps_pool.new()
+    let star = bs.deps_pool.id(mut pool, "*")
+    let sets: Map<Vec<(u64, u64)>, ()> = Map.new()
+    sets.insert([], ())
+    World {
+        pool, dir: "$dir", offline, deadline, sets, star, by_gav: Map.new(), by_ga: Map.new(), by_path: Map.new(),
+        queued: Map.new(), used: Map.new(),
+    }
+}
+
+pub fn id(mut w: World, s: str) -> u64 { bs.deps_pool.id(mut w.pool, s) }
+pub fn text(w: World, id: u64) -> view str { bs.deps_pool.text(w.pool, id) }
+
+// The first failure is the one that is reported.
+pub fn fail(mut w: World, message: str) { if w.error.len() == 0 { w.error = "$message" } }
+
+pub fn failed(w: World) -> bool { w.error.len() > 0 }
+
+pub fn note(mut w: World, line: str) { if w.log.len() <= 262144 { w.log.push("$line\n") } }
+
+pub fn set_of(mut w: World, move items: Vec<(u64, u64)>) -> u64 {
+    items.sort()
+    items.dedup()
+    w.sets.ensure(move items, ())
+}
+
+pub fn set(w: World, s: u64) -> [(u64, u64)] { w.sets.keys_view()[s] }
+
+pub fn exclusion(w: World, group: u64, name: u64) -> (u64, u64) {
+    (if group == 0 { w.star } else { group }, if name == 0 { w.star } else { name })
+}
+
+pub fn set_union(mut w: World, a: u64, b: u64) -> u64 {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    let items = set(w, a).to_vec()
+    for item in set(w, b) { items.push(item) }
+    set_of(mut w, move items)
+}
+
+fn set_has(s: [(u64, u64)], item: (u64, u64)) -> bool {
+    for i in s { if i == item { return true } }
+    false
+}
+
+// A library stays excluded only if every path to it excludes it.
+pub fn set_common(mut w: World, a: u64, b: u64) -> u64 {
+    if a == b { return a }
+    if a == 0 || b == 0 { return 0 }
+    let other = set(w, b)
+    let items = [item for item in set(w, a) if set_has(other, item)]
+    set_of(mut w, move items)
+}
+
+pub fn excluded(w: World, s: u64, group: u64, name: u64) -> bool {
+    for (g, n) in set(w, s) { if (g == group || g == w.star) && (n == name || n == w.star) { return true } }
+    false
+}
+
+pub fn unit(mut w: World, group: u64, name: u64) -> u64 {
+    if w.by_ga.lookup((group, name)) is .Some(found) { return found }
+    w.units.push((group, name))
+    w.by_ga.insert((group, name), w.units.len() - 1)
+    w.units.len() - 1
+}
+
+pub fn component(mut w: World, group: u64, name: u64, version: u64) -> u64 {
+    if w.by_gav.lookup((group, name, version)) is .Some(found) { return found }
+    w.components.push(Component { group, name, version })
+    w.by_gav.insert((group, name, version), w.components.len() - 1)
+    w.components.len() - 1
+}
+
+pub fn project(mut w: World, path: u64) -> u64 {
+    if w.by_path.lookup(path) is .Some(found) { return found }
+    w.projects.push(Project { path })
+    w.by_path.insert(path, w.projects.len() - 1)
+    w.projects.len() - 1
+}
+
+pub fn coordinate(w: World, c: u64) -> str {
+    let it = w.components[c]
+    "${text(w, it.group)}:${text(w, it.name)}:${text(w, it.version)}"
+}
+
+pub fn component_error(mut w: World, c: u64, reason: str) {
+    w.components[c].state = .Failed
+    w.components[c].error = id(mut w, reason)
+}

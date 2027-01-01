@@ -60,7 +60,7 @@ tree() {
     ) | sum | cut -d' ' -f1
 }
 
-verify() {
+verify() (
     dir=$1
     [ -d "$dir" ] || refuse "$dir is not a directory"
     [ ! -L "$dir/blood" ] && [ -f "$dir/blood" ] && [ -x "$dir/blood" ] || refuse "$dir holds no Anomaly Blood compiler"
@@ -74,7 +74,7 @@ verify() {
         "blood $version ("*) ;;
         *) refuse "$dir/blood reports '$got', expected blood $version" ;;
     esac
-}
+)
 
 fetch() {
     dir=$1

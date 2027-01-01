@@ -1,0 +1,281 @@
+// Joins ZIP archives without recompressing and aligns stored native libraries on 16 KiB pages and other entries on four
+// bytes, like `zipalign 4`. This replaces `aapt add` plus zipalign when the
+// compressed DEX entries are already in a cached archive.
+// ZIP64, encrypted entries and duplicate names are refused, never guessed.
+namespace bs.forge_zip
+
+struct Refused { why: str }
+
+// The archive being written. Entries go to disk as they come. Only its
+// directory and the names stay in memory.
+struct Out {
+    fd: i32
+    ok: bool
+    len: u64
+    buf: std.bytes.Bytes
+    central: std.bytes.Bytes
+    names: Set<Vec<u8>>
+}
+
+const CHUNK: u64 = 1048576
+
+fn u16(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
+fn u32(p: [u8], at: u64) -> u64 { std.bytes.load_u32_le(p, at).to_u64() }
+fn put16(mut b: std.bytes.Bytes, value: u64) { b.push_u16_le(value.to_u16()) }
+fn put32(mut b: std.bytes.Bytes, value: u64) { b.push_u32_le(value.to_u32()) }
+
+fn flush(mut z: Out) needs { bs.sys.C } {
+    z.ok = z.ok && bs.sys.write_fd(z.fd, z.buf)
+    z.buf.clear()
+}
+
+// Append entry data, large parts without a copy.
+fn data(mut z: Out, part: [u8]) needs { bs.sys.C } {
+    z.len += part.len()
+    if z.buf.len() + part.len() < CHUNK {
+        z.buf.push_bytes(part)
+        return
+    }
+    flush(mut z)
+    if part.len() < CHUNK { z.buf.push_bytes(part) } else { z.ok = z.ok && bs.sys.write_fd(z.fd, part) }
+}
+
+fn pad(method: u64, name: [u8], start: u64) -> u64 {
+    // Only stored data is mapped directly by Android and needs alignment.
+    if method != 0 { return 0 }
+    let unit: u64 = if bs.mem.ends(name, ".so") { 16384 } else { 4 }
+    (unit - start % unit) % unit
+}
+
+// The output must not exist yet.
+fn begin(output: str) -> Out needs { bs.sys.Host } {
+    let fd = bs.sys.open(output, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL)
+    Out { fd, ok: fd >= 0, len: 0, buf: bs.mem.new(CHUNK), central: bs.mem.new(4096), names: Set.new() }
+}
+
+fn directory(mut z: Out) needs { bs.sys.C } fails { Refused } {
+    let count = z.names.len()
+    let start = z.len
+    let size = z.central.len()
+    if count >= 65535 { fail Refused { why: "Too many ZIP entries" } }
+    if start + size >= 0xffffffff { fail Refused { why: "Archive too large" } }
+    let central = std.mem.take(mut z.central)
+    data(mut z, central)
+    let end = bs.mem.new(22)
+    put32(mut end, 0x06054b50)
+    put32(mut end, 0)
+    put16(mut end, count)
+    put16(mut end, count)
+    put32(mut end, size)
+    put32(mut end, start)
+    put16(mut end, 0)
+    data(mut z, end)
+    flush(mut z)
+}
+
+// Returns "" or the reason, and leaves no file behind a failure.
+fn finish(z: Out, output: str, why: str) -> str needs { bs.sys.Host } {
+    if z.fd < 0 { return if why.len() > 0 { "$why" } else { "Cannot write $output" } }
+    let closed = bs.sys.close(z.fd) == 0
+    if why.len() == 0 && closed && z.ok { return "" }
+    bs.sys.remove(output)
+    if why.len() > 0 { "$why" } else { "Cannot write $output" }
+}
+
+// Offset of the end-of-central-directory record, or size when absent.
+fn tail(p: [u8]) -> u64 {
+    let size = p.len()
+    if size < 22 { return size }
+    let at = size - 22
+    let low = if size > 65557 { size - 65557 } else { 0 }
+    loop {
+        if u32(p, at) == 0x06054b50 && at + 22 + u16(p, at + 20) == size { return at }
+        if at == low { break }
+        at -= 1
+    }
+    size
+}
+
+// One input archive and the walk over its directory.
+struct Input { end: u64, directory: u64, count: u64, at: u64 }
+
+fn open(p: [u8]) -> Input fails { Refused } {
+    let end = tail(p)
+    if end == p.len() { fail Refused { why: "not a ZIP archive" } }
+    let count = u16(p, end + 10)
+    let directory = u32(p, end + 16)
+    if u16(p, end + 4) != 0 || u16(p, end + 8) != count || count == 65535 || directory == 0xffffffff || directory + u32(p, end + 12) > end {
+        fail Refused { why: "unsupported ZIP layout" }
+    }
+    Input { end, directory, count, at: directory }
+}
+
+// Offsets of one entry: its directory record, name end, next record and data.
+@derive(Copy)
+struct Entry { at: u64, name: u64, next: u64, start: u64, packed: u64, flags: u64, method: u64 }
+
+fn entry(p: [u8], mut input: Input) -> Entry fails { Refused } {
+    let at = input.at
+    if at + 46 > input.end || u32(p, at) != 0x02014b50 { fail Refused { why: "damaged ZIP directory" } }
+    let flags = u16(p, at + 8)
+    let method = u16(p, at + 10)
+    let packed = u32(p, at + 20)
+    let local = u32(p, at + 42)
+    let name = at + 46 + u16(p, at + 28)
+    let next = name + u16(p, at + 30) + u16(p, at + 32)
+    if next > input.end || (flags & 1) != 0 || (method != 0 && method != 8) || packed == 0xffffffff || u32(p, at + 24) == 0xffffffff || local == 0xffffffff || local + 30 > input.directory || u32(p, local) != 0x04034b50 {
+        fail Refused { why: "unsupported ZIP entry" }
+    }
+    let start = local + 30 + u16(p, local + 26) + u16(p, local + 28)
+    if start + packed > input.directory { fail Refused { why: "damaged ZIP entry" } }
+    input.at = next
+    Entry { at, name, next, start, packed, flags: flags & 0xfff7, method }
+}
+
+// The local header and the data. Returns the offset of the header.
+fn local(mut z: Out, p: [u8], e: Entry, name: [u8]) -> u64 needs { bs.sys.C } fails { Refused } {
+    let offset = z.len
+    let gap = pad(e.method, name, offset + 30 + name.len())
+    if offset + 30 + name.len() + gap + e.packed >= 0xffffffff { fail Refused { why: "archive too large" } }
+    let head = bs.mem.new(64)
+    put32(mut head, 0x04034b50)
+    put16(mut head, u16(p, e.at + 6))
+    put16(mut head, e.flags)
+    head.push_bytes(p[e.at + 10..e.at + 28])
+    put16(mut head, name.len())
+    put16(mut head, gap)
+    head.push_bytes(name)
+    for _ in 0..gap { head.push_byte(0) }
+    data(mut z, head)
+    data(mut z, p[e.start..e.start + e.packed])
+    offset
+}
+
+// Appends every entry of one archive.
+fn append(mut z: Out, p: [u8]) needs { bs.sys.C } fails { Refused } {
+    let input = open(p)?
+    for _ in 0..input.count {
+        let e = entry(p, mut input)?
+        let name = p[e.at + 46..e.name]
+        if !z.names.insert(name.to_vec()) { fail Refused { why: "duplicate ZIP entry ${bs.mem.text(name)}" } }
+        let offset = local(mut z, p, e, name)?
+        z.central.push_bytes(p[e.at..e.at + 8])
+        put16(mut z.central, e.flags)
+        z.central.push_bytes(p[e.at + 10..e.at + 42])
+        put32(mut z.central, offset)
+        z.central.push_bytes(p[e.at + 46..e.next])
+    }
+}
+
+fn join_all(mut z: Out, inputs: [str]) needs { bs.sys.Host } fails { Refused } {
+    let p = bs.mem.new(0)
+    for file in inputs {
+        if bs.sys.is_link(file) || !bs.sys.is_file(file) { fail Refused { why: "Missing archive $file" } }
+        // The limit keeps every offset inside the classic 32-bit format.
+        if !bs.mem.load(mut p, file, 1073741823) || p.len() == 0 { fail Refused { why: "Unreadable archive $file" } }
+        append(mut z, p) catch { Refused { why } => fail Refused { why: "$file: $why" } }
+    }
+    directory(mut z)?
+}
+
+// Entries keep the order of the inputs.
+pub fn join(inputs: [str], output: str) -> str needs { bs.sys.Host } {
+    let z = begin(output)
+    let why = try { join_all(mut z, inputs)?; "" } catch { Refused { why } => why }
+    finish(z, output, why)
+}
+
+fn store_all(mut z: Out, names: [str], parts: [Vec<u8>]) needs { bs.sys.C } fails { Refused } {
+    for i in 0..names.len() {
+        let name = names[i]
+        let size = parts[i].len()
+        let offset = z.len
+        let gap = pad(0, name, offset + 30 + name.len())
+        if offset + size >= 0x7fffffff { fail Refused { why: "Archive too large" } }
+        let header = bs.mem.new(64)
+        put16(mut header, 10)
+        put32(mut header, 0)
+        put16(mut header, 0)
+        put16(mut header, 0x21)
+        header.push_u32_le(std.hash.crc32(parts[i]))
+        put32(mut header, size)
+        put32(mut header, size)
+        put16(mut header, name.len())
+        let head = bs.mem.new(64)
+        put32(mut head, 0x04034b50)
+        head.push_bytes(header)
+        put16(mut head, gap)
+        head.push_str(name)
+        for _ in 0..gap { head.push_byte(0) }
+        data(mut z, head)
+        data(mut z, parts[i])
+        put32(mut z.central, 0x02014b50)
+        put16(mut z.central, 10)
+        z.central.push_bytes(header)
+        for _ in 0..12 { z.central.push_byte(0) }
+        put32(mut z.central, offset)
+        z.central.push_str(name)
+        z.names.insert(std.bytes.of_str(name))
+    }
+    directory(mut z)?
+}
+
+// A new archive of uncompressed entries.
+pub fn store(names: [str], parts: [Vec<u8>], output: str) -> str needs { bs.sys.Host } {
+    let z = begin(output)
+    let why = try { store_all(mut z, names, parts)?; "" } catch { Refused { why } => why }
+    finish(z, output, why)
+}
+
+fn dex_name(index: u64) -> str { if index == 0 { "classes.dex" } else { "classes${index + 1}.dex" } }
+
+// Copies the entries of one archive. A DEX archive gets the next free
+// classesN.dex names. Any other archive keeps its names, and an entry that an
+// earlier archive already supplied is left out. Returns the DEX count so far.
+fn take(mut z: Out, p: [u8], dex: bool, next: u64) -> u64 needs { bs.sys.C } fails { Refused } {
+    let input = open(p)?
+    let used = next
+    for _ in 0..input.count {
+        let e = entry(p, mut input)?
+        let name = p[e.at + 46..e.name].to_vec()
+        let skip = bs.mem.ends(name, "/")
+        if dex {
+            if !bs.mem.starts(name, "classes") || !bs.mem.ends(name, ".dex") { skip = true } else {
+                name = std.bytes.of_str(dex_name(used))
+                used += 1
+            }
+        }
+        if skip || (!dex && z.names.contains(name)) { continue }
+        if !z.names.insert(name.clone()) { fail Refused { why: "duplicate ZIP entry ${bs.mem.text(name)}" } }
+        let offset = local(mut z, p, e, name)?
+        z.central.push_bytes(p[e.at..e.at + 8])
+        put16(mut z.central, e.flags)
+        z.central.push_bytes(p[e.at + 10..e.at + 28])
+        put16(mut z.central, name.len())
+        put32(mut z.central, 0)
+        z.central.push_bytes(p[e.at + 34..e.at + 42])
+        put32(mut z.central, offset)
+        z.central.push_bytes(name)
+    }
+    used
+}
+
+fn merge_all(mut z: Out, inputs: [str], dex: [bool]) needs { bs.sys.Host } fails { Refused } {
+    let p = bs.mem.new(0)
+    let next: u64 = 0
+    for i in 0..inputs.len() {
+        let file = inputs[i]
+        if bs.sys.is_link(file) || !bs.sys.is_file(file) || !bs.mem.load(mut p, file, 1073741824) { fail Refused { why: "Unreadable archive $file" } }
+        next = take(mut z, p, dex[i], next) catch { Refused { .. } => fail Refused { why: "Unsupported archive $file" } }
+    }
+    directory(mut z)?
+}
+
+// Joins the linked resources, DEX archives in class-loading order and plain
+// archives (Java resources, assets) into one aligned archive. `dex[i]` says
+// whether `inputs[i]` is a DEX archive. One input is in memory at a time.
+pub fn merge(inputs: [str], dex: [bool], output: str) -> str needs { bs.sys.Host } {
+    let z = begin(output)
+    let why = try { merge_all(mut z, inputs, dex)?; "" } catch { Refused { why } => why }
+    finish(z, output, why)
+}

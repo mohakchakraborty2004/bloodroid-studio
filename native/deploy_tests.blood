@@ -1,0 +1,40 @@
+namespace bs.deploy
+
+const BOOT: str = "01234567-89ab-cdef-0123-456789abcdef"
+
+fn reply(code: i32, out: str) -> bs.sys.Output { bs.sys.Output { code, out: "$out", err: "", timed_out: false, truncated: false } }
+
+test "deploy limits what reaches the device shell" {
+    assert word("com.a/.Main") && word("http://x:1,2@y") && !word("") && !word("a b") && !word("a;b") && !word("$$a") && !word("é") && !word("a~b")
+    assert base_path("/data/app/~~aB==/com.a-1==/base.apk") && !base_path("/data/app/../base.apk") && !base_path("/data/app//base.apk") && !base_path("/data/app/a b/base.apk") && !base_path("/system/app/base.apk")
+    assert boot_id(BOOT) && !boot_id("0123456789ab-cdef-0123-456789abcdef012") && !boot_id("01234567-89AB-cdef-0123-456789abcdef") && !boot_id("")
+}
+
+test "deploy trusts only a complete device report" {
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let path = "/data/app/com.a-1/base.apk"
+    let good = "$BOOT\r\n0\npackage:$path\n$sha  $path\nverified\n"
+    let p = proof("${good}421\n", true)
+    assert p.sha == sha && p.pid == "421" && p.identity == "$BOOT/0/$path"
+    assert proof(good, false).sha == sha && proof(good, true).pid == ""
+    // Two processes, an unexpected line, a split APK and a foreign digest.
+    assert proof("${good}421 422\n", true).pid == "" && proof("${good}421\n", false).sha == ""
+    assert proof("$BOOT\n0\npackage:$path\npackage:/data/app/com.a-1/split.apk\n$sha  $path\nverified\n", true).sha == ""
+    assert proof("$BOOT\n0\npackage:$path\n$sha  /data/app/x/base.apk\nverified\n", false).sha == ""
+    assert proof("", false).sha == ""
+}
+
+test "deploy needs an explicit confirmation" {
+    assert confirmed(reply(0, "Performing Streamed Install\nSuccess\n"), true) && !confirmed(reply(0, "Success\nFailure [X]"), true) && !confirmed(reply(1, "Success"), true) && !confirmed(reply(0, ""), true)
+    assert confirmed(reply(0, "Starting: Intent\nStatus: ok\nComplete"), false) && !confirmed(reply(0, "Status: timeout"), false) && !confirmed(reply(0, "Success"), false)
+}
+
+test "deploy starts activities and pushes files" {
+    provide { bs.sys.Host } {
+        let t = Phone { adb: "/bin/echo", serial: "s1", cwd: "", package: "com.a" }
+        assert start(t, "com.a/.Main", ["--es", "screen", "home"], true).out == "-s s1 shell am start -W --activity-single-top -n com.a/.Main --es screen home\n"
+        assert start(t, "a b", [], false).err == "Activity name is not valid.\n" && start(t, "a/.B", ["x;y"], false).code == 2
+        assert push(t, "/tmp/a b.so", "agent.so").out == "-s s1 push /tmp/a b.so /data/local/tmp/agent.so\n"
+        assert push(t, "/tmp/a", "../x").code == 2 && push(t, "/tmp/a", "-x").code == 2
+    }
+}

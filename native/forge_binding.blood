@@ -1,0 +1,497 @@
+// View binding classes for the direct build.
+//
+// For every layout of a module this writes the same Java source the Android
+// Gradle plugin generates: one final class per layout name with a field per
+// view ID, `inflate` and `bind`. A view that is missing from some
+// configurations of a layout becomes a nullable field, an `<include>` with an
+// ID becomes the binding of the included layout, and a `<merge>` root gets the
+// two-argument `inflate`. Layouts marked `tools:viewBindingIgnore` are skipped.
+// The text matches Gradle's line for line, so the compiled classes do too.
+namespace bs.forge_binding
+
+struct Doc {
+    root: str
+    ignore: bool
+    ids: Vec<str>
+    types: Vec<str>
+    incl: Vec<str>
+    top: Vec<bool>
+}
+
+struct Out {
+    pack: str
+    simple: Vec<str>
+    full: Vec<str>
+}
+
+
+fn space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+fn index(list: [str], s: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == s { return i }
+    }
+    list.len()
+}
+
+fn before(a: str, b: str) -> bool {
+    bs.mem.order(a, b) < 0
+}
+
+fn sorted(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() { out.push(list[i].clone()); i += 1 }
+    i = 1
+    while i < out.len() {
+        let k = i
+        while k > 0 && before(out[k], out[k - 1]) {
+            let t = out[k].clone()
+            out[k] = out[k - 1].clone()
+            out[k - 1] = t
+            k -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+// `foo_bar.baz` becomes `FooBarBaz`, or `fooBarBaz` for a field, whose first
+// letter stays as written.
+fn camel(name: str, upper: bool) -> str {
+    let b: [u8] = name
+    let out = ""
+    let start = true
+    let first = true
+    for i in 0..b.len() {
+        let c = b[i]
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        if !letter && !(c >= 48 && c <= 57) { start = true }
+        else {
+            if start && !(first && !upper) && c >= 97 && c <= 122 { out.push(std.text.from_scalar((c - 32).to_u32())) }
+            else { out.push(std.text.from_scalar(c.to_u32())) }
+            start = false
+            first = false
+        }
+    }
+    out
+}
+
+fn type_of(tag: str) -> str {
+    if tag.contains(".") { return tag.clone() }
+    if tag == "View" || tag == "ViewStub" || tag == "TextureView" || tag == "SurfaceView" {
+        return "android.view.$tag"
+    }
+    if tag == "WebView" { return "android.webkit.WebView" }
+    "android.widget.$tag"
+}
+
+// Reads the elements of one layout file: the root tag and every view ID.
+fn parse(text: str) -> Doc {
+    let d = Doc { root: "", ignore: false, ids: [], types: [], incl: [], top: [] }
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    let first = true
+    while i < n {
+        let lt = bs.scaffold.find(text, i, "<")
+        if lt + 1 >= n { break }
+        if b[lt + 1] == 33 {
+            if lt + 3 < n && b[lt + 2] == 45 && b[lt + 3] == 45 { i = bs.scaffold.find(text, lt, "-->") + 3 }
+            else { i = bs.scaffold.find(text, lt, ">") + 1 }
+            continue
+        }
+        if b[lt + 1] == 63 { i = bs.scaffold.find(text, lt, "?>") + 2; continue }
+        if b[lt + 1] == 47 { i = bs.scaffold.find(text, lt, ">") + 1; continue }
+        let p = lt + 1
+        while p < n && !space(b[p]) && b[p] != 47 && b[p] != 62 { p += 1 }
+        let tag = bs.sys.slice(text, lt + 1, p)
+        let id = ""
+        let class = ""
+        let layout = ""
+        let kind = ""
+        let ignore = false
+        while p < n {
+            while p < n && space(b[p]) { p += 1 }
+            if p >= n || b[p] == 62 { break }
+            if b[p] == 47 { p += 1; continue }
+            let from = p
+            while p < n && b[p] != 61 && !space(b[p]) && b[p] != 62 { p += 1 }
+            let name = bs.sys.slice(text, from, p)
+            while p < n && space(b[p]) { p += 1 }
+            if p >= n || b[p] != 61 { continue }
+            p += 1
+            while p < n && space(b[p]) { p += 1 }
+            if p >= n { break }
+            let quote = b[p]
+            p += 1
+            let open = p
+            while p < n && b[p] != quote { p += 1 }
+            let value = bs.sys.slice(text, open, p)
+            p += 1
+            if name == "android:id" { id = value.to_owned() }
+            else if name == "class" { class = value.to_owned() }
+            else if name == "layout" { layout = value.to_owned() }
+            else if name == "tools:viewBindingType" { kind = value.to_owned() }
+            else if name == "tools:viewBindingIgnore" { ignore = value == "true" }
+        }
+        i = p + 1
+        if first {
+            d.root = if tag == "view" { class.clone() } else { tag.to_owned() }
+            d.ignore = ignore
+        }
+        let slash = bs.scaffold.find(id, 0, "/")
+        if slash < id.len() && tag != "fragment" {
+            let name = bs.text.replace(bs.sys.slice(id, slash + 1, id.len()).to_owned(), ".", "_")
+            let field = if id.contains("android:") { "android.R.id.$name" } else { "R.id.$name" }
+            if index(d.ids, field) == d.ids.len() {
+                let t = if tag == "view" { class.clone() } else { tag.to_owned() }
+                let inc = ""
+                if tag == "include" {
+                    let at = bs.scaffold.find(layout, 0, "/")
+                    inc = bs.sys.slice(layout, at + 1, layout.len()).to_owned()
+                    t = "View"
+                }
+                if !kind.is_empty() { t = kind }
+                d.ids.push(field)
+                d.types.push(type_of(t))
+                d.incl.push(inc)
+                d.top.push(first && tag != "merge")
+            }
+        }
+        first = false
+    }
+    d
+}
+
+// The name a type is written with. The first type with a simple name is
+// imported; a later one with the same simple name is written in full.
+fn ty(mut o: Out, full: str) -> str {
+    let dot = full.len()
+    while dot > 0 && full.byte(dot - 1) != 46 { dot -= 1 }
+    let simple = bs.sys.slice(full, dot, full.len())
+    let at = index(o.simple, simple)
+    if at < o.simple.len() { return if o.full[at] == full { simple.to_owned() } else { full.clone() } }
+    o.simple.push(simple.to_owned())
+    o.full.push(full.clone())
+    simple.to_owned()
+}
+
+fn pad(mut out: str, n: u64) {
+    let i: u64 = 0
+    while i < n { out.push(" "); i += 1 }
+}
+
+// Writes `head` and then the parts, moving a part to a new line when it would
+// pass column 100. This is the line wrapping of the generator Gradle uses.
+fn wrap(mut out: str, head: str, parts: [str], glued: bool, indent: u64) {
+    out.push(head)
+    let col = head.len()
+    for i in 0..parts.len() {
+        let gap: u64 = if i == 0 && glued { 0 } else { 1 }
+        if col + gap + parts[i].len() > 100 {
+            out.push("\n")
+            pad(mut out, indent)
+            col = indent + parts[i].len()
+        } else {
+            if gap == 1 { out.push(" ") }
+            col += gap + parts[i].len()
+        }
+        out.push(parts[i])
+    }
+    out.push("\n")
+}
+
+fn one(text: str) -> Vec<str> {
+    let v: Vec<str> = [text.clone()]
+    v
+}
+
+fn configs(mut out: str, title: str, list: [str]) {
+    out.push("   * $title:\n   * <ul>\n")
+    for i in 0..list.len() {
+        out.push("   *   <li>${list[i]}/</li>\n")
+    }
+    out.push("   * </ul>\n")
+}
+
+// Layout directories of the resource folders, lowest priority first. A later
+// folder replaces the same configuration of the same layout.
+fn gather(dirs: [str], mut names: Vec<str>, mut confs: Vec<str>, mut files: Vec<str>) needs { bs.sys.Host } {
+    for d in 0..dirs.len() {
+        let kinds = sorted(bs.sys.list(dirs[d]))
+        for k in 0..kinds.len() {
+            if kinds[k] == "layout" || kinds[k].starts_with("layout-") {
+                let dir = bs.sys.join(dirs[d], kinds[k])
+                let found = sorted(bs.sys.list(dir))
+                for f in 0..found.len() {
+                    if found[f].ends_with(".xml") {
+                        let name = bs.sys.slice(found[f], 0, found[f].len() - 4)
+                        let at: u64 = 0
+                        while at < names.len() && !(names[at] == name && confs[at] == kinds[k]) { at += 1 }
+                        if at < names.len() { files[at] = bs.sys.join(dir, found[f]) }
+                        else {
+                            names.push(name.to_owned())
+                            confs.push(kinds[k].clone())
+                            files.push(bs.sys.join(dir, found[f]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The layout names of the resource folders, for `<include>` lookups.
+pub fn layouts(dirs: [str]) -> Vec<str> needs { bs.sys.Host } {
+    let names: Vec<str> = []
+    let confs: Vec<str> = []
+    let files: Vec<str> = []
+    gather(dirs, mut names, mut confs, mut files)
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        if index(out, names[i]) == out.len() { out.push(names[i].clone()) }
+    }
+    out
+}
+
+// Writes the binding classes of one module into `out`. `known` and `spaces`
+// name every layout with a binding and the namespace of its module. Returns
+// an error, or "".
+pub fn write(space: str, dirs: [str], out: str, known: [str], spaces: [str]) -> str needs { bs.sys.Host } {
+    let names: Vec<str> = []
+    let confs: Vec<str> = []
+    let files: Vec<str> = []
+    gather(dirs, mut names, mut confs, mut files)
+    let own = layouts(dirs)
+    let pack = "${space}.databinding"
+    let l: u64 = 0
+    while l < own.len() {
+        let layout = own[l]
+        l += 1
+        let root = ""
+        let merge = false
+        let ignore = false
+        let seen: Vec<str> = []
+        let ids: Vec<str> = []
+        let types: Vec<str> = []
+        let incl: Vec<str> = []
+        let top: Vec<bool> = []
+        let present: Vec<str> = []
+        let i: u64 = 0
+        while i < names.len() {
+            if names[i] == layout {
+                let d = parse(bs.sys.read(files[i], 16777216))
+                if d.root.is_empty() { return "Cannot read the layout ${files[i]}" }
+                if d.root == "layout" { return "Data binding layouts need Gradle: ${files[i]}" }
+                if d.ignore { ignore = true }
+                if d.root == "merge" { merge = true }
+                let kind = type_of(d.root)
+                root = if seen.len() == 0 || root == kind { kind } else { "android.view.View" }
+                for k in 0..d.ids.len() {
+                    let at = index(ids, d.ids[k])
+                    if at == ids.len() {
+                        ids.push(d.ids[k].clone())
+                        types.push(d.types[k].clone())
+                        incl.push(d.incl[k].clone())
+                        top.push(d.top[k])
+                        present.push(confs[i].clone())
+                    } else {
+                        if types[at] != d.types[k] { types[at] = "android.view.View" }
+                        if incl[at] != d.incl[k] { incl[at] = ""; types[at] = "android.view.View" }
+                        if !d.top[k] { top[at] = false }
+                        present[at] = "${present[at]} ${confs[i]}"
+                    }
+                }
+                seen.push(confs[i].clone())
+            }
+            i += 1
+        }
+        if ignore { continue }
+        if merge { root = "android.view.View" }
+        // Fields in the order of their names.
+        let field: Vec<str> = []
+        let order: Vec<u64> = []
+        i = 0
+        while i < ids.len() {
+            let dot = bs.scaffold.find(ids[i], 0, ".id.")
+            field.push(camel(bs.sys.slice(ids[i], dot + 4, ids[i].len()), false))
+            order.push(i)
+            i += 1
+        }
+        i = 1
+        while i < order.len() {
+            let k = i
+            while k > 0 && before(field[order[k]], field[order[k - 1]]) {
+                let t = order[k]
+                order[k] = order[k - 1]
+                order[k - 1] = t
+                k -= 1
+            }
+            i += 1
+        }
+        let class = "${camel(layout, true)}Binding"
+        let o = Out { pack: pack.clone(), simple: [], full: [] }
+        ty(mut o, "${pack}.$class")
+        let body = ""
+        body.push("public final class $class implements ")
+        body.push("${ty(mut o, "androidx.viewbinding.ViewBinding")} {\n")
+        let nonnull = "@${ty(mut o, "androidx.annotation.NonNull")}"
+        let rt = ty(mut o, root)
+        body.push("  $nonnull\n")
+        body.push("  private final $rt rootView;\n\n")
+        let shown: Vec<str> = []
+        let needed: Vec<bool> = []
+        let bound: Vec<str> = []
+        let params: Vec<str> = []
+        let given: Vec<str> = []
+        let lookups = false
+        i = 0
+        while i < ids.len() { shown.push(""); needed.push(true); bound.push(""); i += 1 }
+        params.push("$nonnull $rt${if ids.len() == 0 { " rootView) {" } else { " rootView," }}")
+        let plain = merge || root == "android.view.View"
+        given.push("${if plain { "rootView" } else { "($rt) rootView" }}${if ids.len() == 0 { ");" } else { "," }}")
+        let n: u64 = 0
+        while n < order.len() {
+            let f = order[n]
+            n += 1
+            let here = split(present[f], " ")
+            needed[f] = here.len() == seen.len()
+            if !incl[f].is_empty() {
+                let home = ""
+                if index(own, incl[f]) < own.len() { home = space }
+                else if index(known, incl[f]) < known.len() { home = spaces[index(known, incl[f])] }
+                if !home.is_empty() { bound[f] = "${home}.databinding.${camel(incl[f], true)}Binding" }
+            }
+            if !top[f] { lookups = true }
+            if !needed[f] {
+                body.push("  /**\n   * This binding is not available in all configurations.\n   * <p>\n")
+                configs(mut body, "Present", here)
+                body.push("   *\n")
+                let absent: Vec<str> = []
+                for s in 0..seen.len() {
+                    if index(here, seen[s]) == here.len() { absent.push(seen[s].clone()) }
+                }
+                configs(mut body, "Absent", absent)
+                body.push("   */\n")
+            }
+            let mark = if needed[f] { nonnull } else { "@${ty(mut o, "androidx.annotation.Nullable")}" }
+            shown[f] = ty(mut o, if !bound[f].is_empty() { bound[f] } else { types[f] })
+            body.push("  $mark\n")
+            body.push("  public final ${shown[f]} ${field[f]};\n\n")
+            let last = n == order.len()
+            params.push("$mark ${shown[f]} ${field[f]}${if last { ") {" } else { "," }}")
+            given.push("${if !bound[f].is_empty() { "binding_" } else { "" }}${field[f]}${if last { ");" } else { "," }}")
+        }
+        wrap(mut body, "  private ${class}(", params, true, 6)
+        body.push("    this.rootView = rootView;\n")
+        n = 0
+        while n < order.len() {
+            body.push("    this.${field[order[n]]} = ${field[order[n]]};\n")
+            n += 1
+        }
+        body.push("  }\n\n")
+        let over = ty(mut o, "java.lang.Override")
+        body.push("  @$over\n")
+        body.push("  $nonnull\n")
+        body.push("  public $rt getRoot() {\n    return rootView;\n  }\n\n")
+        let inflater = ty(mut o, "android.view.LayoutInflater")
+        let start = "  public static $class inflate("
+        let npe = "java.lang.NullPointerException"
+        if merge {
+            let group = ty(mut o, "android.view.ViewGroup")
+            let p: Vec<str> = ["$nonnull $inflater inflater,", "$nonnull $group parent) {"]
+            body.push("  $nonnull\n")
+            wrap(mut body, start, p, true, 6)
+            body.push("    if (parent == null) {\n      throw new ${ty(mut o, npe)}(\"parent\");\n    }\n")
+            body.push("    inflater.inflate(${ty(mut o, "${space}.R")}.layout.$layout, parent);\n")
+            body.push("    return bind(parent);\n  }\n\n")
+        } else {
+            body.push("  $nonnull\n")
+            wrap(mut body, start, one("$nonnull $inflater inflater) {"), true, 6)
+            body.push("    return inflate(inflater, null, false);\n  }\n\n")
+            let nullable = "@${ty(mut o, "androidx.annotation.Nullable")}"
+            let group = ty(mut o, "android.view.ViewGroup")
+            let p: Vec<str> = [
+                "$nonnull $inflater inflater,", "$nullable $group parent,",
+                "boolean attachToParent) {"
+            ]
+            body.push("  $nonnull\n")
+            wrap(mut body, start, p, true, 6)
+            let view = ty(mut o, "android.view.View")
+            body.push("    $view root = inflater.inflate(")
+            body.push("${ty(mut o, "${space}.R")}.layout.$layout, parent, false);\n")
+            body.push("    if (attachToParent) {\n      parent.addView(root);\n    }\n    return bind(root);\n  }\n\n")
+        }
+        let view = ty(mut o, "android.view.View")
+        body.push("  $nonnull\n")
+        wrap(mut body, "  public static $class bind(", one("$nonnull $view rootView) {"), true, 6)
+        let lead = if lookups { "      " } else { "    " }
+        if lookups {
+            body.push("    // The body of this method is generated in a way you would not otherwise write.\n")
+            body.push("    // This is done to optimize the compiled bytecode for size and performance.\n")
+            body.push("    int id;\n    missingId: {\n")
+        } else {
+            body.push("    if (rootView == null) {\n      throw new ${ty(mut o, npe)}(\"rootView\");\n    }\n\n")
+        }
+        n = 0
+        while n < order.len() {
+            let f = order[n]
+            n += 1
+            if top[f] {
+                body.push("$lead${shown[f]} ${field[f]} = (${shown[f]}) rootView;\n\n")
+                continue
+            }
+            let r = if ids[f].starts_with("android.") { ids[f].clone() } else { "${ty(mut o, "${space}.R")}${bs.sys.slice(ids[f], 1, ids[f].len())}" }
+            body.push("      id = $r;\n")
+            let kind = if !bound[f].is_empty() { view } else { shown[f] }
+            body.push("      $kind ${field[f]} = ")
+            body.push("${ty(mut o, "androidx.viewbinding.ViewBindings")}.findChildViewById(rootView, id);\n")
+            if needed[f] { body.push("      if (${field[f]} == null) {\n        break missingId;\n      }\n") }
+            if !bound[f].is_empty() {
+                body.push("      ${shown[f]} binding_${field[f]} = ")
+                if needed[f] { body.push("${shown[f]}.bind(${field[f]});\n") }
+                else {
+                    body.push("${field[f]} != null\n          ? ${shown[f]}.bind(${field[f]})\n          : null;\n")
+                }
+            }
+            body.push("\n")
+        }
+        let rest: Vec<str> = []
+        n = 1
+        while n < given.len() { rest.push(given[n].clone()); n += 1 }
+        wrap(mut body, "${lead}return new ${class}(${given[0]}", rest, false, lead.len() + 4)
+        if lookups {
+            let string = ty(mut o, "java.lang.String")
+            body.push("    }\n    $string missingId = rootView.getResources().getResourceName(id);\n")
+            body.push("    throw new ${ty(mut o, npe)}(\"Missing required view with ID: \".concat(missingId));\n")
+        }
+        body.push("  }\n}\n")
+        let text = ""
+        text.push("// Generated by view binder compiler. Do not edit!\npackage $pack;\n\n")
+        let imports = sorted(o.full)
+        n = 0
+        while n < imports.len() {
+            let dot = imports[n].len()
+            while dot > 0 && imports[n].byte(dot - 1) != 46 { dot -= 1 }
+            if dot > 0 && bs.sys.slice(imports[n], 0, dot - 1) != pack { text.push("import ${imports[n]};\n") }
+            n += 1
+        }
+        text.push("\n")
+        text.push(body)
+        let path = bs.sys.join(out, "${class}.java")
+        if !bs.sys.mkdirs(out) || !bs.sys.write(path, text) { return "Cannot write $path" }
+    }
+    ""
+}
+
+fn split(text: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = bs.scaffold.find(text, i, by)
+        if end > i { out.push(bs.sys.slice(text, i, end).to_owned()) }
+        i = end + by.len()
+    }
+    out
+}
