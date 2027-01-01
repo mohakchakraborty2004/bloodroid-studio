@@ -1,0 +1,49 @@
+namespace bs.test_json
+
+test "only one whole object is a request" {
+    assert valid(b" {\"a\":1}\n")
+    assert valid(b"{}")
+    assert !valid("")
+    assert !valid(b"[1]")
+    assert !valid(b"{\"a\":1} x")
+    assert !valid(b"{\"a\":1}{\"b\":2}")
+    assert !valid(b"{\"a\":}")
+    assert !valid(b"{'a':1}")
+}
+
+test "values are read as the old reader gave them" {
+    let c = std.json.Cursor.new(b"{\"s\":\"a\\n\\u00e9\\\"\",\"n\":34,\"t\":true,\"f\":false,\"z\":null,\"o\":{\"k\":\"v\"},\"l\":[\"x\",\"y\",3]}")
+    assert text(c, "s") == "a\n\u{e9}\""
+    assert text(c, "n") == "34"
+    assert text(c, "t") == "true"
+    assert text(c, "z") == ""
+    assert text(c, "missing") == ""
+    assert flag(c, "t") && !flag(c, "f") && !flag(c, "s") && !flag(c, "missing") && !flag(c, "z")
+    assert has_object(c, "o") && !has_object(c, "l") && !has_object(c, "z") && !has_object(c, "missing")
+    let .Some(o) = field(c, "o") else { fail std.NotFound {} }
+    assert text(o, "k") == "v"
+    assert field(c, "z").is_none() && field(c, "missing").is_none()
+    let l = strings(c, "l")
+    assert l.len() == 3 && l[0] == "x" && l[1] == "y" && l[2] == "3"
+    assert strings(c, "o").is_empty() && strings(c, "missing").is_empty()
+}
+
+test "an array is walked element by element" {
+    let c = std.json.Cursor.new(b"{\"modules\":[{\"path\":\":app\"},{\"path\":\":lib\",\"android\":{}}]}")
+    let .Some(list) = field(c, "modules") else { fail std.NotFound {} }
+    let seen = ""
+    while next(mut list) is .Some(m) {
+        seen.push(text(m, "path"))
+        seen.push(if has_object(m, "android") { "+" } else { "-" })
+    }
+    assert seen == ":app-:lib+"
+    assert next(mut list).is_none()
+    let .Some(all) = field(c, "modules") else { fail std.NotFound {} }
+    let .Some(lib) = find(all, "path", ":lib") else { fail std.NotFound {} }
+    assert has_object(lib, "android")
+    assert find(all, "path", ":none").is_none() && find(c, "path", ":lib").is_none()
+}
+
+test "an error is one quoted message" {
+    assert std.bytes.eq(error("a \"b\"\n"), "{\"error\":\"a \\\"b\\\"\\n\"}")
+}

@@ -22,6 +22,7 @@ const strokes = {
   preview:'M2 4h20v16H2ZM12 4v16M5 9h4m-4 4h3m7-5h4v8h-4z',
   refresh:'M20 10a8 8 0 1 0 0 5M20 4v6h-6',
   error:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v6m0 4v-.5',
+  flask:'M9 3h6M10 3v7L4 20h16l-6-10V3M7 15h10',
   log:'M4 5h16M4 10h11M4 15h16M4 20h10',
   pulse:'M2 12h5l4-9 4 18 3-9h4'
 }

@@ -48,6 +48,9 @@ pub struct Mod {
     pub fscope: Vec<str>, pub fkind: Vec<str>, pub ftype: Vec<str>, pub fname: Vec<str>, pub fvalue: Vec<str>,
     pub dconf: Vec<str>, pub djson: Vec<str>,
     pub sname: Vec<str>, pub stype: Vec<str>, pub sop: Vec<str>, pub spath: Vec<str>,
+    // Native code, packaging and test settings: one row per value. The scope is
+    // "", "defaultConfig", "flavor:x" or "buildType:x".
+    pub nscope: Vec<str>, pub nkey: Vec<str>, pub nval: Vec<str>,
     pub vk: Vec<str>, pub vv: Vec<str>,
     pub blocks: Vec<str>, pub block_why: Vec<str>,
     // Reasons that can reach other projects when this is the root project.
@@ -75,7 +78,7 @@ pub fn new_module(path: str, dir: str, file: str) -> Mod {
     Mod { path: path.clone(), dir: dir.clone(), file: file.clone(), plugins: [], reasons: [], keys: [], vals: [],
         types: [], flavors: [], dims: [], fscope: [], fkind: [], ftype: [],
         fname: [], fvalue: [], dconf: [], djson: [], sname: [], stype: [],
-        sop: [], spath: [], vk: [], vv: [], blocks: [], block_why: [], wide: [], confined: false, depth: 0,
+        sop: [], spath: [], nscope: [], nkey: [], nval: [], vk: [], vv: [], blocks: [], block_why: [], wide: [], confined: false, depth: 0,
         scope: 0, rname: "", frames: 0, fmark: 0, ret: false, retv: "", probing: 0, owner: "", locals: [], applied: [], after_s: [], after_n: [],
         after_scope: [], after_env: [], wp_id: [], wp_s: [], wp_n: [], wp_env: [], confs: [], steps: 0 }
 }
@@ -779,7 +782,7 @@ fn plugin_blocks(id: str) -> str {
     if id == "org.jetbrains.compose" { return " compose " }
     if id == "com.google.devtools.ksp" { return " ksp " }
     if id == "com.google.dagger.hilt.android" { return " hilt " }
-    if word(" java java-library application ", id) { return " java application " }
+    if word(" java java-library application ", id) { return " java application test " }
     if id == "androidx.room" { return " room " }
     if id == "com.github.gmazzo.buildconfig" { return " buildConfig " }
     if id == "com.google.protobuf" { return " protobuf " }
@@ -1079,7 +1082,7 @@ fn field(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env, scope: st
 }
 
 fn ignored_variant(p: str) -> bool {
-    word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
+    word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest shaders multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
 }
 
 // defaultConfig and product flavors share these properties.
@@ -1091,7 +1094,7 @@ fn variant(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env,
         return
     }
     if p == "buildConfigField" || p == "resValue" { field(sc, st, mut m, mut e, scope, p); return }
-    if first == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if setting_head(sc, st, h, scope, mut m, mut e) { return }
     if ignored_variant(first) || ignored_variant(p) { return }
     why(mut m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)))
 }
@@ -1128,6 +1131,19 @@ fn copy_type(mut m: Mod, from: str, name: str) {
     }
     let scope = bs.text.cat2("buildType:", from)
     let target = bs.text.cat2("buildType:", name)
+    // initWith replaces what the new type had, as in the Android plugin.
+    let rows = m.nkey.len()
+    i = 0
+    while i < rows {
+        if m.nscope[i] == scope {
+            m.nscope.push(target.clone())
+            let key = m.nkey[i].clone()
+            let value = m.nval[i].clone()
+            m.nkey.push(key)
+            m.nval.push(value)
+        }
+        i += 1
+    }
     let fields = m.fname.len()
     i = 0
     while i < fields {
@@ -1151,7 +1167,7 @@ fn build_type(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: E
     }
     if p == "initWith" { init_with(sc, st, mut m, name); return }
     if p == "buildConfigField" || p == "resValue" { field(sc, st, mut m, mut e, bs.text.cat2("buildType:", name), p); return }
-    if prop(lead(h)) == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if setting_head(sc, st, h, bs.text.cat2("buildType:", name), mut m, mut e) { return }
     if ignored_variant(prop(lead(h))) || ignored_variant(p) || p == "postprocessing" { return }
     why(mut m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)))
 }
@@ -1429,6 +1445,7 @@ fn dispatch(sc: bs.gradle_syntax.Script, st: u64, scope: i32, name: str, h: str,
         if (p == "sourceCompatibility" || p == "targetCompatibility") && !is_android(m) { java_level(sc, st, mut m, mut e, bs.text.cat2("java.", p), bs.text.cat2("java.", p)) }
     }
     else if scope == 41 || scope == 42 { }
+    else if scope == 60 { setting_in(sc, st, h, lead_bar(name), rest_bar(name), mut m, mut e) }
     else { why(mut m, sc, st, cat("build logic is not understood: ", quoted(sc, st), "")) }
 }
 
@@ -1577,7 +1594,7 @@ fn packaging(sc: bs.gradle_syntax.Script, st: u64, path: str, mut m: Mod, mut e:
     if p == "excludes" || p == "exclude" { name = "excludes" }
     if p == "pickFirsts" || p == "pickFirst" { name = "pickFirsts" }
     if p == "merges" || p == "merge" { name = "merges" }
-    if p == "keepDebugSymbols" || p == "doNotStrip" { return }
+    if p == "keepDebugSymbols" || p == "doNotStrip" || (p == "testOnly" && group == "jni.") { return }
     if len(name) == 0 { why(mut m, sc, st, cat("packaging rule is not understood: ", quoted(sc, st), "")); return }
     let key = cat("pk.", group, name)
     let list = if kind(sc, st) == 10 && sc.nodes[st].flag == 0 { "" } else { get(m.keys, m.vals, key) }
@@ -1598,7 +1615,11 @@ fn android(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env)
     let first = lead(h)
     let inner = body(sc, st)
     let dotted = h.contains(".")
-    if first == "packaging" || first == "packagingOptions" { packaging(sc, st, if dotted { rest(h) } else { "" }, mut m, mut e); return }
+    if first == "packaging" || first == "packagingOptions" {
+        packaging(sc, st, if dotted { rest(h) } else { "" }, mut m, mut e)
+        setting_head(sc, st, h, "", mut m, mut e)
+        return
+    }
     if first == "defaultConfig" { if dotted { statement_at(sc, st, 2, rest(h), mut m, mut e) } else { run(sc, inner, 2, "", mut m, mut e) }; return }
     if h == "buildTypes" { run(sc, inner, 3, "", mut m, mut e); return }
     if h == "productFlavors" { run(sc, inner, 5, "", mut m, mut e); return }
@@ -1635,7 +1656,7 @@ fn android(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env)
     if p == "compileSdkPreview" { store(sc, st, mut m, mut e, "compileSdk", "compileSdk"); return }
     if p == "compileSdkMinor" && !dotted { store(sc, st, mut m, mut e, "compileSdkMinor", "compileSdkMinor"); return }
     if first == "flavorDimensions" { dimensions(sc, st, mut m, mut e); return }
-    if first == "externalNativeBuild" { why(mut m, sc, st, "native code is built with CMake or ndk-build"); return }
+    if setting_head(sc, st, h, "", mut m, mut e) { return }
     if ignored_android(first) { return }
     script(sc, st, h, mut m, mut e)
 }
@@ -2372,7 +2393,7 @@ fn dependency(sc: bs.gradle_syntax.Script, st: u64, h: str, set: str, mut m: Mod
     if !any { why(mut m, sc, st, cat("dependency is not understood: ", quoted(sc, st), "")) }
 }
 
-fn agp_version(e: Env) -> str {
+pub fn agp_version(e: Env) -> str {
     let known = get(e.xk, e.xv, "\u{2}agp")
     if len(known) > 0 { return known }
     let c: u64 = 0
@@ -2508,6 +2529,201 @@ pub fn finish(mut m: Mod, mut e: Env) needs { bs.sys.Host } {
         }
         i += 1
     }
+}
+
+fn lead_bar(s: str) -> str { sub(s, 0, find(s, 0, "|")) }
+fn rest_bar(s: str) -> str { sub(s, find(s, 0, "|") + 1, len(s)) }
+
+fn drop_setting(mut m: Mod, scope: str, key: str, value: str, every: bool) {
+    let i: u64 = 0
+    let to: u64 = 0
+    let n = m.nkey.len()
+    while i < n {
+        let gone = m.nscope[i] == scope && m.nkey[i] == key && (every || m.nval[i] == value)
+        if !gone {
+            if to < i { m.nscope[to] = m.nscope[i].clone(); m.nkey[to] = m.nkey[i].clone(); m.nval[to] = m.nval[i].clone() }
+            to += 1
+        }
+        i += 1
+    }
+    while m.nkey.len() > to { m.nscope.truncate(m.nscope.len() - 1); m.nkey.truncate(m.nkey.len() - 1); m.nval.truncate(m.nval.len() - 1) }
+}
+
+fn add_setting(mut m: Mod, scope: str, key: str, value: str) {
+    m.nscope.push(scope.clone())
+    m.nkey.push(key.clone())
+    m.nval.push(value.clone())
+}
+
+// A value only tests use never keeps the module from being built. The reason
+// is kept as a setting, and a test run hands the module to Gradle with it.
+fn blame_setting(mut m: Mod, sc: bs.gradle_syntax.Script, st: u64, key: str, v: Val) {
+    if !key.starts_with("test") && !key.starts_with("unitTests.") { blame(mut m, sc, st, key, v); return }
+    let place = cat(sc.file, " line ", bs.text.int(sc.nodes[st].line))
+    add_setting(mut m, "", "tests.unread", cat(place, ": ", if len(v.s) > 0 { cat(key, " cannot be read: ", v.s) } else { cat(key, " is computed by ", quoted(sc, st)) }))
+}
+
+// The blocks that hold these settings. Packaging and test options written
+// inside a build type are those of the android block, as Kotlin resolves them.
+fn setting_head(sc: bs.gradle_syntax.Script, st: u64, h: str, scope: str, mut m: Mod, mut e: Env) -> bool needs { bs.sys.Host } {
+    let first = prop(lead(h))
+    let p = prop(h)
+    let wide = len(scope) == 0
+    if wide && word(" lint lintOptions ", first) {
+        if h.contains(".") { setting_in(sc, st, rest(h), "lint", "", mut m, mut e) }
+        else { run(sc, body(sc, st), 60, "lint|", mut m, mut e) }
+        return true
+    }
+    if word(" externalNativeBuild packaging packagingOptions testOptions ", first) || (!wide && first == "ndk") || (wide && first == "prefab") {
+        let group = if first == "packagingOptions" { "packaging" } else { first }
+        let at = if word(" packaging testOptions ", group) { "" } else { scope }
+        if h.contains(".") { setting_in(sc, st, rest(h), group, at, mut m, mut e) }
+        else { run(sc, body(sc, st), 60, cat(group, "|", at), mut m, mut e) }
+        return true
+    }
+    if (wide && word(" ndkVersion ndkPath testNamespace testBuildType ", p)) || (!wide && word(" testInstrumentationRunner testApplicationId ", p)) {
+        setting_value(sc, st, h, p, scope, false, mut m, mut e)
+        return true
+    }
+    if !wide && word(" testInstrumentationRunnerArguments testInstrumentationRunnerArgument ", p) {
+        // testInstrumentationRunnerArguments clearPackageData: "true"
+        let pair = if kind(sc, st) == 6 { child(sc, st, 1) } else { 0 }
+        let pairs = false
+        while pair != 0 {
+            if kind(sc, pair) == 9 {
+                pairs = true
+                let value = eval(sc, child(sc, pair, 0), mut m, mut e)
+                let key = bs.text.cat2("testArgument.", text(sc, pair))
+                if scalar(value) { drop_setting(mut m, scope, key, "", true); add_setting(mut m, scope, key, value.s) }
+                else { blame_setting(mut m, sc, st, p, value) }
+            }
+            pair = sc.nodes[pair].next
+        }
+        if pairs { return true }
+        let v = eval(sc, value_node(sc, st), mut m, mut e)
+        let second = if kind(sc, st) == 6 { arg(sc, st, 1) } else { 0 }
+        if scalar(v) && second != 0 {
+            let value = eval(sc, second, mut m, mut e)
+            if !scalar(value) { blame_setting(mut m, sc, st, p, value); return true }
+            add_setting(mut m, scope, bs.text.cat2("testArgument.", v.s), value.s)
+            return true
+        }
+        if kind(sc, st) == 10 && kind(sc, child(sc, st, 0)) == 14 {
+            // testInstrumentationRunnerArguments["clearPackageData"] = "true"
+            let key = eval(sc, child(sc, child(sc, st, 0), 1), mut m, mut e)
+            if scalar(key) && scalar(v) { drop_setting(mut m, scope, bs.text.cat2("testArgument.", key.s), "", true); add_setting(mut m, scope, bs.text.cat2("testArgument.", key.s), v.s); return true }
+        }
+        if v.kind != 13 { blame_setting(mut m, sc, st, p, v); return true }
+        let i: u64 = 0
+        while i + 1 < v.items.len() {
+            let value = unpack(v.items[i + 1])
+            drop_setting(mut m, scope, bs.text.cat2("testArgument.", v.items[i]), "", true)
+            add_setting(mut m, scope, bs.text.cat2("testArgument.", v.items[i]), value.s)
+            i += 2
+        }
+        return true
+    }
+    false
+}
+
+// One value or list. `abiFilters "a", "b"`, `add` and `+=` add, `=` and
+// `setX` replace, and the collection calls do what they say.
+fn setting_value(sc: bs.gradle_syntax.Script, st: u64, h: str, key: str, scope: str, many: bool, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let how = tail(h)
+    if how == "clear" { drop_setting(mut m, scope, key, "", true); return }
+    let call = kind(sc, st) == 6
+    let removes = call && word(" remove removeAll minusAssign ", how)
+    let setter = call && how.starts_with("set") && upper(byte(how, 3))
+    if !many || setter || (!call && sc.nodes[st].flag == 0) { drop_setting(mut m, scope, key, "", true) }
+    let c = child(sc, st, 1)
+    if call && c == 0 { why(mut m, sc, st, cat(key, " is not understood: ", quoted(sc, st))); return }
+    while c != 0 {
+        let v = eval(sc, c, mut m, mut e)
+        if scalar(v) {
+            if removes { drop_setting(mut m, scope, key, v.s, false) } else { add_setting(mut m, scope, key, v.s) }
+        } else if v.kind == 5 {
+            let i: u64 = 0
+            while i < v.items.len() {
+                if removes { drop_setting(mut m, scope, key, v.items[i], false) } else { add_setting(mut m, scope, key, v.items[i]) }
+                i += 1
+            }
+        } else if v.kind != 4 || many { blame_setting(mut m, sc, st, key, v); return }
+        c = if call { sc.nodes[c].next } else { 0 }
+    }
+}
+
+@overflow(wrap)
+fn setting_in(sc: bs.gradle_syntax.Script, st: u64, h: str, group: str, scope: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    // `abiFilters.clear()` names the list and what is done to it.
+    let call = tail(h)
+    let owner = if word(" clear remove removeAll addAll add plusAssign minusAssign ", call) && len(h) > len(call) { sub(h, 0, len(h) - len(call) - 1) } else { h }
+    let p = prop(owner)
+    let first = lead(h)
+    let nested = (group == "externalNativeBuild" && word(" cmake ndkBuild ", first)) ||
+        (group == "packaging" && word(" jniLibs resources dex ", first)) || (group == "testOptions" && first == "unitTests")
+    if nested {
+        if h.contains(".") { setting_in(sc, st, rest(h), first, scope, mut m, mut e) }
+        else { run(sc, body(sc, st), 60, cat(first, "|", scope), mut m, mut e) }
+        return
+    }
+    if group == "lint" {
+        // Only a lint run reads these, so a value that is not understood
+        // never keeps the module from being built.
+        if word(" disable enable checkOnly lintConfig baseline baselineFile ", p) {
+            let c = child(sc, st, 1)
+            while c != 0 {
+                let v = eval(sc, c, mut m, mut e)
+                if scalar(v) { add_setting(mut m, scope, bs.text.cat2("lint.", p), v.s) }
+                let i: u64 = 0
+                while v.kind == 5 && i < v.items.len() { add_setting(mut m, scope, bs.text.cat2("lint.", p), v.items[i]); i += 1 }
+                c = if kind(sc, st) == 6 { sc.nodes[c].next } else { 0 }
+            }
+        }
+        return
+    }
+    if group == "cmake" || group == "ndkBuild" {
+        if p == "path" || p == "version" { setting_value(sc, st, h, cat(group, ".", p), scope, false, mut m, mut e); return }
+        if word(" arguments cFlags cppFlags abiFilters targets ", p) { setting_value(sc, st, h, cat(group, ".", p), scope, true, mut m, mut e); return }
+        if p == "buildStagingDirectory" { return }
+    }
+    if group == "ndk" {
+        if p == "abiFilters" || p == "abiFilter" { setting_value(sc, st, h, "ndk.abiFilters", scope, true, mut m, mut e); return }
+        if word(" debugSymbolLevel moduleName jobs ", p) { return }
+    }
+    if group == "jniLibs" {
+        if p == "useLegacyPackaging" { setting_value(sc, st, h, "jniLibs.useLegacyPackaging", scope, false, mut m, mut e); return }
+        if word(" keepDebugSymbols pickFirsts excludes testOnly ", p) { setting_value(sc, st, h, bs.text.cat2("jniLibs.", p), scope, true, mut m, mut e); return }
+    }
+    if group == "packaging" {
+        // The older calls name both kinds of file. Only the native ones matter here.
+        if word(" doNotStrip ", p) { setting_value(sc, st, h, "jniLibs.keepDebugSymbols", scope, true, mut m, mut e); return }
+        if word(" pickFirst pickFirsts exclude excludes ", p) {
+            setting_value(sc, st, h, if p.starts_with("pick") { "jniLibs.pickFirsts" } else { "jniLibs.excludes" }, scope, true, mut m, mut e)
+        }
+        return
+    }
+    if group == "unitTests" {
+        if word(" includeAndroidResources returnDefaultValues ", p) { setting_value(sc, st, h, bs.text.cat2("unitTests.", p), scope, false, mut m, mut e) }
+        return
+    }
+    if group == "testOptions" {
+        if p == "execution" || p == "animationsDisabled" { setting_value(sc, st, h, bs.text.cat2("testOptions.", p), scope, false, mut m, mut e) }
+        return
+    }
+    if group == "prefab" {
+        let item = element(sc, st, h, mut m, mut e)
+        if len(item) > 0 {
+            add_setting(mut m, scope, "prefab", item)
+            run(sc, element_body(sc, st), 60, cat(bs.text.cat2("prefab:", item), "|", scope), mut m, mut e)
+            return
+        }
+    }
+    if group.starts_with("prefab:") {
+        if word(" headers headerOnly libraryName ", p) { setting_value(sc, st, h, cat(group, ".", p), scope, false, mut m, mut e); return }
+        if p == "name" { return }
+    }
+    if word(" resources dex ", group) { return }
+    why(mut m, sc, st, cat(cat(group, ".", h), " is not understood: ", quoted(sc, st)))
 }
 
 // A block that runs later still sees the variables of the function that queued it.
@@ -2914,6 +3130,12 @@ fn scope_member(scope: i32, sname: str, name: str, mut m: Mod, mut e: Env) -> Va
         if name == "projectDirectory" { return val(1, project_dir(m, e, sname)) }
         if name == "settingsDirectory" { return val(1, e.root) }
         return sink()
+    }
+    if scope == 60 {
+        let group = lead_bar(sname)
+        if word(" cmake ndkBuild jniLibs unitTests resources dex ", name) && word(" externalNativeBuild packaging testOptions ", group) { return recv(60, cat(name, "|", rest_bar(sname))) }
+        // Reading back what was set is not followed. It is reported, never dropped.
+        return val(0, "")
     }
     if scope == 46 {
         if name == "buildConfigFields" { return recv(48, "bcf") }
@@ -3880,6 +4102,12 @@ fn method(sc: bs.gradle_syntax.Script, n: u64, base: Val, name: str, mut m: Mod,
         return out
     }
     if base.kind == 1 || base.kind == 3 {
+        // File.resolve: only a known absolute path is a file here.
+        if name == "resolve" && a0 != 0 && base.s.starts_with("/") {
+            let child = eval(sc, a0, mut m, mut e)
+            if !scalar(child) { return val(0, child.s) }
+            return val(1, if child.s.starts_with("/") { child.s } else { bs.sys.join(base.s, child.s) })
+        }
         let s = base.s
         if a0 == 0 && block == 0 {
             let v = simple_method(base, name)
@@ -4356,6 +4584,7 @@ fn general(sc: bs.gradle_syntax.Script, st: u64, h: str, scope: i32, name: str, 
             return false
         }
         if tk == 14 {
+            if prop(head(sc, st)) == "testInstrumentationRunnerArguments" { return false }
             let held = eval(sc, child(sc, target, 0), mut m, mut e)
             return held.kind == 22
         }
