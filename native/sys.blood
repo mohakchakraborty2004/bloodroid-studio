@@ -122,6 +122,7 @@ fn kind(path: str, follow: bool) -> u16 needs { Host } {
     } catch { std.os.Errno { .. } => 0 }
 }
 
+pub fn access(path: str, mode: i32) -> bool needs { Host } { valid(path) && C.access(c(path), mode) == 0 }
 pub fn exists(path: str) -> bool needs { Host } { valid(path) && C.access(c(path), 0) == 0 }
 pub fn is_link(path: str) -> bool needs { Host } { kind(path, false) == 0xa000 }
 pub fn is_dir(path: str) -> bool needs { Host } { kind(path, true) == 0x4000 }

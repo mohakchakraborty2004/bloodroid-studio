@@ -2,86 +2,70 @@
 /// processors or scripts. Tool paths come from the native router.
 namespace bs.diagnostics
 
-priv const MAX_REQUEST: u64 = 16777216
-priv const MAX_TEXT: u64 = 524288
-
 fn refuse(message: str) -> bs.diagnostics.compiler.Refused { bs.diagnostics.compiler.Refused { message: message.clone() } }
 
-fn has(s: [u8], b: u8) -> bool { s.find_byte(0, s.len(), b) < s.len() }
-
-fn overlaps(a: str, b: str) -> bool { a == b || a.starts_with("$b/") || b.starts_with("$a/") }
-
-fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false }
+/// A project path that is safe to show to a compiler.
+fn safe_name(path: str) -> bool {
+    if path.len() > 4096 || !bs.files.valid(path) { return false }
+    let b: [u8] = path
+    for c in b { if c < ' ' || c is 127 | '\\' | ':' { return false } }
+    path.ends_with(".java") || path.ends_with(".kt")
 }
 
-fn check(move input: Vec<u8>) -> std.bytes.Bytes
-    needs { bs.diagnostics.compiler.Environ, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+// A string field, or "" for a missing field and every other type.
+fn text(req: str, key: str) -> str { if bs.json.field(req, key).starts_with("\"") { bs.json.get(req, key) } else { "" } }
+
+fn check(move input: Vec<u8>) -> str
+    needs { bs.diagnostics.compiler.Environ, bs.sys.Host }
     fails { bs.diagnostics.compiler.Refused }
 {
-    let untrusted = "Trust this project before running compiler diagnostics"
-    let .Some(request) = bs.diagnostics.json.Request.parse(move input) else { fail refuse(untrusted) }
-    if !std.bytes.eq(request.raw("trust"), "true") { fail refuse(untrusted) }
-    let key = bs.diagnostics.compiler.env("BS_KEY")
-    let .Some(given) = request.text("key") else { fail refuse("Project changed. Reload to continue.") }
-    if key.is_empty() || !std.bytes.eq(given, key) { fail refuse("Project changed. Reload to continue.") }
-    let .Some(revision) = bs.diagnostics.report.number(request.raw("revision")) else { fail refuse("Invalid editor revision") }
-
-    let root = bs.diagnostics.compiler.env("BS_PROJECT")
-    let unknown = "Select a Java or Kotlin source file in this project"
-    let .Some(name) = request.text("path") else { fail refuse(unknown) }
-    if !bs.diagnostics.source.is_safe(name) || !bs.diagnostics.source.exists(root, name) { fail refuse(unknown) }
-    let path = std.text.from_utf8(name) catch { std.Malformed { .. } => fail refuse(unknown) }
-    let .Some(text) = request.text("text") else { fail refuse("Use LF text up to 512 KiB") }
-    if text.len() > MAX_TEXT || !bs.diagnostics.source.is_text(text) || has(text, '\r') {
+    let exact = std.bytes.is_valid_utf8(input)
+    let request = bs.sys.text(move input)
+    if !bs.json.request(request) || !bs.json.boolval(request, "trust") { fail refuse("Trust this project before running compiler diagnostics") }
+    let key = bs.sys.env("BS_KEY")
+    if key.len() == 0 || text(request, "key") != key { fail refuse("Project changed. Reload to continue.") }
+    let .Some(revision) = bs.diagnostics.report.number(bs.json.field(request, "revision")) else { fail refuse("Invalid editor revision") }
+    let root = bs.sys.env("BS_PROJECT")
+    let path = text(request, "path")
+    if !safe_name(path) || bs.files.stamp(root, path).len() == 0 { fail refuse("Select a Java or Kotlin source file in this project") }
+    let source = text(request, "text")
+    // Bytes that are not UTF-8 were decoded to U+FFFD.
+    if !bs.json.field(request, "text").starts_with("\"") || source.len() > 524288 || source.contains("\r") || (!exact && source.contains("\u{FFFD}")) {
         fail refuse("Use LF text up to 512 KiB")
     }
-
-    let isolated = "Cannot isolate compiler scratch"
-    let session = std.sys.Fs.resolve(bs.diagnostics.compiler.env("BS_SESSION")) catch { _ => fail refuse(isolated) }
-    if session.len() < 2 || !session.starts_with("/") || !is_dir(session) || overlaps(session, root) {
-        fail refuse(isolated)
+    let session = bs.sys.real(bs.sys.env("BS_SESSION"))
+    if session.len() < 2 || !bs.sys.is_dir(session) || session == root || session.starts_with("$root/") || root.starts_with("$session/") {
+        fail refuse("Cannot isolate compiler scratch")
     }
-    let dir = std.os.DirFd.open_dir_nofollow(session) catch { std.os.Errno { .. } => fail refuse(isolated) }
-    defer std.os.DirFd.close_quiet(move dir)
-    // The lock dies with this worker.
-    let busy = "Compiler check already running"
-    let lock = dir.open_at_bytes(b"diagnostics.lock", std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow(), 384) catch { std.os.Errno { .. } => fail refuse(busy) }
-    defer std.sys.Fs.close_quiet(move lock)
-    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail refuse(busy) }
-
-    // Reclaim scratch left by a cancelled check before accepting another snapshot.
-    clean(dir)
-    dir.mkdir_at_bytes(SCRATCH, 448) catch { std.os.Errno { .. } => fail refuse("Cannot create compiler scratch") }
-    defer clean(dir)
-    let work = dir.open_dir_at_nofollow_bytes(SCRATCH) catch { std.os.Errno { .. } => fail refuse("Cannot create compiler scratch") }
-    defer std.os.DirFd.close_quiet(move work)
-    let snapshot = bs.diagnostics.report.Snapshot {
-        path: path.clone(), text: move text, revision, work: "$session/diagnostics",
-        android: bs.diagnostics.compiler.is_jar(bs.diagnostics.compiler.env("BS_ANDROID_JAR")),
-    }
-    let file = bs.diagnostics.source.basename(path).to_str() catch { std.Malformed { .. } => fail refuse(unknown) }
-    let result = bs.diagnostics.compiler.run(work, snapshot.work, file, snapshot.text, bs.diagnostics.source.is_kotlin(path))?
-    if result.code > 1 { fail refuse("Compiler check failed. Check local tools.") }
-    if !bs.diagnostics.source.is_text(result.output) { fail refuse("Invalid compiler output") }
+    // The lock dies with this worker. Reclaim scratch left by process-group
+    // cancellation before accepting another snapshot in this window.
+    if bs.sys.lock("$session/diagnostics.lock", true, false) < 0 { fail refuse("Compiler check already running") }
+    clean(session)
+    defer clean(session)
+    let work = "$session/diagnostics"
+    if !bs.mem.mkdir(work) { fail refuse("Cannot create compiler scratch") }
+    let android = bs.diagnostics.compiler.is_jar(bs.sys.env("BS_ANDROID_JAR"))
+    let snapshot = bs.diagnostics.report.Snapshot { path, text: source, revision, work, android }
+    let result = bs.diagnostics.compiler.run(snapshot)?
     let .Some(response) = bs.diagnostics.report.render(snapshot, result.output, result.code) else {
         fail refuse("Compiler failed without a source location. Check local tools.")
     }
     response
 }
 
-priv const SCRATCH: [u8; 11] = b"diagnostics"
-
-fn clean(session: std.os.DirFd) needs { std.os.Libc } {
-    session.remove_tree_at_bytes(SCRATCH) catch { std.os.Errno { .. } => () }
+fn clean(session: str) needs { bs.sys.Host } {
+    let dir = std.os.DirFd.open_dir_nofollow(session) catch { std.os.Errno { .. } => return }
+    dir.remove_tree_at_bytes(b"diagnostics") catch { std.os.Errno { .. } => () }
+    std.os.DirFd.close_quiet(move dir)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, bs.diagnostics.compiler.Environ } {
-        let args = std.os.args()
+    provide { bs.sys.Host, bs.diagnostics.compiler.Environ } {
+        let args = bs.sys.args()
         if args.len() != 1 || args[0] != "diagnostics" { return 1 }
-        let input = std.sys.Stdio.read_all_bytes(MAX_REQUEST) catch { _ => std.bytes.Bytes.new() }
-        let response = check(input.into_vec()) catch { bs.diagnostics.compiler.Refused { message } => bs.diagnostics.json.error(message) }
-        try { std.sys.Stdio.write_out(response)?; 0 } catch { _ => 1 }
+        let input = bs.sys.read_fd_bytes(0, 16777217)
+        if input.len() > 16777216 { input = [] }
+        let response = check(move input) catch { bs.diagnostics.compiler.Refused { message } => bs.json.error(message) }
+        if bs.sys.write_fd(1, response) { 0 } else { 1 }
     }
 }

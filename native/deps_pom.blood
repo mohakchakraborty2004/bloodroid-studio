@@ -92,9 +92,23 @@ fn index(mut nodes: Vec<Node>, b: [u8]) -> bool {
             let node = nodes[at]
             if !std.bytes.eq(b[node.tag..node.tag_end], b[start..stop]) { return false }
             let from = node.body
-            while from < open && bs.deps_pool.space(b[from]) { from += 1 }
+            // Comments surrounding a coordinate are not part of its text.
+            loop {
+                while from < open && bs.deps_pool.space(b[from]) { from += 1 }
+                if !bs.mem.starts(b[from..open], "<!--") { break }
+                let after = skipped(b, from)
+                if after > open { return false }
+                from = after
+            }
             let to = open
-            while to > from && bs.deps_pool.space(b[to - 1]) { to -= 1 }
+            loop {
+                while to > from && bs.deps_pool.space(b[to - 1]) { to -= 1 }
+                if to < from + 7 || !bs.mem.ends(b[from..to], "-->") { break }
+                let start = to - 7
+                while start > from && !bs.mem.starts(b[start..to], "<!--") { start -= 1 }
+                if !bs.mem.starts(b[start..to], "<!--") { break }
+                to = start
+            }
             nodes[at] = Node { body: from, body_end: to, next: nodes.len(), ..node }
         } else {
             if stack.len() >= 64 || nodes.len() >= 65536 { return false }

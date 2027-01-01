@@ -1,0 +1,18 @@
+namespace bs.lexer
+
+fn show(text: str, xml: bool) -> str {
+    let out = ""
+    for span in scan(text, xml) { out.push("${span.kind}:${text[span.start..span.end]} ") }
+    out
+}
+
+test "code tokens, symbols and diagnostics" {
+    assert show("/* 🌻 */ fun café() { \"}\" }", false) == "4:/* 🌻 */ 1:fun 9:café 6:café 3:\"}\" "
+    assert show("@Override String x(int 1.5f) // c", false) == "7:@Override 1:String 9:x 6:x 1:int 5:1.5f 4:// c "
+    assert show("internal foo() { (] \"a", false) == "1:internal 9:foo 6:foo 10:] 12:\"a 3:\"a 11:( 11:{ "
+    assert show("\"\"\"a\"b\"\"\" '\\'' /*/", false) == "3:\"\"\"a\"b\"\"\" 3:'\\'' 13:/*/ 4:/*/ "
+}
+
+test "XML tokens" {
+    assert show("<a:b x='1'>t</a><!--> --><!--", true) == "8:a:b 9:a:b 7:x 3:'1' 8:a 4:<!--> 13:<!-- 4:<!-- "
+}

@@ -1,0 +1,203 @@
+// The Electron host owns a process group. Keep the recorder and the
+// independent, infrequent display probe inside it, even on abrupt shutdown.
+namespace bs.mirror
+
+const PROBE: u64 = 32768
+
+struct Child { pid: i32, fd: i32 }
+
+// A child whose output arrives on fd. Everything else is /dev/null.
+fn launch(args: [str], null: i32) -> Child needs { bs.sys.Host } {
+    let ends: [i32; 2] = [-1, -1]
+    if bs.sys.C.pipe(mut ends) != 0 { return Child { pid: -1, fd: -1 } }
+    let pid = bs.sys.job(args, "", null, ends[1], null)
+    bs.sys.close(ends[1])
+    if pid > 0 { return Child { pid, fd: ends[0] } }
+    bs.sys.close(ends[0])
+    Child { pid: -1, fd: -1 }
+}
+
+fn stop(child: Child) needs { bs.sys.C } {
+    if child.pid < 1 { return }
+    bs.sys.close(child.fd)
+    // Only signal our own unreaped child, never the Android device/server.
+    let status: i32 = 0
+    if bs.sys.C.waitpid(child.pid, mut status, 1) == 0 {
+        bs.sys.C.kill(child.pid, 9)
+        let _ = bs.sys.C.waitpid(child.pid, mut status, 0)
+    }
+}
+
+pub fn refuse(s: str) -> u8 needs { bs.sys.C } {
+    bs.sys.write_fd(2, "$s\n")
+    1
+}
+
+// Append what one read returns. False at the end of the stream.
+fn receive(mut into: std.bytes.Bytes, fd: i32, limit: u64) -> bool needs { std.os.Libc } {
+    let from = std.os.from_raw(fd)
+    let n = into.read_from_fd_upto(from, limit) catch { std.os.Errno { .. } => 0 }
+    std.os.into_raw(move from)
+    n > 0
+}
+
+// dumpsys window displays reports the physical input surface as cur=WxH
+// in its current orientation. Never emit the rest of the window dump.
+fn dimension(data: [u8]) -> Option<(i32, i32)> {
+    let i: u64 = 0
+    loop {
+        i = bs.mem.find(data, i, "cur=")
+        if i + 7 > data.len() { return .None }
+        i += 4
+        let x: i32 = 0
+        let y: i32 = 0
+        let split = false
+        while i < data.len() {
+            let c = data[i]
+            if c == 'x' && !split {
+                x = y
+                y = 0
+                split = true
+            } else if c >= '0' && c <= '9' {
+                y = y * 10 + (c - '0').to_i32()
+                if y > 32767 { break }
+            } else { break }
+            i += 1
+        }
+        if x > 0 && y > 0 && y <= 32767 { return .Some((x, y)) }
+    }
+}
+
+fn recorder(t: bs.device_target.Target, size: str) -> Vec<str> {
+    let args = bs.device_target.argv(t.adb, t.serial)
+    for word in ["exec-out", "screenrecord", "--output-format=h264", "--bit-rate", "4000000", "--time-limit", "175"] { args.push("$word") }
+    if size.len() > 0 {
+        args.push("--size")
+        args.push("$size")
+    }
+    args.push("-")
+    args
+}
+
+// A size every encoder accepts, or "" when the display already is one.
+fn smaller(width: i32, height: i32) -> str {
+    let length = if width > height { width } else { height }
+    if length <= 1280 { return "" }
+    let w = width * 1280 / length / 16 * 16
+    let h = height * 1280 / length / 16 * 16
+    if w < 16 || h < 16 { "" } else { "${w}x$h" }
+}
+
+enum Outcome {
+    // Disconnected, closed transport or invalid bitstream.
+    Lost
+    Rotated
+    // The recorder's time limit.
+    Expired
+    // No frame: retry at an encoder-safe size.
+    Silent
+}
+
+fn pump(mut p: bs.mirror_frames.Parser, video: [str], probe: [str], null: i32, mut dump: std.bytes.Bytes) -> Outcome needs { bs.sys.Host } {
+    bs.mirror_frames.reset(mut p)
+    dump.clear()
+    let child = launch(video, null)
+    if child.pid < 1 { return .Lost }
+    defer stop(child)
+    let display = launch(probe, null)
+    defer stop(display)
+    let start = bs.sys.now_ms()
+    let last = start
+    let checked = start
+    // struct pollfd { int fd; short events, revents; }: POLLIN on the video,
+    // errors only on stdout, POLLIN on the probe.
+    let fds: [i32; 6] = [child.fd, 1, 1, 0, -1, 1]
+    loop {
+        fds[1] = 1
+        fds[3] = 0
+        fds[4] = display.fd
+        fds[5] = 1
+        let n = bs.sys.C.poll(mut fds, 3, if p.data.len() > 0 { 55 } else { 500 })
+        let now = bs.sys.now_ms()
+        if n < 0 || fds[3] != 0 { return .Lost }
+        if display.fd >= 0 && (fds[5] != 1 || now - checked > 2000) {
+            let more = fds[5] != 1 && receive(mut dump, display.fd, PROBE - dump.len())
+            if !more || dump.len() == PROBE {
+                stop(display)
+                display = Child { pid: -1, fd: -1 }
+                if dimension(dump) is .Some((w, h)) {
+                    let rotated = p.width != 0 && (w != p.width || h != p.height)
+                    p.width = w
+                    p.height = h
+                    if rotated { return .Rotated }
+                }
+            }
+        }
+        if fds[1] != 1 {
+            if !receive(mut p.data, child.fd, bs.mirror_frames.READ) {
+                if !bs.mirror_frames.flush(mut p) { return .Lost }
+                if p.frames == 0 { return .Silent }
+                return if now - start >= 150000 { .Expired } else { .Lost }
+            }
+            last = now
+            if !bs.mirror_frames.parse(mut p) { return .Lost }
+        } else if p.data.len() > 0 && now - last >= 55 && !bs.mirror_frames.flush(mut p) { return .Lost }
+        if p.frames == 0 && now - start > 5000 { return .Silent }
+        if now - start > 179000 { return .Expired }
+        // Avoid extra ADB traffic on a static display. Probes never block
+        // the recorder, including on a slow wireless or emulated device.
+        if display.fd < 0 && now - checked >= 2500 && last > checked {
+            dump.clear()
+            checked = now
+            display = launch(probe, null)
+        }
+    }
+}
+
+fn state(name: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_SESSION"), name) }
+
+// A live worker holds this lease after its device scan. Inputs still pass
+// -s on each call, so disconnects and ambiguous serials fail at ADB itself.
+pub fn active(id: str) -> bool needs { bs.sys.Host } {
+    if id.len() == 0 || bs.sys.read(state("mirror.serial"), 513) != id { return false }
+    let fd = bs.sys.lock(state("mirror.lock"), true, false)
+    bs.sys.unlock(fd)
+    fd < 0
+}
+
+pub fn run(t: bs.device_target.Target) -> u8 needs { bs.sys.Host } {
+    if t.error.len() > 0 { return refuse(t.error) }
+    if t.cwd.len() > 0 && bs.sys.C.chdir("${t.cwd}\0") != 0 { return refuse("Virtual device disconnected") }
+    let lock = bs.sys.lock(state("mirror.lock"), true, false)
+    if lock < 0 { return refuse("Mirror already running") }
+    bs.sys.atomic(state("mirror.serial"), if t.cwd.len() == 0 { t.serial } else { "@studio" })
+    // EPIPE must unwind and reap both children.
+    let quiet = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => return refuse("Cannot prepare the mirror") }
+    defer std.sys.SigpipeGuard.restore(move quiet)
+    let p = bs.mirror_frames.create(1)
+    let dump = std.bytes.Bytes.with_capacity(PROBE)
+    let null = bs.sys.open("/dev/null", std.os.O_RDWR)
+    let probe = bs.device_target.argv(t.adb, t.serial)
+    for word in ["shell", "dumpsys", "window", "displays"] { probe.push("$word") }
+    let video = recorder(t, "")
+    let reduced = false
+    loop {
+        match pump(mut p, video, probe, null, mut dump) {
+            .Expired => ()
+            .Rotated => {
+                if reduced { video = recorder(t, "") }
+                reduced = false
+            }
+            .Silent => {
+                let size = smaller(p.width, p.height)
+                if reduced || size.len() == 0 { break }
+                video = recorder(t, size)
+                reduced = true
+            }
+            .Lost => break
+        }
+    }
+    bs.sys.remove(state("mirror.serial"))
+    bs.sys.unlock(lock)
+    refuse("Android screenrecord unavailable or interrupted")
+}
