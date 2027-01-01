@@ -15,7 +15,7 @@ fn ok(response: str) -> bool { bs.json.boolval(response, "ok") }
 
 fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
     let seconds: i64 = match operation {
-        "build" => 720
+        "build" => if bs.json.boolval(req, "bundle") || !bs.json.get(req, "variant").is_empty() { 3900 } else { 720 }
         "execute" => 660
         _ => 110
     }
@@ -145,6 +145,8 @@ fn execute(req: str) -> str needs { bs.sys.Host } {
     let build = action is "build" | "run" | "debug" | "apply"
     let emulator = action is "emulator" | "emulator-connect" | "emulator-stop"
     if !build && !emulator && !(action is "attach" | "logcat" | "stop") { return bs.json.error("Unknown action") }
+    let bundle = bs.json.boolval(req, "bundle")
+    if bundle && action != "build" { return bs.json.error("An App Bundle cannot be installed. Build an APK to run the app.") }
     if build && !bs.json.boolval(req, "trust") {
         return bs.json.error("Confirm that you trust this project's build scripts")
     }
@@ -155,9 +157,9 @@ fn execute(req: str) -> str needs { bs.sys.Host } {
     let path = state("artifact.json")
     let artifact = ""
     if build {
-        bs.sys.remove(path)
+        if !bundle { bs.sys.remove(path) }
         artifact = call("builder", "build", req)
-        if !ok(artifact) { return artifact }
+        if bundle || !ok(artifact) { return artifact }
         if !bs.sys.atomic(path, artifact) { return bs.json.error("Could not remember the built APK") }
         if action == "build" { return artifact }
     } else if !emulator && !bs.sys.is_file(path) { return bs.json.error("Build or run the app first") }

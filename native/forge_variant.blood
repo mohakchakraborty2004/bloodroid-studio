@@ -76,7 +76,7 @@ pub fn Android.parse(text: str) -> Android {
         while it.next(array) is .Some(item) { dimensions.push(bs.forge_doc.text(item)) }
     }
     Android {
-        raw: text.clone(),
+        raw: "$text",
         options,
         types: named(root.get("buildTypes")),
         flavors: named(root.get("productFlavors")),
