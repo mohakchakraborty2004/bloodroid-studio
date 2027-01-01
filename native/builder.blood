@@ -312,7 +312,7 @@ fn modelled(root: &str) -> Vec<&str> {
     let p = project_model.load(root);
     if p.mods.len() != 2 || p.env.global.len() > 0 || p.mods[0].plugins.len() > 0 { return out; }
     let app = &p.mods[1];
-    if !str_eq(app.path, ":app") || !str_eq(app.dir, "app") || project_model.reasons(app, &p.env).len() > 0 { return out; }
+    if !str_eq(app.path, ":app") || !str_eq(app.dir, "app") || project_model.reasons(&p.rows[1], &p.env).len() > 0 { return out; }
     let mut kotlin = false;
     let mut i: usize = 0;
     while i < app.plugins.len() {

@@ -99,15 +99,14 @@ fn fresh(root: &str) -> &str {
     let mut modules = String.new();
     modules.push_str("[");
     let mut i: usize = 0;
-    while i < p.mods.len() {
-        let m = &p.mods[i];
-        let reasons = project_model.reasons(m, &p.env);
-        paths.push(p.mods[i].path);
+    while i < p.rows.len() {
+        let reasons = project_model.reasons(&p.rows[i], &p.env);
+        paths.push(p.rows[i].path);
         states.push(if reasons.len() > 0 { "import" } else { "native" });
         whys.push(if reasons.len() > 0 { reasons[0] } else { "" });
         if i > 0 { modules.push_str(","); }
         modules.push_str(cat("{\"status\":", json.quote(states[i]), ",\"reasons\":"));
-        modules.push_str(cat(list(&reasons), ",", project_model.render(m, &p.env)));
+        modules.push_str(cat(list(&reasons), ",", p.rows[i].json));
         modules.push_str("}");
         i += 1;
     }

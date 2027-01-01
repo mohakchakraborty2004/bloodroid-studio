@@ -2,7 +2,17 @@
 // Built from the build files alone. See docs/project-model.md.
 pub struct Project {
     pub env: gradle_model.Env,
+    // Evaluated projects that are still in this process: the root, and every
+    // project of a small build. Large builds keep only `rows`.
     pub mods: Vec<gradle_model.Mod>,
+    pub rows: Vec<Row>,
+}
+
+// What is kept of one evaluated project.
+pub struct Row {
+    pub path: &str,
+    pub own: Vec<&str>,
+    pub json: &str,
 }
 
 fn len(s: &str) -> usize { str_len(s) as usize }
@@ -390,6 +400,7 @@ pub fn load(root: &str) -> Project {
         gvn: Vec.new(), gvs: Vec.new(), gvd: Vec.new(), plid: Vec.new(), pls: Vec.new(), pld: Vec.new(),
         exts: Vec.new(), subs: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new() };
     let mut mods: Vec<gradle_model.Mod> = Vec.new();
+    let mut rows: Vec<Row> = Vec.new();
     properties(&mut e);
     gradle_model.read(&mut e, "gradle/wrapper/gradle-wrapper.properties");
     catalog(&mut e, "libs", "gradle/libs.versions.toml");
@@ -431,25 +442,178 @@ pub fn load(root: &str) -> Project {
         if e.global.len() < 8 { gradle_model.unique(&mut e.global, top.wide[w]); }
         w += 1;
     }
+    rows.push(row(&top, &e));
     mods.push(top);
+    // The reader never frees memory, so a large build is evaluated a few
+    // projects at a time in short-lived copies of this process. Each copy sends
+    // back only what is kept, and a project that stops the reader costs one row.
+    let apart = e.paths.len() > 24 && !str_eq(sys.env("BS_MODEL_INLINE"), "1");
     let mut i: usize = 0;
     while i < e.paths.len() {
-        let dir = e.dirs[i];
-        let file = build_file(&mut e, dir, e.files[i]);
-        if len(file) > 0 {
-            let text = gradle_model.read(&mut e, file);
-            let mut m = gradle_model.new_module(e.paths[i], dir, file);
-            shared(&root_script, true, &mut m, &mut e);
-            gradle_model.replay(&mut m, &mut e);
-            let sid = gradle_model.register(&mut e, text, file);
-            let sc = e.scripts[sid];
-            gradle_model.run_script(&sc, &mut m, &mut e);
-            gradle_model.finish(&mut m, &mut e);
-            mods.push(m);
+        if apart {
+            let end = if i + 8 < e.paths.len() { i + 8 } else { e.paths.len() };
+            if !batch(&mut e, &root_script, i, end, &mut rows) {
+                let mut j = i;
+                while j < end {
+                    if !batch(&mut e, &root_script, j, j + 1, &mut rows) { rows.push(stopped(&mut e, j)); }
+                    j += 1;
+                }
+            }
+            i = end;
+        } else {
+            let file = build_file(&mut e, e.dirs[i], e.files[i]);
+            if len(file) > 0 {
+                let m = evaluate(&mut e, &root_script, i, file);
+                rows.push(row(&m, &e));
+                mods.push(m);
+            }
+            i += 1;
         }
+    }
+    Project { env: e, mods: mods, rows: rows }
+}
+
+fn evaluate(e: &mut gradle_model.Env, root_script: &gradle_syntax.Script, i: usize, file: &str) -> gradle_model.Mod {
+    let text = gradle_model.read(e, file);
+    let mut m = gradle_model.new_module(e.paths[i], e.dirs[i], file);
+    shared(root_script, true, &mut m, e);
+    gradle_model.replay(&mut m, e);
+    let sid = gradle_model.register(e, text, file);
+    let sc = e.scripts[sid];
+    gradle_model.run_script(&sc, &mut m, e);
+    gradle_model.finish(&mut m, e);
+    m
+}
+
+fn row(m: &gradle_model.Mod, e: &gradle_model.Env) -> Row {
+    let mut own: Vec<&str> = Vec.new();
+    // A root project that builds nothing keeps its own task logic to itself.
+    let quiet = str_eq(m.path, ":") && !gradle_model.is_android(m) && !gradle_model.has(&m.plugins, "java");
+    let mut i: usize = 0;
+    while !quiet && i < m.reasons.len() {
+        gradle_model.unique(&mut own, m.reasons[i]);
         i += 1;
     }
-    Project { env: e, mods: mods }
+    Row { path: m.path, own: own, json: render(m, e) }
+}
+
+// A project whose evaluation ended the reader. It is reported, never guessed.
+fn stopped(e: &mut gradle_model.Env, i: usize) -> Row {
+    let file = build_file(e, e.dirs[i], e.files[i]);
+    let m = gradle_model.new_module(e.paths[i], e.dirs[i], file);
+    let mut own: Vec<&str> = Vec.new();
+    own.push("its build file could not be evaluated: the reader stopped while running it");
+    Row { path: m.path, own: own, json: render(&m, e) }
+}
+
+fn field(out: &mut String, s: &str) {
+    out.push_str(int_to_string(len(s) as i32));
+    out.push_str(":");
+    out.push_str(s);
+}
+
+// The next length-prefixed field, or pos[0] past the end when the data is cut short.
+fn take(data: &str, pos: &mut Vec<usize>) -> &str {
+    let mut i = pos[0];
+    let mut n: usize = 0;
+    let mut digits: usize = 0;
+    while i < len(data) && byte(data, i) >= 48 && byte(data, i) <= 57 && digits < 9 {
+        n = n * 10 + (byte(data, i) - 48) as usize;
+        i += 1;
+        digits += 1;
+    }
+    if digits == 0 || i >= len(data) || byte(data, i) != 58 || i + 1 + n > len(data) {
+        pos[0] = len(data) + 1;
+        return "";
+    }
+    pos[0] = i + 1 + n;
+    sys.slice(data, i + 1, i + 1 + n)
+}
+
+fn count(s: &str) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < len(s) && i < 9 && byte(s, i) >= 48 && byte(s, i) <= 57 {
+        n = n * 10 + (byte(s, i) - 48) as usize;
+        i += 1;
+    }
+    n
+}
+
+// Evaluates projects [from, to) in a copy of this process. False when the copy
+// did not finish; nothing of it is kept then.
+fn batch(e: &mut gradle_model.Env, root_script: &gradle_syntax.Script, from: usize, to: usize, rows: &mut Vec<Row>) -> bool {
+    let inputs = e.inputs.len();
+    let global = e.global.len();
+    let cached = e.xk.len();
+    let b = sys.branch();
+    if b.pid < 0 { return false; }
+    if b.pid == 0 {
+        let mut out = String.new();
+        let mut i = from;
+        while i < to {
+            let file = build_file(e, e.dirs[i], e.files[i]);
+            if len(file) > 0 {
+                let m = evaluate(e, root_script, i, file);
+                let r = row(&m, e);
+                field(&mut out, "m");
+                field(&mut out, r.path);
+                field(&mut out, r.json);
+                field(&mut out, int_to_string(r.own.len() as i32));
+                let mut k: usize = 0;
+                while k < r.own.len() { field(&mut out, r.own[k]); k += 1; }
+            }
+            i += 1;
+        }
+        i = inputs;
+        while i < e.inputs.len() { field(&mut out, "i"); field(&mut out, e.inputs[i]); i += 1; }
+        i = global;
+        while i < e.global.len() { field(&mut out, "g"); field(&mut out, e.global[i]); i += 1; }
+        i = cached;
+        while i < e.xk.len() { field(&mut out, "x"); field(&mut out, e.xk[i]); field(&mut out, e.xv[i]); i += 1; }
+        field(&mut out, "e");
+        let ok = sys.write_fd(b.fd, out.as_str());
+        sys.leave(if ok { 0 } else { 1 });
+    }
+    let data = sys.read_fd(b.fd, 33554432);
+    sys.close(b.fd);
+    let status = sys.reap(b.pid);
+    let mut pos: Vec<usize> = Vec.new();
+    pos.push(0);
+    let mut got: Vec<Row> = Vec.new();
+    let mut ins: Vec<&str> = Vec.new();
+    let mut globals: Vec<&str> = Vec.new();
+    let mut keys: Vec<&str> = Vec.new();
+    let mut values: Vec<&str> = Vec.new();
+    let mut done = false;
+    while !done && pos[0] < len(data) {
+        let tag = take(data, &mut pos);
+        if str_eq(tag, "m") {
+            let path = take(data, &mut pos);
+            let json = take(data, &mut pos);
+            let mut n = count(take(data, &mut pos));
+            let mut own: Vec<&str> = Vec.new();
+            while n > 0 && pos[0] <= len(data) { own.push(take(data, &mut pos)); n -= 1; }
+            got.push(Row { path: path, own: own, json: json });
+        } else if str_eq(tag, "i") { ins.push(take(data, &mut pos)); }
+        else if str_eq(tag, "g") { globals.push(take(data, &mut pos)); }
+        else if str_eq(tag, "x") { keys.push(take(data, &mut pos)); values.push(take(data, &mut pos)); }
+        else if str_eq(tag, "e") { done = true; }
+        else { pos[0] = len(data) + 1; }
+    }
+    if !done || status != 0 || pos[0] != len(data) { return false; }
+    let mut i: usize = 0;
+    while i < got.len() { rows.push(Row { path: got[i].path, own: got[i].own, json: got[i].json }); i += 1; }
+    i = 0;
+    while i < ins.len() { gradle_model.noted(e, ins[i]); i += 1; }
+    i = 0;
+    while i < globals.len() { gradle_model.unique(&mut e.global, globals[i]); i += 1; }
+    i = 0;
+    while i < keys.len() {
+        if gradle_model.index(&e.xk, keys[i]) == e.xk.len() { e.xk.push(keys[i]); e.xv.push(values[i]); }
+        i += 1;
+    }
+    true
 }
 
 // The bytes that decide whether a cached model is still valid.
@@ -795,15 +959,13 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     out.as_str()
 }
 
-pub fn reasons(m: &gradle_model.Mod, e: &gradle_model.Env) -> Vec<&str> {
+pub fn reasons(r: &Row, e: &gradle_model.Env) -> Vec<&str> {
     let mut all: Vec<&str> = Vec.new();
     let mut i: usize = 0;
     while i < e.global.len() { all.push(e.global[i]); i += 1; }
-    // A root project that builds nothing keeps its own task logic to itself.
-    if str_eq(m.path, ":") && !gradle_model.is_android(m) && !gradle_model.has(&m.plugins, "java") { return all; }
     i = 0;
-    while i < m.reasons.len() {
-        gradle_model.unique(&mut all, m.reasons[i]);
+    while i < r.own.len() {
+        gradle_model.unique(&mut all, r.own[i]);
         i += 1;
     }
     all

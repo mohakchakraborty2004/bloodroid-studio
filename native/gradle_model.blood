@@ -85,7 +85,23 @@ pub fn cat(a: &str, b: &str, c: &str) -> &str { json.cat(a, b, c) }
 pub fn find(s: &str, start: usize, needle: &str) -> usize { scaffold.find(s, start, needle) }
 fn computed() -> &str { "<computed>" }
 
-pub fn word(list: &str, w: &str) -> bool { len(w) > 0 && list.contains(cat(" ", w, " ")) }
+// True when `w` is one of the space-separated words of `list`. Allocates nothing.
+pub fn word(list: &str, w: &str) -> bool {
+    let n = len(w);
+    let total = len(list);
+    if n == 0 || n + 2 > total { return false; }
+    let first = byte(w, 0);
+    let mut i: usize = 1;
+    while i + n < total {
+        if byte(list, i) == first && byte(list, i - 1) == 32 && byte(list, i + n) == 32 {
+            let mut j: usize = 1;
+            while j < n && byte(list, i + j) == byte(w, j) { j += 1; }
+            if j == n { return true; }
+        }
+        i += 1;
+    }
+    false
+}
 
 pub fn tail(s: &str) -> &str {
     let mut i = len(s);
@@ -174,10 +190,34 @@ pub fn child(sc: &gradle_syntax.Script, n: usize, i: usize) -> usize { gradle_sy
 pub fn count(sc: &gradle_syntax.Script, n: usize) -> usize { gradle_syntax.count(sc, n) }
 
 // "libs.versions.kotlin" for a chain of plain names, otherwise "".
+// `a.b.c` as written. The usual chain is one run of the source text, which
+// is returned as it stands: nothing is copied.
 pub fn path(sc: &gradle_syntax.Script, n: usize) -> &str {
     let k = kind(sc, n);
     if k == 4 { return text(sc, n); }
     if k == 5 {
+        let mut root = n;
+        let mut dots: usize = 0;
+        let mut letters: usize = 0;
+        while kind(sc, root) == 5 {
+            letters += sc.nodes[root].b - sc.nodes[root].a;
+            dots += 1;
+            root = child(sc, root, 0);
+        }
+        if kind(sc, root) != 4 { return ""; }
+        letters += sc.nodes[root].b - sc.nodes[root].a;
+        let start = sc.nodes[root].a;
+        let end = sc.nodes[n].b;
+        if end > start && end - start == letters + dots {
+            let mut i = start;
+            let mut plain = true;
+            while i < end && plain {
+                let c = byte(sc.s, i);
+                plain = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
+                i += 1;
+            }
+            if plain { return sub(sc.s, start, end); }
+        }
         let base = path(sc, child(sc, n, 0));
         if len(base) == 0 { return ""; }
         return cat(base, ".", text(sc, n));
@@ -1605,16 +1645,23 @@ pub fn normalize(path: &str, root: &str) -> &str {
 // Every file read is part of the cache key, present or not.
 pub fn read(e: &mut Env, rel: &str) -> &str {
     let i = index(&e.inputs, rel);
-    if i < e.inputs.len() { return e.texts[i]; }
+    // "\x03" stands for an input another process recorded: its text is loaded on first use.
+    if i < e.inputs.len() && !str_eq(e.texts[i], "\x03") { return e.texts[i]; }
     let full = sys.join(e.root, rel);
     let mut data = "";
     if sys.is_file(full) && !sys.is_link(full) {
         data = sys.read(full, 2097153);
         if len(data) > 2097152 { data = ""; }
     }
+    if i < e.inputs.len() { e.texts[i] = data; return data; }
     e.inputs.push(rel);
     e.texts.push(data);
     data
+}
+
+// Records an input that a copy of this process read.
+pub fn noted(e: &mut Env, rel: &str) {
+    if !has(&e.inputs, rel) { e.inputs.push(rel); e.texts.push("\x03"); }
 }
 
 fn type_name(sc: &gradle_syntax.Script, n: usize) -> &str {
