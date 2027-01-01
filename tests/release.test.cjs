@@ -201,6 +201,14 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   assert.equal(fourth.ok, true, fourth.log)
   assert.ok(fs.statSync(fourth.apk + '.idsig').size > 0)
 
+  const map = out('mapping/paidDirectRelease/mapping.txt')
+  fs.unlinkSync(map)
+  fs.unlinkSync(fourth.apk + '.idsig')
+  const restored = build('paidDirectRelease')
+  assert.equal(restored.ok, true, restored.log)
+  assert.ok(fs.statSync(map).size > 0)
+  assert.ok(fs.statSync(restored.apk + '.idsig').size > 0)
+
   // Without a signing configuration the output is named as Gradle names it.
   edit('app/build.gradle', 'signingConfig signingConfigs.upload', '')
   const bare = build('paidDirectRelease')
@@ -211,6 +219,37 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const leaks = fs.readdirSync(path.join(home, 'data'), {recursive:true, withFileTypes:true}).filter(f => f.isFile())
     .filter(f => fs.readFileSync(path.join(f.parentPath, f.name)).includes(secret))
   assert.deepEqual(leaks.map(f => f.name), [])
+})
+
+test('a release uses L8 for Java time and packages licences of its runtime libraries', real, t => {
+  const {env, edit, build} = project(t)
+  edit('app/build.gradle', "id 'com.android.application'", "id 'com.android.application'\n    id 'com.google.android.gms.oss-licenses-plugin'")
+  edit('app/build.gradle', 'compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true')
+  edit('app/src/main/java/com/example/variants/MainActivity.java', 'Edition.name()', 'java.time.LocalDate.now().toString() + Edition.name()')
+  const variant = 'freePlayStaging'
+  const incomplete = build(variant)
+  assert.equal(incomplete.ok, false)
+  assert.match(incomplete.log, /no coreLibraryDesugaring dependency/)
+  edit('app/build.gradle', 'dependencies {', "dependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'")
+  const result = build(variant)
+  assert.equal(result.ok, true, result.log)
+  const read = pattern => execFileSync('unzip', ['-p', result.apk, pattern], {env, maxBuffer:64 << 20})
+  const dex = read('classes*.dex').toString('latin1')
+  assert.ok(dex.includes('Lj$/time/LocalDate;'))
+  assert.ok(!dex.includes('Lj$/time/chrono/HijrahDate;'))
+  const table = execFileSync('aapt2', ['dump', 'resources', result.apk], {env, encoding:'utf8'})
+  const resource = name => read(new RegExp('raw/' + name + '[^]*?\\(file\\) (\\S+)').exec(table)[1])
+  const text = resource('third_party_licenses')
+  const lines = resource('third_party_license_metadata').toString().trimEnd().split('\n')
+  assert.ok(lines.some(line => /startup/i.test(line)), lines.join('\n'))
+  for (const line of lines) {
+    const [, offset, length] = /^(\d+):(\d+) .+$/.exec(line)
+    assert.ok(+length > 0 && +offset + +length <= text.length, line)
+  }
+  assert.ok(text.includes('apache.org/licenses/'))
+  const cached = build(variant)
+  assert.equal(cached.ok, true, cached.log)
+  assert.equal(cached.sha256, result.sha256)
 })
 
 test('unused resource constants stay out of R8 and the app is the same', real, t => {

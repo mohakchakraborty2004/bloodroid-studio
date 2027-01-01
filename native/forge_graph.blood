@@ -871,6 +871,10 @@ fn wanted_ksp(g: Graph, i: u64) -> str needs { bs.sys.Host } {
 }
 
 // True when the app rewrites newer Java library calls for older devices.
+fn licensed(g: Graph) -> bool {
+    g.release && has(strings(bs.json.field(g.models[0], "plugins")), "com.google.android.gms.oss-licenses-plugin")
+}
+
 fn desugars(g: Graph) -> bool {
     bs.json.boolval(bs.json.field(bs.json.field(g.models[0], "android"), "compileOptions"), "coreLibraryDesugaringEnabled")
 }
@@ -1001,7 +1005,7 @@ fn plugin_nodes(g: Graph, plugin: u64) -> Vec<u64> {
 // resolver or the Kotlin version changed and its answers are kept until then.
 fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
-    let key = "plan-5\n$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
+    let key = "plan-6\n$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
     let mark = bs.sys.join(g.dir, "plan.key")
     let fresh = bs.sys.read(mark, 65536) == key
     // Lint asks for the class path of one module. Only an APK needs DEX files.
@@ -1043,6 +1047,7 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
             req.push(",\"kotlin\":$kotlin")
             req.push(others)
             if !dexed && g.kinds[0] == 2 { req.push(",\"jvm\":true") }
+            if i == 0 && licensed(g) { req.push(",\"licenses\":true") }
             if i == 0 && dexed && !whole(g) {
                 req.push(",\"predex\":true,\"minSdk\":${g.min}")
                 if !rules.is_empty() { req.push(",\"desugarRules\":${bs.json.quote(rules)}") }
@@ -1644,7 +1649,7 @@ fn plugin_res(g: Graph) -> str needs { bs.sys.Host } {
         out.push("<string name=\"com.google.firebase.crashlytics.mapping_file_id\" tools:ignore=\"UnusedResources,TypographyDashes\" translatable=\"false\">00000000000000000000000000000000</string>\n")
         out.push("<string name=\"com.google.firebase.crashlytics.version_control_info\">\"\"</string>\n</resources>\n")
     }
-    if has(plugins, "com.google.android.gms.oss-licenses-plugin") {
+    if !g.release && has(plugins, "com.google.android.gms.oss-licenses-plugin") {
         out.push("file raw/third_party_license_metadata\n0:125 Debug License Info\n")
         out.push("file raw/third_party_licenses\nLicenses are only provided in build variants (e.g. release) where the Android Gradle Plugin generates an app dependency list.\n")
     }
@@ -1861,6 +1866,11 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     bs.apk.cleanup(bs.sys.join(g.dir, "assets"))
     if !write_plugin_res(g, added) { return "Cannot write the plugin resources" }
     let assets: Vec<str> = []
+    if licensed(g) {
+        bs.forge_license.write(bs.sys.read(answer(g, 0), 33554432), bs.sys.join(g.dir, "plugres/raw")) catch {
+            bs.forge_license.Failed { message } => return message
+        }
+    }
     let shaded = shaders(g)
     if !shaded.is_empty() { return shaded }
     let model = resource_model(g, bs.sys.read(answer(g, g.top), 33554432), mut assets)
@@ -2922,6 +2932,18 @@ pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi
     Outcome { result: made.result, reason: made.reason, task: task, target: target.clone(), plain: plain.clone() }
 }
 
+// A signed APK may travel with an external v4 signature. A minified build
+// also promises a mapping for crash reports, even on a cache hit.
+fn auxiliary_outputs(g: Graph, bundle: bool, output: str, signer: Option<bs.forge_sign.Key>, record: str) -> bool needs { bs.sys.Host } {
+    if g.minify && !bs.sys.is_file(bs.sys.join(g.dirs[0], "build/outputs/mapping/${g.variant}/mapping.txt")) { return false }
+    if bundle { return true }
+    if signer is .Some(key) && key.v4 == "true" {
+        let digest = bs.json.get(record, "signature")
+        return digest.len() == 64 && bs.artifact_digest.content("$output.idsig") == digest
+    }
+    true
+}
+
 fn variant_build(root: str, signed: str, plain: str, named: str, variant: str, bundle: bool, abi: str, rec: str, mods: [str]) -> Outcome needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let state = val(rec, "state")
@@ -2952,12 +2974,6 @@ fn variant_build(root: str, signed: str, plain: str, named: str, variant: str, b
     let android = bs.json.field(g.models[0], "android")
     let unclear = clear_options(g)
     if !unclear.is_empty() { return done("", unclear) }
-    if (whole(g) || bundle) && desugars(g) { return done("", ":app: core library desugaring in a release or an App Bundle needs Gradle") }
-    if g.release && has(strings(bs.json.field(g.models[0], "plugins")), "com.google.android.gms.oss-licenses-plugin") {
-        return done("", ":app: the licence list of a release (oss-licenses-plugin) needs Gradle")
-    }
-    // Every variant but the default has a state of its own, so switching
-    // back and forth compiles nothing again.
     let first = bs.forge_variant.Android.parse(android).choose("")
     if g.variant != bs.forge_variant.name(first.build_type, first.flavors) { g.dir = bs.sys.join(bs.sys.join(base, "variants"), g.variant) }
     if bs.sys.is_link(g.dir) || !bs.sys.mkdirs(g.dir) { return done("", "No build state directory.") }
@@ -3043,9 +3059,9 @@ fn make(mut g: Graph, signed: str, plain: str, bundle: bool, hash: str, start: i
     let record = bs.sys.read(bs.sys.join(dir, if bundle { "record.aab" } else { "record" }), 65536)
     bs.apk.timing(mut log, "Check inputs and APK", start)
     if all.len() == 64 && all == bs.json.get(record, "inputs") && bs.json.get(record, "apk").len() == 64 &&
-       bs.artifact_digest.content(output) == bs.json.get(record, "apk") {
+       bs.artifact_digest.content(output) == bs.json.get(record, "apk") && auxiliary_outputs(g, bundle, output, signer, record) {
         bs.sys.unlock(lock)
-        return done(bs.apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified signed APK unchanged." }, output,
+        return done(bs.apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified APK unchanged." }, output,
             bs.json.get(record, "package"), bs.json.get(record, "activity"), bs.json.get(record, "apk")), "")
     }
     let res_error = resources(mut g, mut log)

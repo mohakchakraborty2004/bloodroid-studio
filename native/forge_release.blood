@@ -586,7 +586,8 @@ priv fn Plan.stages(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets:
         log.push("Mapping: $into/mapping.txt\n")
     }
     // What an unchanged build answers without running any of this again.
-    let record = "{\"inputs\":${bs.json.quote(p.inputs)},\"apk\":${again(made.reply, "sha256")},\"package\":${again(made.reply, "package")},\"activity\":${again(made.reply, "activity")}}"
+    let signature = if !p.bundle && bs.sys.is_file("${p.output}.idsig") { bs.artifact_digest.content("${p.output}.idsig") } else { "" }
+    let record = "{\"signature\":${bs.json.quote(signature)},\"inputs\":${bs.json.quote(p.inputs)},\"apk\":${again(made.reply, "sha256")},\"package\":${again(made.reply, "package")},\"activity\":${again(made.reply, "activity")}}"
     let _ = bs.sys.atomic(bs.sys.join(p.dir, if p.bundle { "record.aab" } else { "record" }), record)
     made.reply
 }
