@@ -1,0 +1,168 @@
+// Google agreements for direct SDK ZIPs and standalone Platform Tools.
+namespace bs.terms
+
+const PLATFORM_TOOLS: str = "3e871d81666405886a98eed9c2c6bc5f51b69f4bfd43876f8806428f018fb60e"
+const DOWNLOAD: str = "f9cfb05d7f81b0de94e757d21ecba55f011a16acec83afda2744649f01aab54a"
+const PACKAGES: str = "1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16"
+
+fn metadata(url: str) -> str needs { bs.sys.Host } {
+    // -q ignores ~/.curlrc, including redirects and output paths.
+    let args: Vec<str> = [
+        "/usr/bin/curl", "-q", "-fsSL", "--proto", "=https", "--compressed",
+        "--max-time", "30", "--max-filesize", "4194304", "$url",
+    ]
+    let res = bs.sys.run(args, "", "", 31000, 4194304)
+    if res.code != 0 || res.timed_out || res.truncated { "" } else { res.out }
+}
+
+fn pinned(text: str, digest: str) -> bool { text.len() > 0 && bs.artifact_digest.hash(text) == digest }
+
+// Require a unique opening marker and a complete section. Changes to the
+// upstream format must fail closed instead of displaying a partial agreement.
+fn section(text: str, opening: str, closing: str) -> view str from { text } {
+    let at = bs.mem.find(text, 0, opening)
+    if at == text.len() { return "" }
+    let start = at + opening.len()
+    let end = bs.mem.find(text, start, closing)
+    if end == text.len() || bs.mem.find(text, start, opening) != text.len() { return "" }
+    text[start..end]
+}
+
+// The text between the tags, or "" if a tag is not closed.
+fn plain(body: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < body.len() {
+        let tag = bs.mem.until(body, i, '<')
+        out.push(body[i..tag])
+        if tag == body.len() { break }
+        let end = bs.mem.until(body, tag + 1, '>')
+        if end == body.len() { return "" }
+        i = end + 1
+    }
+    bs.device_text.trim(out).to_owned()
+}
+
+fn platform_terms() -> str needs { bs.sys.Host } {
+    let url = "https://developer.android.com/tools/releases/platform-tools?hl=en"
+    let page = metadata(url)
+    let dialog = if bs.sys.mac() { "<div id=\"dac-download-mac-dialog-id\"" } else { "<div id=\"dac-download-linux-dialog-id\"" }
+    let link = if bs.sys.mac() { "platform-tools-latest-darwin.zip\"" } else { "platform-tools-latest-linux.zip\"" }
+    let text = plain(section(section(page, dialog, link), "<div class=\"dialog-content-stretch sdk-terms\">", "</div>"))
+    if !pinned(text, PLATFORM_TOOLS) { return "" }
+    "Android SDK Platform Tools\n$url\n\n$text"
+}
+
+fn sdk_package(repo: str, path: str, archive: str) -> bool {
+    let package = section(repo, "<remotePackage path=\"$path\">", "</remotePackage>")
+    section(package, "<channelRef", "/>") == " ref=\"channel-0\"" && section(package, "<uses-license", "/>") == " ref=\"android-sdk-license\"" && package.contains("<url>$archive</url>") && !package.contains("<remotePackage")
+}
+
+fn sdk_terms() -> str needs { bs.sys.Host } {
+    let url = "https://developer.android.com/studio/terms?hl=en"
+    let page = metadata(url)
+    let download = plain(section(page, "<div class=\"sdk-terms\">", "</div>"))
+    if !pinned(download, DOWNLOAD) { return "" }
+
+    let index = "https://dl.google.com/android/repository/repository2-3.xml"
+    let data = metadata(index)
+    let repo = section(data, "<sdk:sdk-repository ", "</sdk:sdk-repository>")
+    // Match only Google's stable schema. Do not resolve entities, parse comments
+    // as packages, or silently accept additional licenses or preview channels.
+    if repo.contains("<!") || repo.contains("&") { return "" }
+    let archive = if bs.sys.mac() { "build-tools_r34-macosx.zip" } else { "build-tools_r34-linux.zip" }
+    if !sdk_package(repo, "platforms;android-35", "platform-35_r02.zip") || !sdk_package(repo, "build-tools;34.0.0", archive) { return "" }
+    let sdk = section(repo, "<license id=\"android-sdk-license\" type=\"text\">", "</license>")
+    if !pinned(sdk, PACKAGES) { return "" }
+    "1. Android SDK download\n$url\n\n$download\n\n2. Android SDK packages (Platform 35 and Build Tools 34.0.0)\n$index\n\n$sdk"
+}
+
+fn supported(component: str) -> bool { component == "java" || component == "kotlin" || component == "gradle" || component == "adb" }
+
+fn agreements(component: str) -> str needs { bs.sys.Host } { if component == "adb" { platform_terms() } else { sdk_terms() } }
+
+fn new_token() -> str needs { std.sys.Random } {
+    try { std.enc.hex_str(std.sys.Random.bytes(32)?) } catch { std.os.Errno { .. } => "" }
+}
+
+fn active_token(path: str) -> str needs { bs.sys.Host } {
+    let token = bs.sys.read_bytes(path, 65)
+    if token.len() != 64 { return "" }
+    for c in token { if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return "" } }
+    bs.sys.text(move token)
+}
+
+fn session() -> str needs { bs.sys.Host } {
+    let path = bs.sys.env("BS_SESSION")
+    if path.starts_with("/") && !bs.sys.is_link(path) && bs.sys.is_dir(path) { path } else { "" }
+}
+
+pub fn review(component: str) -> str needs { bs.sys.Host } {
+    if !supported(component) { return bs.json.error("Unknown license request") }
+    let dir = session()
+    if dir.len() == 0 { return bs.json.error("Missing setup session") }
+    let text = agreements(component)
+    if text.len() == 0 {
+        return bs.json.error("Android terms changed or could not be verified. Check your connection and Studio updates.")
+    }
+
+    // Only the latest review in this window is current. Keep the exact text
+    // private to the session so an install can compare it after refetching.
+    let token = new_token()
+    // Session records never survive a reboot. Monotonic seconds avoid
+    // extending a review when the user changes the system clock.
+    let issued = bs.sys.now_ms() / 1000
+    if token.len() == 0 || issued <= 0 { return bs.json.error("Could not create a review token") }
+    let active = bs.sys.join(dir, "terms.current")
+    let old = active_token(active)
+    let path = bs.sys.join(dir, "terms.$token")
+    if !bs.sys.atomic(path, "$component\n$issued\n$text") || !bs.sys.atomic(active, token) {
+        bs.sys.remove(path)
+        return bs.json.error("Could not save the review in this session")
+    }
+    if old.len() > 0 { bs.sys.remove(bs.sys.join(dir, "terms.$old")) }
+    "{\"text\":${bs.json.quote(text)},\"review\":\"$token\"}"
+}
+
+// Never choose one of two conflicting fields, even if a direct caller sends
+// duplicate keys using different JSON escapes.
+fn consent_fields(req: str) -> bool {
+    if !bs.json.valid(req) { return false }
+    let keys = bs.json.keys(req)
+    for name in ["network", "component", "review", "acceptDownload", "acceptSDK"] {
+        let seen = false
+        for key in keys {
+            if key == name {
+                if seen { return false }
+                seen = true
+            }
+        }
+    }
+    bs.json.boolval(req, "network") && bs.json.boolval(req, "acceptDownload")
+}
+
+pub fn consume(req: str) -> bool needs { bs.sys.Host } {
+    if !consent_fields(req) { return false }
+    let component = bs.json.get(req, "component")
+    if !supported(component) || (component != "adb" && !bs.json.boolval(req, "acceptSDK")) { return false }
+    let dir = session()
+    if dir.len() == 0 { return false }
+    let active = bs.sys.join(dir, "terms.current")
+    let token = active_token(active)
+    if token.len() == 0 || bs.json.field(req, "review") != "\"$token\"" { return false }
+
+    let path = bs.sys.join(dir, "terms.$token")
+    let record = bs.sys.read(path, 131072)
+    if !record.starts_with("$component\n") { return false }
+    let start = component.len() + 1
+    let end = bs.mem.until(record, start, '\n')
+    let issued = bs.mem.decimal(record, start, end).to_i64()
+    let current = bs.sys.now_ms() / 1000
+    if issued <= 0 || current < issued || current - issued >= 900 { return false }
+
+    // unlink is the atomic claim across one-shot workers. A failed recheck
+    // also spends this token. Never use a path supplied by the request.
+    if !bs.sys.remove(path) || active_token(active) != token { return false }
+    let fresh = agreements(component)
+    fresh.len() > 0 && bs.mem.is(fresh, bs.mem.part(record, end + 1, record.len()))
+}

@@ -1,0 +1,459 @@
+// One-shot project and APK worker. All paths are absolute unless a child is
+// explicitly given a private build directory as its working directory.
+namespace bs.builder
+
+fn create_file(path: str, text: str) -> bool needs { bs.sys.Host } {
+    bs.sys.mkdirs(bs.sys.parent(path)) && bs.sys.create(path, text)
+}
+
+fn create(req: str) -> str needs { bs.sys.Host } {
+    let id = bs.json.get(req, "package")
+    let name = bs.json.get(req, "name")
+    let language = bs.json.get(req, "language")
+    let kotlin = language == "kotlin"
+    if !kotlin && !language.is_empty() && language != "java" {
+        return bs.json.error("Choose Java or Kotlin")
+    }
+    if !bs.scaffold.valid_id(id, kotlin) {
+        return bs.json.error("Expected an application ID such as com.example.app")
+    }
+    if bs.scaffold.trim(name).is_empty() || name.len() > 1024 || !bs.scaffold.printable(name) {
+        return bs.json.error("Expected a nonempty printable app name")
+    }
+    let root = bs.json.get(req, "root")
+    if root.starts_with("~/") {
+        root = bs.sys.join(bs.sys.env("HOME"), bs.sys.slice(root, 2, root.len()))
+    }
+    if !root.starts_with("/") || !bs.scaffold.printable(root) || root == "/" ||
+       bs.sys.is_link(root) || (bs.sys.exists(root) && (!bs.sys.is_dir(root) || bs.sys.list(root).len() != 0)) {
+        return bs.json.error("Choose a new or empty project directory with an absolute path")
+    }
+    let template = bs.sys.join(bs.sys.env("BS_APP"), "template")
+    let activity = if kotlin { "MainActivity.kt" } else { "MainActivity.java" }
+    let java = "java/${bs.text.replace(id, ".", "/")}"
+    let paths: Vec<str> = [
+        "AndroidManifest.xml", bs.sys.join(java, activity), "res/layout/activity_main.xml", "res/values/strings.xml",
+        "res/drawable/button.xml", "res/drawable/panel.xml"
+    ]
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let path = paths[i]
+        let pos = path.len()
+        while pos > 0 && path.byte(pos-1) != 47 { pos -= 1 }
+        let file = bs.sys.join(template, bs.sys.slice(path, pos, path.len()))
+        let text = bs.sys.read(file, 1048576)
+        if text.is_empty() { return bs.json.error("Missing template $file") }
+        files.push(bs.text.replace(bs.text.replace(text, "{package}", id), "{name}", bs.scaffold.label(name)))
+        i += 1
+    }
+    let ignore = ".gradle/\nbuild/\nlocal.properties\n*.keystore\n*.jks\n"
+    if !create_file(bs.sys.join(root, ".gitignore"), ignore) ||
+       !create_file(bs.sys.join(root, "settings.gradle"), bs.scaffold.settings()) ||
+       !create_file(bs.sys.join(root, "app/build.gradle"), bs.scaffold.gradle(id, kotlin)) {
+        return bs.json.error("Cannot create project files")
+    }
+    let main_dir = bs.sys.join(root, "app/src/main")
+    i = 0
+    while i < paths.len() {
+        if !create_file(bs.sys.join(main_dir, paths[i]), files[i]) {
+            return bs.json.error("Cannot create ${paths[i]}")
+        }
+        i += 1
+    }
+    "{\"ok\":true}"
+}
+
+fn linked(path: str, root: str) -> bool needs { bs.sys.Host } {
+    let dir = path.clone()
+    while dir.len() > root.len() {
+        if bs.sys.is_link(dir) { return true }
+        dir = bs.sys.parent(dir).to_owned()
+    }
+    false
+}
+
+fn gradle(root: str, output: str, reason: str) -> str needs { bs.sys.Host } {
+    let wrapper = bs.sys.join(root, "gradlew")
+    let launcher = bs.sys.env("BS_GRADLE")
+    let args: Vec<str> = [launcher.clone()]
+    if bs.sys.is_file(wrapper) {
+        if !bs.sys.which(wrapper).is_empty() { args = bs.apk.command(wrapper) }
+        else { args = bs.apk.command("/bin/sh"); args.push(wrapper) }
+    } else if !launcher.starts_with("/") || !bs.sys.is_file(launcher) {
+        return bs.apk.fail("$reason\nProvide gradlew or install Gradle in Studio.")
+    }
+    bs.apk.extend(mut args, ["--console=plain", ":app:assembleDebug"])
+    let result = bs.sys.run_tail(args, root, "", 600000, 32000)
+    // Why the module graph did not build this project comes first.
+    let plain = reason == "Custom Android build requires Gradle." || reason.len() > 600
+    let log = "${if plain { "" } else { "$reason\n" }}${result.err}\n${result.out}"
+    if result.timed_out { return bs.apk.fail("Gradle timed out\n$log") }
+    if result.code != 0 {
+        return bs.apk.fail("Gradle exited with ${result.code}\n$log")
+    }
+    if linked(output, root) { return bs.apk.fail("Refusing symlink in Gradle output") }
+    bs.apk.verify(output, "Gradle :app:assembleDebug\n$log")
+}
+
+fn custom_project(root: str, src: str) -> bool needs { bs.sys.Host } {
+    bs.sys.exists(bs.sys.join(root, "gradlew")) || bs.sys.exists(bs.sys.join(root, "build.gradle")) ||
+       bs.sys.exists(bs.sys.join(root,"build.gradle.kts")) || bs.sys.exists(bs.sys.join(root, "buildSrc")) ||
+       bs.sys.exists(bs.sys.join(root,"settings.gradle.kts")) || bs.sys.exists(bs.sys.join(root,"app/build.gradle.kts")) ||
+       bs.sys.exists(bs.sys.join(root,"app/src/debug")) || bs.sys.exists(bs.sys.join(root,"gradle.properties")) ||
+       !supported_sources(src)
+}
+
+fn local_tree(suffix: str) -> bool {
+    suffix == "dependencies { implementation fileTree(dir: 'libs', include: ['*.jar']) }"
+}
+
+// Rehashing known paths catches edits and removals but misses newly added jars.
+fn current_inputs(src: str, suffix: str, libs: [str], kotlin: bool, expected: str) -> bool needs { bs.sys.Host } {
+    let root = bs.sys.env("BS_PROJECT")
+    let current: Vec<str> = []
+    if linked(src,root) || custom_project(root,src) || !bs.apk.gather(src,"",mut current,0) { return false }
+    if local_tree(suffix) {
+        let fresh: Vec<str> = []
+        let notes = ""
+        if !dependencies(root,suffix,mut fresh,mut notes).is_empty() { return false }
+        if kotlin { fresh.push(bs.sys.env("BS_KOTLIN_STDLIB")) }
+        return expected == bs.build_cache.snapshot(current,fresh,kotlin).all
+    }
+    expected == bs.build_cache.snapshot(current,libs,kotlin).all
+}
+
+fn direct(suffix: str, src: str, work: str, id: str, output: str, mut libs: Vec<str>, mut log: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let java: Vec<str> = []
+    let kt: Vec<str> = []
+    let inputs: Vec<str> = []
+    if !bs.apk.gather(src, "", mut inputs, 0) { return bs.apk.fail("Unsupported symlink or source path") }
+    for i in 0..inputs.len() {
+        let file = inputs[i]
+        if file.starts_with(bs.sys.join(src,"java/")) || file.starts_with(bs.sys.join(src,"kotlin/")) {
+            if file.ends_with(".java") { java.push(file.clone()) }
+            if file.ends_with(".kt") { kt.push(file.clone()) }
+        }
+    }
+    if kt.len() > 0 {
+        let stdlib = bs.sys.env("BS_KOTLIN_STDLIB")
+        if !bs.sys.is_file(stdlib) || bs.sys.env("BS_KOTLIN_CP").is_empty() ||
+           (!bs.sys.is_file(bs.sys.env("BS_R8")) && bs.apk.tool("d8").is_empty()) {
+            return bs.apk.fail("Install Kotlin tools in Studio before building Kotlin sources")
+        }
+        libs.push(stdlib)
+    }
+    if !bs.sys.is_file(bs.apk.platform()) || bs.apk.tool("aapt").is_empty() {
+        return bs.apk.fail("Install the Android SDK and build tools in Studio")
+    }
+    let key_error = bs.apk.ensure_key()
+    if !key_error.is_empty() { return bs.apk.fail(key_error) }
+    let state = bs.build_cache.snapshot(inputs, libs, kt.len() > 0)
+    let cached = bs.build_cache.reuse_apk(state, output)
+    bs.apk.timing(mut log, "Check inputs and APK", start)
+    if !cached.is_empty() { return cached }
+    if state.all.is_empty() { log.push("Cache unavailable. Building from source.\n") }
+    else if state.record.is_empty() { log.push("First build. No previous record.\n") }
+    else if state.all == bs.json.get(state.record,"inputs") {
+        log.push("Previous APK missing or changed. Rebuilding.\n")
+    } else { log.push("Build inputs changed. Checking reusable stages.\n") }
+    let resources = bs.sys.now_ms()
+    let resource_error = bs.build_cache.resources(state, src, work, id, mut log)
+    bs.apk.timing(mut log, "Resources", resources)
+    if !resource_error.is_empty() { return bs.apk.fail(resource_error) }
+    let generated: Vec<str> = []
+    if !bs.apk.gather(bs.sys.join(work, "gen"), ".java", mut generated, 0) {
+        return bs.apk.fail("Invalid generated files")
+    }
+    let lookup = bs.sys.now_ms()
+    let key = bs.build_cache.dex_key(state, generated)
+    let hit = bs.build_cache.reuse_dex(state, key, work)
+    if hit {
+        bs.apk.timing(mut log, "DEX cache hit. Code and resource IDs unchanged. Skipped compilation and DEX", lookup)
+    } else {
+        if !key.is_empty() && key == bs.json.get(state.record,"code") {
+            log.push("Cached DEX missing or changed. Recompiling.\n")
+        } else if !state.record.is_empty() {
+            log.push("Recompiling code and resource IDs with current libraries and tools.\n")
+        }
+        // Jars from app/libs may refer to the app. They take the whole-program path.
+        let fast = bs.forge_code.Result { state:2, text:"" }
+        // Kotlin compiles in the build helper. Java alone starts faster and
+        // smaller as javac and D8, unless the helper is kept warm.
+        if !local_tree(suffix) && (kt.len() > 0 || bs.forge_helper.warm()) {
+            let clean = !bs.sys.is_file(bs.sys.join(state.dir, "bloodroid.dex"))
+            fast = bs.forge_code.build(bs.sys.env("BS_PROJECT"), src, work, java, kt, bs.sys.join(work, "gen"), libs, clean)
+        }
+        if fast.state == 1 { return bs.apk.fail(fast.text) }
+        log.push(fast.text)
+        if fast.state == 2 {
+            bs.apk.extend(mut java, generated)
+            bs.forge_pack.rest()
+            let compile_error = bs.apk.compile(work, java, kt, libs, mut log)
+            if !compile_error.is_empty() { return bs.apk.fail(compile_error) }
+            let dex = bs.sys.now_ms()
+            let dex_error = bs.forge_dex.dex(work, libs, mut log)
+            bs.apk.timing(mut log, "DEX", dex)
+            if !dex_error.is_empty() { return bs.apk.fail(dex_error) }
+        }
+    }
+    if !bs.sys.is_file(bs.sys.join(work,"dex.zip")) {
+        let zip = bs.sys.now_ms()
+        let zip_error = bs.forge_pack.dex_zip(work)
+        bs.apk.timing(mut log, "Compress DEX", zip)
+        if !zip_error.is_empty() { return bs.apk.fail(zip_error) }
+    }
+    let stages = bs.build_cache.capture(state,key,work,generated)
+    let packed = bs.forge_pack.pack(work, mut log)
+    if !packed.error.is_empty() { return bs.apk.fail(packed.error) }
+    let staged = bs.sys.join(work,"signed.apk")
+    let verify = bs.sys.now_ms()
+    let note = "Direct Android build. Signed and verified debug APK."
+    let result = if packed.attested.len() == 64 { bs.apk.attested(staged, note, packed.attested) }
+        else { bs.apk.verify(staged, note) }
+    bs.apk.timing(mut log, "Verify", verify)
+    if !bs.json.boolval(result,"ok") { return result }
+    let publish = bs.sys.now_ms()
+    if !state.all.is_empty() && !current_inputs(src,suffix,libs,kt.len() > 0,state.all) {
+        return bs.apk.fail("Build inputs changed during compilation. Build again.")
+    }
+    let digest = bs.json.get(result,"sha256")
+    if bs.artifact_digest.content(staged) != digest {
+        return bs.apk.fail("APK changed before publication. Build again.")
+    }
+    if linked(output,bs.sys.env("BS_PROJECT")) || !bs.sys.rename(staged,output) {
+        return bs.apk.fail("Cannot publish debug APK")
+    }
+    bs.build_cache.save(state,key,work,result,generated,stages)
+    bs.apk.timing(mut log, "Recheck inputs, publish and save cache", publish)
+    bs.apk.success(bs.json.get(result,"log"),output,bs.json.get(result,"package"),bs.json.get(result,"activity"),digest)
+}
+
+// A single trailing declarations block may extend the generated script.
+// The resolver parses the entire block and rejects arbitrary Gradle logic.
+fn dependencies(root: str, suffix: str, mut libs: Vec<str>, mut notes: str) -> str needs { bs.sys.Host } {
+    let local = local_tree(suffix)
+    let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), if local { "local" } else { "resolve" }]
+    let child = bs.sys.run(args, root, "{}", 90000, 262144)
+    if child.code != 0 || child.truncated || !bs.json.valid(child.out) {
+        return "Dependency resolver unavailable or timed out."
+    }
+    if !bs.json.boolval(child.out, "ok") {
+        let message = bs.json.get(child.out, "log")
+        if !message.is_empty() && message.len() < 8192 { return message }
+        return "Unsupported dependencies."
+    }
+    let jars = bs.json.field(child.out, "jars")
+    if !jars.starts_with("[") { return "Expected library list." }
+    let log = bs.json.get(child.out, "log")
+    if log.len() <= 32768 { notes.push(log) }
+    let i: u64 = 0
+    loop {
+        let item = bs.json.at(jars, i)
+        if item.is_empty() { break }
+        let path = bs.json.unquote(item)
+        if !path.starts_with("/") || !path.ends_with(".jar") || path.contains(":") ||
+           !bs.scaffold.printable(path) || bs.sys.is_link(path) || !bs.sys.is_file(path) {
+            return "Unsupported library path."
+        }
+        libs.push(path)
+        i += 1
+    }
+    ""
+}
+
+fn supported_sources(src: str) -> bool needs { bs.sys.Host } {
+    let names = bs.sys.list(src)
+    for i in 0..names.len() {
+        let name = names[i]
+        if name != "AndroidManifest.xml" && name != "java" &&
+           name != "kotlin" && name != "res" && name != "assets" &&
+           !name.starts_with(".") { return false }
+    }
+    true
+}
+
+// The generated app as the project model reads it: a root that builds nothing
+// and one natively read application project. Returns its namespace and
+// "kotlin" or "", or nothing when the model does not describe such a project.
+fn modelled(root: str) -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    let p = bs.project_model.load(root)
+    if p.mods.len() != 2 || p.env.global.len() > 0 || p.mods[0].plugins.len() > 0 { return out }
+    let app = p.mods[1]
+    if app.path != ":app" || app.dir != "app" || bs.project_model.reasons(p.rows[1], p.env).len() > 0 { return out }
+    let kotlin = false
+    for i in 0..app.plugins.len() {
+        if app.plugins[i] == "org.jetbrains.kotlin.android" { kotlin = true }
+        else if app.plugins[i] != "com.android.application" { return out }
+    }
+    let space = bs.gradle_model.get(app.keys, app.vals, "namespace")
+    if !bs.gradle_model.is_android(app) || space.is_empty() ||
+       space != bs.gradle_model.get(app.keys, app.vals, "dc.applicationId") { return out }
+    out.push(space)
+    out.push(if kotlin { "kotlin" } else { "" })
+    out
+}
+
+fn build(req: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    let output = bs.sys.join(root, "app/build/outputs/apk/debug/app-debug.apk")
+    if linked(output, root) { return bs.apk.fail("Refusing symlink in APK output path") }
+    let script = bs.sys.read(bs.sys.join(root, "app/build.gradle"), 131072)
+    let settings = bs.sys.read(bs.sys.join(root, "settings.gradle"), 131072)
+    let src = bs.sys.join(root, "app/src/main")
+    // Plugins and identity come from the project model. A project it cannot
+    // describe keeps the text checks, and both end at the same template test.
+    let model = modelled(root)
+    let kotlin = if model.len() == 2 { !model[1].is_empty() } else { script.contains("org.jetbrains.kotlin.android") }
+    let id = if model.len() == 2 { model[0].clone() } else { bs.apk.between(script, "namespace '", "'").to_owned() }
+    let prefix = bs.scaffold.gradle(id, kotlin)
+    let simple = settings == bs.scaffold.settings() && script.starts_with(prefix)
+    let suffix = ""
+    if simple { suffix = bs.scaffold.trim(bs.sys.slice(script, prefix.len(), script.len())).to_owned() }
+    if custom_project(root,src) || (!suffix.is_empty() && !suffix.starts_with("dependencies")) ||
+       (!simple && (bs.sys.exists(bs.sys.join(root,"settings.gradle")) || bs.sys.exists(bs.sys.join(root,"app/build.gradle")))) {
+        // An app with modules or its own scripts builds as a module graph
+        // when the project model describes all of it.
+        if bs.sys.env("BS_FORGE_GRAPH") != "0" {
+            let graph = bs.forge_graph.build(root, output)
+            if !graph.result.is_empty() { return graph.result }
+            if !graph.reason.is_empty() {
+                return gradle(root, output, "Custom Android build requires Gradle. ${graph.reason}.")
+            }
+        }
+        return gradle(root, output, "Custom Android build requires Gradle.")
+    }
+    if linked(src, root) { return bs.apk.fail("Refusing symlink in source path") }
+    if !simple {
+        let xml = bs.sys.read(bs.sys.join(src, "AndroidManifest.xml"), 1048576)
+        if !xml.contains("<manifest") { return bs.apk.fail("AndroidManifest.xml line 1: expected <manifest>") }
+        id = bs.apk.between(xml, "package=\"", "\"").to_owned()
+    }
+    if !bs.scaffold.valid_id(id, kotlin) { return bs.apk.fail("Missing or invalid Android application ID") }
+    let libs: Vec<str> = []
+    let notes = ""
+    if !suffix.is_empty() {
+        let reason = dependencies(root, suffix, mut libs, mut notes)
+        if !reason.is_empty() { return gradle(root,output,reason) }
+    }
+    if !bs.sys.mkdirs(bs.sys.parent(output)) { return bs.apk.fail("Cannot create APK output directory") }
+    let work = bs.apk.temp(bs.sys.join(root, "app/build"))
+    if work.is_empty() { return bs.apk.fail("Cannot stage debug build") }
+    let result = direct(suffix, src, work, id, output, mut libs, mut notes)
+    bs.forge_helper.quit()
+    bs.apk.cleanup(work)
+    if model.len() == 2 { notes.push("Project model read natively.\n") }
+    bs.apk.timing(mut notes, "BloodForge total", start)
+    let log = "$notes${bs.json.get(result,"log")}"
+    if !bs.json.boolval(result, "ok") { return bs.apk.fail(log) }
+    bs.apk.success(log,output,bs.json.get(result,"package"),bs.json.get(result,"activity"),bs.json.get(result,"sha256"))
+}
+
+// Resources, merged manifest and generated sources for a complete model of
+// one app variant. See docs/android-resources.md for the model.
+fn resources(req: str) -> str needs { bs.sys.Host } {
+    if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    let model = bs.json.field(req, "model")
+    let out = bs.json.get(req, "out")
+    if !bs.json.is_object(model) || !out.starts_with("/") || !bs.scaffold.printable(out) {
+        return bs.apk.fail("Expected a resource model and an absolute output directory")
+    }
+    let log = ""
+    let error = bs.forge_res.model(model, out, mut log)
+    if !error.is_empty() { return bs.apk.fail("$log$error") }
+    "{\"ok\":true,\"log\":${bs.json.quote(log)},\"out\":${bs.json.quote(out)}}"
+}
+
+// Kotlin, Java, annotation processors and optionally DEX for one module of
+// a project model. See docs/kotlin-builds.md for the model.
+fn code(req: str) -> str needs { bs.sys.Host } {
+    if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    let model = bs.json.field(req, "model")
+    let out = bs.json.get(req, "out")
+    if !bs.json.is_object(model) || !out.starts_with("/") || !bs.scaffold.printable(out) {
+        return bs.apk.fail("Expected a code model and an absolute output directory")
+    }
+    let start = bs.sys.now_ms()
+    let log = ""
+    let error = bs.forge_code.model(model, out, mut log)
+    bs.forge_helper.quit()
+    if !error.is_empty() { return bs.apk.fail("$log$error") }
+    bs.apk.timing(mut log, "Code total", start)
+    let result = "{\"ok\":true,\"log\":${bs.json.quote(log)},\"classes\":["
+    result = "$result${bs.json.quote(bs.sys.join(out, "classes/kotlin"))},"
+    result = "$result${bs.json.quote(bs.sys.join(out, "classes/java"))}]"
+    "$result,\"out\":${bs.json.quote(out)}}"
+}
+
+// Joins archives the way packaging does. Used by tests and benchmarks.
+fn join(req: str) -> str needs { bs.sys.Host } {
+    let list = bs.json.field(req, "inputs")
+    let output = bs.json.get(req, "output")
+    let inputs: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let item = bs.json.at(list, i)
+        if item.is_empty() { break }
+        inputs.push(bs.json.unquote(item))
+        i += 1
+    }
+    if !output.starts_with("/") || inputs.len() == 0 { return bs.apk.fail("Expected inputs and an absolute output") }
+    let error = bs.forge_zip.join(inputs, output)
+    if !error.is_empty() { return bs.apk.fail(error) }
+    "{\"ok\":true}"
+}
+
+fn say(text: str) needs { bs.sys.Host } { let _ = bs.sys.write_fd(1, "$text\n") }
+
+fn route(op: str, req: str) -> str needs { bs.sys.Host } {
+    match op {
+        "create" => create(req)
+        "build" => build(req)
+        "resources" => resources(req)
+        "code" => code(req)
+        "join" => join(req)
+        _ => bs.json.error("Unknown builder operation")
+    }
+}
+
+// Setup prepares the compiler class archives. One writer runs after the
+// other, so their memory never adds up: first the command-line compilers of
+// module builds, then the build helper.
+fn archive() -> str needs { bs.sys.Host } {
+    let tools = bs.forge_graph.archive()
+    let helper = bs.forge_code.archive()
+    if tools.is_empty() || tools == helper { return helper }
+    if helper.is_empty() { return tools }
+    "${tools}. $helper"
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let op = if args.len() > 0 { args[0].clone() } else { "" }
+        let arg = if args.len() > 1 { args[1].clone() } else { "" }
+        // These have no request on stdin.
+        if op == "forge-helper" {
+            say(bs.forge_helper.launch(arg))
+            return 1
+        }
+        if op == "module" { return bs.forge_graph.work(arg).to_u8() }
+        if op == "forge-archive" {
+            let error = archive()
+            say(error)
+            return if error.is_empty() { 0 } else { 1 }
+        }
+        let req = bs.json.read()
+        say(if bs.json.valid(req) { route(op, req) } else { bs.json.error("Invalid request") })
+        0
+    }
+}

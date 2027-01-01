@@ -1,0 +1,382 @@
+// The code stage in the helper JVM: Kotlin through the Build Tools API with
+// incremental compilation, javac, and D8 one class at a time. One request
+// replaces three JVM starts. See docs/kotlin-builds.md.
+// state: 0 compiled, 1 the sources do not compile, 2 use the command-line tools.
+namespace bs.forge_code
+
+pub struct Result {
+    pub state: i32
+    pub text: str
+}
+
+fn skip(reason: str) -> Result { Result { state:2, text:reason.clone() } }
+
+fn folder(name: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let dir = bs.sys.join(data, "forge-code")
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { return "" }
+    let path = bs.sys.join(dir, name)
+    if bs.sys.is_link(path) || !bs.scaffold.printable(path) || path.contains("\n") { return "" }
+    path
+}
+
+// Everything kept between builds of one project: classes, the incremental
+// caches of the Kotlin compiler and one DEX file per class.
+pub fn state_dir(root: str) -> str needs { bs.sys.Host } {
+    let name = bs.artifact_digest.hash(root)
+    if name.len() != 64 { return "" }
+    folder(name)
+}
+
+fn push(mut lines: Vec<str>, key: str, value: str) { lines.push("$key=$value") }
+
+fn push_all(mut lines: Vec<str>, key: str, values: [str]) {
+    for i in 0..values.len() {
+        push(mut lines, key, values[i])
+    }
+}
+
+fn split(mut lines: Vec<str>, key: str, list: str) {
+    let start: u64 = 0
+    let size = list.len()
+    while start < size {
+        let end = bs.scaffold.find(list, start, ":")
+        if end > start { push(mut lines, key, bs.sys.slice(list, start, end)) }
+        start = end + 1
+    }
+}
+
+// Libraries dexed once for every project that uses the same jars and tools.
+fn library_dex(libs: [str], d8: str) -> str needs { bs.sys.Host } {
+    let all = bs.mem.new(2048)
+    bs.mem.put(mut all, "library-dex-debug-min23-v1\n")
+    bs.mem.put(mut all, bs.forge_helper.stat_id(d8))
+    bs.mem.push(mut all, 10)
+    bs.mem.put(mut all, bs.forge_helper.stat_id(bs.apk.platform()))
+    bs.mem.push(mut all, 10)
+    for i in 0..libs.len() {
+        let id = bs.forge_helper.stat_id(libs[i])
+        if id.is_empty() { return "" }
+        bs.mem.put(mut all, id)
+        bs.mem.push(mut all, 10)
+    }
+    let name = bs.artifact_digest.hash(bs.mem.text(all))
+    if name.len() != 64 { return "" }
+    let dir = folder("libraries")
+    if dir.is_empty() || !bs.sys.mkdirs(dir) { return "" }
+    bs.sys.join(dir, name)
+}
+
+// Waits for a helper that is still starting. The first start after an
+// update also compiles the helper itself.
+fn ask(lines: [str]) -> bs.forge_helper.Reply needs { bs.sys.Host } {
+    let id = bs.forge_helper.id()
+    let end = bs.sys.now_ms() + 20000
+    let started = false
+    let again: i64 = 0
+    loop {
+        let reply = bs.forge_helper.request(lines, id, 600000)
+        if reply.state != 2 || bs.sys.now_ms() >= end { return reply }
+        // A helper that is still leaving holds the start lock for a moment.
+        if !started || bs.sys.now_ms() >= again {
+            bs.forge_helper.start_code()
+            started = true
+            again = bs.sys.now_ms() + 40
+        }
+        bs.sys.sleep_ms(20)
+    }
+    bs.forge_helper.Reply { state:2, text:"" }
+}
+
+// The compiler Studio installs: the Build Tools API and the compiler jars.
+fn compiler(mut lines: Vec<str>) -> bool needs { bs.sys.Host } {
+    let tools = bs.forge_helper.kotlin_tools()
+    if tools.len() != 4 { return false }
+    push(mut lines, "kapi", tools[0])
+    push(mut lines, "kapi", bs.sys.env("BS_KOTLIN_STDLIB"))
+    push(mut lines, "kimpl", tools[1])
+    push(mut lines, "kimpl", tools[2])
+    push(mut lines, "kimpl", tools[3])
+    split(mut lines, "kimpl", bs.sys.env("BS_KOTLIN_CP"))
+    true
+}
+
+// Setup calls this through `builder forge-archive`. A small project is
+// compiled in a JVM of its own, which leaves the class data archive that later
+// build helpers map. It takes about 600 MiB for a few seconds, so it never
+// runs during a build and not on a machine with under 2 GiB to spare.
+pub fn archive() -> str needs { bs.sys.Host } {
+    if !bs.forge_helper.enabled() { return "Build helper is turned off" }
+    let classes = bs.forge_helper.archive("classes")
+    if !classes.is_empty() { return classes }
+    if bs.sys.env("BS_FORGE_ARCHIVE") == "0" { return "Class archive is turned off" }
+    if bs.forge_helper.available_mb() < 2048 { return "Under 2 GiB of memory is free" }
+    let d8 = bs.forge_helper.d8_jar()
+    let base = folder("")
+    let boot = bs.apk.platform()
+    if d8.is_empty() || base.is_empty() || boot.is_empty() { return "Build tools are incomplete" }
+    let dir = bs.apk.temp(base)
+    if dir.is_empty() { return "Cannot stage the training project" }
+    let kotlin = bs.sys.join(dir, "src/kotlin/train")
+    let java = bs.sys.join(dir, "src/java/train")
+    let lines: Vec<str> = ["compile"]
+    push(mut lines, "state", bs.sys.join(dir, "state"))
+    push(mut lines, "work", bs.sys.join(dir, "work"))
+    push(mut lines, "root", dir)
+    push(mut lines, "snap", bs.sys.join(dir, "snap"))
+    push(mut lines, "stamp", bs.forge_helper.id())
+    let error = "Cannot stage the training project"
+    if compiler(mut lines) && bs.sys.mkdirs(kotlin) && bs.sys.mkdirs(java) && bs.sys.mkdirs(bs.sys.join(dir, "work")) &&
+       bs.sys.mkdirs(bs.sys.join(dir, "snap")) &&
+       bs.sys.write(bs.sys.join(kotlin, "Train.kt"), "package train\n\nimport android.app.Activity\nimport android.os.Bundle\nimport android.widget.Button\nimport android.widget.TextView\n\ninterface Shape { val area: Double; fun name(): String = this::class.java.simpleName }\ndata class Box(val w: Double, val h: Double) : Shape { override val area get() = w * h }\nsealed class State { object Idle : State(); data class Running(val left: Int) : State() }\nenum class Mode(val label: String) { FOCUS(\"Focus\"), REST(\"Rest\") }\nfun <T : Comparable<T>> largest(items: List<T>): T? = items.maxOrNull()\nfun describe(state: State): String = when (state) { is State.Idle -> \"idle\"; is State.Running -> \"$${state.left} s\" }\nclass Counter(private var value: Int = 0) { val listeners = mutableListOf<(Int) -> Unit>(); fun add(n: Int) { value += n; listeners.forEach { it(value) } } }\nclass Main : Activity() {\n    private var state: State = State.Idle\n    private val counter by lazy { Counter() }\n    override fun onCreate(saved: Bundle?) {\n        super.onCreate(saved)\n        val label = TextView(this)\n        val button = Button(this).apply { text = Mode.FOCUS.label }\n        counter.listeners += { n -> label.text = Util.pad(n) + describe(state) }\n        button.setOnClickListener { state = State.Running(largest(listOf(1, 2, 3)) ?: 0); counter.add(1) }\n        val boxes = (1..3).map { Box(it.toDouble(), 2.0) }.filter { it.area > 2 }.sortedBy { it.area }\n        label.text = boxes.joinToString { it.name() }\n        setContentView(button)\n    }\n}\n") &&
+       bs.sys.write(bs.sys.join(java, "Util.java"), "package train;\n\npublic final class Util {\n    public static String pad(int n) { return String.format(\"%03d \", n); }\n}\n") {
+        push(mut lines, "kt", bs.sys.join(kotlin, "Train.kt"))
+        push(mut lines, "jroot", bs.sys.join(dir, "src/java"))
+        push(mut lines, "jroot", bs.sys.join(dir, "src/kotlin"))
+        push(mut lines, "java", bs.sys.join(java, "Util.java"))
+        push(mut lines, "boot", boot)
+        push(mut lines, "cp", bs.sys.env("BS_KOTLIN_STDLIB"))
+        push(mut lines, "d8", d8)
+        let text = ""
+        for i in 0..lines.len() {
+            text = "$text${lines[i]}\n"
+        }
+        let request = bs.sys.join(dir, "request")
+        if bs.sys.write(request, text) { error = bs.forge_helper.archive(request) }
+    }
+    bs.apk.cleanup(dir)
+    error
+}
+
+// java: project Java sources. generated: a directory of generated Java
+// sources, or "". libs: jars on the class path that also go into the APK.
+pub fn build(root: str, src: str, work: str, java: [str], kt: [str], generated: str,
+             libs: [str], clean: bool) -> Result needs { bs.sys.Host } {
+    if !bs.forge_helper.enabled() || bs.sys.env("BS_FORGE_CODE") == "0" { return skip("") }
+    if !bs.sys.env("JAVA_TOOL_OPTIONS").is_empty() || !bs.sys.env("JDK_JAVA_OPTIONS").is_empty() ||
+       !bs.sys.env("_JAVA_OPTIONS").is_empty() { return skip("") }
+    let d8 = bs.forge_helper.d8_jar()
+    let state = state_dir(root)
+    let snapshots = folder("snapshots")
+    if d8.is_empty() || state.is_empty() || snapshots.is_empty() { return skip("") }
+    let lines: Vec<str> = ["compile"]
+    push(mut lines, "state", state)
+    push(mut lines, "work", work)
+    push(mut lines, "root", root)
+    push(mut lines, "snap", snapshots)
+    push(mut lines, "stamp", bs.forge_helper.id())
+    if clean { lines.push("clean=1") }
+    if !generated.is_empty() { push(mut lines, "gen", generated) }
+    if kt.len() > 0 {
+        if !compiler(mut lines) { return skip("Install the Kotlin tools again in Setup for faster rebuilds.\n") }
+        push_all(mut lines, "kt", kt)
+        push(mut lines, "jroot", bs.sys.join(src, "java"))
+        push(mut lines, "jroot", bs.sys.join(src, "kotlin"))
+    }
+    push_all(mut lines, "java", java)
+    push(mut lines, "boot", bs.apk.platform())
+    push_all(mut lines, "cp", libs)
+    push(mut lines, "d8", d8)
+    if libs.len() > 0 {
+        let cache = library_dex(libs, d8)
+        if cache.is_empty() { return skip("") }
+        push(mut lines, "libdex", cache)
+        push_all(mut lines, "lib", libs)
+    }
+    let reply = ask(lines)
+    if reply.state == 0 { return Result { state:0, text:reply.text } }
+    if reply.state == 1 && !reply.text.starts_with("helper: ") && !reply.text.starts_with("Needs a whole-program DEX pass") {
+        return Result { state:1, text:bs.scaffold.trim(reply.text).to_owned() }
+    }
+    // The command-line tools write the same files from the start.
+    bs.sys.remove(bs.sys.join(work, "dex.zip"))
+    for i in 1..100 {
+        let name = if i == 1 { "classes.dex" } else { "classes${i}.dex" }
+        if !bs.sys.remove(bs.sys.join(work, name)) { break }
+    }
+    if reply.state == 1 { return skip("Build helper: ${bs.scaffold.trim(reply.text)}\n") }
+    skip("Build helper unavailable. Using the command-line compilers.\n")
+}
+
+fn usable(text: str) -> bool { !text.is_empty() && bs.scaffold.printable(text) && !text.contains("\n") }
+
+// Copies a JSON array of strings. Paths must be absolute.
+fn strings(array: str, paths: bool, mut out: Vec<str>) -> bool {
+    if array.is_empty() { return true }
+    if !array.starts_with("[") { return false }
+    let i: u64 = 0
+    loop {
+        let item = bs.json.at(array, i)
+        if item.is_empty() { break }
+        let text = bs.json.unquote(item)
+        if !item.starts_with("\"") || !usable(text) || (paths && !text.starts_with("/")) { return false }
+        out.push(text)
+        i += 1
+    }
+    true
+}
+
+fn kotlin_file(name: str) -> str needs { bs.sys.Host } {
+    let file = bs.sys.join(bs.sys.parent(bs.sys.env("BS_KOTLIN_STDLIB")), "$name-2.1.21.jar")
+    if bs.sys.is_file(file) && !bs.sys.is_link(file) { return file }
+    ""
+}
+
+// Compiler plugins by name are the ones Studio installs for its compiler.
+// A project on another compiler version names the jar itself.
+fn plugin(name: str) -> str needs { bs.sys.Host } {
+    if name.starts_with("/") { return if bs.sys.is_file(name) { name.clone() } else { "" } }
+    if name == "compose" { return kotlin_file("kotlin-compose-compiler-plugin-embeddable") }
+    if name == "serialization" { return kotlin_file("kotlin-serialization-compiler-plugin-embeddable") }
+    if name == "parcelize" { return kotlin_file("kotlin-parcelize-compiler") }
+    ""
+}
+
+// KSP 2.1.21-2.0.2 as Studio installs it, with the Kotlin runtime it needs.
+fn ksp_tool(mut lines: Vec<str>) -> bool needs { bs.sys.Host } {
+    let dir = bs.sys.join(bs.sys.env("BS_DATA"), "ksp/2.1.21-2.0.2")
+    let stdlib = bs.sys.env("BS_KOTLIN_STDLIB")
+    let names: Vec<str> = ["symbol-processing-aa-embeddable", "symbol-processing-api", "symbol-processing-common-deps"]
+    for i in 0..names.len() {
+        let file = bs.sys.join(dir, "${names[i]}-2.1.21-2.0.2.jar")
+        if !bs.sys.is_file(file) || bs.sys.is_link(file) { return false }
+        push(mut lines, "ksp", file)
+    }
+    let coroutines = bs.sys.join(bs.sys.parent(stdlib), "kotlinx-coroutines-core-jvm-1.8.0.jar")
+    if !bs.sys.is_file(stdlib) || !bs.sys.is_file(coroutines) { return false }
+    push(mut lines, "ksp", stdlib)
+    push(mut lines, "ksp", coroutines)
+    true
+}
+
+fn options(object: str, key: str, mut lines: Vec<str>) -> bool {
+    if object.is_empty() { return true }
+    if !bs.json.is_object(object) { return false }
+    let names = bs.json.keys(object)
+    for i in 0..names.len() {
+        let value = bs.json.get(object, names[i])
+        if !usable(names[i]) || names[i].contains("=") || names[i].contains(":") || value.contains("\n") || value.contains(":") ||
+           !bs.scaffold.printable(value) { return false }
+        push(mut lines, key, "${names[i]}=$value")
+    }
+    true
+}
+
+// One module from a model: sources, class path, compiler plugins and
+// annotation processors. Classes land in out/classes/kotlin and
+// out/classes/java. Returns "" or what is wrong.
+pub fn model(model: str, out: str, mut log: str) -> str needs { bs.sys.Host } {
+    if !bs.forge_helper.enabled() { return "Compiling from a model needs the build helper" }
+    if !usable(out) || bs.sys.is_link(out) || !bs.sys.mkdirs(out) { return "Cannot use the output directory" }
+    let snapshots = folder("snapshots")
+    if snapshots.is_empty() { return "Cannot use the Studio data directory" }
+    let sources: Vec<str> = []
+    let classpath: Vec<str> = []
+    let plugins: Vec<str> = []
+    let plugin_options: Vec<str> = []
+    let kotlin_args: Vec<str> = []
+    let java_args: Vec<str> = []
+    if !strings(bs.json.field(model, "sources"), true, mut sources) || !strings(bs.json.field(model, "classpath"), true, mut classpath) ||
+       !strings(bs.json.field(model, "plugins"), false, mut plugins) || !strings(bs.json.field(model, "pluginOptions"), false, mut plugin_options) ||
+       !strings(bs.json.field(model, "kotlinArgs"), false, mut kotlin_args) || !strings(bs.json.field(model, "javaArgs"), false, mut java_args) {
+        return "Expected arrays of strings with absolute paths in the model"
+    }
+    let lines: Vec<str> = ["compile"]
+    push(mut lines, "state", out)
+    push(mut lines, "work", out)
+    push(mut lines, "snap", snapshots)
+    push(mut lines, "stamp", bs.forge_helper.id())
+    let root = bs.json.get(model, "root")
+    push(mut lines, "root", if usable(root) && root.starts_with("/") { root } else { bs.sys.env("BS_PROJECT") })
+    if bs.json.boolval(model, "clean") { lines.push("clean=1") }
+    let name = bs.json.get(model, "name")
+    if usable(name) { push(mut lines, "module", name) }
+    let target = bs.json.get(model, "jvmTarget")
+    if usable(target) { push(mut lines, "target", target) }
+    let language = bs.json.get(model, "languageVersion")
+    if usable(language) { push(mut lines, "language", language) }
+    let platform = bs.json.get(model, "platform")
+    push(mut lines, "boot", if usable(platform) && platform.starts_with("/") { platform } else { bs.apk.platform() })
+
+    // Directories are source roots. Files are taken as they are.
+    let kotlin = false
+    let i: u64 = 0
+    while i < sources.len() {
+        let files: Vec<str> = []
+        if bs.sys.is_dir(sources[i]) {
+            if !bs.apk.gather(sources[i], "", mut files, 0) { return "Unsupported symlink or path under ${sources[i]}" }
+            push(mut lines, "jroot", sources[i])
+        } else if bs.sys.is_file(sources[i]) { files.push(sources[i].clone()) }
+        for j in 0..files.len() {
+            if files[j].ends_with(".kt") { push(mut lines, "kt", files[j]); kotlin = true }
+            if files[j].ends_with(".java") { push(mut lines, "java", files[j]) }
+        }
+        i += 1
+    }
+    push_all(mut lines, "cp", classpath)
+    push_all(mut lines, "karg", kotlin_args)
+    push_all(mut lines, "jarg", java_args)
+    i = 0
+    while i < plugin_options.len() {
+        lines.push("karg=-P")
+        push(mut lines, "karg", plugin_options[i])
+        i += 1
+    }
+    i = 0
+    while i < plugins.len() {
+        let jar = plugin(plugins[i])
+        if jar.is_empty() { return "Compiler plugin not installed: ${plugins[i]}. Install the Kotlin tools in Setup." }
+        push(mut lines, "plugin", jar)
+        i += 1
+    }
+    let ksp = bs.json.field(model, "ksp")
+    let kapt = bs.json.field(model, "kapt")
+    if kotlin || bs.json.is_object(kapt) {
+        // A project may bring the compiler of its own Kotlin version.
+        let own = bs.json.field(model, "compiler")
+        if bs.json.is_object(own) {
+            let api: Vec<str> = []
+            let jars: Vec<str> = []
+            if !strings(bs.json.field(own, "api"), true, mut api) || !strings(bs.json.field(own, "jars"), true, mut jars) ||
+               api.len() == 0 || jars.len() == 0 { return "Expected compiler.api and compiler.jars" }
+            push_all(mut lines, "kapi", api)
+            push_all(mut lines, "kimpl", jars)
+        } else if !compiler(mut lines) { return "Install the Kotlin tools in Setup" }
+    }
+    if bs.json.is_object(ksp) {
+        let processors: Vec<str> = []
+        let tool: Vec<str> = []
+        if !strings(bs.json.field(ksp, "processors"), true, mut processors) || processors.len() == 0 ||
+           !strings(bs.json.field(ksp, "tool"), true, mut tool) || !options(bs.json.field(ksp, "options"), "kspopt", mut lines) {
+            return "Expected ksp.processors and plain ksp.options"
+        }
+        if tool.len() > 0 { push_all(mut lines, "ksp", tool) }
+        else if !ksp_tool(mut lines) { return "KSP is not installed. Install annotation processing in Setup." }
+        push_all(mut lines, "kspproc", processors)
+        let heap = bs.sys.env("BS_FORGE_KSP_HEAP_MB")
+        if usable(heap) { push(mut lines, "kspheap", heap) }
+    }
+    if bs.json.is_object(kapt) {
+        let processors: Vec<str> = []
+        let tool = kotlin_file("kotlin-annotation-processing-embeddable")
+        let given = bs.json.get(kapt, "tool")
+        if !strings(bs.json.field(kapt, "processors"), true, mut processors) || processors.len() == 0 ||
+           !options(bs.json.field(kapt, "options"), "kaptopt", mut lines) { return "Expected kapt.processors and plain kapt.options" }
+        if usable(given) && given.starts_with("/") { push(mut lines, "kapt", given) }
+        else if !tool.is_empty() { push(mut lines, "kapt", tool) }
+        else { return "kapt is not installed. Install annotation processing in Setup." }
+        push_all(mut lines, "kaptproc", processors)
+    }
+    if bs.json.boolval(model, "dex") {
+        let d8 = bs.forge_helper.d8_jar()
+        if d8.is_empty() { return "D8 is not installed" }
+        push(mut lines, "d8", d8)
+        let min = bs.json.get(model, "minSdk")
+        if usable(min) { push(mut lines, "min", min) }
+    }
+    let reply = ask(lines)
+    if reply.state == 0 { log.push(reply.text); return "" }
+    if reply.state == 1 { return bs.scaffold.trim(reply.text).to_owned() }
+    "The build helper did not start. Check that a JDK is installed."
+}

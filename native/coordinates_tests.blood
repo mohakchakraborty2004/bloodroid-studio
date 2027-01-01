@@ -1,0 +1,16 @@
+namespace bs.coordinates
+
+test "UTF-16 positions in both directions" {
+    let text: [u8] = "a🌻é\nb🌻c\n\nd"
+    let c = origin()
+    for end in [0u64, 5, 7, 8, 13, 14, 15, 16, 17, 16, 14, 13, 9, 8, 7, 5, 1, 0, 17, 0] {
+        advance(mut c, text, end)
+        let whole = origin()
+        advance(mut whole, text, end)
+        assert c.byte == whole.byte && c.units == whole.units && c.line == whole.line && c.column == whole.column
+    }
+    advance(mut c, text, 13)
+    let out = ""
+    position(mut out, c)
+    assert out == "\"line\":2,\"column\":4" && c.units == 8
+}

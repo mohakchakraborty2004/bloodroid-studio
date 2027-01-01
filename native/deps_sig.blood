@@ -1,0 +1,392 @@
+// Library signature index for type-aware completion. One text file per
+// library JAR, built once and shared by every project that uses the JAR:
+//   $BS_DATA/sig-v1/<SHA-256 of the JAR>[-<n>].sig
+// Lines are tab-separated, strings escape \t \n \r \\ and \xHH:
+//   bloodroid-signatures 1
+//   C <access> <name> <super> <interfaces,> <generic signature>
+//   K <field> <values...>        kotlin.Metadata of the class above (k, mv, d1, d2, xi, xs, pn)
+//   F <access> <name> <descriptor> <generic signature>
+//   M <access> <name> <descriptor> <generic signature>
+// Only public classes and their public and protected members are listed.
+// Classes are streamed through a sliding window, so memory does not grow
+// with the size of a library.
+namespace bs.deps_sig
+
+pub struct Sigs { pub jars: Vec<str>, pub names: Vec<str>, pub outs: Vec<str> }
+
+pub fn sigs() -> Sigs {
+    let jars: Vec<str> = []
+    let names: Vec<str> = []
+    let outs: Vec<str> = []
+    Sigs { jars: jars, names: names, outs: outs }
+}
+
+pub fn add(mut s: Sigs, jar: str, identity: str) {
+    for i in 0..s.jars.len() {
+        if s.jars[i] == jar { return }
+    }
+    s.jars.push(jar.clone())
+    s.names.push(identity.clone())
+}
+
+struct Reader { buf: std.bytes.Bytes, fd: i32, base: u64, bad: bool, cp: Vec<u64>, cn: u64, op: std.bytes.Bytes, ofd: i32, sig: u64, notes: u64 }
+
+// Make the first `end` bytes of the current class available.
+fn need(mut r: Reader, end: u64) -> bool needs { bs.sys.Host } {
+    if r.buf.len() >= r.base + end { return true }
+    refill(mut r, end)
+}
+
+fn refill(mut r: Reader, end: u64) -> bool needs { bs.sys.Host } {
+    while r.buf.len() < r.base + end {
+        if r.base > 1048576 {
+            bs.mem.shift(mut r.buf, r.base)
+            r.base = 0
+        }
+        // Refuse oversized classes before growing the buffer.
+        if r.buf.len() > 33554432 { r.bad = true; return false }
+        if bs.mem.fill(mut r.buf, r.fd, 262144) <= 0 { return false }
+    }
+    true
+}
+
+fn u1(mut r: Reader, at: u64) -> u64 needs { bs.sys.Host } {
+    if !need(mut r, at + 1) { r.bad = true; return 0 }
+    bs.mem.byte(r.buf, r.base + at).to_u64()
+}
+fn u2(mut r: Reader, at: u64) -> u64 needs { bs.sys.Host } {
+    if !need(mut r, at + 2) { r.bad = true; return 0 }
+    (bs.mem.byte(r.buf, r.base + at).to_u64()) * 256 + (bs.mem.byte(r.buf, r.base + at + 1).to_u64())
+}
+fn u4(mut r: Reader, at: u64) -> u64 needs { bs.sys.Host } { u2(mut r, at) * 65536 + u2(mut r, at + 2) }
+
+fn hex(c: u64) -> u8 { if c < 10 { (48 + c).to_u8() } else { (87 + c).to_u8() } }
+
+fn flush(mut r: Reader) needs { bs.sys.Host } {
+    if !bs.mem.flush(r.ofd, r.op) { r.bad = true }
+    r.op.clear()
+}
+
+fn byte(mut r: Reader, c: u64) needs { bs.sys.Host } {
+    if r.op.len() >= 1048576 { flush(mut r) }
+    bs.mem.push(mut r.op, c.to_u8())
+}
+
+fn word(mut r: Reader, s: str) {
+    bs.mem.put(mut r.op, s)
+}
+
+fn number(mut r: Reader, value: u64) needs { bs.sys.Host } {
+    if value >= 10 { number(mut r, value / 10) }
+    byte(mut r, 48 + value % 10)
+}
+
+// Append a UTF-8 constant, escaped.
+fn utf(mut r: Reader, index: u64) needs { bs.sys.Host } {
+    if index == 0 || index >= r.cn { return }
+    let at = r.cp[index]
+    if at == 0 || u1(mut r, at) != 1 { return }
+    let n = u2(mut r, at + 1)
+    if !need(mut r, at + 3 + n) { r.bad = true; return }
+    for i in 0..n {
+        let c = bs.mem.byte(r.buf, r.base + at + 3 + i).to_u64()
+        if c == 9 { word(mut r, "\\t") }
+        else if c == 10 { word(mut r, "\\n") }
+        else if c == 13 { word(mut r, "\\r") }
+        else if c == 92 { word(mut r, "\\\\") }
+        else if c < 32 {
+            word(mut r, "\\x")
+            byte(mut r, hex(c / 16).to_u64())
+            byte(mut r, hex(c % 16).to_u64())
+        } else { byte(mut r, c) }
+    }
+}
+
+fn named(mut r: Reader, index: u64, word: str) -> bool needs { bs.sys.Host } {
+    if index == 0 || index >= r.cn { return false }
+    let at = r.cp[index]
+    if at == 0 || u1(mut r, at) != 1 { return false }
+    let n = u2(mut r, at + 1)
+    if !need(mut r, at + 3 + n) { return false }
+    n == word.len() && bs.mem.at(r.buf, r.base + at + 3, word)
+}
+
+// The name of a class constant.
+fn class_name(mut r: Reader, index: u64) needs { bs.sys.Host } {
+    if index == 0 || index >= r.cn { return }
+    let at = r.cp[index]
+    if at == 0 || u1(mut r, at) != 7 { return }
+    let inner = u2(mut r, at + 1)
+    utf(mut r, inner)
+}
+
+// Skip an attribute table. Remembers a Signature and visible annotations.
+fn attributes(mut r: Reader, at: u64) -> u64 needs { bs.sys.Host } {
+    r.sig = 0
+    r.notes = 0
+    let count = u2(mut r, at)
+    let p = at + 2
+    let i: u64 = 0
+    while i < count && !r.bad {
+        let name = u2(mut r, p)
+        let size = u4(mut r, p + 2)
+        if named(mut r, name, "Signature") { r.sig = u2(mut r, p + 6) }
+        else if named(mut r, name, "RuntimeVisibleAnnotations") { r.notes = p + 6 }
+        p += 6 + size
+        i += 1
+    }
+    p
+}
+
+// One annotation value. Writes integers and strings when asked to.
+fn value(mut r: Reader, at: u64, emit: bool, depth: u64) -> u64 needs { bs.sys.Host } {
+    if depth > 8 { r.bad = true; return at }
+    let tag = u1(mut r, at)
+    if tag == 101 { return at + 5 }
+    if tag == 64 { return annotation(mut r, at + 1, depth + 1) }
+    if tag == 91 {
+        let count = u2(mut r, at + 1)
+        let p = at + 3
+        let i: u64 = 0
+        while i < count && !r.bad {
+            p = value(mut r, p, emit, depth + 1)
+            i += 1
+        }
+        return p
+    }
+    if emit {
+        let index = u2(mut r, at + 1)
+        byte(mut r, 9)
+        if tag == 115 { utf(mut r, index) }
+        else if index > 0 && index < r.cn && r.cp[index] != 0 && u1(mut r, r.cp[index]) == 3 {
+            let constant = u4(mut r, r.cp[index] + 1)
+            number(mut r, constant)
+        }
+    }
+    at + 3
+}
+
+fn annotation(mut r: Reader, at: u64, depth: u64) -> u64 needs { bs.sys.Host } {
+    let kind = u2(mut r, at)
+    let pairs = u2(mut r, at + 2)
+    let kotlin = depth == 0 && named(mut r, kind, "Lkotlin/Metadata;")
+    let p = at + 4
+    let i: u64 = 0
+    while i < pairs && !r.bad {
+        let name = u2(mut r, p)
+        if kotlin {
+            word(mut r, "K\t")
+            utf(mut r, name)
+        }
+        p = value(mut r, p + 2, kotlin, depth + 1)
+        if kotlin { byte(mut r, 10) }
+        i += 1
+    }
+    p
+}
+
+// Fields or methods. Returns the position after the table.
+fn members(mut r: Reader, at: u64, letter: u8, emit: bool) -> u64 needs { bs.sys.Host } {
+    let count = u2(mut r, at)
+    let p = at + 2
+    let i: u64 = 0
+    while i < count && !r.bad {
+        let access = u2(mut r, p)
+        let name = u2(mut r, p + 2)
+        let descriptor = u2(mut r, p + 4)
+        p = attributes(mut r, p + 6)
+        // Public or protected, and not compiler-generated.
+        if emit && (access & 5) != 0 && (access & 4096) == 0 {
+            byte(mut r, letter.to_u64())
+            byte(mut r, 9)
+            number(mut r, access)
+            byte(mut r, 9)
+            utf(mut r, name)
+            byte(mut r, 9)
+            utf(mut r, descriptor)
+            byte(mut r, 9)
+            let generic = r.sig
+            utf(mut r, generic)
+            byte(mut r, 10)
+        }
+        i += 1
+    }
+    p
+}
+
+fn slot(mut r: Reader, at: u64) {
+    if r.cn < r.cp.len() { r.cp[r.cn] = at } else { r.cp.push(at) }
+    r.cn += 1
+}
+
+// One class from the stream. False at the end or on damage.
+fn one(mut r: Reader) -> bool needs { bs.sys.Host } {
+    if !need(mut r, 10) { return false }
+    if u4(mut r, 0) != 3405691582 { r.bad = true; return false }
+    let constants = u2(mut r, 8)
+    r.cn = 0
+    slot(mut r, 0)
+    let p: u64 = 10
+    let i: u64 = 1
+    while i < constants && !r.bad {
+        let tag = u1(mut r, p)
+        slot(mut r, p)
+        if tag == 1 { p += 3 + u2(mut r, p + 1) }
+        else if tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18 { p += 5 }
+        else if tag == 5 || tag == 6 {
+            p += 9
+            slot(mut r, 0)
+            i += 1
+        }
+        else if tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20 { p += 3 }
+        else if tag == 15 { p += 4 }
+        else { r.bad = true }
+        i += 1
+    }
+    if r.bad { return false }
+    let access = u2(mut r, p)
+    let own = u2(mut r, p + 2)
+    let parent = u2(mut r, p + 4)
+    let interfaces = u2(mut r, p + 6)
+    let table = p + 8
+    let fields = table + interfaces * 2
+    // First find the class attributes, which follow the members.
+    let methods = members(mut r, fields, 70, false)
+    let tail = members(mut r, methods, 77, false)
+    let end = attributes(mut r, tail)
+    if r.bad || !need(mut r, end) { r.bad = true; return false }
+    let listed = (access & 1) != 0 && (access & 4096) == 0 && !named(mut r, u2(mut r, r.cp[own] + 1), "module-info")
+    if listed {
+        let generic = r.sig
+        let notes = r.notes
+        word(mut r, "C\t")
+        number(mut r, access)
+        byte(mut r, 9)
+        class_name(mut r, own)
+        byte(mut r, 9)
+        class_name(mut r, parent)
+        byte(mut r, 9)
+        for k in 0..interfaces {
+            if k > 0 { byte(mut r, 44) }
+            let entry = u2(mut r, table + k * 2)
+            class_name(mut r, entry)
+        }
+        byte(mut r, 9)
+        utf(mut r, generic)
+        byte(mut r, 10)
+        if notes != 0 {
+            let count = u2(mut r, notes)
+            let q = notes + 2
+            let n: u64 = 0
+            while n < count && !r.bad {
+                q = annotation(mut r, q, 0)
+                n += 1
+            }
+        }
+        members(mut r, fields, 70, true)
+        members(mut r, methods, 77, true)
+    }
+    r.base += end
+    !r.bad
+}
+
+// Index the class stream of one JAR into `out`. False when it is damaged.
+// The reader's buffers are reused for every JAR of a run.
+fn index(mut r: Reader, stream: str, out: str) -> bool needs { bs.sys.Host } {
+    let fd = bs.mem.source(stream)
+    let ofd = bs.mem.create(out)
+    if fd < 0 || ofd < 0 {
+        bs.mem.close(fd)
+        bs.mem.close(ofd)
+        return false
+    }
+    r.fd = fd
+    r.ofd = ofd
+    r.base = 0
+    r.bad = false
+    r.buf.clear()
+    r.op.clear()
+    word(mut r, "bloodroid-signatures 1\n")
+    while one(mut r) { }
+    flush(mut r)
+    bs.mem.close(fd)
+    bs.mem.close(ofd)
+    !r.bad
+}
+
+// Index one class stream. This is the whole work of `deps index`.
+pub fn single(stream: str, out: str) -> bool needs { bs.sys.Host } {
+    let cp: Vec<u64> = []
+    let staging = bs.mem.new(1048640)
+    let r = Reader { buf: bs.mem.new(2097152), fd: -1, base: 0, bad: false, cp: cp, cn: 0, op: staging, ofd: -1, sig: 0, notes: 0 }
+    index(mut r, stream, out)
+}
+
+// Build what is missing. A JAR that cannot be indexed has no entry and does
+// not fail the build: completion is then simply unavailable for it.
+pub fn run(mut w: bs.deps_data.World, mut s: Sigs) -> bool needs { bs.sys.Host } {
+    let root = bs.sys.join(bs.sys.parent(w.dir), "sig-v1")
+    if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { bs.deps_data.fail(mut w, "unsafe or unavailable signature cache"); return false }
+    let work = ""
+    for i in 0..s.jars.len() {
+        let out = bs.sys.join(root, "${s.names[i]}.sig")
+        if bs.sys.is_link(out) { bs.deps_data.fail(mut w, "unsafe signature cache entry ${out}"); return false }
+        s.outs.push(out)
+    }
+    // Each library is indexed by a short-lived copy of this program, a few
+    // at a time, so the memory of one library is returned before the next.
+    let exe = bs.sys.join(bs.sys.env("BS_BIN"), "deps")
+    if !bs.sys.is_file(exe) { exe = "/proc/self/exe" }
+    let separate = bs.sys.exists(exe)
+    let next: u64 = 0
+    while next < s.jars.len() && !bs.deps_data.failed(w) {
+        // A few libraries at a time bounds the temporary class streams.
+        let jobs = bs.deps_proc.jobs(4, w.deadline)
+        let batch: Vec<u64> = []
+        while next < s.jars.len() && batch.len() < 4 {
+            if !bs.sys.is_file(s.outs[next]) {
+                if work.is_empty() {
+                    work = bs.deps_proc.temp(root)
+                    if work.is_empty() { bs.deps_data.fail(mut w, "unsafe or unavailable signature cache"); return false }
+                }
+                let args: Vec<str> = ["/usr/bin/unzip", "-p", "-qq", s.jars[next].clone(), "*.class", "-x", "META-INF/*"]
+                bs.deps_proc.stream(mut jobs, args, work, bs.sys.join(work, "${next}.classes"))
+                batch.push(next)
+            }
+            next += 1
+        }
+        bs.deps_proc.finish(mut jobs)
+        let readers = bs.deps_proc.jobs(4, w.deadline)
+        let k: u64 = 0
+        while k < batch.len() && separate {
+            let n = batch[k]
+            let args: Vec<str> = [
+                exe.clone(), "index", bs.sys.join(work, "${n}.classes"),
+                bs.sys.join(work, "${n}.sig")
+            ]
+            bs.deps_proc.stream(mut readers, args, work, bs.sys.join(work, "${n}.log"))
+            k += 1
+        }
+        bs.deps_proc.finish(mut readers)
+        k = 0
+        while k < batch.len() {
+            let n = batch[k]
+            let stream = bs.sys.join(work, "${n}.classes")
+            let stage = bs.sys.join(work, "${n}.sig")
+            let code = bs.deps_proc.code(jobs, k)
+            let read = if separate { bs.deps_proc.code(readers, k) == 0 } else { single(stream, stage) }
+            // unzip reports 11 when a JAR has no classes: an empty index.
+            if (code == 0 || code == 11) && read {
+                if !bs.sys.rename(stage, s.outs[n]) && !bs.sys.is_file(s.outs[n]) { bs.deps_data.fail(mut w, "cannot write signature cache ${s.outs[n]}") }
+            } else {
+                bs.deps_data.note(mut w, "No signature index for ${s.jars[n]}")
+                s.outs[n] = ""
+            }
+            bs.sys.remove(stream)
+            bs.sys.remove(stage)
+            k += 1
+        }
+    }
+    if !work.is_empty() { bs.deps_proc.remove_tree(work) }
+    !bs.deps_data.failed(w)
+}
