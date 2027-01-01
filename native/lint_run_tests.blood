@@ -37,7 +37,9 @@ test "options of the lint block are joined" {
 
 test "only findings of the checked module become problems" {
     let report = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<issues format=\"6\" by=\"lint 31.13.0\">\n\n    <issue\n        id=\"ObsoleteSdkInt\"\n        severity=\"Warning\"\n        message=\"Unnecessary; `SDK_INT` is always &gt;= 21\"\n        category=\"Performance\"\n        summary=\"Obsolete SDK_INT Version Check\"\n        explanation=\"Long &quot;text&quot;\"\n        errorLine1=\"x\">\n        <location\n            file=\"/p/app/src/main/java/A.kt\"\n            line=\"12\"\n            column=\"9\"/>\n    </issue>\n\n    <issue id=\"X\" severity=\"Error\" message=\"other module\" summary=\"s\" explanation=\"e\">\n        <location file=\"/p/lib/src/B.kt\" line=\"1\" column=\"2\"/>\n    </issue>\n\n    <issue id=\"M\" severity=\"Error\" message=\"staged\" summary=\"s\" explanation=\"e\">\n        <location file=\"/s/lint/manifests/_app/AndroidManifest.xml\" line=\"3\" column=\"4\"/>\n    </issue>\n\n    <issue id=\"N\" severity=\"Information\" message=\"no place\" summary=\"s\" explanation=\"e\">\n    </issue>\n\n    <issue id=\"R\" severity=\"Warning\" message=\"relative\" summary=\"s\" explanation=\"e\">\n        <location file=\"build.gradle\"/>\n    </issue>\n</issues>\n"
-    let found = issues(report, "/p", "/p/app", "/s/lint/manifests/_app")
+    let found = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", [])
+    let deps = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", ["/p/lib/"])
+    assert deps.len() == 4 && deps[1].file == "lib/src/B.kt"
     assert found.len() == 3
     assert found[0].id == "ObsoleteSdkInt" && found[0].severity == "Warning"
     assert found[0].message == "Unnecessary; `SDK_INT` is always >= 21"
@@ -45,8 +47,8 @@ test "only findings of the checked module become problems" {
     assert found[0].file == "app/src/main/java/A.kt" && found[0].line == 12 && found[0].column == 9
     assert found[1].id == "M" && found[1].file == "app/src/main/AndroidManifest.xml" && found[1].line == 3 && found[1].column == 4
     assert found[2].id == "R" && found[2].file == "build.gradle" && found[2].line == 0 && found[2].column == 0
-    assert issues(b"<issues format=\"6\">\n</issues>\n", "/p", "/p/app", "/s").is_empty()
-    assert issues("", "/p", "/p/app", "/s").is_empty()
+    assert issues(b"<issues format=\"6\">\n</issues>\n", "/p", "/p/app", "/s", []).is_empty()
+    assert issues("", "/p", "/p/app", "/s", []).is_empty()
 }
 
 test "a module is described with its sources, libraries and the modules it uses" {
@@ -69,7 +71,7 @@ test "a module is described with its sources, libraries and the modules it uses"
         let .Some(m) = bs.test_json.find(all, "path", ":app") else { fail std.NotFound {} }
         let xml = std.bytes.Bytes.new()
         describe(mut xml, work, std.json.Cursor.new(plan_text), all, m, app)
-        assert std.text.from_utf8_lossy(xml) == "  <module name=\":app\" android=\"true\" library=\"false\" compile-sdk-version=\"android-34\">\n    <src file=\"$app/src/main/java/a/A.java\"/>\n    <resource file=\"$app/src/main/res\"/>\n    <src file=\"$app/src/test/java/T.kt\" test=\"true\"/>\n    <manifest file=\"$work/manifests/_app/AndroidManifest.xml\"/>\n    <classpath jar=\"/c/a&amp;b.jar\"/>\n    <aar file=\"/c/x.aar\" extracted=\"/c/x\"/>\n    <dep module=\":lib\"/>\n    <dep module=\":core\"/>\n  </module>\n  <module name=\":lib\" android=\"true\" library=\"true\">\n    <src file=\"$lib/src/main/kotlin/L.kt\"/>\n    <asset file=\"$lib/src/main/assets\"/>\n    <manifest file=\"$work/manifests/_lib/AndroidManifest.xml\"/>\n  </module>\n  <module name=\":core\" android=\"false\" library=\"true\">\n  </module>\n"
+        assert std.text.from_utf8_lossy(xml) == "  <module name=\":app\" android=\"true\" library=\"false\" compile-sdk-version=\"android-34\">\n    <src file=\"$app/src/main/java/a/A.java\"/>\n    <resource file=\"$app/src/main/res\"/>\n    <src file=\"$app/src/test/java/T.kt\" test=\"true\"/>\n    <manifest file=\"$work/manifests/_app/AndroidManifest.xml\"/>\n    <classpath jar=\"/c/a&amp;b.jar\"/>\n    <aar file=\"/c/x.aar\" extracted=\"/c/x\"/>\n    <dep module=\":lib\"/>\n    <src file=\"$lib/src/main/kotlin/L.kt\"/>\n    <dep module=\":core\"/>\n  </module>\n  <module name=\":lib\" android=\"true\" library=\"true\">\n    <manifest file=\"$work/manifests/_lib/AndroidManifest.xml\"/>\n  </module>\n  <module name=\":core\" android=\"false\" library=\"true\">\n  </module>\n"
         assert std.bytes.eq(bs.sys.read("$work/manifests/_app/AndroidManifest.xml", 4096),
             "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" android:versionCode=\"1\" android:versionName=\"1\" package=\"x\"><uses-sdk android:minSdkVersion=\"21\"/><application/></manifest>")
         assert std.bytes.eq(bs.sys.read("$work/manifests/_lib/AndroidManifest.xml", 4096),
@@ -87,7 +89,7 @@ test "incomplete reports and internal errors cannot clear diagnostics" {
             </issue>
         </issues>
         """
-    let found = issues(report, "/p", "/p/app", "/s")
+    let found = issues(report, "/p", "/p/app", "/s", [])
     assert found.len() == 2 && found[1].file == "build.gradle"
     assert report_error(report, found).contains("Kotlin analysis failed")
     assert !report_error("<issues>", []).is_empty()

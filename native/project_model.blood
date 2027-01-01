@@ -667,7 +667,7 @@ fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from:
 // The bytes that decide whether a cached model is still valid.
 pub fn fingerprint(root: str, inputs: Vec<str>) -> str needs { bs.sys.Host } {
     let out = ""
-    out.push("bloodroid-project-model-3\n")
+    out.push("bloodroid-project-model-4\n")
     let i: u64 = 0
     while i < inputs.len() {
         let rel = inputs[i]

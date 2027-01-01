@@ -65,9 +65,11 @@ fn source_set(mut out: std.bytes.Bytes, dir: str, set: str) needs { bs.sys.Host 
     let more = if set.starts_with("test") || set.starts_with("androidTest") { " test=\"true\"" } else { "" }
     code(mut out, std.path.join(base, "java"), more)
     code(mut out, std.path.join(base, "kotlin"), more)
-    if !more.is_empty() { return }
+}
+
+fn resources(mut out: std.bytes.Bytes, dir: str, set: str) needs { bs.sys.Host } {
+    let base = std.path.join(std.path.join(dir, "src"), set)
     if bs.sys.is_dir(std.path.join(base, "res")) { entry(mut out, "resource", "file", std.path.join(base, "res"), "") }
-    if bs.sys.is_dir(std.path.join(base, "assets")) { entry(mut out, "asset", "file", std.path.join(base, "assets"), "") }
 }
 
 fn setting(android: Option<std.json.Cursor>, key: str) -> str {
@@ -162,7 +164,10 @@ fn describe(mut xml: std.bytes.Bytes, work: str, plan: std.json.Cursor, all: std
     xml.push_str(" android=\"true\" library=\"false\"")
     if !compile.is_empty() { xml.push_str(" compile-sdk-version=\"android-$compile\"") }
     xml.push_str(">\n")
-    for set in ["main", "debug", "test", "androidTest"] { source_set(mut xml, dir, set) }
+    for set in ["main", "debug", "test", "androidTest"] {
+        source_set(mut xml, dir, set)
+        if set == "main" || set == "debug" { resources(mut xml, dir, set) }
+    }
     entry(mut xml, "manifest", "file", manifest(work, name, android, dir), "")
     for jar in bs.test_json.strings(plan, "classpath") { entry(mut xml, "classpath", "jar", jar, "") }
     if bs.test_json.field(plan, "aars") is .Some(found) {
@@ -184,7 +189,11 @@ fn describe(mut xml: std.bytes.Bytes, work: str, plan: std.json.Cursor, all: std
             others.push_str("  <module")
             attr(mut others, "name", path)
             others.push_str(" android=\"$is_android\" library=\"true\">\n")
-            source_set(mut others, home, "main")
+            // The standalone Kotlin analyzer assigns overlapping source roots to
+            // inconsistent FIR sessions. Resolve all sources together, retaining
+            // each library's resource namespace, manifest and SDK levels.
+            source_set(mut xml, home, "main")
+            resources(mut others, home, "main")
             if is_android {
                 let its = if bs.test_json.find(all, "path", path) is .Some(found) { bs.test_json.field(found, "android") } else { Option<std.json.Cursor>.None }
                 entry(mut others, "manifest", "file", manifest(work, path, its, home), "")
@@ -267,7 +276,15 @@ pub fn check(req: str, all: std.json.Cursor, m: std.json.Cursor, dir: str, java:
         let why = if r.code == 137 { "Android Lint was killed, probably for lack of memory.\n" } else { "Android Lint stopped.\n" }
         return "$why${std.text.from_utf8_lossy(r.err)}${std.text.from_utf8_lossy(r.out)}"
     }
-    let found_issues = issues(text, root, dir, stage(work, name))
+    let dirs: Vec<str> = []
+    if option(android, "checkDependencies", ",") == "true" && bs.test_json.field(plan, "modules") is .Some(found) {
+        let list = found
+        while bs.test_json.next(mut list) is .Some(dep) {
+            let home = bs.test_json.text(dep, "dir")
+            if home.starts_with("$root/") { dirs.push("$home/") }
+        }
+    }
+    let found_issues = issues(text, root, dir, stage(work, name), dirs)
     let error = report_error(text, found_issues)
     if !error.is_empty() { return error }
     for found in found_issues {
@@ -299,9 +316,14 @@ fn report_error(text: str, found: [Issue]) -> str {
     ""
 }
 
-// Keep internal failures even without a location. Ordinary findings in another module are
-// reported by that module's own check.
-fn issues(text: [u8], root: str, dir: str, staged_dir: str) -> Vec<Issue> {
+// Keep internal failures even without a location. Only checkDependencies
+// includes findings from project libraries in the resolved graph.
+fn dependency(file: str, dirs: [str]) -> bool {
+    for dir in dirs { if file.starts_with(dir) { return true } }
+    false
+}
+
+fn issues(text: [u8], root: str, dir: str, staged_dir: str, dirs: [str]) -> Vec<Issue> {
     let out: Vec<Issue> = []
     let n = text.len()
     let under = "$root/"
@@ -327,7 +349,7 @@ fn issues(text: [u8], root: str, dir: str, staged_dir: str) -> Vec<Issue> {
         }
         if file == std.path.join(staged_dir, "AndroidManifest.xml") { file = std.path.join(dir, "src/main/AndroidManifest.xml") }
         let id = bs.test_xml.attribute(tag, "id")
-        if id == "LintError" || file.starts_with(mine) || (!file.starts_with("/") && !file.is_empty()) || file == dir {
+        if id == "LintError" || file.starts_with(mine) || dependency(file, dirs) || (!file.starts_with("/") && !file.is_empty()) || file == dir {
             if file.starts_with(under) { file = file[under.len()..].clone() }
             out.push(Issue {
                 id: move id, severity: bs.test_xml.attribute(tag, "severity"),

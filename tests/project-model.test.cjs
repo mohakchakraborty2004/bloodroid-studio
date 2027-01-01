@@ -529,7 +529,7 @@ android {
   externalNativeBuild { ndkBuild { path 'jni/Android.mk' } }
   packagingOptions { jniLibs { useLegacyPackaging true; testOnly += ['**/libt.so']; pickFirsts += ['**/libc++_shared.so'] } }
   testOptions { unitTests { includeAndroidResources = true; returnDefaultValues true } }
-  lint { disable 'HardcodedText', 'NewApi' }
+  lint { disable 'HardcodedText', 'NewApi'; checkDependencies true }
 }
 `)
   write('b/build.gradle.kts', `plugins { id("com.android.library") }
@@ -544,7 +544,7 @@ android {
     buildFeatures { prefabPublishing = true }
     prefab { create("b") { headers = "include" } }
     testOptions { unitTests.isReturnDefaultValues = true }
-    lint { checkOnly += "NewApi" }
+    lint { checkOnly += "NewApi"; checkDependencies = false }
 }
 `)
   const result = call()
@@ -557,7 +557,7 @@ android {
     'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig ndk.abiFilters x86_64',
     'defaultConfig testArgument.clearPackageData true', 'defaultConfig testInstrumentationRunner org.example.Runner',
     'jniLibs.pickFirsts **/libc++_shared.so', 'jniLibs.testOnly **/libt.so', 'jniLibs.useLegacyPackaging true',
-    'lint.disable HardcodedText', 'lint.disable NewApi', 'ndkBuild.path jni/Android.mk', 'ndkVersion 27.0.12077973',
+    'lint.checkDependencies true', 'lint.disable HardcodedText', 'lint.disable NewApi', 'ndkBuild.path jni/Android.mk', 'ndkVersion 27.0.12077973',
     // Only a test run needs this one, so only a test run is refused for it.
     'tests.unread a/build.gradle line 9: testInstrumentationRunnerArgument cannot be read: environment variables are not read',
     'unitTests.includeAndroidResources true', 'unitTests.returnDefaultValues true',
@@ -565,7 +565,7 @@ android {
   assert.deepEqual(rows(':b'), [
     'cmake.path b/src/main/cpp/CMakeLists.txt', 'cmake.version 3.22.1',
     'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig testArgument.size small',
-    'lint.checkOnly NewApi', 'prefab b', 'prefab:b.headers include', 'unitTests.returnDefaultValues true',
+    'lint.checkDependencies false', 'lint.checkOnly NewApi', 'prefab b', 'prefab:b.headers include', 'unitTests.returnDefaultValues true',
   ])
   assert.equal(module(result, ':a').android.agp, '8.13.0')
 })
@@ -636,12 +636,15 @@ internal fun Project.configureFlavors(commonExtension: CommonExtension<*, *, *, 
 }
 `)
   write('build-logic/convention/src/main/kotlin/AndroidApplicationConventionPlugin.kt', `import com.android.build.api.dsl.ApplicationExtension
+import com.android.build.api.dsl.Lint
 import org.example.buildlogic.configureFlavors
 import org.example.buildlogic.configureKotlinAndroid
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.apply
 import org.gradle.kotlin.dsl.configure
+
+private fun Lint.configure() { checkDependencies = true }
 
 class AndroidApplicationConventionPlugin : Plugin<Project> {
     override fun apply(target: Project) {
@@ -650,6 +653,7 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
             apply(plugin = "org.jetbrains.kotlin.android")
             extensions.configure<ApplicationExtension> {
                 configureKotlinAndroid(this)
+                lint(Lint::configure)
                 defaultConfig.targetSdk = Versions.target
                 configureFlavors(this)
             }
@@ -714,6 +718,7 @@ ${settings([':app', ':feature:home', ':core:model'])}enableFeaturePreview("TYPES
   assert.deepEqual([app.android.namespace, app.android.applicationId, app.android.compileSdk, app.android.minSdk, app.android.targetSdk, app.android.versionCode],
     ['org.example.app', 'org.example.app', '35', '24', '35', 3])
   assert.deepEqual(app.android.compileOptions, { sourceCompatibility: '17', targetCompatibility: '17', coreLibraryDesugaringEnabled: false })
+  assert.equal(app.android.settings.find(s => s.key === 'lint.checkDependencies')?.value, 'true')
   assert.deepEqual(app.android.flavorDimensions, ['tier'])
   assert.deepEqual(app.android.productFlavors.map(f => [f.name, f.dimension, f.applicationIdSuffix]), [['demo', 'tier', '.demo'], ['prod', 'tier', null]])
   assert.deepEqual(app.dependencies.map(d => d.configuration + ' ' + (d.path || d.group + ':' + d.name + ':' + d.version)).sort(),
