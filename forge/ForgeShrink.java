@@ -8,6 +8,7 @@ import com.android.tools.r8.ArchiveProgramResourceProvider;
 import com.android.tools.r8.ArchiveProtoAndroidResourceConsumer;
 import com.android.tools.r8.ArchiveProtoAndroidResourceProvider;
 import com.android.tools.r8.ByteDataView;
+import com.android.tools.r8.ClassFileConsumer;
 import com.android.tools.r8.CompilationFailedException;
 import com.android.tools.r8.CompilationMode;
 import com.android.tools.r8.D8;
@@ -19,6 +20,8 @@ import com.android.tools.r8.DataResourceProvider;
 import com.android.tools.r8.DexIndexedConsumer;
 import com.android.tools.r8.Diagnostic;
 import com.android.tools.r8.DiagnosticsHandler;
+import com.android.tools.r8.L8;
+import com.android.tools.r8.L8Command;
 import com.android.tools.r8.ProgramResource;
 import com.android.tools.r8.ProgramResourceProvider;
 import com.android.tools.r8.R8;
@@ -36,12 +39,16 @@ import com.android.tools.r8.profile.art.ArtProfileConsumer;
 import com.android.tools.r8.profile.art.ArtProfileProvider;
 import com.android.tools.r8.startup.StartupProfileBuilder;
 import com.android.tools.r8.startup.StartupProfileProvider;
+import com.android.tools.r8.tracereferences.TraceReferences;
+import com.android.tools.r8.tracereferences.TraceReferencesCommand;
+import com.android.tools.r8.tracereferences.TraceReferencesKeepRules;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -413,9 +420,10 @@ public final class ForgeShrink {
             .setProgramConsumer(output);
         for (String jar : all("lib")) builder.addLibraryFiles(Path.of(jar));
         for (String jar : all("cp")) builder.addClasspathFiles(Path.of(jar));
+        List<Path> inputs = new ArrayList<>();
         for (String input : all("program")) {
             Path path = Path.of(input);
-            if (Files.isDirectory(path)) builder.addProgramFiles(classes(path));
+            if (Files.isDirectory(path)) inputs.addAll(classes(path));
             else builder.addProgramResourceProvider(ArchiveProgramResourceProvider.fromArchive(path, ArchiveProgramResourceProvider::includeClassFileEntries));
         }
         builder.addProgramResourceProvider(new Data(all("data")));
@@ -424,14 +432,25 @@ public final class ForgeShrink {
             R8Command.Builder.class.getMethod("setEnableVerboseSyntheticNames", boolean.class).invoke(builder, true);
             R8Command.Builder.class.getMethod("enableLegacyFullModeForKeepRules", boolean.class).invoke(builder, on("legacykeep"));
         }
-        for (String name : all("default")) builder.addProguardConfiguration(List.of(defaults(one("plugin"), name).split("\n")), Origin.unknown());
-        for (String rules : all("rules")) builder.addProguardConfigurationFiles(Path.of(rules));
+        Constants constants = new Constants();
+        for (String name : all("default")) {
+            String text = defaults(one("plugin"), name);
+            constants.rules(text);
+            builder.addProguardConfiguration(List.of(text.split("\n")), Origin.unknown());
+        }
+        for (String rules : all("rules")) {
+            constants.rules(Files.readString(Path.of(rules)));
+            builder.addProguardConfigurationFiles(Path.of(rules));
+        }
         for (String line : all("library")) {
             int tab = line.indexOf('\t');
             Path jar = Path.of(line.substring(0, tab));
-            library(jar, line.substring(tab + 1)).forEach((name, text) ->
-                builder.addProguardConfiguration(List.of(text.split("\n")), new PathOrigin(name.startsWith("/") ? Path.of(name) : jar.resolve(name))));
+            library(jar, line.substring(tab + 1)).forEach((name, text) -> {
+                constants.rules(text);
+                builder.addProguardConfiguration(List.of(text.split("\n")), new PathOrigin(name.startsWith("/") ? Path.of(name) : jar.resolve(name)));
+            });
         }
+        constants.add(builder, inputs);
         String resources = or("resin", null);
         if (resources != null) {
             AndroidResourceProvider table = new ArchiveProtoAndroidResourceProvider(Path.of(resources));
@@ -451,21 +470,337 @@ public final class ForgeShrink {
         Path text = work.resolve("profile.txt");
         Path startup = merged(work);
         if (startup != null) {
-            Profile profile = new Profile(expanded(startup, work), text);
+            startup = expanded(startup, work);
+            Profile profile = new Profile(startup, text);
             builder.addArtProfileForRewriting(profile, profile);
         }
         // Classes used while the app starts go first in the DEX files.
         for (String file : all("startup")) builder.addStartupProfileProviders(new Startup(Path.of(file)));
         for (String file : all("desugar")) builder.addDesugaredLibraryConfiguration(Files.readString(Path.of(file)));
-        ExecutorService pool = Executors.newFixedThreadPool(Integer.parseInt(or("threads", "2")));
+        ExecutorService pool = pool();
         try {
             R8.run(builder.build(), pool);
+            javaLibrary(notes, output, work, startup, text, report.resolve("mapping.txt"));
         } catch (CompilationFailedException e) {
             throw failure(notes, e);
         } finally {
             pool.shutdown();
         }
         finish(output, work, text);
+    }
+
+    // --- Unused resource constants -------------------------------------------
+
+    // Every module has the constants of all resources it can see, and R8 keeps
+    // notes on each one a rule names until it finds that nothing uses it. Those
+    // are left out of its input: an int constant of an R class that no class
+    // refers to, that no string names, and that no rule keeps or asks about.
+    // Rules that only apply to what is used anyway do not count. A rule this
+    // cannot read means nothing is left out.
+    private static final class Constants {
+        // A rule about fields: the classes it names, and the field names.
+        private record Rule(List<String> classes, List<Pattern> names, List<Pattern> fields) {}
+
+        private static final Pattern DIRECTIVE = Pattern.compile("-(keep\\w*|if)\\b((?:\\s*,\\s*\\w+)*)");
+        private static final Set<String> ACCESS = Set.of("public", "private", "protected", "static", "final", "abstract",
+            "volatile", "transient", "synthetic", "!public", "!private", "!protected", "!static", "!final", "!abstract",
+            "!volatile", "!transient", "!synthetic");
+        private static final Set<String> OTHER = Set.of("private", "protected", "volatile", "transient", "synthetic", "!public", "!static");
+
+        private final List<Rule> rules = new ArrayList<>();
+        private boolean readable = true;
+
+        private static Pattern pattern(String text) {
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '*') {
+                    int end = i;
+                    while (end < text.length() && text.charAt(end) == '*') end++;
+                    out.append(end - i == 1 ? "[^.]*" : ".*");
+                    i = end - 1;
+                } else if (c == '?') out.append("[^.]");
+                else if (c == '<') {
+                    int end = text.indexOf('>', i);
+                    if (end < 0) throw new IllegalArgumentException(text);
+                    out.append(".*");
+                    i = end;
+                } else if (Character.isJavaIdentifierPart(c) || c == '.' || c == '-') out.append(c == '.' || c == '$' ? "\\" + c : String.valueOf(c));
+                else throw new IllegalArgumentException(text);
+            }
+            return Pattern.compile(out.toString());
+        }
+
+        void rules(String text) {
+            try { read(text.replaceAll("#[^\n]*", "")); }
+            catch (RuntimeException e) { readable = false; }
+        }
+
+        private void read(String text) {
+            // Rules in other files, and builds that shrink nothing.
+            if (Pattern.compile("(^|\\s)(@[\\w./\"'<]*[/\"'.][^\\s{]*\\s*($|\\s-)|-include\\b|-dontshrink\\b)").matcher(text).find()) {
+                throw new IllegalArgumentException("not read");
+            }
+            Matcher found = DIRECTIVE.matcher(text);
+            int at = 0;
+            while (found.find(at)) {
+                at = found.end();
+                String kind = found.group(1);
+                if (Set.of("keepattributes", "keeppackagenames", "keepdirectories", "keepparameternames", "keepkotlinmetadata").contains(kind)) continue;
+                int next = at;
+                while (next < text.length() && text.charAt(next) != '{' && !(text.charAt(next) == '-' && Character.isWhitespace(text.charAt(next - 1)))) next++;
+                String head = text.substring(at, next);
+                // Without members a rule is about the class, which stays.
+                if (next == text.length() || text.charAt(next) != '{') { at = next; continue; }
+                int close = text.indexOf('}', next);
+                if (close < 0) throw new IllegalArgumentException(head);
+                String body = text.substring(next + 1, close);
+                at = close + 1;
+                boolean unused = kind.endsWith("names") || found.group(2).contains("allowshrinking");
+                if (unused && !kind.equals("if") && !kind.startsWith("keepclasseswith")) continue;
+                List<Pattern> fields = fields(body);
+                if (!fields.isEmpty()) about(head, fields);
+            }
+        }
+
+        private static List<Pattern> fields(String body) {
+            List<Pattern> out = new ArrayList<>();
+            for (String member : body.split(";")) {
+                String spec = member.trim();
+                // Methods, and fields with an annotation, which constants lack.
+                if (spec.isEmpty() || spec.startsWith("@") || spec.contains("(") || spec.contains("<methods>") || spec.contains("<init>")) continue;
+                List<String> words = new ArrayList<>(List.of(spec.split("\\s+")));
+                boolean other = false;
+                while (!words.isEmpty() && ACCESS.contains(words.get(0))) other |= OTHER.contains(words.remove(0));
+                if (other) continue;
+                if (words.size() < 2) { out.add(Pattern.compile(".*")); continue; }
+                String type = words.get(0);
+                if (type.equals("int") || type.startsWith("*") || type.startsWith("%") || type.startsWith("<")) out.add(pattern(words.get(1)));
+            }
+            return out;
+        }
+
+        private void about(String head, List<Pattern> fields) {
+            String[] words = head.trim().split("\\s+");
+            int i = 0;
+            while (i < words.length && !words[i].equals("class")) {
+                String word = words[i++];
+                // Annotated classes, interfaces and enums: never an R class.
+                if (word.startsWith("@") || word.equals("interface") || word.equals("enum")) return;
+                if (!ACCESS.contains(word) && !word.equals("!interface") && !word.equals("!enum") && !word.equals("!@interface")) {
+                    throw new IllegalArgumentException(head);
+                }
+            }
+            if (i == words.length) throw new IllegalArgumentException(head);
+            StringBuilder names = new StringBuilder();
+            for (i++; i < words.length && !words[i].equals("extends") && !words[i].equals("implements"); i++) names.append(words[i]);
+            if (i < words.length) {
+                String parent = words[words.length - 1];
+                if (words[i].equals("implements") || words[i + 1].startsWith("@") || !pattern(parent).matcher("java.lang.Object").matches()) return;
+            }
+            List<String> classes = List.of(names.toString().split(","));
+            List<Pattern> patterns = new ArrayList<>();
+            for (String name : classes) {
+                String plain = name.startsWith("!") ? name.substring(1) : name;
+                if (plain.isEmpty()) throw new IllegalArgumentException(head);
+                patterns.add(plain.equals("*") ? Pattern.compile(".*") : pattern(plain));
+            }
+            rules.add(new Rule(classes, patterns, fields));
+        }
+
+        private static boolean names(Rule rule, String type) {
+            for (int i = 0; i < rule.names.size(); i++) {
+                if (rule.names.get(i).matcher(type).matches()) return !rule.classes.get(i).startsWith("!");
+            }
+            return rule.classes.get(rule.classes.size() - 1).startsWith("!");
+        }
+
+        // What a class file refers to, from its constant pool.
+        private static final class Pool {
+            final ByteBuffer data;
+            final int[] at;
+            final int end;
+
+            Pool(byte[] bytes) {
+                data = ByteBuffer.wrap(bytes);
+                at = new int[data.getChar(8)];
+                int o = 10;
+                for (int i = 1; i < at.length; i++) {
+                    at[i] = o;
+                    switch (bytes[o]) {
+                        case 1 -> o += 3 + data.getChar(o + 1);
+                        case 3, 4, 9, 10, 11, 12, 17, 18 -> o += 5;
+                        case 5, 6 -> { o += 9; i++; }
+                        case 7, 8, 16, 19, 20 -> o += 3;
+                        case 15 -> o += 4;
+                        default -> throw new IllegalArgumentException("constant " + bytes[o]);
+                    }
+                }
+                end = o;
+            }
+
+            int tag(int i) { return at[i] == 0 ? 0 : data.get(at[i]); }
+            int ref(int i, int offset) { return data.getChar(at[i] + offset); }
+            String text(int i) { return new String(data.array(), at[i] + 3, data.getChar(at[i] + 1), StandardCharsets.UTF_8); }
+
+            // Whether the text at `i` has "/R$" in it, without making a string.
+            boolean resources(int i) {
+                int from = at[i] + 3, to = from + data.getChar(at[i] + 1) - 2;
+                for (int o = from; o < to; o++) {
+                    if (data.get(o + 1) == 'R' && data.get(o + 2) == '$' && data.get(o) == '/') return true;
+                }
+                return false;
+            }
+        }
+
+        private static void uses(byte[] bytes, Set<String> used, Set<String> strings) {
+            Pool pool = new Pool(bytes);
+            for (int i = 1; i < pool.at.length; i++) {
+                int tag = pool.tag(i);
+                if (tag == 9 && pool.resources(pool.ref(pool.ref(i, 1), 1))) {
+                    used.add(pool.text(pool.ref(pool.ref(i, 1), 1)) + "." + pool.text(pool.ref(pool.ref(i, 3), 1)));
+                } else if (tag == 8) {
+                    int text = pool.ref(i, 1);
+                    int length = pool.ref(text, 1);
+                    if (length > 0 && length < 128) strings.add(pool.text(text));
+                }
+            }
+        }
+
+        private static boolean generated(Path file) { return file.getFileName().toString().startsWith("R$"); }
+
+        void add(R8Command.Builder builder, List<Path> inputs) throws IOException {
+            Set<String> used = new HashSet<>(), strings = new HashSet<>();
+            if (readable && inputs.stream().anyMatch(Constants::generated)) {
+                try {
+                    for (Path file : inputs) uses(Files.readAllBytes(file), used, strings);
+                    for (String input : all("program")) {
+                        if (Files.isDirectory(Path.of(input))) continue;
+                        try (ZipFile zip = new ZipFile(input)) {
+                            for (var entry : java.util.Collections.list(zip.entries())) {
+                                if (!entry.getName().endsWith(".class")) continue;
+                                try (InputStream in = zip.getInputStream(entry)) { uses(in.readAllBytes(), used, strings); }
+                            }
+                        }
+                    }
+                } catch (RuntimeException e) { readable = false; }
+            }
+            for (Path file : inputs) {
+                byte[] less = readable && generated(file) ? without(Files.readAllBytes(file), used, strings) : null;
+                if (less == null) builder.addProgramFiles(file);
+                else builder.addClassProgramData(less, new PathOrigin(file));
+            }
+        }
+
+        // The class without its unused constants, or null when it has none.
+        private byte[] without(byte[] bytes, Set<String> used, Set<String> strings) {
+            Pool pool = new Pool(bytes);
+            ByteBuffer data = pool.data;
+            String type = pool.text(pool.ref(data.getChar(pool.end + 2), 1));
+            List<Rule> about = new ArrayList<>();
+            for (Rule rule : rules) if (names(rule, type.replace('/', '.'))) about.add(rule);
+            int count = pool.end + 8 + 2 * data.getChar(pool.end + 6);
+            int o = count + 2, kept = 0;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(bytes.length);
+            out.write(bytes, 0, o);
+            for (int left = data.getChar(count); left > 0; left--) {
+                int from = o;
+                String name = pool.text(data.getChar(o + 2));
+                boolean constant = false;
+                boolean number = pool.text(data.getChar(o + 4)).equals("I");
+                int attributes = data.getChar(o + 6);
+                o += 8;
+                for (; attributes > 0; attributes--) {
+                    constant |= pool.text(data.getChar(o)).equals("ConstantValue");
+                    o += 6 + data.getInt(o + 2);
+                }
+                boolean unused = constant && number && !used.contains(type + "." + name) && !strings.contains(name)
+                    && about.stream().noneMatch(rule -> rule.fields.stream().anyMatch(field -> field.matcher(name).matches()));
+                if (!unused) { out.write(bytes, from, o - from); kept++; }
+            }
+            if (kept == data.getChar(count)) return null;
+            out.write(bytes, o, bytes.length - o);
+            byte[] less = out.toByteArray();
+            ByteBuffer.wrap(less).putChar(count, (char) kept);
+            return less;
+        }
+    }
+
+    private static ExecutorService pool() { return Executors.newFixedThreadPool(Integer.parseInt(or("threads", "2"))); }
+
+    // --- Desugared Java library ----------------------------------------------
+
+    // L8 ends the thread pool it is given.
+    private static L8Command.Builder l8(Notes notes) throws Exception {
+        L8Command.Builder builder = L8Command.builder(notes)
+            .setMinApiLevel(Integer.parseInt(one("min")))
+            .setMode(on("debuggable") ? CompilationMode.DEBUG : CompilationMode.RELEASE)
+            .addDesugaredLibraryConfiguration(Files.readString(Path.of(one("desugar"))));
+        for (String jar : all("lib")) builder.addLibraryFiles(Path.of(jar));
+        for (String jar : all("desugarjar")) builder.addProgramFiles(Path.of(jar));
+        return builder;
+    }
+
+    // The newer parts of the Java library, as more DEX files after the app's.
+    // A debug build gets all of it. Otherwise it keeps what the finished DEX
+    // files of the app refer to. `mapping` is null when names stay as they are.
+    private static void javaLibrary(Notes notes, Output app, Path work, Path startup, Path text, Path mapping) throws Exception {
+        if (all("desugar").isEmpty()) return;
+        Output made = new Output(Files.createDirectories(work.resolve("l8")));
+        L8Command.Builder builder = l8(notes).setProgramConsumer(made);
+        // Since 9.2 the plugin adds these names to the mapping file of the app.
+        int major = number(or("agp", "0"), 0);
+        boolean mapped = mapping != null && (major > 9 || major == 9 && number(or("agp", "0"), 1) >= 2);
+        Path names = work.resolve("l8.map");
+        if (!on("debuggable")) {
+            Path whole = work.resolve("l8.jar");
+            Path rules = work.resolve("l8.rules");
+            L8.run(l8(notes).setMode(CompilationMode.DEBUG).setProgramConsumer(new ClassFileConsumer.ArchiveConsumer(whole)).build(), pool());
+            TraceReferencesCommand.Builder trace = TraceReferencesCommand.builder(notes)
+                .setConsumer(TraceReferencesKeepRules.builder().setAllowObfuscation(false).setOutputConsumer(file(rules)).build())
+                .addTargetFiles(whole);
+            for (String jar : all("lib")) trace.addLibraryFiles(Path.of(jar));
+            for (int i = 0; app.files.contains(i); i++) trace.addSourceFiles(app.dir.resolve(Output.name(i)));
+            TraceReferences.run(trace.build());
+            if (Files.exists(rules)) builder.addProguardConfigurationFiles(rules);
+            if (mapping == null) builder.addProguardConfiguration(List.of("-dontobfuscate", "-dontoptimize"), Origin.unknown());
+            if (startup != null) {
+                Path rewritten = work.resolve("l8.profile.txt");
+                Profile profile = new Profile(startup, rewritten);
+                builder.addArtProfileForRewriting(profile, profile);
+            }
+            if (mapped) {
+                String id = null;
+                try (var lines = Files.newBufferedReader(mapping)) {
+                    for (String line = lines.readLine(); id == null && line != null && line.startsWith("#"); line = lines.readLine()) {
+                        if (line.startsWith("# pg_map_id:")) id = line.substring(line.indexOf(':') + 1).trim();
+                    }
+                }
+                if (id != null) {
+                    builder.addProguardConfiguration(List.of("-keepattributes SourceFile", "-renamesourcefileattribute \"r8-map-id-" + id + "\""), Origin.unknown());
+                }
+                builder.setProguardMapConsumer(file(names));
+            }
+        }
+        L8.run(builder.build(), pool());
+        int next = 0;
+        while (app.files.contains(next)) next++;
+        for (int i = 0; made.files.contains(i); i++, next++) {
+            Files.move(made.dir.resolve(Output.name(i)), app.dir.resolve(Output.name(next)));
+            app.files.add(next);
+        }
+        Path rewritten = work.resolve("l8.profile.txt");
+        if (text != null && Files.exists(text) && Files.exists(rewritten)) {
+            Files.write(text, Files.readAllBytes(rewritten), java.nio.file.StandardOpenOption.APPEND);
+        }
+        if (mapped && Files.exists(names)) {
+            try (var out = Files.newBufferedWriter(mapping, java.nio.file.StandardOpenOption.APPEND); var in = Files.newBufferedReader(names)) {
+                out.write("\n# L8 Desugaring Mapping\n");
+                String line = in.readLine();
+                while (line != null && line.stripLeading().startsWith("#")) line = in.readLine();
+                for (; line != null; line = in.readLine()) { out.write(line); out.write('\n'); }
+            }
+        }
     }
 
     private static void finish(Output output, Path work, Path text) throws Exception {
@@ -499,9 +834,11 @@ public final class ForgeShrink {
             if (Files.isDirectory(path)) builder.addProgramFiles(classes(path));
             else builder.addProgramResourceProvider(ArchiveProgramResourceProvider.fromArchive(path, ArchiveProgramResourceProvider::includeClassFileEntries));
         }
-        ExecutorService pool = Executors.newFixedThreadPool(Integer.parseInt(or("threads", "2")));
+        for (String file : all("desugar")) builder.addDesugaredLibraryConfiguration(Files.readString(Path.of(file)));
+        ExecutorService pool = pool();
         try {
             D8.run(builder.build(), pool);
+            javaLibrary(notes, output, work, null, null, null);
         } catch (CompilationFailedException e) {
             throw failure(notes, e);
         } finally {

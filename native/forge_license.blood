@@ -1,0 +1,295 @@
+/// The licence list of the oss-licenses plugin, for a build that is released.
+/// Two raw resources: the texts of all licences in one file, and one line per
+/// library with the place and the length of its text and its name. They are
+/// made from the POM files of the libraries the app runs with, and from the
+/// lists some libraries carry themselves. The order, the names and every byte
+/// are the plugin's. POM files are read as bytes: some are not UTF-8.
+namespace bs.forge_license
+
+/// One library the app runs with, from the resolver's answer. `dir` is where
+/// an AAR is unpacked, `jar` the file of a plain JAR.
+pub struct Part {
+    pub id: str
+    pub pom: str
+    pub dir: str
+    pub jar: str
+}
+
+pub struct Failed {
+    pub message: str
+}
+
+priv struct Pom {
+    name: Vec<u8>
+    // One name and one address per licence.
+    names: Vec<Vec<u8>>
+    urls: Vec<Vec<u8>>
+}
+
+/// Both resources while they grow.
+pub struct Notice {
+    pub text: std.bytes.Bytes
+    pub list: std.bytes.Bytes
+    // Texts already written, and where.
+    priv seen: Vec<Vec<u8>>
+    priv places: Vec<str>
+    priv keys: Vec<Vec<u8>>
+}
+
+pub fn Notice.new() -> Notice {
+    Notice { text: std.bytes.Bytes.new(), list: std.bytes.Bytes.new(), seen: [], places: [], keys: [] }
+}
+
+// The place of `needle` at or after `from`, or the length of `s`.
+priv fn find(s: [u8], from: u64, needle: [u8]) -> u64 {
+    if from >= s.len() { return s.len() }
+    std.bytes.find(s, from, s.len(), needle)
+}
+
+priv fn digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+    else { 99 }
+}
+
+// The character of `#65` or `#x41`, or 0.
+priv fn coded(name: [u8]) -> u32 {
+    let hex = name.len() > 1 && (name[1] == 'x' || name[1] == 'X')
+    let base: u32 = if hex { 16 } else { 10 }
+    let i: u64 = if hex { 2 } else { 1 }
+    let n: u32 = 0
+    while i < name.len() && i < 9 {
+        let d = digit(name[i])
+        if d >= base { return 0 }
+        n = n * base + d
+        i += 1
+    }
+    if n > 1114111 { 0 } else { n }
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    let room: [u8; 4] = [0, 0, 0, 0]
+    let n = std.bytes.encode_utf8_at(mut room, 0, cp) catch { std.Malformed { .. } => 0 }
+    out.push_bytes(room[..n])
+}
+
+// Text between tags: line ends as XML reads them, and entities.
+priv fn decode(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\r' && i + 1 < s.len() && s[i + 1] == '\n' {
+            i += 1
+            continue
+        }
+        if c != '&' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let end = find(s, i, b";")
+        let name = s[i + 1..end]
+        if std.bytes.eq(name, b"amp") { out.push_byte('&') }
+        else if std.bytes.eq(name, b"lt") { out.push_byte('<') }
+        else if std.bytes.eq(name, b"gt") { out.push_byte('>') }
+        else if std.bytes.eq(name, b"quot") { out.push_byte('"') }
+        else if std.bytes.eq(name, b"apos") { out.push_byte('\'') }
+        else if name.len() > 0 && name[0] == '#' && coded(name) > 0 { push_scalar(mut out, coded(name)) }
+        i = end + 1
+    }
+}
+
+// The name of a tag without its prefix and attributes.
+priv fn tag(s: [u8]) -> str {
+    let lo: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && s[i] > ' ' && s[i] != '/' {
+        if s[i] == ':' { lo = i + 1 }
+        i += 1
+    }
+    std.text.from_utf8_lossy(s[lo..i])
+}
+
+priv fn parent(path: str) -> str {
+    if std.bytes.rfind_byte(path, '/') is .Some(at) { path[..at].clone() } else { "" }
+}
+
+priv fn Pom.parse(s: [u8]) -> Pom {
+    let p = Pom { name: [], names: [], urls: [] }
+    let path = ""
+    let text = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let open = find(s, i, b"<")
+        decode(mut text, s[i..open])
+        if open >= s.len() { break }
+        let head = s[open..std.num.min(open + 9, s.len())]
+        if std.bytes.starts_with(head, b"<!--") {
+            i = find(s, open + 4, b"-->") + 3
+            continue
+        }
+        if std.bytes.starts_with(head, b"<![CDATA[") {
+            let end = find(s, open, b"]]>")
+            text.push_bytes(s[open + 9..end])
+            i = end + 3
+            continue
+        }
+        let close = find(s, open, b">")
+        i = close + 1
+        if std.bytes.starts_with(head, b"<?") || std.bytes.starts_with(head, b"<!") { continue }
+        if std.bytes.starts_with(head, b"</") {
+            let found: Vec<u8> = if std.bytes.trim_ascii(text).is_empty() { [] } else { text.view_of().to_vec() }
+            if path == "/project/name" { p.name = found }
+            else if p.names.len() > 0 {
+                let n = p.names.len() - 1
+                if path == "/project/licenses/license/name" { p.names[n] = found }
+                else if path == "/project/licenses/license/url" { p.urls[n] = found }
+            }
+            path = parent(path)
+            text.clear()
+            continue
+        }
+        text.clear()
+        if close > open && s[close - 1] == '/' { continue }
+        path.push("/")
+        path.push(tag(s[open + 1..close]))
+        if path == "/project/licenses/license" {
+            p.names.push([])
+            p.urls.push([])
+        }
+    }
+    p
+}
+
+priv fn holds(list: Vec<Vec<u8>>, item: [u8]) -> Option<u64> {
+    for i in 0..list.len() {
+        if std.bytes.eq(list[i], item) { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds one licence of one library. A text is written once, however many
+/// libraries use it, and a library is listed once.
+pub fn Notice.add(mut n: Notice, key: [u8], name: [u8], text: [u8]) {
+    if holds(n.keys, key) is .Some(_) { return }
+    n.keys.push(key.to_vec())
+    let at = if holds(n.seen, text) is .Some(found) { found } else {
+        n.places.push("${n.text.len()}:${text.len()}")
+        n.seen.push(text.to_vec())
+        n.text.push_bytes(text)
+        n.text.push_byte('\n')
+        n.seen.len() - 1
+    }
+    n.list.push_str(n.places[at])
+    n.list.push_byte(' ')
+    n.list.push_bytes(name)
+    n.list.push_byte('\n')
+}
+
+/// A list a library carries: names with the place of their text.
+pub fn Notice.carried(mut n: Notice, index: [u8], text: [u8]) {
+    if index.is_empty() || text.is_empty() { return }
+    let doc = std.json.Doc.parse_bytes(index) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    if !root.is_object() { return }
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let start = if field.value.get("start") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let length = if field.value.get("length") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        if start > text.len() || length > text.len() - start { continue }
+        let name = field.key_str()
+        n.add(name, name, text[start..start + length])
+    }
+}
+
+/// Adds what the POM file of the library `key` (`group:name`) says.
+pub fn Notice.described(mut n: Notice, key: str, pom: [u8]) {
+    let p = Pom.parse(pom)
+    let name: [u8] = if std.bytes.trim_ascii(p.name).is_empty() { key } else { p.name }
+    if p.names.len() == 1 { n.add(key, name, p.urls[0]) }
+    if p.names.len() < 2 { return }
+    for k in 0..p.names.len() {
+        let each = std.bytes.Bytes.new()
+        each.push_str(key)
+        each.push_byte(' ')
+        each.push_bytes(p.names[k])
+        n.add(each, name, p.urls[k])
+    }
+}
+
+priv fn read(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) catch { std.sys.IoError { .. } => return [] }
+    bytes.into_vec()
+}
+
+// One entry of a JAR, or nothing.
+priv fn entry(jar: str, name: str) -> Vec<u8> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/unzip")
+    cmd.args = ["-p", "-qq", jar.clone(), name.clone()]
+    cmd.timeout_ns = 60_000_000_000
+    let done = std.sys.run_bytes(cmd, 67108864) catch { std.sys.IoError { .. } => return [] }
+    if done.truncated || done.timed_out { return [] }
+    done.stdout
+}
+
+/// The libraries of the resolver's answer for the app that are part of the
+/// running app and have a file or a POM, by group, then name, then version.
+pub fn parts(reply: str) -> Vec<Part> {
+    let found: Vec<Part> = []
+    let order: Vec<str> = []
+    let doc = std.json.Doc.parse(reply) catch { std.json.Bad { .. } => return found }
+    let .Some(components) = doc.root().get("components") else { return found }
+    let it = components.elems()
+    while it.next(components) is .Some(c) {
+        let file = bs.forge_doc.field(c, "file")
+        let pom = bs.forge_doc.field(c, "pom")
+        if !bs.forge_doc.flag(c, "runtime") || (file.is_empty() && pom.is_empty()) { continue }
+        let id = bs.forge_doc.field(c, "id")
+        let dir = if c.get("aar") is .Some(aar) { bs.forge_doc.field(aar, "dir") } else { "" }
+        let jar = if bs.forge_doc.field(c, "kind") == "jar" { file } else { "" }
+        let sorted_by = id.replace(":", "\u{1}")
+        order.push("$sorted_by\u{2}${found.len()}")
+        found.push(Part { id, pom, dir, jar })
+    }
+    order.sort()
+    let out: Vec<Part> = []
+    for key in order {
+        let at = std.bytes.rfind_byte(key, 2) ?? 0
+        let i = std.num.parse_u64(key[at + 1..]) ?? 0
+        let p = found[i]
+        out.push(Part { id: p.id.clone(), pom: p.pom.clone(), dir: p.dir.clone(), jar: p.jar.clone() })
+    }
+    out
+}
+
+/// Both resources for the libraries, in the order given.
+pub fn collect(libraries: Vec<Part>) -> Notice needs { std.sys.Fs, std.sys.Process } {
+    let n = Notice.new()
+    for part in libraries {
+        let cut = std.bytes.rfind_byte(part.id, ':') ?? 0
+        let key = part.id[..cut]
+        if !key.ends_with("-license") && !part.pom.is_empty() { n.described(key, read(part.pom, 8388608)) }
+        if !part.dir.is_empty() {
+            n.carried(read("${part.dir}/third_party_licenses.json", 16777216), read("${part.dir}/third_party_licenses.txt", 67108864))
+        } else if !part.jar.is_empty() {
+            // Few JAR files have a list of their own. The name is stored as it is.
+            let bytes = read(part.jar, 268435456)
+            if find(bytes, 0, b"third_party_licenses.json") < bytes.len() {
+                n.carried(entry(part.jar, "third_party_licenses.json"), entry(part.jar, "third_party_licenses.txt"))
+            }
+        }
+    }
+    n
+}
+
+/// Writes both resources into `out`. `reply` is the resolver's answer for the
+/// app, with the POM file of every library.
+pub fn write(reply: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let n = collect(parts(reply))
+    try {
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.write("$out/third_party_licenses", n.text.view_of().to_vec())?
+        std.sys.Fs.write("$out/third_party_license_metadata", n.list.view_of().to_vec())?
+    } catch { std.sys.IoError { .. } => fail Failed { message: "Cannot write the licence list" } }
+}

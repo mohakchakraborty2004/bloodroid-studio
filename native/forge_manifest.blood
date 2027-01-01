@@ -106,19 +106,24 @@ fn inputs(model: str, out: str) -> Inputs needs { bs.sys.Host } fails { bs.apk.R
             found.overlays = overlays
             continue
         }
-        if manifest.len() == 0 { continue }
-        if !valid(manifest) { fail bs.apk.Refused { why: "Missing manifest $manifest" } }
+        if manifest.is_empty() && overlays.is_empty() { continue }
+        if !manifest.is_empty() && !valid(manifest) { fail bs.apk.Refused { why: "Missing manifest $manifest" } }
         let name = bs.json.get(set, "name")
         if name.contains("\t") || name.contains("\n") { fail bs.apk.Refused { why: "Unsupported set name" } }
         let space = bs.json.get(set, "namespace")
         let own = bs.json.get(set, "minSdk")
         let sdk = if own.len() > 0 { own } else { oldest.clone() }
-        let ready = if kind == "aar" { manifest.clone() } else { library(manifest, space, sdk, out, i) }
-        if !valid(ready) { fail bs.apk.Refused { why: "Cannot stage manifest $manifest" } }
-        found.libraries.push("$name\t$ready")
-        found.files.push(ready)
+        if !manifest.is_empty() {
+            let ready = if kind == "aar" { manifest.clone() } else { library(manifest, space, sdk, out, i) }
+            if !valid(ready) { fail bs.apk.Refused { why: "Cannot stage manifest $manifest" } }
+            found.libraries.push("$name\t$ready")
+            found.files.push(ready)
+        }
         // A module's build type and flavor manifests rank above its main one.
-        for j in 0..overlays.len() {
+        // The merger reads the libraries in reverse order.
+        let j = overlays.len()
+        while j > 0 {
+            j -= 1
             let overlay = overlays[j]
             if !valid(overlay) { fail bs.apk.Refused { why: "Missing manifest $overlay" } }
             let staged = library(overlay, space, sdk, out, (i + 1) * 1000 + j)
@@ -181,7 +186,7 @@ fn merge(model: str, out: str, mut log: str) needs { bs.sys.Host } fails { bs.ap
     if out.contains("\n") || out.contains("\r") { fail bs.apk.Refused { why: "Unsupported manifest merge value" } }
     if bs.forge_helper.merger().len() == 0 || !bs.forge_helper.enabled() {
         if found.files.len() > 1 || bs.json.keys(bs.json.field(model, "placeholders")).len() > 0 || !plain(found.main) {
-            fail bs.apk.Refused { why: "Manifest merging needs the Gradle tools. Install Gradle in Studio." }
+            fail bs.apk.Refused { why: "Manifest merging needs Google's manifest merger, which is not on this computer. Connect to the internet and build again." }
         }
         if !bs.sys.write(out, with_package(text(found.main), identity(model))) { fail bs.apk.Refused { why: "Cannot stage Android resources" } }
         log.push("Manifest staged without merging.\n")

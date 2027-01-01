@@ -212,3 +212,69 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
     .filter(f => fs.readFileSync(path.join(f.parentPath, f.name)).includes(secret))
   assert.deepEqual(leaks.map(f => f.name), [])
 })
+
+test('unused resource constants stay out of R8 and the app is the same', real, t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-constants-'))
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}))
+  const run = (cmd, ...args) => execFileSync(cmd, args, {stdio:['ignore', 'pipe', 'pipe'], maxBuffer:16 << 20})
+  const write = (name, text) => {
+    const file = path.join(home, name)
+    fs.mkdirSync(path.dirname(file), {recursive:true})
+    fs.writeFileSync(file, text)
+    return file
+  }
+  const field = (name, value) => `public static final int ${name} = ${value};`
+  // The field of `used` is read from a class compiled against another value,
+  // so the reference stays, as with the constants of modules.
+  const sources = [
+    write('src/a/R.java', `package a; public final class R { public static final class string {
+      ${field('used', '2130000001')} ${field('unused', '2130000002')} ${field('reflected', '2130000003')} ${field('asked', '2130000004')}
+      ${field('declared', '2130000005')} ${field('byName', '2130000006')} ${field('define_lib', '2130000007')} ${field('library_lib', '2130000008')} }
+      public static final class styleable { public static final int[] Row = {1, 2}; ${field('Row_gone', '0')} } }`),
+    write('src/b/R.java', `package b; public final class R { public static final class id { ${field('keptOne', '7')} ${field('other', '8')} } }`),
+    write('src/a/Main.java', `package a; public class Main { public static void main(String[] args) throws Exception {
+      System.out.println(R.string.used + R.styleable.Row.length + R.string.class.getField("reflected").getInt(null));
+      System.out.println(R.string.class.getDeclaredField("declared").getInt(null));
+      System.out.println(Class.forName("a.R$string").getField("byName").getInt(null));
+      for (java.lang.reflect.Field f : R.string.class.getFields()) System.out.println(f.getName()); } }
+      class Extra { int extra() { return 42; } }`),
+  ]
+  const classes = path.join(home, 'classes'), stub = path.join(home, 'stub')
+  const changed = write('stub/a/R.java', fs.readFileSync(sources[0], 'utf8').replaceAll('final int ', 'int '))
+  for (const dir of [classes, stub]) fs.mkdirSync(dir, {recursive:true})
+  run('javac', '--release', '11', '-d', classes, sources[0], sources[1])
+  run('javac', '--release', '11', '-d', stub, changed)
+  run('javac', '--release', '11', '-cp', stub, '-d', classes, sources[2])
+  run('javac', '-nowarn', '-d', path.join(home, 'forge'), '-cp', process.env.BS_R8, path.join(app, 'forge/ForgeShrink.java'))
+  write('none.txt', '')
+  const shrink = (name, rules) => {
+    const work = path.join(home, name), report = path.join(work, 'report')
+    const file = write(name + '.rules', `-keep class a.Main { public static void main(java.lang.String[]); }
+      -keep class !b.R$string, b.R$* { int kept*; } # not "other"
+      -keepclasseswithmembers class **.R$* { public static final int define_*; }
+      -keepclassmembers class **.R$string { !static *; int library_*; }
+      -keep,allowshrinking class * { public *; }
+      -if class a.R$string { int asked; } -keep class a.Extra { *; }
+      -keepattributes InnerClasses,EnclosingMethod\n${rules}`)
+    fs.mkdirSync(work)
+    const args = write(name + '.args', ['mode=r8', 'work=' + work, 'report=' + report, 'min=23', 'threads=2',
+      'lib=' + process.env.BS_ANDROID_JAR, 'program=' + classes, 'rules=' + file].join('\n') + '\n')
+    run('java', '-cp', path.join(home, 'forge') + path.delimiter + process.env.BS_R8, 'ForgeShrink', args)
+    const read = file => fs.readFileSync(path.join(report, file), 'utf8')
+    return {dex:fs.readFileSync(path.join(work, 'dex/classes.dex')), usage:read('usage.txt'), mapping:read('mapping.txt')}
+  }
+  const less = shrink('less', '')
+  // Rules from another file are not read, so everything goes to R8.
+  const all = shrink('all', '-include ' + path.join(home, 'none.txt'))
+  assert.match(all.usage, /int unused/)
+  assert.match(all.usage, /int Row_gone/)
+  assert.doesNotMatch(less.usage, /int (unused|Row_gone)/)
+  const text = less.dex.toString('latin1')
+  for (const name of ['reflected', 'declared', 'byName', 'define_lib', 'library_lib', 'keptOne']) assert.ok(text.includes(name), name)
+  assert.ok(!text.includes('other'))
+  assert.ok(less.dex.equals(all.dex))
+  assert.equal(less.mapping, all.mapping)
+  // A rule for every constant, as some libraries have, keeps every one.
+  const every = shrink('every', '-keepclassmembers class **.R$* { public static <fields>; }')
+  for (const name of ['unused', 'Row_gone', 'asked']) assert.ok(every.dex.toString('latin1').includes(name), name)
+})
