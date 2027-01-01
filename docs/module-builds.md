@@ -251,6 +251,38 @@ their dependencies: 207 more `R` inner classes, none of them used
 differently. DEX files are per module (45 against 23). Both APKs install and
 start on an Android 15 emulator and show the same first screen.
 
+### A Kotlin and Compose app: Now in Android
+
+Now in Android (Kotlin, Compose, Hilt, Room, Protobuf, serialization, KSP2,
+core library desugaring, Google services, AGP 9 with its built-in Kotlin)
+builds its `demoDebug` variant with no Gradle run: 29 build steps, 195
+libraries.
+
+| Build | Time | Conditions |
+| --- | --- | --- |
+| Clean, libraries already converted to DEX | 145 to 153 s | 4 cores, no memory cap |
+| First ever, libraries included | 662 s, 342 s of it the one-time conversion of libraries | 5 GB cap, other work on the machine |
+
+Gradle's own first build took 414 s in other conditions, so these numbers do
+not compare the two. The slow first conversion starts one D8 process per
+library.
+
+The APK against Gradle's: no class that Gradle lacks, and 4 missing, all of
+them the empty `R` of one library. Resources have 0 differences, the manifest
+has the same 52 elements with the ones from libraries in another order, and
+only `app-metadata.properties` and two JaCoCo files are missing. All 36,094
+shared classes have the same superclass. Members differ by name in 12 library
+classes, and Gradle has 234 more static initializers. Not compared: 170 classes
+of the JaCoCo agent, 827 platform stubs and 80 desugaring helpers. Gradle's APK
+carries coverage instrumentation, which is most of why it is larger (36.0 MB
+against 24.4 MB).
+
+Both APKs start on an Android 15 emulator without a crash and show the same
+"For you" and "Interests" screens. The median of three cold starts is 2.2 s
+here and 2.4 s for Gradle's.
+
+![Now in Android, For you and Interests, each built here (left) and by Gradle (right)](images/nowinandroid-native-build.png)
+
 ## Limits
 
 - Kotlin and Java compile with the command-line compilers here. The warm
