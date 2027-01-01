@@ -1529,6 +1529,8 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         arg(&mut a, "-encoding");
         arg(&mut a, "UTF-8");
         arg(&mut a, "-proc:none");
+        // Local variable names for the debugger.
+        arg(&mut a, "-g");
         arg(&mut a, "-Xlint:-options");
         arg(&mut a, "-source");
         arg(&mut a, jvm);

@@ -525,7 +525,8 @@ public final class ForgeCompile implements ForgeHelper.Op {
             clear(javaOut);
         } else {
             long start = System.nanoTime();
-            List<String> options = new ArrayList<>(List.of("-encoding", "UTF-8", "-proc:none", "-Xlint:-options"));
+            // -g keeps local variable names for the debugger.
+            List<String> options = new ArrayList<>(List.of("-encoding", "UTF-8", "-proc:none", "-g", "-Xlint:-options"));
             String target = ForgeHelper.or(args, "target", "1.8");
             options.add("-source"); options.add(target.equals("1.8") ? "8" : target);
             options.add("-target"); options.add(target.equals("1.8") ? "8" : target);
