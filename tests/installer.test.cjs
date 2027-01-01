@@ -24,7 +24,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
     'web/mirror.js', 'web/mirror.css', 'web/preview.js', 'web/mark.svg', 'template/MainActivity.kt',
     'template/MainActivity.java', 'template/AndroidManifest.xml', 'electron/main.cjs',
     'forge/ForgeHelper.java', 'forge/ForgeSign.java', 'forge/ForgeMerge.java',
-    'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java',
+    'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java', 'forge/ForgeShrink.java', 'forge/ForgeBundle.java',
     'electron/preload.cjs', 'electron/host.cjs', 'electron/mirror.cjs', 'electron/logcat.cjs', 'electron/terminal.cjs', 'electron/icon.png'
   ]
   for (const file of [...files, 'runtime/electron', 'runtime/chrome-sandbox',

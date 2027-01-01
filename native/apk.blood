@@ -297,7 +297,7 @@ pub fn attested(input: &str, log: &str, digest: &str) -> &str {
     inspect(input, log, sha)
 }
 
-fn inspect(input: &str, log: &str, sha: &str) -> &str {
+pub fn inspect(input: &str, log: &str, sha: &str) -> &str {
     let dir = sys.parent(input);
     let mut dump = command(tool("aapt"));
     dump.push("dump"); dump.push("badging"); dump.push(input);

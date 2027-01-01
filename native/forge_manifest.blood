@@ -126,29 +126,33 @@ pub fn model(model: &str, out: &str, log: &mut String) -> &str {
         if str_eq(json.get(set, "kind"), "app") {
             main = manifest;
             overlays = json.field(set, "manifestOverlays");
-        } else if str_len(manifest) > 0 {
-            if !valid(manifest) { return str_concat("Missing manifest ", manifest); }
+        } else if str_len(manifest) > 0 || str_len(json.at(json.field(set, "manifestOverlays"), 0)) > 0 {
+            // A module may only have a manifest for its flavor or build type.
+            if str_len(manifest) > 0 && !valid(manifest) { return str_concat("Missing manifest ", manifest); }
             let name = json.get(set, "name");
             if name.contains("\t") || name.contains("\n") { return "Unsupported set name"; }
             let own = json.get(set, "minSdk");
             let sdk = if str_len(own) > 0 { own } else { json.get(model, "minSdk") };
-            let ready = if str_eq(json.get(set, "kind"), "aar") { manifest } else { library(manifest, json.get(set, "namespace"), sdk, out, i) };
-            if !valid(ready) { return str_concat("Cannot stage manifest ", manifest); }
-            libraries.push(json.cat(name, "\t", ready));
-            files.push(ready);
+            if str_len(manifest) > 0 {
+                let ready = if str_eq(json.get(set, "kind"), "aar") { manifest } else { library(manifest, json.get(set, "namespace"), sdk, out, i) };
+                if !valid(ready) { return str_concat("Cannot stage manifest ", manifest); }
+                libraries.push(json.cat(name, "\t", ready));
+                files.push(ready);
+            }
             // A module's build type and flavor manifests rank above its main one.
             let extra = json.field(set, "manifestOverlays");
+            // They come highest first, and this list is read from its end.
             let mut j: usize = 0;
-            loop {
+            while str_len(json.at(extra, j)) > 0 { j += 1; }
+            while j > 0 {
+                j -= 1;
                 let item = json.at(extra, j);
-                if str_len(item) == 0 { break; }
                 let overlay = json.unquote(item);
                 if !valid(overlay) { return str_concat("Missing manifest ", overlay); }
                 let staged = library(overlay, json.get(set, "namespace"), sdk, out, (i + 1) * 1000 + j);
                 if !valid(staged) { return str_concat("Cannot stage manifest ", overlay); }
                 libraries.push(json.cat(name, "\t", staged));
                 files.push(staged);
-                j += 1;
             }
         }
         i += 1;
@@ -209,7 +213,7 @@ pub fn model(model: &str, out: &str, log: &mut String) -> &str {
     let jars = forge_helper.merger();
     if jars.len() == 0 || !forge_helper.enabled() {
         if libraries.len() > 0 || files.len() > 1 || names.len() > 0 || !plain(main) {
-            return "Manifest merging needs the Gradle tools. Install Gradle in Studio.";
+            return "Manifest merging needs Google's manifest merger, which is not on this computer. Connect to the internet and build again.";
         }
         let xml = text(main);
         let staged = with_package(xml, if str_len(id) > 0 { id } else { namespace });

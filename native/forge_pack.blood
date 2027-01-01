@@ -55,6 +55,40 @@ pub fn pack(work: &str, log: &mut String) -> Packed {
     sign(work, log)
 }
 
+// The same with the project's own key. Nothing falls back to a command line
+// here, where a password would be visible to other programs.
+pub fn sign_with(work: &str, key: &forge_release.Key, log: &mut String) -> Packed {
+    let start = sys.now_ms();
+    let mut lines = apk.command("sign");
+    lines.push(str_concat("ks=", key.store));
+    lines.push(str_concat("alias=", key.alias));
+    lines.push(str_concat("pass=", key.pass));
+    lines.push(str_concat("keypass=", key.key_pass));
+    if str_len(key.v1) > 0 { lines.push(str_concat("v1=", key.v1)); }
+    lines.push(str_concat("v2=", if str_len(key.v2) > 0 { key.v2 } else { "true" }));
+    lines.push(str_concat("v3=", if str_len(key.v3) > 0 { key.v3 } else { "false" }));
+    if str_len(key.v4) > 0 { lines.push(str_concat("v4=", key.v4)); }
+    lines.push(str_concat("in=", sys.join(work, "aligned.apk")));
+    lines.push(str_concat("out=", sys.join(work, "signed.apk")));
+    let id = forge_helper.id();
+    let end = start + 60000;
+    let mut begun = false;
+    let mut reply = forge_helper.request(&lines, id, 300000);
+    while reply.state == 2 && sys.now_ms() < end {
+        if !begun { forge_helper.start(); begun = true; }
+        forge_helper.pause(20);
+        reply = forge_helper.request(&lines, id, 300000);
+    }
+    // The helper leaves at once, and the key with it.
+    rest();
+    if reply.state == 0 && reply.text.starts_with("sha256=") && str_len(reply.text) >= 71 {
+        apk.timing(log, "Sign and verify", start);
+        return Packed { error:"", attested:sys.slice(reply.text, 7, 71) };
+    }
+    if reply.state == 2 { return Packed { error:"The signing helper is unavailable. It needs a JDK and Android build tools.", attested:"" }; }
+    Packed { error:json.cat("Cannot sign the APK. ", scaffold.trim(reply.text), ""), attested:"" }
+}
+
 // Signs and verifies `aligned.apk` in `work` into `signed.apk`.
 pub fn sign(work: &str, log: &mut String) -> Packed {
     let aligned = sys.join(work, "aligned.apk");

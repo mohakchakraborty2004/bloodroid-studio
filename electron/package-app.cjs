@@ -15,6 +15,8 @@ const assets = [
   // Sources of the build helper JVM. The builder compiles them with the user's JDK on first use.
   'forge/ForgeHelper.java', 'forge/ForgeSign.java', 'forge/ForgeMerge.java',
   'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java',
+  // Release builds: R8 or D8 over the whole app, and App Bundles.
+  'forge/ForgeShrink.java', 'forge/ForgeBundle.java',
 ]
 
 function stageApp(root, app, bin, platform = 'linux') {

@@ -1,0 +1,486 @@
+// Build variants: which build type and flavors a module uses, and what the
+// build files say for them. Everything here reads the project model only.
+// Flavors are words in the order of their dimensions, such as "free store".
+// The first dimension has the highest priority, as in the Android plugin.
+fn len(s: &str) -> usize { str_len(s) as usize }
+fn cat(a: &str, b: &str, c: &str) -> &str { json.cat(a, b, c) }
+
+pub fn val(obj: &str, key: &str) -> &str {
+    let text = json.field(obj, key);
+    if text.starts_with("\"") { json.unquote(text) } else if str_eq(text, "null") { "" } else { text }
+}
+
+pub fn items(array: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    if !array.starts_with("[") { return out; }
+    let mut i = 0;
+    loop {
+        let item = json.at(array, i);
+        if len(item) == 0 { break; }
+        out.push(item);
+        i += 1;
+    }
+    out
+}
+
+pub fn words(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let mut at: usize = 0;
+    let n = len(text);
+    while at < n {
+        let end = scaffold.find(text, at, " ");
+        if end > at { out.push(sys.slice(text, at, end)); }
+        at = end + 1;
+    }
+    out
+}
+
+fn has(list: &Vec<&str>, s: &str) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if str_eq(list[i], s) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn before(a: &str, b: &str) -> bool {
+    let mut i: usize = 0;
+    while i < len(a) && i < len(b) {
+        if a.as_bytes()[i] != b.as_bytes()[i] { return a.as_bytes()[i] < b.as_bytes()[i]; }
+        i += 1;
+    }
+    len(a) < len(b)
+}
+
+pub fn first_case(s: &str, upper: bool) -> &str {
+    if len(s) == 0 { return s; }
+    let c = s.as_bytes()[0];
+    let mut out = String.new();
+    if upper && c >= 97 && c <= 122 { out.push((c - 32) as char); }
+    else if !upper && c >= 65 && c <= 90 { out.push((c + 32) as char); }
+    else { return s; }
+    out.push_str(sys.slice(s, 1, len(s)));
+    out.as_str()
+}
+
+// `freeStore` for the flavors free and store.
+pub fn combined(flavors: &str) -> &str {
+    let list = words(flavors);
+    let mut all = "";
+    let mut i: usize = 0;
+    while i < list.len() {
+        all = if i == 0 { list[i] } else { str_concat(all, first_case(list[i], true)) };
+        i += 1;
+    }
+    all
+}
+
+pub fn name(build_type: &str, flavors: &str) -> &str {
+    let all = combined(flavors);
+    if len(all) == 0 { build_type } else { str_concat(all, first_case(build_type, true)) }
+}
+
+// Source sets, lowest priority first: main, the flavors with the first
+// dimension last, their combination, the build type and the variant.
+// A plain JVM library (`kind` 2) has only main.
+pub fn sets(kind: i32, build_type: &str, flavors: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    out.push("main");
+    if kind == 2 { return out; }
+    let list = words(flavors);
+    let mut i = list.len();
+    while i > 0 { i -= 1; out.push(list[i]); }
+    if list.len() > 1 { out.push(combined(flavors)); }
+    out.push(build_type);
+    if list.len() > 0 { out.push(name(build_type, flavors)); }
+    out
+}
+
+// Scopes of the build files that hold for the variant, lowest priority first.
+fn scopes(build_type: &str, flavors: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    out.push("defaultConfig");
+    let list = words(flavors);
+    let mut i = list.len();
+    while i > 0 { i -= 1; out.push(str_concat("flavor:", list[i])); }
+    out.push(str_concat("buildType:", build_type));
+    out
+}
+
+// `freeImplementation` is `implementation` in the free variant and nothing in
+// another. Returns the plain configuration, or "" outside this variant.
+pub fn base(build_type: &str, flavors: &str, conf: &str) -> &str {
+    let bases = " implementation api compileOnly compileOnlyApi runtimeOnly annotationProcessor kapt ksp coreLibraryDesugaring ";
+    if bases.contains(cat(" ", conf, " ")) { return conf; }
+    let list = sets(0, build_type, flavors);
+    let mut i: usize = 1;
+    while i < list.len() {
+        if conf.starts_with(list[i]) && len(conf) > len(list[i]) {
+            let rest = first_case(sys.slice(conf, len(list[i]), len(conf)), false);
+            if bases.contains(cat(" ", rest, " ")) { return rest; }
+        }
+        i += 1;
+    }
+    ""
+}
+
+// Entries of a scoped list that hold for the variant. A later scope replaces
+// the same name of an earlier one.
+pub fn scoped(array: &str, build_type: &str, flavors: &str) -> &str {
+    let all = items(array);
+    let order = scopes(build_type, flavors);
+    let mut names: Vec<&str> = Vec.new();
+    let mut kept: Vec<&str> = Vec.new();
+    let mut o: usize = 0;
+    while o < order.len() {
+        let mut i: usize = 0;
+        while i < all.len() {
+            if str_eq(val(all[i], "scope"), order[o]) {
+                let key = val(all[i], "name");
+                let mut at: usize = 0;
+                while at < names.len() && !str_eq(names[at], key) { at += 1; }
+                if at < names.len() { kept[at] = all[i]; } else { names.push(key); kept.push(all[i]); }
+            }
+            i += 1;
+        }
+        o += 1;
+    }
+    let mut out = String.new();
+    out.push_str("[");
+    let mut i: usize = 0;
+    while i < kept.len() {
+        if i > 0 { out.push_str(","); }
+        out.push_str(kept[i]);
+        i += 1;
+    }
+    out.push_str("]");
+    out.as_str()
+}
+
+fn listed(array: &str, want: &str) -> &str {
+    let all = items(array);
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(val(all[i], "name"), want) { return all[i]; }
+        i += 1;
+    }
+    ""
+}
+
+pub fn type_of(android: &str, build_type: &str) -> &str { listed(json.field(android, "buildTypes"), build_type) }
+fn flavor_of(android: &str, flavor: &str) -> &str { listed(json.field(android, "productFlavors"), flavor) }
+
+// A value such as versionCode: the first flavor that sets it, otherwise the
+// default config.
+pub fn setting(android: &str, flavors: &str, key: &str) -> &str {
+    let list = words(flavors);
+    let mut i: usize = 0;
+    while i < list.len() {
+        let found = val(flavor_of(android, list[i]), key);
+        if len(found) > 0 { return found; }
+        i += 1;
+    }
+    val(android, key)
+}
+
+// Suffixes add up from the default config over the flavors to the build type.
+// Parts of an application ID are joined by a dot, parts of a version are not.
+pub fn suffix(android: &str, build_type: &str, flavors: &str, key: &str) -> &str {
+    let mut parts: Vec<&str> = Vec.new();
+    let own = option(android, "", "", key);
+    if own.len() > 0 { parts.push(val(own[own.len() - 1], "value")); }
+    let list = words(flavors);
+    let mut i: usize = 0;
+    while i < list.len() { parts.push(val(flavor_of(android, list[i]), key)); i += 1; }
+    parts.push(val(type_of(android, build_type), key));
+    let dotted = str_eq(key, "applicationIdSuffix");
+    let mut out = "";
+    i = 0;
+    while i < parts.len() {
+        if len(parts[i]) > 0 { out = cat(out, if dotted && !parts[i].starts_with(".") { "." } else { "" }, parts[i]); }
+        i += 1;
+    }
+    out
+}
+
+// The entries of one option that hold for the variant, in order. `=` starts
+// over within a scope, and a key replaces an earlier one. An entry whose op
+// is "?" could not be read, so a build that needs the option must refuse.
+pub fn option(android: &str, build_type: &str, flavors: &str, want: &str) -> Vec<&str> {
+    let all = items(json.field(android, "options"));
+    let order = scopes(build_type, flavors);
+    let mut out: Vec<&str> = Vec.new();
+    let mut o: usize = 0;
+    while o < order.len() {
+        let base_len = out.len();
+        let mut i: usize = 0;
+        while i < all.len() {
+            let item = all[i];
+            i += 1;
+            if !str_eq(val(item, "scope"), order[o]) || !str_eq(val(item, "name"), want) { continue; }
+            if str_eq(val(item, "op"), "=") {
+                while out.len() > base_len { out.pop(); }
+                if len(val(item, "value")) == 0 { continue; }
+            }
+            let key = val(item, "key");
+            let mut at = out.len();
+            if len(key) > 0 && str_eq(want, "manifestPlaceholders") {
+                let mut k: usize = 0;
+                while k < out.len() { if str_eq(val(out[k], "key"), key) { at = k; } k += 1; }
+            }
+            if at < out.len() { out[at] = item; } else { out.push(item); }
+        }
+        o += 1;
+    }
+    out
+}
+
+// The same for options of the whole android block.
+pub fn overall(android: &str, want: &str) -> Vec<&str> {
+    let all = items(json.field(android, "options"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(val(all[i], "scope"), "android") && str_eq(val(all[i], "name"), want) {
+            if str_eq(val(all[i], "op"), "=") { out = Vec.new(); }
+            if len(val(all[i], "value")) > 0 { out.push(all[i]); }
+        }
+        i += 1;
+    }
+    out
+}
+
+// Where an option could not be read, or "".
+pub fn unread(list: &Vec<&str>) -> &str {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if str_eq(val(list[i], "op"), "?") { return val(list[i], "value"); }
+        i += 1;
+    }
+    ""
+}
+
+// --- Choosing variants -------------------------------------------------------
+
+fn dimensions(android: &str) -> Vec<&str> {
+    let all = items(json.field(android, "flavorDimensions"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < all.len() { out.push(json.unquote(all[i])); i += 1; }
+    out
+}
+
+fn in_dimension(android: &str, dims: &Vec<&str>, d: usize) -> Vec<&str> {
+    let all = items(json.field(android, "productFlavors"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < all.len() {
+        let mut of = val(all[i], "dimension");
+        if len(of) == 0 && dims.len() == 1 { of = dims[0]; }
+        if str_eq(of, dims[d]) { out.push(val(all[i], "name")); }
+        i += 1;
+    }
+    out
+}
+
+fn marked(android: &str, scope: &str) -> bool {
+    let all = items(json.field(android, "options"));
+    let mut on = false;
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(val(all[i], "scope"), scope) && str_eq(val(all[i], "name"), "isDefault") && len(val(all[i], "value")) > 0 {
+            on = str_eq(val(all[i], "value"), "true");
+        }
+        i += 1;
+    }
+    on
+}
+
+fn disabled(android: &str, variant: &str) -> bool {
+    let all = items(json.field(android, "options"));
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(val(all[i], "scope"), "variants") && str_eq(val(all[i], "name"), "disabled") &&
+           str_eq(val(all[i], "value"), variant) { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub struct Choice {
+    pub build_type: &str,
+    pub flavors: &str,
+}
+
+// Every variant of an app that its filters leave on. Flavors of the first
+// dimension vary slowest, and build types keep the order debug, release, rest.
+pub fn all(android: &str) -> Vec<Choice> {
+    let dims = dimensions(android);
+    let mut groups: Vec<&str> = Vec.new();
+    groups.push("");
+    let mut d: usize = 0;
+    while d < dims.len() {
+        let here = in_dimension(android, &dims, d);
+        let mut next: Vec<&str> = Vec.new();
+        let mut g: usize = 0;
+        while g < groups.len() && here.len() > 0 {
+            let mut f: usize = 0;
+            while f < here.len() {
+                next.push(if len(groups[g]) == 0 { here[f] } else { cat(groups[g], " ", here[f]) });
+                f += 1;
+            }
+            g += 1;
+        }
+        if here.len() > 0 { groups = next; }
+        d += 1;
+    }
+    let types = items(json.field(android, "buildTypes"));
+    let mut out: Vec<Choice> = Vec.new();
+    let mut g: usize = 0;
+    while g < groups.len() {
+        let mut t: usize = 0;
+        while t < types.len() {
+            let of = val(types[t], "name");
+            if !disabled(android, name(of, groups[g])) { out.push(Choice { build_type: of, flavors: groups[g] }); }
+            t += 1;
+        }
+        g += 1;
+    }
+    out
+}
+
+// The variant called `want`. Without a name it is the one Android Studio
+// selects: a build type or flavor marked as default, otherwise debug and the
+// first flavor by name. Nothing is returned for an unknown or disabled name.
+pub fn choose(android: &str, want: &str) -> Choice {
+    let list = all(android);
+    let mut best = list.len();
+    let mut i: usize = 0;
+    while i < list.len() {
+        let c = &list[i];
+        if len(want) > 0 {
+            if str_eq(name(c.build_type, c.flavors), want) { best = i; }
+        } else if best == list.len() || better(android, c, &list[best]) { best = i; }
+        i += 1;
+    }
+    if best == list.len() { return Choice { build_type: "", flavors: "" }; }
+    Choice { build_type: list[best].build_type, flavors: list[best].flavors }
+}
+
+fn better(android: &str, a: &Choice, b: &Choice) -> bool {
+    if !str_eq(a.build_type, b.build_type) {
+        let x = marked(android, str_concat("buildType:", a.build_type));
+        let y = marked(android, str_concat("buildType:", b.build_type));
+        if x != y { return x; }
+        if str_eq(a.build_type, "debug") { return true; }
+        if str_eq(b.build_type, "debug") { return false; }
+        return before(a.build_type, b.build_type);
+    }
+    let p = words(a.flavors);
+    let q = words(b.flavors);
+    let mut i: usize = 0;
+    while i < p.len() && i < q.len() {
+        if !str_eq(p[i], q[i]) {
+            let x = marked(android, str_concat("flavor:", p[i]));
+            let y = marked(android, str_concat("flavor:", q[i]));
+            if x != y { return x; }
+            return before(p[i], q[i]);
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strategy(app: &str, build_type: &str, flavors: &str, option_name: &str, key: &str) -> Vec<&str> {
+    let list = option(app, build_type, flavors, option_name);
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < list.len() {
+        if len(key) == 0 || str_eq(val(list[i], "key"), key) {
+            let names = val(list[i], "value");
+            let mut at: usize = 0;
+            while at < len(names) {
+                let mut end = scaffold.find(names, at, ",");
+                if end > len(names) { end = len(names); }
+                out.push(scaffold.trim(sys.slice(names, at, end)));
+                at = end + 1;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn fallbacks(app: &str, scope: &str) -> Vec<&str> {
+    let all = items(json.field(app, "options"));
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(val(all[i], "scope"), scope) && str_eq(val(all[i], "name"), "matchingFallbacks") {
+            if str_eq(val(all[i], "op"), "=") { out = Vec.new(); }
+            if len(val(all[i], "value")) > 0 { out.push(val(all[i], "value")); }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn first_of(wanted: &Vec<&str>, present: &Vec<&str>) -> &str {
+    let mut i: usize = 0;
+    while i < wanted.len() {
+        if has(present, wanted[i]) { return wanted[i]; }
+        i += 1;
+    }
+    ""
+}
+
+// The variant of a library module that serves the app's. A module has the
+// app's build type or flavor by name, one the app names as a fallback, or a
+// flavor for a dimension the app does not have. When none of these decides
+// and there is more than one flavor, `flavors` starts with "!" and a reason.
+pub fn matching(app: &str, build_type: &str, flavors: &str, lib: &str) -> Choice {
+    let types = items(json.field(lib, "buildTypes"));
+    let mut names: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < types.len() { names.push(val(types[i], "name")); i += 1; }
+    let mut kind = build_type;
+    if !has(&names, build_type) {
+        kind = first_of(&fallbacks(app, str_concat("buildType:", build_type)), &names);
+        if len(kind) == 0 { return Choice { build_type: "", flavors: cat("!no build type matches ", build_type, "") }; }
+    }
+    let own = dimensions(app);
+    let dims = dimensions(lib);
+    let chosen = words(flavors);
+    let mut out = "";
+    let mut d: usize = 0;
+    while d < dims.len() {
+        let here = in_dimension(lib, &dims, d);
+        let dim = dims[d];
+        d += 1;
+        if here.len() == 0 { continue; }
+        let mut found = "";
+        let mut o: usize = 0;
+        let mut shared = false;
+        while o < own.len() {
+            if str_eq(own[o], dim) {
+                shared = true;
+                let of_app = in_dimension(app, &own, o);
+                let mut c: usize = 0;
+                while c < chosen.len() {
+                    if has(&of_app, chosen[c]) {
+                        found = if has(&here, chosen[c]) { chosen[c] }
+                            else { first_of(&fallbacks(app, str_concat("flavor:", chosen[c])), &here) };
+                    }
+                    c += 1;
+                }
+            }
+            o += 1;
+        }
+        if !shared { found = first_of(&strategy(app, build_type, flavors, "missingDimensionStrategy", dim), &here); }
+        if len(found) == 0 && here.len() == 1 { found = here[0]; }
+        if len(found) == 0 { return Choice { build_type: kind, flavors: cat("!no flavor of dimension ", dim, " matches the app") }; }
+        out = if len(out) == 0 { found } else { cat(out, " ", found) };
+    }
+    Choice { build_type: kind, flavors: out }
+}

@@ -1,0 +1,769 @@
+// The release stage of the module graph. Modules stop at class files. This
+// stage runs R8 (or D8, when a build type does not minify) over the whole
+// app, shrinks and shortens the resources, signs with the project's own
+// configuration and writes an APK or an App Bundle where Gradle would.
+// R8, its default rules and the profile compiler are the ones the project's
+// Android plugin pins, taken from that plugin's own JARs. Every tool is a
+// process that ends with the build. See docs/release-builds.md.
+fn len(s: &str) -> usize { str_len(s) as usize }
+fn cat(a: &str, b: &str, c: &str) -> &str { json.cat(a, b, c) }
+
+pub struct Tools {
+    pub error: &str,
+    pub r8: &str,
+    pub plugin: &str,
+    pub kotlin: &str,
+    pub asm: &str,
+    pub bundle: &str,
+}
+
+// The plugin version decides which R8 runs. Only plain releases are fetched.
+fn release_version(v: &str) -> bool {
+    if len(v) < 5 || len(v) > 24 { return false; }
+    let b = v.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 46 || c == 45) { return false; }
+        i += 1;
+    }
+    b[0] >= 48 && b[0] <= 57
+}
+
+fn major(version: &str) -> i32 {
+    let mut n = 0;
+    let b = version.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 { n = n * 10 + ((b[i] as i32) - 48); i += 1; }
+    n
+}
+
+fn component(reply: &str, id: &str) -> &str {
+    let parts = forge_variant.items(json.field(reply, "components"));
+    let mut i: usize = 0;
+    while i < parts.len() {
+        if json.get(parts[i], "id").starts_with(str_concat(id, ":")) { return json.get(parts[i], "file"); }
+        i += 1;
+    }
+    ""
+}
+
+fn fetch(modules: &str) -> &str {
+    let req = cat("{\"schema\":1,\"root\":\":tools\",\"variant\":{\"buildType\":\"release\",\"flavors\":[]},\"kotlin\":false,\"modules\":{\":tools\":{\"dependencies\":[", modules, "]}}}");
+    let mut args = apk.command(sys.join(sys.env("BS_BIN"), "deps"));
+    args.push("graph");
+    let child = sys.run(&args, sys.env("BS_PROJECT"), req, 1200000, 4194304);
+    if child.code == 0 && !child.truncated && json.boolval(child.out, "ok") { return child.out; }
+    let why = json.get(child.out, "error");
+    str_concat("!", if len(why) > 0 && len(why) < 4096 { why } else { "the dependency resolver failed" })
+}
+
+fn jar(id: &str) -> &str { cat("{\"configuration\":\"implementation\",\"module\":\"", id, "\",\"transitive\":false}") }
+
+// What the profile compiler in the Android plugin runs with.
+fn profile_tools() -> &str { cat(jar("org.jetbrains.kotlin:kotlin-stdlib:2.2.10"), ",", jar("org.ow2.asm:asm:9.8")) }
+
+// Downloads are verified and kept by the dependency resolver, so this only
+// reaches the network once per plugin version.
+pub fn tools(agp: &str, minify: bool, bundle: bool) -> Tools {
+    let mut t = Tools { error: "", r8: forge_helper.d8_jar(), plugin: "", kotlin: "", asm: "", bundle: "" };
+    if minify {
+        if !release_version(agp) { t.error = "The Android Gradle plugin version is unknown, so its R8 cannot be chosen."; return t; }
+        let list = cat(jar(str_concat("com.android.tools.build:builder:", agp)), ",", cat(jar(str_concat("com.android.tools.build:gradle:", agp)), ",", profile_tools()));
+        let reply = fetch(list);
+        if reply.starts_with("!") { t.error = str_concat("Cannot get R8 for this project: ", sys.slice(reply, 1, len(reply))); return t; }
+        t.r8 = component(reply, "com.android.tools.build:builder");
+        t.plugin = component(reply, "com.android.tools.build:gradle");
+        t.kotlin = component(reply, "org.jetbrains.kotlin:kotlin-stdlib");
+        t.asm = component(reply, "org.ow2.asm:asm");
+        if !sys.is_file(t.r8) || !sys.is_file(t.plugin) { t.error = "Cannot get R8 for this project."; return t; }
+    }
+    // The profile compiler comes with the plugin. Without it a build that
+    // does not minify only misses the startup profile.
+    if !minify && release_version(agp) {
+        let reply = fetch(cat(jar(str_concat("com.android.tools.build:gradle:", agp)), ",", profile_tools()));
+        if !reply.starts_with("!") {
+            t.plugin = component(reply, "com.android.tools.build:gradle");
+            t.kotlin = component(reply, "org.jetbrains.kotlin:kotlin-stdlib");
+            t.asm = component(reply, "org.ow2.asm:asm");
+        }
+    }
+    if bundle {
+        let reply = fetch("{\"configuration\":\"implementation\",\"module\":\"com.android.tools.build:bundletool:1.18.3\"}");
+        if reply.starts_with("!") { t.error = str_concat("Cannot get bundletool: ", sys.slice(reply, 1, len(reply))); return t; }
+        let jars = forge_variant.items(json.field(reply, "runtime"));
+        let mut i: usize = 0;
+        while i < jars.len() { t.bundle = if i == 0 { json.unquote(jars[i]) } else { cat(t.bundle, ":", json.unquote(jars[i])) }; i += 1; }
+        if len(t.bundle) == 0 { t.error = "Cannot get bundletool."; }
+    }
+    t
+}
+
+// Google's manifest merger for a computer that never ran Gradle. The JARs come
+// from the resolver into a directory `forge_helper.merger` looks in, which
+// still loads only the files it has the digests of. Returns why it failed.
+pub fn merger() -> &str {
+    if !forge_helper.enabled() || forge_helper.merger().len() > 0 { return ""; }
+    let data = sys.env("BS_DATA");
+    if !data.starts_with("/") || sys.is_link(data) { return ""; }
+    let mut list = "";
+    let mut i: i32 = 0;
+    loop {
+        let item = forge_helper.pin(i);
+        if len(item) == 0 { break; }
+        let id = cat(cat(forge_helper.word(item, 0), ":", forge_helper.word(item, 1)), ":", forge_helper.word(item, 2));
+        list = if i == 0 { jar(id) } else { cat(list, ",", jar(id)) };
+        i += 1;
+    }
+    let reply = fetch(list);
+    if reply.starts_with("!") { return sys.slice(reply, 1, len(reply)); }
+    let home = sys.join(data, "manifest-merger");
+    if sys.is_link(home) || !sys.mkdirs(home) { return "the data folder is not writable"; }
+    let work = apk.temp(home);
+    if len(work) == 0 { return "the data folder is not writable"; }
+    let mut error = "";
+    i = 0;
+    loop {
+        let item = forge_helper.pin(i);
+        if len(item) == 0 || len(error) > 0 { break; }
+        let name = forge_helper.word(item, 1);
+        let from = component(reply, cat(forge_helper.word(item, 0), ":", name));
+        let to = sys.join(work, cat(name, "-", cat(forge_helper.word(item, 2), ".", "jar")));
+        let mut a = apk.command("/bin/cp");
+        a.push(from); a.push(to);
+        if !sys.is_file(from) || len(apk.step(&a, work)) > 0 { error = cat(name, " ", "is missing"); }
+        else if !str_eq(artifact_digest.content(to), forge_helper.word(item, 3)) { error = cat(name, " ", "has the wrong checksum"); }
+        i += 1;
+    }
+    if len(error) == 0 && !sys.rename(work, sys.join(home, "31.7.3")) && forge_helper.merger().len() == 0 { error = "the data folder is not writable"; }
+    apk.cleanup(work);
+    error
+}
+
+// Compiles one of the release helpers against the library it drives, once.
+fn classes(name: &str, classpath: &str) -> &str {
+    let data = sys.env("BS_DATA");
+    let source = sys.join(sys.join(sys.env("BS_APP"), "forge"), str_concat(name, ".java"));
+    if !data.starts_with("/") || sys.is_link(data) || !sys.is_file(source) { return ""; }
+    let id = artifact_digest.hash(cat(cat(name, "\n", classpath), "\n", cat(forge_helper.stat_id(source), "\n", forge_helper.stat_id(sys.real(sys.which("javac"))))));
+    if len(id) != 64 { return ""; }
+    let home = sys.join(data, "forge-release");
+    let dir = sys.join(home, id);
+    if sys.is_file(sys.join(dir, str_concat(name, ".class"))) { return dir; }
+    if sys.is_link(home) || !sys.mkdirs(home) { return ""; }
+    let work = apk.temp(home);
+    if len(work) == 0 { return ""; }
+    let mut args = apk.command("javac");
+    args.push("-J-XX:TieredStopAtLevel=1"); args.push("-Xlint:none"); args.push("-proc:none");
+    args.push("-cp"); args.push(classpath);
+    args.push("-d"); args.push(work);
+    args.push(source);
+    let failed = apk.step(&args, work);
+    if len(failed) > 0 || !sys.rename(work, dir) { apk.cleanup(work); }
+    if sys.is_file(sys.join(dir, str_concat(name, ".class"))) { dir } else { "" }
+}
+
+// --- Signing -----------------------------------------------------------------
+
+pub struct Key {
+    pub error: &str,
+    // Whether there is a key. Without one the output stays unsigned, as in Gradle.
+    pub found: bool,
+    pub store: &str,
+    pub pass: &str,
+    pub alias: &str,
+    pub key_pass: &str,
+    pub v1: &str,
+    pub v2: &str,
+    pub v3: &str,
+    pub v4: &str,
+}
+
+pub fn nobody() -> Key { Key { error: "", found: false, store: "", pass: "", alias: "", key_pass: "", v1: "", v2: "", v3: "", v4: "" } }
+
+fn property(root: &str, name: &str) -> &str {
+    let lines = sys.read(sys.join(root, "local.properties"), 262144);
+    let mut at: usize = 0;
+    while at < len(lines) {
+        let end = scaffold.find(lines, at, "\n");
+        let line = scaffold.trim(sys.slice(lines, at, end));
+        let eq = scaffold.find(line, 0, "=");
+        if eq < len(line) && str_eq(scaffold.trim(sys.slice(line, 0, eq)), name) { return scaffold.trim(sys.slice(line, eq + 1, len(line))); }
+        at = end + 1;
+    }
+    ""
+}
+
+// A value that overrides the build files: `android.injected.signing.*`, the
+// names Android Studio passes, in local.properties, or BS_SIGNING_* in the
+// environment.
+fn injected(root: &str, name: &str, variable: &str) -> &str {
+    let local = property(root, str_concat("android.injected.signing.", name));
+    if len(local) > 0 { local } else { sys.env(variable) }
+}
+
+fn under(dir: &str, path: &str) -> &str {
+    if path.starts_with("~/") { return sys.join(sys.env("HOME"), sys.slice(path, 2, len(path))); }
+    if path.starts_with("/") || len(path) == 0 { path } else { sys.join(dir, path) }
+}
+
+fn last(list: &Vec<&str>) -> &str { if list.len() == 0 { "" } else { forge_variant.val(list[list.len() - 1], "value") } }
+
+fn signing_value(options: &str, scope: &str, name: &str) -> &str {
+    let all = forge_variant.items(options);
+    let mut found = "";
+    let mut i: usize = 0;
+    while i < all.len() {
+        if str_eq(forge_variant.val(all[i], "scope"), scope) && str_eq(forge_variant.val(all[i], "name"), name) {
+            found = if str_eq(forge_variant.val(all[i], "op"), "?") { str_concat("?", forge_variant.val(all[i], "value")) } else { forge_variant.val(all[i], "value") };
+        }
+        i += 1;
+    }
+    found
+}
+
+// The key for a variant. Passwords come from a fresh read of the build files
+// over a pipe and go to the signer over its private socket or a pipe. They
+// are never written, logged or put on a command line.
+pub fn key(root: &str, dir: &str, path: &str, build_type: &str, flavors: &str) -> Key {
+    let mut k = nobody();
+    let given = injected(root, "store.file", "BS_SIGNING_STORE_FILE");
+    if len(given) > 0 {
+        k.store = under(root, given);
+        k.pass = injected(root, "store.password", "BS_SIGNING_STORE_PASSWORD");
+        k.alias = injected(root, "key.alias", "BS_SIGNING_KEY_ALIAS");
+        k.key_pass = injected(root, "key.password", "BS_SIGNING_KEY_PASSWORD");
+        k.v1 = property(root, "android.injected.signing.v1-enabled");
+        k.v2 = property(root, "android.injected.signing.v2-enabled");
+        k.found = true;
+    } else {
+        let mut args = apk.command(sys.join(sys.env("BS_BIN"), "model"));
+        args.push("signing");
+        let child = sys.run(&args, root, "{}", 120000, 16777216);
+        if child.code != 0 || child.truncated || !json.boolval(child.out, "ok") { k.error = "Cannot read the signing configuration."; return k; }
+        let apps = forge_variant.items(json.field(child.out, "modules"));
+        let mut options = "";
+        let mut i: usize = 0;
+        while i < apps.len() {
+            if str_eq(json.get(apps[i], "path"), path) { options = json.field(apps[i], "options"); }
+            i += 1;
+        }
+        let holder = cat("{\"options\":", if len(options) > 0 { options } else { "[]" }, "}");
+        let named = forge_variant.option(holder, build_type, flavors, "signingConfig");
+        let unclear = forge_variant.unread(&named);
+        if len(unclear) > 0 { k.error = str_concat("The signing configuration cannot be read: ", unclear); return k; }
+        let mut config = last(&named);
+        if len(config) == 0 || str_eq(config, "null") {
+            if !str_eq(build_type, "debug") { return k; }
+            config = "debug";
+        }
+        let scope = str_concat("signing:", config);
+        k.store = under(dir, signing_value(options, scope, "storeFile"));
+        k.pass = signing_value(options, scope, "storePassword");
+        k.alias = signing_value(options, scope, "keyAlias");
+        k.key_pass = signing_value(options, scope, "keyPassword");
+        k.v1 = signing_value(options, scope, "enableV1Signing");
+        k.v2 = signing_value(options, scope, "enableV2Signing");
+        k.v3 = signing_value(options, scope, "enableV3Signing");
+        k.v4 = signing_value(options, scope, "enableV4Signing");
+        if str_eq(config, "debug") && len(k.store) == 0 {
+            k.store = apk.key_path(); k.pass = "android"; k.alias = "androiddebugkey"; k.key_pass = "android";
+        }
+        k.found = true;
+        let mut bad = "";
+        if signing_value(options, scope, "storeFile").starts_with("?") { bad = signing_value(options, scope, "storeFile"); }
+        if k.pass.starts_with("?") && len(bad) == 0 && k.pass.contains(" line ") { bad = k.pass; }
+        if k.alias.starts_with("?") && len(bad) == 0 { bad = k.alias; }
+        if len(bad) > 0 { k.error = cat("Signing configuration ", config, str_concat(" cannot be read: ", sys.slice(bad, 1, len(bad)))); return k; }
+        // Gradle leaves the output unsigned when nothing is filled in.
+        if len(k.store) == 0 && len(k.pass) == 0 && len(k.alias) == 0 { return nobody(); }
+    }
+    if len(k.key_pass) == 0 { k.key_pass = k.pass; }
+    if len(k.store) == 0 || len(k.pass) == 0 || len(k.alias) == 0 { k.error = "The signing configuration needs a store file, a store password and a key alias."; return k; }
+    let text = cat(cat(k.store, k.pass, k.alias), k.key_pass, "");
+    if text.contains("\n") || text.contains("\r") { k.error = "Unsupported character in the signing configuration."; return k; }
+    if !sys.is_file(k.store) { k.error = cat("The keystore ", k.store, " does not exist."); }
+    k
+}
+
+// What the output depends on beyond sources and dependencies. No password.
+pub fn identity(g: &forge_graph.Graph, k: &Key, t: &Tools) -> &str {
+    let mut out = String.new();
+    out.push_str("release-1\n");
+    if k.found {
+        out.push_str(forge_helper.stat_id(k.store));
+        out.push_str(cat(cat(k.alias, k.v1, k.v2), cat(k.v3, k.v4, ""), "\n"));
+    }
+    out.push_str(cat(t.r8, t.plugin, t.bundle));
+    let source = sys.join(sys.env("BS_APP"), "forge");
+    out.push_str(forge_helper.stat_id(sys.join(source, "ForgeShrink.java")));
+    out.push_str(forge_helper.stat_id(sys.join(source, "ForgeBundle.java")));
+    // Rule files are inputs like sources.
+    let mut log = String.new();
+    let lines = request(g, "", "", t, false, &mut log);
+    let mut at: usize = 0;
+    while at < len(lines) {
+        let end = scaffold.find(lines, at, "\n");
+        let line = sys.slice(lines, at, end);
+        if line.starts_with("rules=") || line.starts_with("profile=") || line.starts_with("startup=") || line.starts_with("keep=") {
+            let file = sys.slice(line, scaffold.find(line, 0, "=") + 1, len(line));
+            if !file.starts_with(g.dir) { out.push_str(forge_helper.stat_id(file)); }
+        }
+        at = end + 1;
+    }
+    out.push_str(sys.read(sys.join(g.root, "gradle.properties"), 1048576));
+    out.as_str()
+}
+
+// --- Running the helpers -----------------------------------------------------
+
+fn add(lines: &mut String, key: &str, value: &str) {
+    lines.push_str(key); lines.push_str("="); lines.push_str(value); lines.push_str("\n");
+}
+
+fn listed(list: &Vec<&str>) -> &str {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if str_eq(forge_variant.val(list[i], "op"), "?") { return forge_variant.val(list[i], "value"); }
+        i += 1;
+    }
+    ""
+}
+
+fn text_of(n: usize) -> &str { int_to_string((n as i64) as i32) }
+
+fn setting(name: &str) -> usize {
+    let text = sys.env(name);
+    let b = text.as_bytes();
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() && i < 6 {
+        if b[i] < 48 || b[i] > 57 { return 0; }
+        n = n * 10 + ((b[i] as usize) - 48);
+        i += 1;
+    }
+    n
+}
+
+fn size(files: &Vec<&str>) -> usize {
+    if files.len() == 0 { return 0; }
+    let mut a = apk.command("/usr/bin/wc");
+    a.push("-c");
+    apk.extend(&mut a, files);
+    let text = scaffold.trim(sys.run(&a, "", "", 30000, 4194304).out);
+    let mut at = len(text);
+    while at > 0 && text.as_bytes()[at - 1] != 10 { at -= 1; }
+    forge_graph.number(scaffold.trim(sys.slice(text, at, len(text))))
+}
+
+// MiB of heap R8 gets first. What it holds grows with the code it reads:
+// about 20 times the class files of a small app, less for a large one. The
+// run is repeated with more only if that was not enough.
+fn heap(bytes: usize) -> usize {
+    let asked = setting("BS_R8_HEAP_MB");
+    if asked >= 256 { return asked; }
+    let mb = bytes / 1048576;
+    let want = 384 + mb * 17;
+    // With 1200 MiB the process stays under 1.4 GiB. Less when less is free.
+    let most = forge_helper.available_mb();
+    let top = if most < 1456 { if most < 768 { 512 } else { most - 256 } } else { 1200 };
+    if want < 512 { 512 } else if want > top { top } else { want }
+}
+
+// R8 keeps nearly everything it allocates until it ends. A small young
+// generation leaves that heap to the old one, where it is needed. One malloc
+// arena and the first compiler keep what the JVM needs beside the heap small.
+// The optimizing compiler never earns back its time in a run of two minutes.
+fn java(mb: usize, classpath: &str, main: &str) -> Vec<&str> {
+    let mut a = apk.command("/usr/bin/env");
+    a.push("MALLOC_ARENA_MAX=1");
+    a.push("java");
+    a.push(cat("-Xmx", text_of(mb), "m"));
+    a.push("-Xms64m");
+    a.push("-XX:+UseSerialGC");
+    a.push(cat("-XX:MaxNewSize=", text_of(if mb >= 576 { 96 } else { mb / 6 }), "m"));
+    a.push("-XX:TieredStopAtLevel=1");
+    a.push("-XX:MaxMetaspaceSize=192m");
+    a.push("-XX:ReservedCodeCacheSize=96m");
+    a.push("-XX:-UsePerfData");
+    a.push("-cp"); a.push(classpath);
+    a.push(main);
+    a
+}
+
+// Entries of a source set directory, as `src/<set>/<name>` of every set.
+fn in_sets(g: &forge_graph.Graph, i: usize, name: &str) -> Vec<&str> {
+    let sets = forge_variant.sets(g.kinds[i], g.types[i], g.flavors[i]);
+    let mut out: Vec<&str> = Vec.new();
+    let mut s: usize = 0;
+    while s < sets.len() {
+        let path = sys.join(sys.join(sys.join(g.dirs[i], "src"), sets[s]), name);
+        if sys.exists(path) && !sys.is_link(path) { out.push(path); }
+        s += 1;
+    }
+    out
+}
+
+fn keep_lists(lines: &mut String, res: &str) {
+    let dir = sys.join(res, "raw");
+    let names = sys.list(dir);
+    let mut i: usize = 0;
+    while i < names.len() {
+        let file = sys.join(dir, names[i]);
+        if names[i].ends_with(".xml") && sys.is_file(file) && !sys.is_link(file) {
+            let text = sys.read(file, 1048576);
+            if text.contains("http://schemas.android.com/tools") { add(lines, "keep", file); }
+        }
+        i += 1;
+    }
+}
+
+// Rule files named by the build files of one module.
+fn rule_files(g: &forge_graph.Graph, i: usize, option: &str, lines: &mut String) -> &str {
+    let list = forge_variant.option(json.field(g.models[i], "android"), g.types[i], g.flavors[i], option);
+    let mut k: usize = 0;
+    while k < list.len() {
+        let name = forge_variant.val(list[k], "value");
+        if str_eq(forge_variant.val(list[k], "op"), "?") { return cat(g.paths[i], ": rules cannot be read: ", name); }
+        k += 1;
+        if name.starts_with("default:") { add(lines, "default", sys.slice(name, 8, len(name))); continue; }
+        let file = under(g.dirs[i], name);
+        // A rules file that was never written is no error in Gradle either.
+        if !sys.is_file(file) { continue; }
+        if !scaffold.printable(file) { return cat(g.paths[i], ": unsupported rules path ", file); }
+        add(lines, "rules", file);
+    }
+    ""
+}
+
+// The startup profiles of the modules and the libraries.
+fn profiles(g: &forge_graph.Graph, reply: &str, lines: &mut String) {
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        if g.kinds[i] == 0 || g.kinds[i] == 1 {
+            let texts = in_sets(g, i, "baseline-prof.txt");
+            let mut p: usize = 0;
+            while p < texts.len() { add(lines, "profile", texts[p]); p += 1; }
+            let dirs = in_sets(g, i, "baselineProfiles");
+            p = 0;
+            while p < dirs.len() {
+                let names = sys.list(dirs[p]);
+                let mut n: usize = 0;
+                while n < names.len() {
+                    if str_eq(names[n], "startup-prof.txt") { add(lines, "startup", sys.join(dirs[p], names[n])); }
+                    else if names[n].ends_with(".txt") { add(lines, "profile", sys.join(dirs[p], names[n])); }
+                    n += 1;
+                }
+                p += 1;
+            }
+        }
+        i += 1;
+    }
+    let parts = forge_variant.items(json.field(reply, "components"));
+    i = 0;
+    while i < parts.len() {
+        if json.boolval(parts[i], "runtime") {
+            let text = json.get(json.field(parts[i], "aar"), "profile");
+            if len(text) > 0 { add(lines, "profile", text); }
+        }
+        i += 1;
+    }
+}
+
+// The rules and inputs of R8, or an error after "!".
+// Whether R8 removes the resources.
+fn shrinks(g: &forge_graph.Graph) -> bool {
+    g.minify && json.boolval(forge_variant.type_of(json.field(g.models[0], "android"), g.types[0]), "shrinkResources")
+}
+
+// Since 9.0 the plugin lets R8 follow references between code and resources.
+fn traced(g: &forge_graph.Graph, properties: &str) -> bool {
+    if !shrinks(g) { return false; }
+    if properties.contains("android.r8.optimizedResourceShrinking=true") { return true; }
+    major(json.get(json.field(g.models[0], "android"), "agp")) >= 9 && !properties.contains("android.r8.optimizedResourceShrinking=false")
+}
+
+// Which rules aapt2 writes for the classes named in the manifest and the
+// layouts, as the plugin asks for them: none when R8 reads both itself.
+pub fn aapt_rules(g: &forge_graph.Graph) -> &str {
+    let properties = sys.read(sys.join(g.root, "gradle.properties"), 1048576);
+    if !g.minify || traced(g, properties) { return ""; }
+    let few = if properties.contains("android.useMinimalKeepRules=false") { "" } else { " --proguard-minimal-keep-rules" };
+    str_concat(if properties.contains("android.useConditionalKeepRules=true") { "--no-proguard-location-reference --proguard-conditional-keep-rules" } else { "--no-proguard-location-reference" }, few)
+}
+
+fn request(g: &forge_graph.Graph, work: &str, report: &str, t: &Tools, shrink: bool, log: &mut String) -> &str {
+    let android = json.field(g.models[0], "android");
+    let agp = json.get(android, "agp");
+    let mut lines = String.new();
+    add(&mut lines, "mode", if g.minify { "r8" } else { "d8" });
+    add(&mut lines, "work", work);
+    add(&mut lines, "report", report);
+    add(&mut lines, "min", g.min);
+    add(&mut lines, "agp", agp);
+    add(&mut lines, "lib", apk.platform());
+    // Every thread holds the methods it works on. Two are nearly as fast as
+    // four, as collecting garbage is the larger part, and need far less heap.
+    add(&mut lines, "threads", if forge_graph.cores() > 1 { "2" } else { "1" });
+    // Android 9 and later run DEX straight from the APK when it is stored.
+    if forge_graph.number(g.min) >= 28 { add(&mut lines, "storedex", "1"); }
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        let dir = sys.join(forge_graph.home(g, i), "classes");
+        if sys.is_dir(dir) { add(&mut lines, "program", dir); }
+        add(&mut lines, "data", sys.join(forge_graph.home(g, i), "jres.zip"));
+        i += 1;
+    }
+    i = 0;
+    while i < g.runtime.len() { add(&mut lines, "program", g.runtime[i]); i += 1; }
+    let reply = sys.read(forge_graph.answer(g, 0), 33554432);
+    // What the app compiles against but does not package.
+    let compiled = forge_variant.items(json.field(reply, "compile"));
+    i = 0;
+    while i < compiled.len() {
+        let path = json.unquote(compiled[i]);
+        if !forge_graph.has(&g.runtime, path) { add(&mut lines, "cp", path); }
+        i += 1;
+    }
+    if len(t.plugin) > 0 {
+        add(&mut lines, "profgen", t.plugin);
+        add(&mut lines, "profgen", t.kotlin);
+        add(&mut lines, "profgen", t.asm);
+        profiles(g, reply, &mut lines);
+    }
+    if !g.minify { return lines.as_str(); }
+    add(&mut lines, "plugin", t.plugin);
+    let properties = sys.read(sys.join(g.root, "gradle.properties"), 1048576);
+    if properties.contains("android.enableR8.fullMode=false") { add(&mut lines, "compat", "1"); }
+    if properties.contains("android.r8.strictFullModeForKeepRules=false") { add(&mut lines, "legacykeep", "1"); }
+    let failed = rule_files(g, 0, "proguardFiles", &mut lines);
+    if len(failed) > 0 { return str_concat("!", failed); }
+    i = 0;
+    while i < g.paths.len() {
+        if g.kinds[i] == 0 || g.kinds[i] == 1 {
+            // Of a library only the consumer rules reach the app.
+            if g.kinds[i] == 1 {
+                let bad = rule_files(g, i, "consumerProguardFiles", &mut lines);
+                if len(bad) > 0 { return str_concat("!", bad); }
+            }
+            let res = in_sets(g, i, "res");
+            let mut p: usize = 0;
+            while p < res.len() { keep_lists(&mut lines, res[p]); p += 1; }
+        }
+        i += 1;
+    }
+    if len(aapt_rules(g)) > 0 { add(&mut lines, "rules", sys.join(g.dir, "res/aapt-rules.txt")); }
+    let parts = forge_variant.items(json.field(reply, "components"));
+    i = 0;
+    while i < parts.len() {
+        if json.boolval(parts[i], "runtime") {
+            let aar = json.field(parts[i], "aar");
+            let file = json.get(parts[i], "file");
+            if str_eq(json.get(parts[i], "kind"), "jar") { add(&mut lines, "library", str_concat(file, "\t")); }
+            if json.is_object(aar) {
+                let jars = forge_variant.items(json.field(aar, "jars"));
+                if jars.len() > 0 { add(&mut lines, "library", cat(json.unquote(jars[0]), "\t", json.get(aar, "proguard"))); }
+                if len(json.get(aar, "res")) > 0 { keep_lists(&mut lines, json.get(aar, "res")); }
+            }
+        }
+        i += 1;
+    }
+    if shrink {
+        add(&mut lines, "resin", sys.join(g.dir, "res/resources.ap_"));
+        add(&mut lines, "resout", sys.join(work, "shrunk.proto.ap_"));
+        if traced(g, properties) { add(&mut lines, "optimized", "1"); }
+    }
+    lines.as_str()
+}
+
+fn code(g: &forge_graph.Graph, work: &str, report: &str, t: &Tools, shrink: bool, log: &mut String) -> &str {
+    let start = sys.now_ms();
+    let lines = request(g, work, report, t, shrink, log);
+    if lines.starts_with("!") { return sys.slice(lines, 1, len(lines)); }
+    let file = sys.join(work, "shrink.args");
+    if !sys.write(file, lines) { return "Cannot stage the release step"; }
+    let home = classes("ForgeShrink", t.r8);
+    if len(home) == 0 { return "Cannot prepare R8. The release step needs a JDK."; }
+    let mut mb = heap(size(&g.runtime));
+    loop {
+        let mut a = java(mb, cat(home, ":", t.r8), "ForgeShrink");
+        a.push(file);
+        let child = sys.run_tail(&a, work, "", 3600000, 32000);
+        if child.code == 0 {
+            apk.timing(log, if g.minify { cat("R8 ", json.get(json.field(g.models[0], "android"), "agp"), cat(" full mode, ", text_of(mb), " MiB heap")) } else { "D8 release" }, start);
+            return "";
+        }
+        if child.timed_out { return "R8 timed out after an hour."; }
+        // Out of heap. One step up at a time, and never beyond free memory.
+        let next = mb + mb / 4;
+        if child.code != 3 || setting("BS_R8_HEAP_MB") > 0 { return scaffold.trim(cat(child.err, "\n", child.out)); }
+        if next + 256 > forge_helper.available_mb() {
+            return cat("R8 needs more than ", text_of(mb), " MiB and this computer has less free. Close other programs and build again.");
+        }
+        log.push_str(cat("R8 needed more than ", text_of(mb), " MiB. Trying again with more.\n"));
+        apk.cleanup(sys.join(work, "dex"));
+        mb = next;
+    }
+    ""
+}
+
+fn aapt2(args: &Vec<&str>, dir: &str) -> &str {
+    let mut a = apk.command(forge_res.aapt2());
+    apk.extend(&mut a, args);
+    apk.step(&a, dir)
+}
+
+fn convert(from: &str, to: &str, format: &str, dir: &str) -> &str {
+    let mut a: Vec<&str> = Vec.new();
+    a.push("convert"); a.push("--output-format"); a.push(format); a.push("-o"); a.push(to); a.push(from);
+    aapt2(&a, dir)
+}
+
+fn publish(from: &str, to: &str) -> bool {
+    !sys.is_link(to) && sys.mkdirs(sys.parent(to)) && sys.rename(from, to)
+}
+
+fn dashed(flavors: &str) -> &str { scaffold.replace(flavors, " ", "-") }
+
+// Where Gradle puts the output of a variant, relative to the module.
+pub fn output(name: &str, build_type: &str, flavors: &str, bundle: bool, signed: bool) -> &str {
+    let all = forge_variant.combined(flavors);
+    let mut file = name;
+    if len(flavors) > 0 { file = cat(file, "-", dashed(flavors)); }
+    file = cat(file, "-", build_type);
+    if bundle { return cat(cat("build/outputs/bundle/", forge_variant.name(build_type, flavors), "/"), file, ".aab"); }
+    let dir = if len(all) > 0 { cat("build/outputs/apk/", all, "/") } else { "build/outputs/apk/" };
+    cat(cat(dir, build_type, "/"), file, if signed { ".apk" } else { "-unsigned.apk" })
+}
+
+// The no-compress extensions the app adds, for the bundle's own rules.
+fn uncompressed(android: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let list = forge_variant.overall(android, "androidResources.noCompress");
+    let mut i: usize = 0;
+    while i < list.len() {
+        let end = forge_variant.val(list[i], "value");
+        out.push(if end.starts_with(".") { end } else { str_concat(".", end) });
+        i += 1;
+    }
+    out
+}
+
+// Everything after the modules are compiled. `all` identifies the inputs.
+pub fn finish(g: &forge_graph.Graph, t: &Tools, k: &Key, bundle: bool, target: &str, all: &str, assets: &Vec<&str>, log: &mut String) -> &str {
+    let work = apk.temp(g.dir);
+    if len(work) == 0 { return apk.fail("Cannot stage the release build"); }
+    let result = stages(g, t, k, bundle, target, all, assets, work, log);
+    apk.cleanup(work);
+    result
+}
+
+fn stages(g: &forge_graph.Graph, t: &Tools, k: &Key, bundle: bool, target: &str, all: &str, assets: &Vec<&str>, work: &str, log: &mut String) -> &str {
+    let android = json.field(g.models[0], "android");
+    let shrink = shrinks(g);
+    let linked = sys.join(g.dir, "res/resources.ap_");
+    let mut start = sys.now_ms();
+    let report = sys.join(work, "report");
+    let failed = code(g, work, report, t, shrink, log);
+    if len(failed) > 0 { return apk.fail(failed); }
+    let table = if shrink { sys.join(work, "shrunk.proto.ap_") } else { linked };
+    let dex = sys.join(work, "dex.zip");
+    let root = sys.join(work, "jres.zip");
+    let native = sys.join(g.dir, "jni/jni.zip");
+    let profile = sys.join(work, "profile.zip");
+    let mapping = sys.join(report, "mapping.txt");
+    let mut result = "";
+    start = sys.now_ms();
+    if bundle {
+        let staged = sys.join(work, "signed.aab");
+        let error = aab(g, t, k, work, staged, table, assets, log);
+        if len(error) > 0 { return apk.fail(error); }
+        let digest = artifact_digest.content(staged);
+        apk.timing(log, if k.found { "Bundle, sign and verify" } else { "Bundle" }, start);
+        let id = forge_graph.app_id(g);
+        result = apk.success(if k.found { "Signed and verified App Bundle." } else { "App Bundle without a signature. The build type names no signing configuration." }, staged, id, "", digest);
+        if !publish(staged, target) { return apk.fail("Cannot publish the App Bundle"); }
+    } else {
+        let binary = sys.join(work, "binary.ap_");
+        let turned = convert(table, binary, "binary", work);
+        if len(turned) > 0 { return apk.fail(turned); }
+        let small = sys.join(work, "optimized.ap_");
+        let mut a: Vec<&str> = Vec.new();
+        a.push("optimize"); a.push("--shorten-resource-paths"); a.push("-o"); a.push(small); a.push(binary);
+        let bad = aapt2(&a, work);
+        if len(bad) > 0 { return apk.fail(bad); }
+        apk.timing(log, if shrink { "Shrunk resource table and short paths" } else { "Short resource paths" }, start);
+        let packing = sys.now_ms();
+        let mut inputs: Vec<&str> = Vec.new();
+        let mut code_of: Vec<bool> = Vec.new();
+        forge_graph.add_zip(&mut inputs, &mut code_of, small, false);
+        forge_graph.add_zip(&mut inputs, &mut code_of, dex, true);
+        forge_graph.add_zip(&mut inputs, &mut code_of, profile, false);
+        forge_graph.add_zip(&mut inputs, &mut code_of, root, false);
+        forge_graph.add_zip(&mut inputs, &mut code_of, native, false);
+        let mut i: usize = 0;
+        while i < assets.len() { forge_graph.add_zip(&mut inputs, &mut code_of, assets[i], false); i += 1; }
+        let joined = forge_zip.merge(&inputs, &code_of, sys.join(work, "aligned.apk"));
+        if len(joined) > 0 { return apk.fail(joined); }
+        apk.timing(log, "Package and align", packing);
+        let mut staged = sys.join(work, "aligned.apk");
+        if k.found {
+            let packed = forge_pack.sign_with(work, k, log);
+            if len(packed.error) > 0 { return apk.fail(packed.error); }
+            staged = sys.join(work, "signed.apk");
+            result = apk.attested(staged, "Signed and verified release APK.", packed.attested);
+        } else {
+            result = apk.inspect(staged, "APK without a signature. The build type names no signing configuration.", artifact_digest.content(staged));
+        }
+        if !json.boolval(result, "ok") { return result; }
+        let idsig = str_concat(staged, ".idsig");
+        if !publish(staged, target) { return apk.fail("Cannot publish the release APK"); }
+        sys.remove(str_concat(target, ".idsig"));
+        if sys.is_file(idsig) && !publish(idsig, str_concat(target, ".idsig")) { return apk.fail("Cannot publish the v4 signature"); }
+    }
+    if g.minify {
+        let into = sys.join(g.dirs[0], str_concat("build/outputs/mapping/", g.variant));
+        let names = sys.list(report);
+        let mut i: usize = 0;
+        while i < names.len() {
+            if !publish(sys.join(report, names[i]), sys.join(into, names[i])) { return apk.fail("Cannot publish mapping.txt"); }
+            i += 1;
+        }
+        log.push_str(cat("Mapping: ", sys.join(into, "mapping.txt"), "\n"));
+    }
+    let digest = json.get(result, "sha256");
+    let head = cat("{\"inputs\":", json.quote(all), cat(",\"apk\":", json.quote(digest), ",\"package\":"));
+    sys.atomic(sys.join(g.dir, if bundle { "record.aab" } else { "record" }), cat(head, json.quote(json.get(result, "package")), cat(",\"activity\":", json.quote(json.get(result, "activity")), "}")));
+    result
+}
+
+fn aab(g: &forge_graph.Graph, t: &Tools, k: &Key, work: &str, out: &str, table: &str, assets: &Vec<&str>, log: &mut String) -> &str {
+    let android = json.field(g.models[0], "android");
+    let home = classes("ForgeBundle", t.bundle);
+    if len(home) == 0 { return "Cannot prepare bundletool. The release step needs a JDK."; }
+    let mut lines = String.new();
+    add(&mut lines, "work", work);
+    add(&mut lines, "out", out);
+    add(&mut lines, "res", table);
+    add(&mut lines, "dex", sys.join(work, "dex.zip"));
+    if sys.is_file(sys.join(g.dir, "jni/jni.zip")) { add(&mut lines, "lib", sys.join(g.dir, "jni/jni.zip")); }
+    if sys.is_file(sys.join(work, "jres.zip")) { add(&mut lines, "root", sys.join(work, "jres.zip")); }
+    if sys.is_file(sys.join(work, "profile.zip")) { add(&mut lines, "profile", sys.join(work, "profile.zip")); }
+    if g.minify { add(&mut lines, "mapping", sys.join(work, "report/mapping.txt")); }
+    let mut i: usize = 0;
+    while i < assets.len() { if sys.is_file(assets[i]) { add(&mut lines, "assets", assets[i]); } i += 1; }
+    let extra = uncompressed(android);
+    i = 0;
+    while i < extra.len() { add(&mut lines, "nocompress", extra[i]); i += 1; }
+    if str_eq(last(&forge_variant.overall(android, "bundle.language.enableSplit")), "false") { add(&mut lines, "nosplit", "LANGUAGE"); }
+    if str_eq(last(&forge_variant.overall(android, "bundle.density.enableSplit")), "false") { add(&mut lines, "nosplit", "SCREEN_DENSITY"); }
+    if str_eq(last(&forge_variant.overall(android, "bundle.abi.enableSplit")), "false") { add(&mut lines, "nosplit", "ABI"); }
+    if k.found {
+        add(&mut lines, "ks", k.store); add(&mut lines, "pass", k.pass);
+        add(&mut lines, "alias", k.alias); add(&mut lines, "keypass", k.key_pass);
+    }
+    let mut a = java(512, cat(home, ":", t.bundle), "ForgeBundle");
+    let child = sys.run_tail(&a, work, lines.as_str(), 1200000, 32000);
+    if child.code != 0 { return scaffold.trim(cat(child.err, "\n", child.out)); }
+    ""
+}
