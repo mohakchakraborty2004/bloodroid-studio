@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 time
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: .tools/blood
+          key: blood-toolchain-${{ hashFiles('build.sh') }}
+
+      - name: Cache native build outputs
+        id: build-cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: native-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh', 'packaging/native.list', 'perf/native.sh', 'perf/*.awk', 'perf/builtins.ll', 'native/**/*.blood', 'guest/**/*.blood') }}
+          restore-keys: |
+            native-build-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build native workers
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        run: sh build.sh
+
+      # Runs tests/*.test.cjs, native/*.test.cjs and perf/*.test.cjs.
+      # Electron helper suites (electron.test.cjs, installer.test.cjs,
+      # mirror-electron.test.cjs, p2-electron.test.cjs) run in pure Node
+      # with stubbed fixtures and do not require a display.
+      # Individual tests self-skip when optional tools/env vars are unset:
+      # - Android SDK/JDK/Kotlin/R8/Gradle: BS_APK, BS_FORGE_APK, BS_GRAPH_APK,
+      #   BS_DEPS_APK, BS_DEPS_D8, BS_KOTLIN_CACHE, BS_KOTLIN_CP,
+      #   BS_KOTLIN_STDLIB, BS_CMDLINE_TOOLS, BS_TEST_ANDROID_JAR, BS_TEST_R8,
+      #   BS_MODEL_GRADLE, native/builder.test.cjs, tests/p23-diagnostics.test.cjs
+      # - Blood source checkout: BLOOD_ROOT (tests/terms.test.cjs, native/tools.test.cjs)
+      # - Playwright/Chromium: PLAYWRIGHT_CORE (tests/apply-on-save.test.cjs)
+      # - Network/ADB/slow checks: BS_DEPS_NETWORK, BS_LIVE_TERMS,
+      #   BS_TEST_ADB, BS_WIRELESS_SLOW
+      - name: Run test suite
+        run: npm test
+
+  # Optional desktop smoke job. Standalone desktop scripts need a graphical
+  # display (or Playwright/device) and are not run automatically on every PR:
+  # - tests/electron-smoke.cjs (npm run test:desktop): Xvfb + Electron (run here)
+  # - tests/mirror-desktop.cjs (npm run test:mirror): Xvfb + built workers (+ optional guest ADB)
+  # - tests/editor-desktop.cjs, tests/logcat-desktop.cjs: Xvfb + Electron
+  # - tests/acceptance.cjs: Xvfb + playwright-core/Chromium (+ optional BS_APK=1)
+  desktop:
+    name: Desktop smoke (optional)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install display and Electron dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgtk-3-0 libnss3 libasound2t64 libgbm1
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Electron smoke test
+        run: xvfb-run -a npm run test:desktop

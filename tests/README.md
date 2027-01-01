@@ -51,3 +51,11 @@ BS_APK=1 node --test tests/acceptance.cjs
 ```
 
 For a development run, omit `BLOODROID_APP`. Use `BLOODROID_ELECTRON` for an external Electron executable and `BS_APP` to target a separate built checkout. Omit `BS_APK` to stop after checking the cancelled trust prompt. On headless Linux, prepend `xvfb-run -a` to the Node command. The test uses a local ADB fixture, requires no connected phone and never accepts SDK agreements. It exercises the actual preload, IPC, Blood workers, file system and rendered UI. Host-specific installer behavior, real USB access and booting a virtual device need separate platform checks.
+
+## GitHub Actions CI
+
+`.github/workflows/ci.yml` runs `sh build.sh` (using Clang/LLVM 18 on `ubuntu-24.04`) and `npm test` on every pull request and push to `main`, caching npm, `.tools/blood`, and `build/`.
+
+- **Run automatically in `test`:** all `tests/*.test.cjs`, `native/*.test.cjs`, and `perf/*.test.cjs`. Electron helper suites (`electron.test.cjs`, `installer.test.cjs`, `mirror-electron.test.cjs`, `p2-electron.test.cjs`) run in Node with stubbed fixtures and need no display.
+- **Self-skipped without optional tools or env vars:** Android SDK/JDK/Kotlin/R8/Gradle checks (`BS_APK`, `BS_FORGE_APK`, `BS_GRAPH_APK`, `BS_DEPS_APK`, `BS_DEPS_D8`, `BS_KOTLIN_CACHE`, `BS_KOTLIN_CP`, `BS_KOTLIN_STDLIB`, `BS_CMDLINE_TOOLS`, `BS_TEST_ANDROID_JAR`, `BS_TEST_R8`, `BS_MODEL_GRADLE`, `native/builder.test.cjs`, `p23-diagnostics.test.cjs`), `BLOOD_ROOT` checks (`terms.test.cjs`, `native/tools.test.cjs`), Playwright (`PLAYWRIGHT_CORE` in `apply-on-save.test.cjs`), and network/ADB/slow checks (`BS_DEPS_NETWORK`, `BS_LIVE_TERMS`, `BS_TEST_ADB`, `BS_WIRELESS_SLOW`).
+- **Optional `desktop` job (`workflow_dispatch`):** runs `xvfb-run -a npm run test:desktop` (`electron-smoke.cjs`). Other display/device scripts (`mirror-desktop.cjs`, `editor-desktop.cjs`, `logcat-desktop.cjs`, `acceptance.cjs`) are left outside default CI.
