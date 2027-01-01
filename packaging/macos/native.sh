@@ -1,10 +1,10 @@
 #!/bin/sh
-# Cross-build the macOS workers on Linux, for macOS 13 and newer.
+# Build the macOS workers on Linux or Apple Silicon, for macOS 13 and newer.
 # Usage: packaging/macos/native.sh WORK_DIR arm64|x64...
 #
-# The pinned compiler emits LLVM IR for each target. Clang and the Zig linker
-# finish the build. The compiler itself supports macOS 14.4 and newer, because
-# its locks wait with os_sync_wait_on_address. macOS 13 has the same wait as
+# The pinned compiler emits LLVM IR for each target. Clang and the system linker
+# (Zig on Linux) finish the build. The Mac compiler targets macOS 15.0 and
+# its runtime locks wait with os_sync_wait_on_address. macOS 13 has the same wait as
 # __ulock_wait in the same library, so the calls are switched in the IR. The
 # build stops if any other os_sync call is left.
 set -eu
@@ -15,6 +15,11 @@ root=$(packaging/toolchain.sh)
 unset BLOOD_DB BLOOD_STD_STORE BLOOD_PKG_CACHE BLOOD_TOOLCHAIN_REPO
 export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_CPU=generic BLOOD_CC="${BLOOD_CC:-clang-18}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.tools/cache}"
+case "$(uname -s)" in
+    Darwin) clang=clang; nm=nm ;;
+    Linux) clang=clang-18; nm=llvm-nm-18 ;;
+    *) echo "native.sh: unsupported build host" >&2; exit 2 ;;
+esac
 jobs=${JOBS:-2}
 mkdir -p "$work" "$XDG_CACHE_HOME"
 work=$(cd "$work" && pwd)
@@ -35,7 +40,8 @@ for arch do
         *) echo "native.sh: unknown architecture $arch" >&2; exit 2 ;;
     esac
     mkdir -p "$work/$arch"
-    for worker in $(cat packaging/native.list); do
+    for worker in ${MAC_WORKERS:-$(cat packaging/native.list)}; do
+        grep -Fxq -- "$worker" packaging/native.list || exit 2
         case "$worker" in image|provision|runner) continue ;; esac
         ir=$work/ir/$arch/$worker
         rm -rf "$ir"
@@ -50,8 +56,21 @@ for arch do
             echo "native.sh: $worker needs a call that macOS 13 does not have" >&2
             exit 1
         fi
-        ls "$ir"/*.ll | xargs -P "$jobs" -I {} clang-18 -target "$triple-apple-macosx13.0" \
+        printf '%s\0' "$ir"/*.ll | xargs -0 -P "$jobs" -I {} "$clang" -target "$triple-apple-macosx13.0" \
             -O2 -ffp-contract=off -ffunction-sections -fdata-sections -Wno-override-module -c {} -o {}.o
-        zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$work/$arch/$worker"
+        binary=$work/$arch/$worker
+        if [ "$clang" = clang ]; then
+            clang -target "$triple-apple-macosx13.0" -Wl,-dead_strip "$ir"/*.o -o "$binary"
+            otool -l "$binary" > "$ir/headers"
+        else
+            zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$binary"
+            llvm-objdump-18 --macho --private-headers "$binary" > "$ir/headers"
+        fi
+        "$nm" -u "$binary" > "$ir/imports"
+        if ! grep -Eq 'minos +13[.]0([.]0)?$' "$ir/headers" || grep -q os_sync_ "$ir/imports"; then
+            echo "native.sh: $binary failed macOS 13 deployment checks" >&2
+            exit 1
+        fi
+        rm -rf "$ir"
     done
 done

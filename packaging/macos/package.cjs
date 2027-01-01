@@ -99,7 +99,7 @@ async function main([arch, cache, dest = 'dist']) {
   fs.mkdirSync(out, { recursive: true })
   const work = fs.mkdtempSync(path.join(out, '.mac-'))
   try {
-    execFileSync('sh', [path.join(__dirname, 'native.sh'), work, ...arches], {stdio:'inherit'})
+    execFileSync('sh', [path.join(__dirname, 'native.sh'), work, ...arches], {stdio:'inherit', env:{...process.env, MAC_WORKERS:''}})
     for (const target of arches) bundle(target, archives[target], blood, work, out)
   } finally {
     fs.rmSync(work, { recursive: true, force: true })
