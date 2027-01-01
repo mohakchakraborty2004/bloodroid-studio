@@ -135,3 +135,15 @@ test('a build and a test run never compile at the same time', t => {
   for (const end = Date.now() + 5000; spawnSync('flock', ['-n', path.join(env.BS_SESSION, 'busy.lock'), 'true']).status === 0 && Date.now() < end;) ;
   assert.match(denied('testRun', {set:'test', module:':app', trust:true}), /Wait for the current task to finish/)
 })
+
+test('Setup offers the NDK and CMake of the open project', t => {
+  const {create, call, write} = session(t)
+  const plan = () => call('tools').nativePlan
+  assert.match(plan(), /^NDK 27\.0\.12077973, CMake 3\.22\.1/)
+  create()
+  write('app/build.gradle', `plugins { id 'com.android.application' version '8.7.3' }
+android { namespace 'a.b'; compileSdk 35; ndkVersion '29.0.14206865'
+  externalNativeBuild { cmake { path 'CMakeLists.txt'; version '4.1.0' } } }
+`)
+  assert.match(plan(), /^NDK 29\.0\.14206865, CMake 4\.1\.0/)
+})

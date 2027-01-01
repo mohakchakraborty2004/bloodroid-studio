@@ -394,6 +394,9 @@ fn route(op: &str, req: &str) -> &str {
         if str_eq(op, "install") && sys.lock(state("busy.lock"), true, false) < 0 {
             return json.error("Finish the current task before setup");
         }
+        // Setup offers the NDK and CMake the open project asks for.
+        let identity = sys.read(state("project.json"), 65536);
+        activate(json.get(identity, "root"), json.get(identity, "key"));
         return call("tools", op, req);
     }
     if str_eq(op, "devices") || str_eq(op, "virtual") {

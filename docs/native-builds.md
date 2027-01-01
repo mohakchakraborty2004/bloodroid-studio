@@ -10,6 +10,8 @@ build needs one that is missing it stops and says which. Open **Setup** and
 install **Native code (NDK and CMake)**: it offers the exact versions the
 open project asks for, or the defaults of its Android plugin.
 
+![Setup offers the NDK and CMake versions of the open project](images/setup/native-code.png)
+
 ## What it reads
 
 | Setting | Effect |
