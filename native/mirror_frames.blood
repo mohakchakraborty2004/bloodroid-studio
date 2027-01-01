@@ -1,0 +1,146 @@
+// Streaming Annex B parser for Android screenrecord. Storage is allocated
+// once per worker and reused across reads and encoder restarts. An access
+// unit contains one entire picture, including every continuation slice.
+namespace bs.mirror_frames
+
+const MAX_FRAME: u64 = 8388608
+pub const READ: u64 = 65536
+
+pub struct Parser {
+    // Where frames go.
+    out: i32
+    // Unsent bytes of the stream, starting with the current access unit.
+    pub data: std.bytes.Bytes
+    pub frames: i64
+    pub width: i32
+    pub height: i32
+    scan: u64
+    first: u64
+    previous: u64
+    kind: u8
+    picture: bool
+    key: bool
+    has_sps: bool
+    has_pps: bool
+    sps: std.bytes.Bytes
+    pps: std.bytes.Bytes
+}
+
+// The buffer holds the largest frame plus one read and never moves. Only the
+// pages that frames really use become resident.
+pub fn create(out: i32) -> Parser {
+    Parser {
+        out, data: std.bytes.Bytes.with_capacity(MAX_FRAME + READ), frames: 0, width: 0, height: 0,
+        scan: 0, first: 0, previous: 0, kind: 0, picture: false, key: false,
+        has_sps: false, has_pps: false, sps: std.bytes.Bytes.with_capacity(256), pps: std.bytes.Bytes.with_capacity(256),
+    }
+}
+
+pub fn reset(mut p: Parser) {
+    restart(mut p)
+    p.frames = 0
+    p.picture = false
+    p.key = false
+    p.has_sps = false
+    p.has_pps = false
+    p.sps.clear()
+    p.pps.clear()
+}
+
+fn restart(mut p: Parser) {
+    p.data.clear()
+    p.scan = 0
+    p.first = 0
+    p.previous = 0
+    p.kind = 0
+}
+
+// Each frame is a 9-byte header (length, key flag, width, height; big
+// endian) and its bytes. A key frame always carries its parameter sets.
+fn emit(mut p: Parser, end: u64) -> bool needs { bs.sys.C } {
+    if !p.picture || end <= p.first { return false }
+    if p.frames == 0 && !p.key { return false }
+    if p.key && (p.sps.len() == 0 || p.pps.len() == 0) { return false }
+    let length = end - p.first
+    let prefix = p.key && (!p.has_sps || !p.has_pps)
+    if prefix { length += p.sps.len() + p.pps.len() }
+    if length > MAX_FRAME { return false }
+    let h: [u8; 9] = [0; 9]
+    std.bytes.store_u32_be_slice(mut h, 0, length.to_u32())
+    h[4] = if p.key { 1 } else { 0 }
+    std.bytes.store_u16_be_slice(mut h, 5, p.width.to_u16())
+    std.bytes.store_u16_be_slice(mut h, 7, p.height.to_u16())
+    if !bs.sys.write_fd(p.out, h) { return false }
+    if prefix && (!bs.sys.write_fd(p.out, p.sps) || !bs.sys.write_fd(p.out, p.pps)) { return false }
+    if !bs.sys.write_fd(p.out, p.data.view_range(p.first, end)) { return false }
+    p.frames += 1
+    p.picture = false
+    p.key = false
+    p.has_sps = false
+    p.has_pps = false
+    p.first = end
+    true
+}
+
+// Keep the parameter set that ends here for key frames without their own.
+fn parameter(mut p: Parser, end: u64) -> bool {
+    if end - p.previous > 65536 { return false }
+    if p.kind == 7 {
+        p.sps.clear()
+        p.sps.push_bytes(p.data.view_range(p.previous, end))
+        p.has_sps = true
+    } else {
+        p.pps.clear()
+        p.pps.push_bytes(p.data.view_range(p.previous, end))
+        p.has_pps = true
+    }
+    true
+}
+
+pub fn parse(mut p: Parser) -> bool needs { bs.sys.C } {
+    let used = p.data.len()
+    let i = p.scan
+    // Need the NAL header and the leading bit of first_mb_in_slice. In
+    // unsigned Exp-Golomb a leading one means macroblock zero (new picture).
+    while i + 5 <= used {
+        i = std.bytes.find(p.data, i, used, b"\x00\x00\x01")
+        if i + 5 > used {
+            i = used - 4
+            break
+        }
+        let start = if i > 0 && p.data.byte(i - 1) == 0 { i - 1 } else { i }
+        let header = p.data.byte(i + 3)
+        let kind = header & 31
+        if header >= 128 || kind == 0 || kind > 23 { return false }
+        if p.kind == 0 && start > 0 { return false }
+        if (p.kind == 7 || p.kind == 8) && !parameter(mut p, start) { return false }
+        let slice = kind == 1 || kind == 5
+        let first = slice && p.data.byte(i + 4) >= 128
+        if p.picture && (first || (kind >= 6 && kind <= 9)) && !emit(mut p, start) { return false }
+        if slice {
+            if !p.picture && !first { return false }
+            p.picture = true
+            if kind == 5 { p.key = true }
+        }
+        p.kind = kind
+        p.previous = start
+        i += 4
+    }
+    // Keep the unconsumed suffix, including split start codes across reads.
+    if p.first > 0 {
+        p.data.consume(p.first)
+        p.previous -= p.first
+        i -= p.first
+        p.first = 0
+    }
+    p.scan = i
+    p.data.len() <= MAX_FRAME
+}
+
+// Static displays may not produce a following picture for several seconds.
+pub fn flush(mut p: Parser) -> bool needs { bs.sys.C } {
+    if !p.picture { return true }
+    if !emit(mut p, p.data.len()) { return false }
+    restart(mut p)
+    true
+}

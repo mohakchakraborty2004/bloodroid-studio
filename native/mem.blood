@@ -74,6 +74,23 @@ pub fn is(a: [u8], word: [u8]) -> bool { std.bytes.eq(a, word) }
 pub fn starts(a: [u8], word: [u8]) -> bool { std.bytes.starts_with(a, word) }
 pub fn ends(a: [u8], word: [u8]) -> bool { std.bytes.ends_with(a, word) }
 
+// Whether word is in s at offset i.
+@inline
+pub fn at(s: [u8], i: u64, word: [u8]) -> bool { i < s.len() && word.len() <= s.len() - i && s[i] == word[0] && std.bytes.eq(s[i..i + word.len()], word) }
+
+// Whether word is somewhere in s. ASCII letters match in either case.
+pub fn has_fold(s: [u8], word: str) -> bool {
+    let n = word.len()
+    if n == 0 { return true }
+    let first = std.text.ascii_lower(word.byte(0))
+    let i: u64 = 0
+    while i + n <= s.len() {
+        if std.text.ascii_lower(s[i]) == first && std.bytes.eq_ignore_ascii_case(s, i, i + n, word) { return true }
+        i += 1
+    }
+    false
+}
+
 // Byte order with the shorter of two equal prefixes first, as in strcmp.
 pub fn order(a: [u8], b: [u8]) -> i32 {
     match std.bytes.cmp(a, b) {
@@ -110,9 +127,11 @@ pub fn decimal(s: [u8], start: u64, end: u64) -> u64 {
 // 0 valid, 1 contains NUL, 2 malformed. The same rules as files.checked:
 // whichever comes first decides.
 pub fn utf8(s: [u8]) -> i32 {
-    let bad = try { std.bytes.validate_utf8(s)?; s.len() } catch { std.Malformed { at } => at }
-    if std.bytes.find_byte(s, 0, bad, 0) < bad { return 1 }
-    if bad < s.len() { 2 } else { 0 }
+    // A truncated character can report an error at the end of the input.
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { at } => return if std.bytes.find_byte(s, 0, at, 0) < at { 1 } else { 2 }
+    }
+    if std.bytes.find_byte(s, 0, s.len(), 0) < s.len() { 1 } else { 0 }
 }
 
 // Two 31-bit polynomial hashes as 16 lower-case hex digits.
@@ -128,19 +147,21 @@ pub fn hash(mut b: std.bytes.Bytes, s: [u8]) {
 }
 
 // Append up to limit bytes from fd. Returns the count, or -1 on failure.
-pub fn fill(mut b: std.bytes.Bytes, fd: i32, limit: u64) -> i64 needs { bs.sys.C } {
+pub fn fill(mut b: std.bytes.Bytes, fd: i32, limit: u64) -> i64 needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
     let total: u64 = 0
+    let failed = false
     while total < limit {
         let want = if limit - total < 262144 { limit - total } else { 262144 }
-        let at = b.len()
-        b.resize(at + want, 0)
-        let n = bs.sys.C.read(fd, mut b.slice_mut(at, at + want))
-        b.truncate(at + if n > 0 { n.to_u64() } else { 0 })
-        if n < 0 { return -1 }
+        let n = b.read_from_fd_upto(file, want) catch { std.os.Errno { .. } => {
+            failed = true
+            0
+        } }
         if n == 0 { break }
-        total += n.to_u64()
+        total += n
     }
-    total.to_i64()
+    std.os.into_raw(move file)
+    if failed { -1 } else { total.to_i64() }
 }
 
 // Read-only descriptor of a private store file, or -1.
@@ -246,7 +267,7 @@ pub fn lines(path: str) -> Lines needs { bs.sys.Host } {
 }
 
 // Sets start and end to the next line in buf. False at the end of the file.
-pub fn line(mut l: Lines) -> bool needs { bs.sys.C } {
+pub fn line(mut l: Lines) -> bool needs { std.os.Libc } {
     let seen = l.pos
     loop {
         let end = until(l.buf, seen, '\n')

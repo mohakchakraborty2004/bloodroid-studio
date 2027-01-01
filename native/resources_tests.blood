@@ -1,0 +1,22 @@
+namespace bs.resources
+
+fn show(path: str, source: str) -> str {
+    let found: Vec<Fact> = []
+    scan(mut found, path, source)
+    let out = ""
+    for fact in found { out.push("${fact.offset}${fact.value} ") }
+    out
+}
+
+test "code references" {
+    assert show("A.kt", "R.id.go R . string . a android.R.id.b // R.id.c\n\"R.id.d\" '\\'' R.style.*") == "0?id/go 8?string/a "
+    assert show("A.java", "R.id. ;xR.id.a R /*R.id.b*/") == "0!Incomplete R reference "
+    assert show("A.java", "//") == "" && show("A.java", "\"\\") == "" && show("A.java", "\"\"\"") == ""
+}
+
+test "resource files and values" {
+    assert show("res/layout-land/home.xml", "<a id=\"@+id/go\" b=\"?attr/x\" c=\"@android:a/b\">@string/t</a>") == "0@layout/home 12@id/go 19?attr/x 45?string/t "
+    assert show("app/res/drawable/Bad.png", "").starts_with("0!Invalid Android") && show("res/raw/x.xml", "<a b='@id/c'>") == "0@raw/x "
+    let values = "<resources><string-array name='a.b'/><item name=\"n\" type=\"id\"/><color/><dimen name='é'/><declare-styleable name='V'><attr name='android:t'/><attr name='m' format='x'/></declare-styleable></resources>"
+    assert show("res/values/v.xml", values) == "31@array/a.b 49@id/n 64!Missing resource name 84!Invalid resource name 114@styleable/V 129@styleable/V_android_t 153@styleable/V_m 153@attr/m "
+}

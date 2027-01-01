@@ -1,5 +1,4 @@
-/// Turns compiler output into editor diagnostics, from `native/diagnostics.blood` and
-/// `native/coordinates.blood`. Source lines echoed by a compiler never reach the response.
+/// Turns compiler output into editor diagnostics. Source lines echoed by a compiler never reach the response.
 namespace bs.diagnostics.report
 
 /// A position in UTF-8 text, also counted in UTF-16 units. `line` and `column` start at 1.
@@ -114,7 +113,7 @@ fn identifier_end(data: [u8], start: u64) -> u64 {
 
 fn range(mut out: std.bytes.Bytes, path: [u8], start: u64, end: u64) {
     out.push_str("{\"path\":")
-    bs.diagnostics.json.quote(mut out, path)
+    bs.mem.quoted(mut out, path)
     out.push_str(",\"start\":")
     out.push_u64(start)
     out.push_str(",\"end\":")
@@ -122,29 +121,23 @@ fn range(mut out: std.bytes.Bytes, path: [u8], start: u64, end: u64) {
 }
 
 /// What a report is about: the file as the editor knows it.
-pub struct Snapshot { pub path: str, pub text: Vec<u8>, pub revision: u64, pub work: str, pub android: bool }
+pub struct Snapshot { pub path: str, pub text: str, pub revision: u64, pub work: str, pub android: bool }
 
 /// The response for `output`, or `.None` if the compiler failed without naming a place.
-pub fn render(s: Snapshot, output: [u8], code: u8) -> Option<std.bytes.Bytes> {
+pub fn render(s: Snapshot, output: [u8], code: i32) -> Option<str> {
     let data: [u8] = s.text
-    let kotlin = bs.diagnostics.source.is_kotlin(s.path)
-    let name = bs.diagnostics.source.basename(s.path).to_vec()
-    name.push(':')
-    let prefix: Vec<u8> = Vec.new<u8>()
-    prefix.push_bytes(b"source/")
-    prefix.push_bytes(name)
-    let absolute: Vec<u8> = Vec.new<u8>()
-    absolute.push_bytes(s.work)
-    absolute.push('/')
-    absolute.push_bytes(prefix)
+    let kotlin = s.path.ends_with(".kt")
+    let name = "${bs.files.basename(s.path)}:"
+    let prefix = "source/$name"
+    let absolute = "${s.work}/$prefix"
 
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ok\":true,\"path\":")
-    bs.diagnostics.json.quote(mut out, s.path)
+    bs.mem.quoted(mut out, s.path)
     out.push_str(",\"revision\":")
     out.push_u64(s.revision)
     out.push_str(",\"compiler\":")
-    bs.diagnostics.json.quote(mut out, if kotlin { "kotlinc" } else { "javac" })
+    bs.mem.quoted(mut out, if kotlin { "kotlinc" } else { "javac" })
     out.push_str(",\"diagnostics\":[")
     let cursor = Cursor {}
     let count: u64 = 0
@@ -178,14 +171,14 @@ pub fn render(s: Snapshot, output: [u8], code: u8) -> Option<std.bytes.Bytes> {
         out.push_str(",\"column\":")
         out.push_u64(cursor.column)
         out.push_str(if error { ",\"severity\":\"error\",\"message\":" } else { ",\"severity\":\"warning\",\"message\":" })
-        bs.diagnostics.json.quote(mut out, message)
+        bs.mem.quoted(mut out, message)
         out.push_str(",\"fixes\":[")
         fix(mut out, s, cursor, message, data[cursor.byte..end])
         out.push_str("]}")
     }
     if code != 0 && errors == 0 { return .None }
     out.push_str("]}")
-    .Some(out)
+    .Some(out.into_str_lossy())
 }
 
 // The line at `at`, moving past its end. Empty once the text has ended.
@@ -224,17 +217,17 @@ fn fix(mut out: std.bytes.Bytes, s: Snapshot, c: Cursor, message: [u8], token: [
     let edit: str = if std.bytes.eq(message, "';' expected") { ";" }
         else if std.bytes.eq(message, "')' expected") || std.bytes.eq(message, "syntax error: Expecting ')'.") { ")" }
         else if std.bytes.eq(message, "syntax error: Expecting '}'.") { "}" }
-        else if unresolved && !(c.byte > 0 && s.text[c.byte - 1] == '.') { qualified(token, s.android) }
+        else if unresolved && !(c.byte > 0 && s.text.byte(c.byte - 1) == '.') { qualified(token, s.android) }
         else { "" }
     if edit.is_empty() { return }
     let before = if unresolved { token } else { token[0..0] }
     out.push_str("{\"title\":")
-    bs.diagnostics.json.quote(mut out, if unresolved { "Use $edit" } else { "Insert $edit" })
+    bs.mem.quoted(mut out, if unresolved { "Use $edit" } else { "Insert $edit" })
     out.push_str(",\"changes\":[")
     range(mut out, s.path, c.units, c.units + before.len())
     out.push_str(",\"before\":")
-    bs.diagnostics.json.quote(mut out, before)
+    bs.mem.quoted(mut out, before)
     out.push_str(",\"text\":")
-    bs.diagnostics.json.quote(mut out, edit)
+    bs.mem.quoted(mut out, edit)
     out.push_str("}]}")
 }
