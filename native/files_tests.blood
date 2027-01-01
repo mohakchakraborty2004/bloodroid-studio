@@ -1,0 +1,26 @@
+namespace bs.files
+
+test "files policy" {
+    assert valid("app/src/Main.kt") && valid("build.gradle.KTS") && valid("a/out/x.xml")
+    assert !valid("build/x.kt") && !valid(".git/x.kt") && !valid("a//x.kt") && !valid("x") && !valid(".kt") && !valid("a/x.png")
+    assert generated_at("target") && !generated_at("src")
+    assert basename("a/b.kt") == "b.kt" && basename("b.kt") == "b.kt"
+    assert reason(checked(b"a\x00")) == "Binary file" && reason(checked(b"\xff")) == "Invalid UTF-8" && !failed(checked(b"ok"))
+}
+
+test "files stay inside the root" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = bs.sys.real(t.path())
+        assert bs.sys.mkdirs("$root/app/src") && bs.sys.write("$root/app/src/A.kt", "val a = 1")
+        assert read(root, "app/src/A.kt") == "val a = 1"
+        assert stamp(root, "app/src/A.kt").len() > 40 && stamp(root, "app/src/B.kt") == ""
+        std.os.symlink("/etc", "$root/link")?
+        std.os.symlink("A.kt", "$root/app/src/L.kt")?
+        assert failed(read(root, "link/x.txt")) && failed(read(root, "app/src/L.kt")) && failed(read(root, "../x.txt"))
+        let dir = parent_fd(root, "new/deep/X.kt", true)
+        assert dir >= 0 && bs.sys.is_dir("$root/new/deep")
+        let _ = bs.sys.close(dir)
+    }
+}

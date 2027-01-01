@@ -1,4 +1,50 @@
-# Bloodroid Studio 0.2.0 verification
+# Bloodroid Studio verification
+
+## 0.3.2
+
+The packaged source is [842b175](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/842b1751dd5667eb93a59111c715a7027095c11d), which is main at f285298 with the version set. Everything below was run on 2027-01-01 on one shared Ubuntu 24.04 VM (four AMD EPYC 9V74 vCPUs, 31.3 GiB RAM).
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `bloodroid-studio_0.3.2_amd64.deb` | 101,004,200 | `bbabf60a005635befced82c4b12366d1d971cdee9aeae8194999bde3f2d88718` |
+| `Bloodroid-Studio-0.3.2-arm64.tar.xz` | 84,824,836 | `362b1afe258487d4ce1374c7d8857ce9a8cdda04af22c4bad6793537d481d764` |
+| `Bloodroid-Studio-0.3.2-x64.tar.xz` | 93,959,312 | `739da86723a9ca85a970589491738792c455f6f7521fe27b3839caae4b0c505c` |
+| `bloodroid-studio-0.3.2-source.tar.gz` | 6,754,989 | `f1ce7b8f670887b62999715997ef52cf7c9804f0ac2c632c459ca8179bf34e6e` |
+
+All four files and `SHA256SUMS` were downloaded from the release page without credentials after publishing and matched these hashes.
+
+- **Tests.** The [test suites](../tests/README.md) ran 338 checks on the release code: 335 passed, none failed and three were skipped (they need the SDK command-line tools, a Gradle model import fixture and a stalled wireless client).
+- **Linux package.** The unpacked `.deb` was compared file by file with the release sources: 64 application files, 18 native workers, the Electron runtime, the desktop entry and the notices, which now include `Bloodroid-Studio-LICENSE`, `Bloodroid-Studio-NOTICE` and `THIRD_PARTY_NOTICES.md`. The unpacked application occupies 283,060,805 bytes.
+- **Packaged app.** The extracted app ran under Xvfb. An edit typed in Electron reached a signed, aligned debug APK, DEX inspection showed the changed string, and text typed during the build stayed unsaved.
+- **Ubuntu and Debian.** The package was installed with apt into fresh Ubuntu 24.04, Debian 12 and Debian 13 root filesystems and started as an ordinary user with the Chromium sandbox on. The Studio window loaded on all three and no library was unresolved. Ubuntu installed OpenJDK 17 and the two recommended Android packages. Debian 12 used OpenJDK 17 and Debian 13 its default JDK. These were chroots, not full installations with a desktop session.
+- **Mac packages.** Both archives passed the [Mac installer checks](../packaging/macos/README.md#verification) on Linux, with 61 application files each and the same notices. They are signed ad hoc, not notarized, and were not run on a Mac.
+- **Emulator.** On an Android 15 (API 35) x86-64 emulator Studio built the Kotlin sample, installed and launched it, rebuilt after a code edit and showed the changed text, with no crash. No physical phone was used.
+- **Windows.** There is no 0.3.2 Windows build. The workers added since 0.2.0 call POSIX process and socket functions that have no Windows port.
+
+### Speed and memory against 0.3.1
+
+The [benchmark report](../perf/README.md#builds-in-032) has the method and the two-core table. Means of five interleaved rounds, each run inside a 4 GiB memory limit:
+
+| Measurement | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin app: rebuild after a code edit | 5.43 s | 4.03 s |
+| Kotlin app: clean build | 5.41 s | 4.32 s |
+| Kotlin app: first build | 9.21 s | 8.39 s |
+| Kotlin app: first build without the compiler class archive | 9.21 s | 9.89 s |
+| Java app: rebuild after a code edit | 1.37 s | 1.16 s |
+| Kotlin app: rebuild after an XML edit | 914 ms | 403 ms |
+| Kotlin app with nothing changed | 99 ms | 13 ms |
+| Peak memory of the build tools (Kotlin edit) | 270 MiB | 246 MiB |
+| Idle memory with a project open | 238.5 MiB | 238.7 MiB |
+| Build tools left in memory after a build | 0 MiB | 0 MiB |
+
+**The first Kotlin build can be slower without the class archive.** Setup writes a class archive of the Kotlin compiler after it installs a component. It is missing when less than 2 GiB of memory was free then, and after Studio, the JDK or Kotlin is updated until Setup next installs something. Without it the first build of a new Kotlin project took 9.89 s against 9.21 s in 0.3.1 (10.59 s against 10.40 s on two cores). That happens once per project. Rebuilds without the archive took 4.93 s after a code edit, still faster than 0.3.1.
+
+Idle memory and start-up did not change measurably: the idle means differ by 0.2 MiB on four cores and 0.6 MiB on two, inside the 3 MiB range of single launches, and start-up to a ready window took 268 ms and 269 ms. Java peak memory is the same within the range of the rounds.
+
+On this VM the build results apply to generated sample apps. Projects with custom build logic may still need Gradle. The debugger, Logcat and new build stages were tested on Linux. [Published release notes](https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2).
+
+## 0.2.0, the earlier Windows-capable release
 
 The packaged source is [dfb81d6](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/dfb81d64363808f6ba2aebcb3a9200707b388f6a). The checks below distinguish desktop behavior, real builds, fixture-based device tests and platform-specific gaps.
 

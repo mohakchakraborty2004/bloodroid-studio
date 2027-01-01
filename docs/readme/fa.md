@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**از پروژه حمایت کنید** · **[Buy Me a Coffee][coffee]** · **[در Discord به ما بپیوندید][discord]**
+
 <div dir="rtl">
 
 **فارسی** · [English][en] · **[همهٔ 21 زبان][languages]**
@@ -12,18 +16,56 @@
 
 | پلتفرم | دانلود | نصب |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | بسته را در [App Center][install] باز کنید. اوبونتو ابزارهای لازم برای ساخت آفلاین پروژهٔ نمونهٔ Java را نصب می‌کند. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | بسته را در [App Center][install] باز کنید. اوبونتو ابزارهای لازم برای ساخت آفلاین پروژهٔ نمونهٔ Java را نصب می‌کند.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | فایل‌ها را از حالت فشرده خارج کنید و **Bloodroid Studio.app** را به پوشهٔ Applications بکشید. |
 | Windows · x64 · قابل حمل · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | همهٔ فایل‌ها را در یک مسیر محلی کوتاه مانند `C:\Bloodroid` از حالت فشرده خارج کنید. در این مسیر و مسیر پروژه‌ها فقط از نویسه‌های ASCII استفاده کنید. سپس `Bloodroid Studio.exe` را اجرا کنید. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [کد منبع (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [کد منبع (0.3.2 tar.gz)][source]
 
-برنامه را به‌صورت دستی از طریق [GitHub Releases][releases] به‌روز کنید. نسخهٔ 0.3.1 برای Ubuntu و macOS از استفادهٔ مجدد از مراحل ساخت تأییدشده، نمایش صفحهٔ دستگاه، استقرار بهبودیافته، پیمایش کد، پیش‌نمایش Compose و ثبت تغییرات محلی در Git پشتیبانی می‌کند. پایانهٔ Bash فقط در Linux در دسترس است. Windows تا زمانی که نسخهٔ آن از موتور جدید پروژه‌های بزرگ پشتیبانی کند، روی نسخهٔ 0.2.0 می‌ماند.
+برنامه را به‌صورت دستی از طریق [GitHub Releases][releases] به‌روز کنید. نسخهٔ 0.3.2 برای Ubuntu و macOS از استفادهٔ مجدد از مراحل ساخت تأییدشده، نمایش صفحهٔ دستگاه، استقرار بهبودیافته، پیمایش کد، پیش‌نمایش Compose و ثبت تغییرات محلی در Git پشتیبانی می‌کند. پایانهٔ Bash فقط در Linux در دسترس است. Windows تا زمانی که نسخهٔ آن از موتور جدید پروژه‌های بزرگ پشتیبانی کند، روی نسخهٔ 0.2.0 می‌ماند.
 
 **نسخه‌های پیش‌نمایش.** [برنامه‌های macOS][mac] امضای محلی (ad hoc) دارند و فرایند تأیید اپل (notarization) را طی نکرده‌اند. ممکن است Gatekeeper مانع اجرای آن‌ها شود. نسخهٔ Windows امضا ندارد و فقط در Wine آزمایش شده است. فقط نسخه‌هایی را باز کنید که به آن‌ها اعتماد دارید.
 
 ![ویرایش چیدمان XML برنامهٔ Orbit در کنار پیش‌نمایش زندهٔ آن][workspace]
+
+## بیلدهای سریع‌تر · [Bloodroid Studio 0.3.2][release-032]
+
+برنامه‌های Kotlin و Java در نسخهٔ 0.3.2 سریع‌تر ساخته می‌شوند. Kotlin به‌صورت افزایشی در یک دستیار ساختِ کوتاه‌عمر کامپایل می‌شود که با پایان ساخت بسته می‌شود، منابع با aapt2 پیوند می‌خورند، فایل‌های ساخت Gradle به‌طور بومی خوانده می‌شوند و برنامه‌های چندماژوله بدون Gradle ساخته می‌شوند.
+
+| اندازه‌گیری | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| برنامهٔ Kotlin: ساخت دوباره پس از ویرایش کد | 5.43 s | 4.03 s |
+| برنامهٔ Kotlin: ساخت پاک | 5.41 s | 4.32 s |
+| برنامهٔ Kotlin: نخستین ساخت | 9.21 s | 8.39 s |
+| برنامهٔ Kotlin: نخستین ساخت بدون آرشیو کلاس‌های کامپایلر | 9.21 s | 9.89 s |
+| برنامهٔ Java: ساخت دوباره پس از ویرایش کد | 1.37 s | 1.16 s |
+| برنامهٔ Kotlin: ساخت دوباره پس از ویرایش XML | 914 ms | 403 ms |
+| ساخت بدون هیچ تغییری | 99 ms | 13 ms |
+| اوج حافظهٔ ابزارهای ساخت (ویرایش Kotlin) | 270 MiB | 246 MiB |
+| حافظه در حالت بیکار با یک پروژهٔ باز | 238.5 MiB | 238.7 MiB |
+| ابزارهای ساختی که پس از ساخت در حافظه می‌مانند | هیچ | هیچ |
+
+همان ساخت‌ها با محدودیت 2 هستهٔ پردازنده و 4 GiB حافظه:
+
+| اندازه‌گیری | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| برنامهٔ Kotlin: ساخت دوباره پس از ویرایش کد | 5.72 s | 4.03 s |
+| برنامهٔ Kotlin: ساخت پاک | 5.78 s | 4.38 s |
+| برنامهٔ Kotlin: نخستین ساخت | 10.40 s | 9.20 s |
+| برنامهٔ Kotlin: نخستین ساخت بدون آرشیو کلاس‌های کامپایلر | 10.40 s | 10.59 s |
+| برنامهٔ Java: ساخت دوباره پس از ویرایش کد | 1.42 s | 1.23 s |
+| برنامهٔ Kotlin: ساخت دوباره پس از ویرایش XML | 904 ms | 405 ms |
+| ساخت بدون هیچ تغییری | 97 ms | 13 ms |
+| اوج حافظهٔ ابزارهای ساخت (ویرایش Kotlin) | 284 MiB | 245 MiB |
+| حافظه در حالت بیکار با یک پروژهٔ باز | 238.9 MiB | 239.5 MiB |
+| ابزارهای ساختی که پس از ساخت در حافظه می‌مانند | هیچ | هیچ |
+
+میانگین پنج دورِ یک‌درمیان روی یک ماشین مجازی Linux با چهار هسته، با برنامه‌های نمونهٔ تولیدشده. نسخهٔ 0.2.0 برای Windows این تغییرات را ندارد. [روش آزمون و نتایج][perf] · 2027-01-01
+
+پس از به‌روزرسانی Studio، JDK یا Kotlin، آرشیو کلاس‌های کامپایلر زمانی دوباره در دسترس است که بخش راه‌اندازی یک مؤلفه نصب کند. بدون آرشیو، نخستین ساخت پروژهٔ جدید Kotlin کندتر است. اندازه‌گیری‌ها با برنامه‌های نمونهٔ کوچک در Linux انجام شدند.
+
+همچنین تازه: پنل زندهٔ Logcat، دیباگر بومی برای Kotlin و Java، و استقراری که نسخهٔ نصب‌شده را بررسی می‌کند و فقط یک بار نصب می‌کند.
 
 ## پروژه‌های بزرگ · Bloodroid Studio 0.3.1
 
@@ -108,12 +150,17 @@ npm run test:desktop
 
 </div>
 
+## مجوز
+
+Bloodroid Studio تحت [Apache License 2.0][license] منتشر می‌شود. بسته‌ها شامل [اعلان‌های اشخاص ثالث][notices] هستند. می‌خواهید کمک کنید؟ [راهنمای مشارکت][contributing] را بخوانید.
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -128,11 +175,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md
