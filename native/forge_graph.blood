@@ -366,7 +366,10 @@ fn admit(g: &mut Graph, m: &str) -> &str {
     let path = val(m, "path");
     let who = str_concat(path, ": ");
     let status = val(m, "status");
-    if !str_eq(status, "native") && !str_eq(status, "imported") { return str_concat(who, "the project model is incomplete"); }
+    if !str_eq(status, "native") {
+        let why = json.unquote(json.at(json.field(m, "reasons"), 0));
+        return str_concat(who, if len(why) > 0 { why } else { "the project model is incomplete" });
+    }
     let name = safe_name(path);
     if len(name) == 0 { return str_concat(who, "unsupported project path"); }
     let plugins = strings(json.field(m, "plugins"));
@@ -1233,7 +1236,8 @@ pub fn build(root: &str, output: &str) -> Outcome {
     let start = sys.now_ms();
     let rec = model_store.read("{\"full\":true}");
     let state = val(rec, "state");
-    if !str_eq(state, "native") && !str_eq(state, "imported") {
+    // Projects that could not be read only stop the build when the app needs them.
+    if !str_eq(state, "native") && !str_eq(state, "partial") {
         let why = val(rec, "summary");
         return Outcome { result: "", reason: if len(why) > 0 { why } else { "The project model is unavailable." } };
     }

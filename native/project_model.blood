@@ -186,6 +186,16 @@ fn settings(sc: &gradle_syntax.Script, block: usize, e: &mut gradle_model.Env, s
             if t < 0 { global(e, sc, st, cat("settings script condition cannot be evaluated: `", gradle_syntax.snippet(sc, gradle_model.child(sc, st, 0)), "`")); }
             else { settings(sc, gradle_model.child(sc, st, if t == 1 { 1 } else { 2 }), e, s); }
         } else if k == 17 || k == 18 || k == 26 {
+        } else if k == 23 || (k == 6 && gradle_model.word(" forEach each ", gradle_model.tail(h))) {
+            let plan = gradle_model.loop_plan(sc, st, s, e);
+            if plan.block == 0 { global(e, sc, st, cat("settings script is not declarative: `", gradle_syntax.snippet(sc, st), "`")); }
+            let mut i: usize = 0;
+            while plan.block != 0 && i < plan.items.len() {
+                let mark = gradle_model.bind(s, plan.var, plan.items[i]);
+                settings(sc, plan.block, e, s);
+                gradle_model.unbind(s, mark);
+                i += 1;
+            }
         } else if k == 13 {
             let t = gradle_syntax.text(sc, st);
             if !t.starts_with("fun ") && !t.starts_with("def ") { global(e, sc, st, cat("settings script runs code: `", gradle_syntax.snippet(sc, st), "`")); }
@@ -554,6 +564,8 @@ fn batch(e: &mut gradle_model.Env, root_script: &gradle_syntax.Script, from: usi
         while i < to {
             let file = build_file(e, e.dirs[i], e.files[i]);
             if len(file) > 0 {
+                // Tests name a project here to stand in for one that stops the reader.
+                if str_eq(sys.env("BS_MODEL_FAULT"), e.paths[i]) { sys.leave(9); }
                 let m = evaluate(e, root_script, i, file);
                 let r = row(&m, e);
                 field(&mut out, "m");

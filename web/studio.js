@@ -164,13 +164,13 @@ function indexing(pending) {
   const total = pending.total > pending.files ? ' / '+pending.total.toLocaleString('en-US') : ''
   el.textContent = pending.phase === 'link' ? 'Indexing · linking resources' : 'Indexing · '+files+total+' files'
 }
-// How Studio knows this project's modules: read from the build files, or
-// imported from Gradle once because of the reason shown.
+// How Studio knows this project's modules: it reads the build files itself.
+// A project whose build logic it cannot follow is listed with the reason.
 const buildFile = path => /(^|\/)(settings\.gradle|build\.gradle|gradle\.properties)(\.kts)?$|\.versions\.toml$|(^|\/)(buildSrc|build-logic)\//.test(path)
 function modelDetails() {
-  const lines = [model.summary,'',model.native+' read natively · '+model.imported+' imported via Gradle · '+model.needsImport+' waiting for import','']
+  const lines = [model.summary,'',model.native+' read natively'+(model.unread ? ' · '+model.unread+' cannot be built' : ''),'']
   for (const p of model.projects) {
-    const how = ({native:'Read natively',imported:'Imported once via Gradle because '+p.reason,import:'Needs Gradle import because '+p.reason})[p.status]
+    const how = p.status === 'native' ? 'Read natively' : 'Cannot be built: '+p.reason
     lines.push((p.path === ':' ? ': (root)' : p.path)+' — '+how)
   }
   return lines.join('\n')
@@ -180,9 +180,8 @@ function drawModel() {
   el.hidden = !model
   if (!model) return
   el.textContent = model.summary
-  el.title = model.summary+'\n'+model.native+' read natively, '+model.imported+' imported via Gradle, '+model.needsImport+' waiting for import'+
-    (model.state === 'needsImport' ? '\nClick to import with Gradle once.' : '\nClick for details.')
-  el.classList.toggle('pending',model.state === 'needsImport')
+  el.title = model.summary+'\n'+model.native+' read natively'+(model.unread ? ', '+model.unread+' cannot be built' : '')+'\nClick for details.'
+  el.classList.toggle('pending',model.state !== 'native')
 }
 async function refreshModel() {
   const key = project.key
@@ -191,41 +190,8 @@ async function refreshModel() {
   model = next?.ok ? next : null
   drawModel()
 }
-async function importModel() {
-  if (running || !model) return
-  const key = project.key
-  if (!trusted) return trustBuild('Trust & import',importModel)
-  running = true
-  document.body.classList.add('busy')
-  for (const b of all('[data-action]')) b.disabled = true
-  status('Importing the project model with Gradle… This runs once per build file change.')
-  try {
-    const result = await api('importModel',{trust:true})
-    if (key !== project.key) return
-    if (result.ok) {
-      model = result
-      drawModel()
-      logs.Build = modelDetails()
-      status('Project model imported')
-    } else {
-      logs.Build = result.log
-      status('Project model import failed')
-    }
-    showTool('Build')
-  } catch (error) {
-    if (key !== project.key) return
-    logs.Build = error.message
-    status('Project model import failed')
-    showTool('Build')
-  } finally {
-    running = false
-    document.body.classList.remove('busy')
-    for (const b of all('[data-action]')) b.disabled = false
-  }
-}
 $('model').onclick = () => {
   if (!model) return
-  if (model.state === 'needsImport') return importModel()
   logs.Build = modelDetails()
   showTool('Build')
 }

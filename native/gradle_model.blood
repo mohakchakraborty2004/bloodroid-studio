@@ -503,6 +503,8 @@ fn call(sc: &gradle_syntax.Script, n: usize, m: &mut Mod, e: &mut Env) -> Val {
     let mut recv = if ck == 5 { child(sc, callee, 0) } else { 0 };
     let mut rp = if recv != 0 { path(sc, recv) } else { "" };
     if word(" dependencies project.dependencies ", rp) && word(" platform enforcedPlatform project testFixtures kotlin ", name) { recv = 0; rp = ""; }
+    // A constructor written with its package: `java.util.Properties()`.
+    if word(" java.util java.io ", rp) { recv = 0; rp = ""; }
     let ck = if recv == 0 { 4 } else { ck };
     let a0 = arg(sc, n, 0);
     let a1 = arg(sc, n, 1);
@@ -983,8 +985,10 @@ fn plugin_entry(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) 
         outer = n;
         n = child(sc, n, 1);
     }
+    let mut version: usize = 0;
     while kind(sc, n) == 12 {
         if str_eq(text(sc, n), "apply") && str_eq(text(sc, child(sc, n, 1)), "false") { apply = false; }
+        if str_eq(text(sc, n), "version") { version = child(sc, n, 1); }
         n = child(sc, n, 0);
     }
     let mut id = val(0, "");
@@ -1006,8 +1010,8 @@ fn plugin_entry(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) 
         blame(m, sc, st, "plugin", &id);
         return;
     }
-    if scalar(&id) && id.s.starts_with("com.android.") && kind(sc, st) == 12 && str_eq(text(sc, st), "version") {
-        let v = eval(sc, child(sc, st, 1), m, e);
+    if scalar(&id) && id.s.starts_with("com.android.") && version != 0 {
+        let v = eval(sc, version, m, e);
         if scalar(&v) { set(&mut e.xk, &mut e.xv, "\x02agp", v.s); }
     }
     if apply { apply_plugin(m, e, sc, st, id.s); }
@@ -1316,6 +1320,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         else if str_eq(h, "sourceSets") { run(sc, body(sc, st), 30, "", m, e); }
         else if h.starts_with("sourceSets.") { dispatch(sc, st, 30, "", rest(h), m, e); }
         else if word(" android androidTarget androidLibrary ", h) && body(sc, st) != 0 { run(sc, body(sc, st), 33, "", m, e); }
+        else if word(" androidTarget jvm ", h) && kind(sc, st) == 6 && count(sc, st) <= 2 && body(sc, st) == 0 { }
         else if !word(" explicitApi explicitApiWarning jvm iosX64 iosArm64 iosSimulatorArm64 js wasmJs macosX64 macosArm64 linuxX64 mingwX64 applyDefaultHierarchyTemplate withSourcesJar targets target metadata ", lead(h)) {
             why(m, sc, st, cat("kotlin.", h, cat(" is not understood: ", quoted(sc, st), "")));
         }
@@ -3317,6 +3322,19 @@ fn invoke_args(f: usize, pos: &Vec<&str>, nk: &Vec<&str>, nv: &Vec<&str>, ty: &s
         let mut value = "";
         if len(trailing) > 0 && fsc.nodes[p].next == 0 { value = trailing; }
         else if j < nk.len() { value = nv[j]; }
+        else if fsc.nodes[p].flag == 2 {
+            // `vararg`: the remaining arguments, or the one list that was spread into them.
+            let mut rest = val(5, "");
+            while i < pos.len() {
+                let one = unpack(pos[i]);
+                if one.kind == 5 {
+                    let mut k: usize = 0;
+                    while k < one.items.len() { rest.items.push(one.items[k]); k += 1; }
+                } else { rest.items.push(pos[i]); }
+                i += 1;
+            }
+            value = pack(&rest);
+        }
         else if i < pos.len() { value = pos[i]; i += 1; }
         else if fsc.nodes[p].first != 0 { value = pack(&eval(&fsc, fsc.nodes[p].first, m, e)); }
         else { value = pack(&val(0, cat("argument '", pname, "' is missing"))); }
@@ -4154,6 +4172,41 @@ fn enter(sc: &gradle_syntax.Script, block: usize, base: &Val, how: &str, scope: 
     truncate(m, mark);
     true
 }
+
+// A loop of a settings script over a list the reader knows: `for (x in list) { }`
+// or `list.forEach { }`. `block` is 0 for anything else.
+pub struct Loop {
+    pub block: usize,
+    pub var: &str,
+    pub items: Vec<&str>,
+}
+pub fn loop_plan(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env) -> Loop {
+    let mut out = Loop { block: 0, var: "it", items: Vec.new() };
+    let mut block: usize = 0;
+    let mut items = val(0, "");
+    if kind(sc, st) == 23 && sc.nodes[st].flag != 1 {
+        items = eval(sc, child(sc, st, 1), m, e);
+        block = child(sc, st, 2);
+        out.var = text(sc, child(sc, st, 0));
+    } else if kind(sc, st) == 6 && body(sc, st) != 0 && count(sc, st) == 2 && kind(sc, child(sc, st, 0)) == 5
+        && word(" forEach each ", text(sc, child(sc, st, 0))) {
+        items = eval(sc, child(sc, child(sc, st, 0), 0), m, e);
+        block = body(sc, st);
+        if sc.nodes[block].flag == 1 { out.var = text(sc, sc.nodes[sc.nodes[block].first].first); }
+    }
+    if block == 0 || (items.kind != 5 && items.kind != 10) { return out; }
+    let mut i: usize = 0;
+    while i < items.items.len() { out.items.push(items.items[i]); i += 1; }
+    out.block = block;
+    out
+}
+pub fn bind(m: &mut Mod, name: &str, packed: &str) -> usize {
+    let mark = m.vk.len();
+    m.vk.push(name);
+    m.vv.push(packed);
+    mark
+}
+pub fn unbind(m: &mut Mod, mark: usize) { truncate(m, mark); }
 
 fn for_loop(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, m: &mut Mod, e: &mut Env) {
     let pair = sc.nodes[st].flag == 1;

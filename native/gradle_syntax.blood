@@ -366,11 +366,16 @@ fn params(p: &mut Script) -> usize {
             while is(p, p.pos, ".") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
             if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
         }
-        while word(p, p.pos, " vararg noinline crossinline private public protected internal override val var final open lateinit ") && kind(p, p.pos + 1) == 1 { p.pos += 1; }
+        let mut spread = false;
+        while word(p, p.pos, " vararg noinline crossinline private public protected internal override val var final open lateinit ") && kind(p, p.pos + 1) == 1 {
+            if is(p, p.pos, "vararg") { spread = true; }
+            p.pos += 1;
+        }
         if kind(p, p.pos) != 1 { p.bad = true; break; }
         // Groovy: `String name`
         if kind(p, p.pos + 1) == 1 { p.pos += 1; }
         let name = leaf(p, 4);
+        if spread { p.nodes[name].flag = 2; }
         if is(p, p.pos, ":") { p.pos += 1; skip_type(p); }
         if is(p, p.pos, "=") {
             p.pos += 1;

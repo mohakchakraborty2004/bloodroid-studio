@@ -20,10 +20,11 @@ fn main() -> i32 {
         println_str(gradle_syntax.dump(&p));
         return 0;
     }
+    // The plugin ids the reader knows, for the parity tool in perf/.
+    if str_eq(op, "plugins") { println_str(gradle_model.known_plugins()); return 0; }
     let req = json.read();
     if !json.valid(req) { println_str(json.error("Invalid request")); return 0; }
     if str_eq(op, "read") { println_str(model_store.read(req)); }
-    else if str_eq(op, "import") { println_str(model_store.import(req)); }
     else { println_str(json.error("Unknown model operation")); }
     0
 }

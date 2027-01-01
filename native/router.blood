@@ -243,7 +243,7 @@ fn execute(req: &str) -> &str {
 fn scoped(op: &str, req: &str) -> &str {
     let change = str_eq(op, "open") || str_eq(op, "create");
     let first = str_eq(op, "info");
-    let busy = change || str_eq(op, "execute") || str_eq(op, "importModel");
+    let busy = change || str_eq(op, "execute");
     // Locks are scoped to this request process. Child workers close inherited
     // descriptors before exec, so daemon lifetimes never extend a lock.
     if busy && sys.lock(state("busy.lock"), true, false) < 0 {
@@ -286,17 +286,8 @@ fn scoped(op: &str, req: &str) -> &str {
         return call("analysis", op, req);
     }
     if str_eq(op, "execute") { return execute(req); }
-    // Reading build files runs nothing. Importing runs Gradle, so it needs trust.
+    // Reading build files runs nothing of the project, so it needs no trust.
     if str_eq(op, "model") { return call("model", "read", "{}"); }
-    if str_eq(op, "importModel") {
-        if !json.boolval(req, "trust") { return json.error("Confirm that you trust this project's build scripts"); }
-        let progress = call("tools", "progress", "{}");
-        if failed(progress) { return progress; }
-        if json.boolval(progress, "active") { return json.error("Wait for setup to finish or cancel it before importing"); }
-        let env = configure();
-        if failed(env) { return env; }
-        return call("model", "import", "{\"trust\":true}");
-    }
     if str_eq(op, "debug") {
         // Waiting for the app to stop can take a long time. Never hold the
         // project while it does. The session already owns its ADB settings.

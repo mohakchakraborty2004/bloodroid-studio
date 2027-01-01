@@ -13,7 +13,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
   const payload = path.join(app, 'resources/app')
   const files = [
     'build/diagnostics', 'build/profiler', 'build/terminal', 'build/vcs',
-    'build/analysis', 'build/device', 'build/model', 'template/model.init.gradle', 'build/logcat', 'build/debugger',
+    'build/analysis', 'build/device', 'build/model', 'build/logcat', 'build/debugger',
     'build/guest', 'build/tools', 'build/workspace', 'build/builder', 'build/deps', 'build/router',
     'build/runner', 'build/provision', 'build/image',
     'web/index.html', 'web/studio.css', 'web/studio.js', 'web/setup.js', 'web/editor.js',
