@@ -1,0 +1,33 @@
+/// The project model as the `model` worker gives it.
+namespace bs.test_model
+
+/// The whole model as JSON, or nothing when the worker failed.
+pub fn read() -> str needs { bs.sys.Host } {
+    let args: Vec<str> = []
+    args.push(std.path.join(bs.sys.env("BS_BIN"), "model"))
+    args.push("read")
+    let r = bs.sys.run(args, bs.sys.env("BS_PROJECT"), "{\"full\":true}", 60000, 67108864)
+    if r.code != 0 || r.truncated { return "" }
+    r.out
+}
+
+/// The folder of a module.
+pub fn dir(m: std.json.Cursor) -> str needs { bs.sys.Host } {
+    let inside = bs.test_json.text(m, "dir")
+    let root = bs.sys.env("BS_PROJECT")
+    if inside.is_empty() { root } else { std.path.join(root, inside) }
+}
+
+pub fn is_android(m: std.json.Cursor) -> bool { bs.test_json.has_object(m, "android") }
+
+/// Whether a module applies the plugin `id`.
+pub fn plugin(m: std.json.Cursor, id: str) -> bool {
+    for name in bs.test_json.strings(m, "plugins") { if name == id { return true } }
+    false
+}
+
+/// Whether any plugin of a module has `word` in its name.
+pub fn plugin_like(m: std.json.Cursor, word: str) -> bool {
+    for name in bs.test_json.strings(m, "plugins") { if name.contains(word) { return true } }
+    false
+}

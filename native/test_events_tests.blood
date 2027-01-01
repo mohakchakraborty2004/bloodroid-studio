@@ -1,0 +1,44 @@
+namespace bs.test_events
+
+test "a finished test keeps its first line and a bounded trace" {
+    assert std.bytes.eq(ended_line("a.B", "works", "passed", 12, "ignored\nmore"),
+        "{\"t\":\"end\",\"class\":\"a.B\",\"name\":\"works\",\"status\":\"passed\",\"ms\":\"12\",\"message\":\"\",\"trace\":\"\"}")
+    assert std.bytes.eq(ended_line("a.B", "breaks", "failed", -5, "java.lang.Error: no\n\tat a.B.breaks(B.java:3)"),
+        "{\"t\":\"end\",\"class\":\"a.B\",\"name\":\"breaks\",\"status\":\"failed\",\"ms\":\"0\",\"message\":\"java.lang.Error: no\",\"trace\":\"java.lang.Error: no\\n\\tat a.B.breaks(B.java:3)\"}")
+    assert std.bytes.eq(ended_line("a.B", "later", "skipped", 0, "not today"),
+        "{\"t\":\"end\",\"class\":\"a.B\",\"name\":\"later\",\"status\":\"skipped\",\"ms\":\"0\",\"message\":\"not today\",\"trace\":\"\"}")
+    let long = ""
+    for _ in 0..6000 { long.push("aé ") }
+    let line = ended_line("a", "b", "failed", 1, long)
+    let c = std.json.Cursor.new(line)
+    let trace = c.field("trace")?.as_str()?
+    assert trace.len() <= 16384 + 4 && trace.len() >= 16384 - 2
+    assert trace.ends_with("\n…")
+    assert c.field("message")?.as_str()?.len() == trace.len() - 4
+}
+
+test "a finding keeps its place as numbers" {
+    assert std.bytes.eq(issue_line("Id", "Warning", "m \"q\"", "s", "e", "app/a.kt", 7, 0),
+        "{\"t\":\"issue\",\"id\":\"Id\",\"severity\":\"Warning\",\"message\":\"m \\\"q\\\"\",\"summary\":\"s\",\"explanation\":\"e\",\"file\":\"app/a.kt\",\"line\":7,\"column\":0}")
+}
+
+test "events are appended as lines and the end is seen" {
+    provide { bs.sys.Host } { provide { std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("tester-events")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("BS_SESSION", t.path())
+        assert !finished() && !over()
+        note("Building")
+        begun("a.B", "works")
+        ended("a.B", "works", "passed", 3, "")
+        time(40)
+        assert !finished()
+        mark("done")
+        assert finished() && !over()
+        trouble_with("Stopped.\n", b"one", b"two")
+        mark("end-of-job")
+        assert over()
+        let text = std.text.from_utf8_lossy(bs.sys.read(session("tests.events"), 65536))
+        assert text == "{\"t\":\"log\",\"text\":\"Building\"}\n{\"t\":\"start\",\"class\":\"a.B\",\"name\":\"works\"}\n{\"t\":\"end\",\"class\":\"a.B\",\"name\":\"works\",\"status\":\"passed\",\"ms\":\"3\",\"message\":\"\",\"trace\":\"\"}\n{\"t\":\"time\",\"ms\":40}\n{\"t\":\"done\"}\n{\"t\":\"error\",\"text\":\"Stopped.\\nonetwo\"}\n{\"t\":\"end-of-job\"}\n"
+    } }
+}

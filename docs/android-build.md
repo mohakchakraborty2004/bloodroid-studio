@@ -55,6 +55,10 @@ when its sources or the ABI of a module below it change. See [Module
 builds](module-builds.md). When the project uses something that build does
 not cover, Studio runs Gradle and the log starts with the reason.
 
+C and C++ code is part of the same build: see [Native code](native-builds.md).
+Unit tests, device tests and Android Lint run from the **Tests** panel: see
+[Tests and Android Lint](tests.md).
+
 ## Direct compilation and reuse
 
 1. The worker stages a private manifest and compiles resources with `aapt2`.

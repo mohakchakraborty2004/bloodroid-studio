@@ -1,0 +1,248 @@
+/// Finds test classes and methods in Kotlin and Java sources without compiling. The JVM or
+/// the device decides what really runs. This is what the panel shows before the first run
+/// and where a double click goes.
+namespace bs.test_scan
+
+priv const MAX_FILES: u64 = 20000
+priv const MAX_DEPTH: u64 = 40
+priv const MAX_SOURCE: u64 = 4194304
+
+fn word(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128
+}
+
+/// Appends the Kotlin and Java files below `dir`. Linked folders are not followed.
+pub fn files(dir: str, mut out: Vec<str>, depth: u64) needs { bs.sys.Host } {
+    if depth > MAX_DEPTH || out.len() > MAX_FILES { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            files(path, mut out, depth + 1)
+        } else if e.name.ends_with(".kt") || e.name.ends_with(".java") {
+            // A link may name a folder.
+            let folder = e.kind is .Symlink && (try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false })
+            if !folder { out.push(move path) }
+        }
+    }
+}
+
+// The end of a string, a character or a comment that starts at `i`, or `i`.
+fn skip(d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    let c = d[i]
+    let next: u8 = if i + 1 < n { d[i + 1] } else { 0 }
+    if c == '/' && next == '/' { return d.find_byte(i, n, '\n') }
+    if c == '/' && next == '*' {
+        let end = d.find(i + 2, n, "*/")
+        return if end < n { end + 2 } else { n }
+    }
+    if c == '"' && next == '"' && i + 2 < n && d[i + 2] == '"' {
+        let end = d.find(i + 3, n, "\"\"\"")
+        return if end < n { end + 3 } else { n }
+    }
+    if c == '"' || c == '\'' {
+        let at = i + 1
+        while at < n && d[at] != c && d[at] != '\n' {
+            if d[at] == '\\' { at += 1 }
+            at += 1
+        }
+        return std.num.min(at + 1, n)
+    }
+    i
+}
+
+fn marks(name: [u8]) -> bool {
+    std.bytes.eq(name, "Test") || std.bytes.eq(name, "ParameterizedTest") || std.bytes.eq(name, "RepeatedTest") ||
+        std.bytes.eq(name, "TestFactory") || std.bytes.eq(name, "TestTemplate")
+}
+
+// A class whose body is open, with its tests as JSON so far.
+struct Open {
+    name: str
+    depth: u64
+    line: u64
+    tests: std.bytes.Bytes
+    old: bool
+}
+
+/// Appends {"class":…,"line":…,"tests":[…]} for each class of `d` with tests. Returns how many.
+pub fn scan(d: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let n = d.len()
+    let package = ""
+    let open: Vec<Open> = []
+    let found: u64 = 0
+    let depth: u64 = 0
+    let line: u64 = 1
+    let counted: u64 = 0
+    let marked = false
+    let pending = ""
+    let pending_line: u64 = 0
+    let pending_old = false
+    let header = false
+    let round: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        line += std.bytes.count_byte(d[counted..i], '\n')
+        counted = i
+        let past = skip(d, i)
+        if past > i {
+            i = past
+            continue
+        }
+        let c = d[i]
+        if c == '(' || c == ')' {
+            if c == '(' { round += 1 } else if round > 0 { round -= 1 }
+            i += 1
+            continue
+        }
+        if c == '{' {
+            depth += 1
+            if header {
+                open.push(Open { name: pending.clone(), depth, line: pending_line, tests: std.bytes.Bytes.new(), old: pending_old })
+                header = false
+            }
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if open.len() > 0 && open[open.len() - 1].depth == depth {
+                let last = open.len() - 1
+                if !open[last].tests.is_empty() {
+                    let full = ""
+                    if !package.is_empty() {
+                        full.push(package)
+                        full.push(".")
+                    }
+                    for k in 0..=last {
+                        if k > 0 { full.push("$$") }
+                        full.push(open[k].name)
+                    }
+                    if found > 0 { out.push_byte(',') }
+                    found += 1
+                    out.push_str("{\"class\":")
+                    std.json.push_str(mut out, full)
+                    out.push_str(",\"line\":")
+                    out.push_u64(open[last].line)
+                    out.push_str(",\"tests\":[")
+                    out.push_bytes(open[last].tests)
+                    out.push_str("]}")
+                }
+                open.truncate(last)
+            }
+            if depth > 0 { depth -= 1 }
+            // @ValueSource(ints = {1, 2}) still belongs to the test after it.
+            if round == 0 { marked = false }
+            i += 1
+            continue
+        }
+        if c == '@' {
+            let end = i + 1
+            while end < n && (word(d[end]) || d[end] == '.') { end += 1 }
+            let start = end
+            while start > i + 1 && d[start - 1] != '.' { start -= 1 }
+            if marks(d[start..end]) { marked = true }
+            i = end
+            continue
+        }
+        let quoted = c == '`'
+        if !word(c) && !quoted {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        if quoted {
+            while end < n && d[end] != '`' && d[end] != '\n' { end += 1 }
+        } else {
+            while end < n && word(d[end]) { end += 1 }
+        }
+        let name = if quoted { d[i + 1..end] } else { d[i..end] }
+        let here = line
+        let before = i
+        i = if quoted { std.num.min(end + 1, n) } else { end }
+        if round > 0 && !quoted { continue }
+        if std.bytes.eq(name, "package") && depth == 0 && package.is_empty() {
+            let stop = i
+            while stop < n && d[stop] != '\n' && d[stop] != ';' { stop += 1 }
+            package = std.text.from_utf8_lossy(std.bytes.trim_ascii(d[i..stop]))
+            i = stop
+        } else if (std.bytes.eq(name, "class") || std.bytes.eq(name, "interface") || std.bytes.eq(name, "object")) &&
+            (before == 0 || (d[before - 1] != ':' && d[before - 1] != '.')) {
+            let at = i
+            while at < n && d[at] <= ' ' { at += 1 }
+            let stop = at
+            while stop < n && word(d[stop]) { stop += 1 }
+            if stop > at {
+                // A class without a body ends before the next declaration.
+                pending = std.text.from_utf8_lossy(d[at..stop])
+                pending_line = here
+                pending_old = false
+                header = true
+                marked = false
+                i = stop
+            }
+        } else if header && (std.bytes.eq(name, "TestCase") || std.bytes.eq(name, "AndroidTestCase")) {
+            pending_old = true
+        } else if header && (std.bytes.eq(name, "fun") || std.bytes.eq(name, "val") || std.bytes.eq(name, "var")) {
+            header = false
+        }
+        if !header && open.len() > 0 && open[open.len() - 1].depth == depth {
+            // `name(` is a method when a test annotation or an old test class came first.
+            let at = i
+            while at < n && d[at] == ' ' { at += 1 }
+            let call = at < n && d[at] == '('
+            let last = open.len() - 1
+            if call && (marked || (open[last].old && name.starts_with("test"))) && !std.bytes.eq(name, "fun") {
+                if !open[last].tests.is_empty() { open[last].tests.push_byte(',') }
+                open[last].tests.push_str("{\"name\":")
+                std.json.push_str(mut open[last].tests, std.text.from_utf8_lossy(name))
+                open[last].tests.push_str(",\"line\":")
+                open[last].tests.push_u64(here)
+                open[last].tests.push_byte('}')
+                marked = false
+            }
+        }
+    }
+    found
+}
+
+// Whether src/<name> holds local tests (`test`, `testDebug`), those of a JVM module (`jvm`)
+// or device tests (`androidTest`, `androidTestFree`).
+fn belongs(name: str, set: str) -> bool {
+    if set == "jvm" { return name == "test" }
+    if !name.starts_with(set) { return false }
+    if name.len() == set.len() { return true }
+    let c = name.byte(set.len())
+    c >= 'A' && c <= 'Z' && !name.starts_with("testFixtures")
+}
+
+/// Appends [{"file":…,"classes":[…]}] for the tests of the module in `dir`, with paths
+/// relative to the project `root`.
+pub fn sources(root: str, dir: str, set: str, mut out: std.bytes.Bytes) needs { bs.sys.Host } {
+    let src = std.path.join(dir, "src")
+    let list: Vec<str> = []
+    let sets = std.sys.Fs.list(src) catch { std.sys.IoError { .. } => [] }
+    for s in sets {
+        if belongs(s.name, set) {
+            let home = std.path.join(src, s.name)
+            files(std.path.join(home, "java"), mut list, 0)
+            files(std.path.join(home, "kotlin"), mut list, 0)
+        }
+    }
+    out.push_byte('[')
+    let count: u64 = 0
+    let classes = std.bytes.Bytes.with_capacity(1024)
+    for path in list {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SOURCE) catch { std.sys.IoError { .. } => continue }
+        classes.clear()
+        if scan(data, mut classes) == 0 { continue }
+        if count > 0 { out.push_byte(',') }
+        count += 1
+        out.push_str("{\"file\":")
+        std.json.push_str(mut out, path[std.num.min(root.len() + 1, path.len())..])
+        out.push_str(",\"classes\":[")
+        out.push_bytes(classes)
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+}

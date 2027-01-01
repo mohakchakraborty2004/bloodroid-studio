@@ -1,0 +1,178 @@
+/// Local tests in one JVM with a fixed heap, from `native/tester.blood`.
+namespace bs.test_local
+
+priv const HOUR_MS: i64 = 3600000
+
+/// The `java` of the JDK Studio was given, or the one on PATH.
+pub fn java() -> str needs { bs.sys.Host } {
+    let home = bs.sys.env("JAVA_HOME")
+    let own = std.path.join(home, "bin/java")
+    if home.starts_with("/") && bs.sys.is_file(own) { return own }
+    bs.sys.which("java")
+}
+
+fn exports() -> str { "java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED" }
+
+fn forge(name: str) -> str needs { bs.sys.Host } { std.path.join(bs.sys.env("BS_APP"), "forge/$name") }
+
+fn data(name: str) -> str needs { bs.sys.Host } { std.path.join(bs.sys.env("BS_DATA"), name) }
+
+// Compiles Java files of Studio once for a class path and JDK and keeps the classes.
+// Returns their directory, or "" with the reason as an event.
+fn compiled(names: Vec<str>, cp: str, flags: Vec<str>) -> str needs { bs.sys.Host } {
+    let code = std.bytes.Bytes.new()
+    for name in names { code.push_bytes(bs.sys.read(forge(name), 1048576)) }
+    code.push_str("\n${java()}\n$cp")
+    let dir = std.path.join(data("forge-test"), digest(code))
+    let ready = std.path.join(dir, "ready")
+    if bs.sys.is_file(ready) { return dir }
+    if !bs.sys.mkdirs(dir) {
+        bs.test_events.trouble("Cannot create the test runner directory")
+        return ""
+    }
+    let args: Vec<str> = []
+    args.push(std.path.join(bs.sys.parent(java()), "javac"))
+    for a in ["-J-XX:TieredStopAtLevel=1", "-J-Xmx256m", "-nowarn", "-encoding", "UTF-8", "-d"] { args.push(a.clone()) }
+    args.push(dir.clone())
+    if !cp.is_empty() {
+        args.push("-cp")
+        args.push(cp.clone())
+    }
+    for flag in flags { args.push(flag.clone()) }
+    for name in names { args.push(forge(name)) }
+    let r = bs.sys.run(args, dir, "", 120000, 16384)
+    if r.code != 0 {
+        bs.test_events.trouble_with("The test runner could not be compiled.\n", r.err, r.out)
+        return ""
+    }
+    let _ = bs.sys.write(ready, "1")
+    dir
+}
+
+// android.jar as local tests see it, made once per platform.
+fn mockable(platform: str, defaults: bool) -> str needs { bs.sys.Host } {
+    let kind = if defaults { "defaults" } else { "throws" }
+    let jar = std.path.join(data("forge-test"), "android-${digest("$platform $kind ${size(platform)}")}.jar")
+    if bs.sys.is_file(jar) { return jar }
+    let names: Vec<str> = []
+    names.push("ForgeMockable.java")
+    let flags: Vec<str> = []
+    flags.push("--add-exports")
+    flags.push(exports())
+    let classes = compiled(names, "", flags)
+    if classes.is_empty() { return "" }
+    let args: Vec<str> = []
+    for a in [java(), "-XX:TieredStopAtLevel=1", "-Xmx256m", "-XX:+UseSerialGC", "--add-exports", exports(), "-cp",
+        classes.clone(), "ForgeMockable", platform.clone(), jar.clone(), "$defaults"] { args.push(a.clone()) }
+    let r = bs.sys.run(args, classes, "", 180000, 8192)
+    if r.code != 0 || !bs.sys.is_file(jar) {
+        bs.test_events.trouble_with("android.jar could not be prepared for tests.\n", r.err, "")
+        return ""
+    }
+    jar
+}
+
+fn heap() -> str needs { bs.sys.Host } {
+    let mb = bs.sys.env("BS_TEST_HEAP_MB")
+    // Gradle gives local tests 512 MB as well.
+    if mb.is_empty() || mb.len() > 5 { "-Xmx512m" } else { "-Xmx${mb}m" }
+}
+
+// One line a name. A name cannot hold a line break, so none can add a line.
+fn lines(mut out: std.bytes.Bytes, label: str, list: Vec<str>) {
+    for name in list {
+        if name.contains("\n") || name.contains("\r") { continue }
+        out.push_str(label)
+        out.push_str(name)
+        out.push_byte('\n')
+    }
+}
+
+// What the runner is asked: where events go, the classes folder and the selection.
+fn request(events: str, classes: str, req: std.json.Cursor) -> std.bytes.Bytes {
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("out=$events\nclasses=$classes\n")
+    lines(mut ask, "class=", bs.test_json.strings(req, "classes"))
+    lines(mut ask, "method=", bs.test_json.strings(req, "methods"))
+    ask
+}
+
+// Which runner source a class path needs beside ForgeTest.java.
+fn runner(cp: Vec<str>) -> str {
+    let junit = false
+    for jar in cp {
+        if !jar.ends_with(".jar") { continue }
+        if jar.contains("junit-platform-launcher") { return "ForgeTestPlatform.java" }
+        if jar.contains("/junit-4") || jar.contains("/junit/junit/") { junit = true }
+    }
+    if junit { "ForgeTestJUnit4.java" } else { "" }
+}
+
+fn jars(cp: Vec<str>) -> str {
+    let out = ""
+    for jar in cp {
+        if !jar.ends_with(".jar") { continue }
+        if !out.is_empty() { out.push(":") }
+        out.push(jar)
+    }
+    out
+}
+
+/// Runs the compiled tests of `plan` that `req` selects.
+pub fn run(req: std.json.Cursor, plan: std.json.Cursor) needs { bs.sys.Host } {
+    let cp = bs.test_json.strings(plan, "classpath")
+    let platform = bs.test_json.text(plan, "platform")
+    let names: Vec<str> = []
+    names.push("ForgeTest.java")
+    let extra = runner(cp)
+    if !extra.is_empty() { names.push(extra.clone()) }
+    let none: Vec<str> = []
+    let classes = compiled(names, if extra.is_empty() { "" } else { jars(cp) }, none)
+    if classes.is_empty() { return }
+    let path = classes.clone()
+    for item in cp {
+        path.push(":")
+        path.push(item)
+    }
+    if !platform.is_empty() {
+        let android = mockable(platform, bs.test_json.flag(plan, "returnDefaultValues"))
+        if android.is_empty() { return }
+        path.push(":")
+        path.push(android)
+    }
+    let events = bs.test_events.session("tests.events")
+    let ask = bs.test_events.session("tests.ask")
+    if !bs.sys.write(ask, request(events, bs.test_json.text(plan, "classes"), req)) {
+        bs.test_events.trouble("Cannot write the test request")
+        return
+    }
+    let args: Vec<str> = []
+    for a in [java(), heap(), "-XX:MaxMetaspaceSize=512m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xshare:auto",
+        "--add-opens=java.base/java.io=ALL-UNNAMED", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8", "-ea", "-cp",
+        path, "ForgeTest", ask] { args.push(a.clone()) }
+    let begin = bs.sys.now_ms()
+    bs.test_events.note("Running tests")
+    let r = bs.sys.run(args, bs.test_json.text(plan, "cwd"), "", HOUR_MS, 65536)
+    if r.timed_out {
+        bs.test_events.trouble("The tests ran for an hour and were stopped.")
+        return
+    }
+    if !bs.test_events.finished() {
+        let why = if r.code == 137 { "The test JVM was killed, probably for lack of memory.\n" } else { "The test JVM stopped with status ${r.code}.\n" }
+        bs.test_events.trouble_with(why, r.err, r.out)
+    }
+    bs.test_events.time(bs.sys.now_ms() - begin)
+}
+
+// The first 16 hexadecimal digits of the SHA-256 of `text`, as a folder name.
+fn digest(text: [u8]) -> str {
+    let sum = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..8 { out.push_hex(sum[i].to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// The size of a file, or 0.
+fn size(path: str) -> u64 needs { bs.sys.Host } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
+}

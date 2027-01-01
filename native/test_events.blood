@@ -1,0 +1,145 @@
+/// The events of one run, one JSON object a line in `tests.events` of the session.
+namespace bs.test_events
+
+priv const MAX_TRACE: u64 = 16384
+
+pub fn session(name: str) -> str needs { bs.sys.Host } { std.path.join(bs.sys.env("BS_SESSION"), name) }
+
+fn open(kind: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"t\":")
+    std.json.push_str(mut out, kind)
+    out
+}
+
+fn pair(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(',')
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+fn count(mut out: std.bytes.Bytes, key: str, value: i64) {
+    out.push_byte(',')
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str("${std.num.max(value, 0)}")
+}
+
+fn shut(move out: std.bytes.Bytes) -> std.bytes.Bytes {
+    out.push_byte('}')
+    out
+}
+
+fn close(move line: std.bytes.Bytes) needs { bs.sys.Host } {
+    put(shut(move line))
+}
+
+// One write a line, so that lines of two writers never mix.
+fn append(line: [u8]) needs { bs.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(session("tests.events")), .Append, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line)?
+}
+
+fn put(move out: std.bytes.Bytes) needs { bs.sys.Host } {
+    out.push_byte('\n')
+    append(out) catch { std.sys.IoError { .. } => () }
+}
+
+/// A line for the log of the run.
+pub fn note(text: str) needs { bs.sys.Host } {
+    let out = open("log")
+    pair(mut out, "text", text)
+    close(move out)
+}
+
+/// Why the run could not go on.
+pub fn trouble(text: str) needs { bs.sys.Host } {
+    let out = open("error")
+    pair(mut out, "text", text)
+    close(move out)
+}
+
+/// A message followed by what two streams of a child said.
+pub fn trouble_with(text: str, a: [u8], b: [u8]) needs { bs.sys.Host } {
+    let all = std.bytes.Bytes.new()
+    all.push_str(text)
+    all.push_bytes(a)
+    all.push_bytes(b)
+    trouble(std.text.from_utf8_lossy(all))
+}
+
+pub fn begun(class: str, name: str) needs { bs.sys.Host } {
+    let out = open("start")
+    pair(mut out, "class", class)
+    pair(mut out, "name", name)
+    close(move out)
+}
+
+// `text` cut to at most `limit` bytes at a character.
+fn cut(text: str, limit: u64) -> u64 {
+    if text.len() <= limit { return text.len() }
+    let at = limit
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+fn ended_line(class: str, name: str, status: str, ms: i64, trace: str) -> std.bytes.Bytes {
+    let keep = cut(trace, MAX_TRACE)
+    let full = if keep < trace.len() { "${trace[..keep]}\n…" } else { trace.clone() }
+    let line = full.find("\n") ?? full.len()
+    let out = open("end")
+    pair(mut out, "class", class)
+    pair(mut out, "name", name)
+    pair(mut out, "status", status)
+    pair(mut out, "ms", "${std.num.max(ms, 0)}")
+    pair(mut out, "message", if status == "passed" { "" } else { full[..line] })
+    pair(mut out, "trace", if status == "failed" { full } else { "" })
+    shut(move out)
+}
+
+/// One finished test. `status` is passed, failed or skipped.
+pub fn ended(class: str, name: str, status: str, ms: i64, trace: str) needs { bs.sys.Host } {
+    put(ended_line(class, name, status, ms, trace))
+}
+
+/// How long the tests themselves ran.
+pub fn time(ms: i64) needs { bs.sys.Host } {
+    let out = open("time")
+    count(mut out, "ms", ms)
+    close(move out)
+}
+
+fn issue_line(id: str, severity: str, message: str, summary: str, explanation: str, file: str, line: i32, column: i32) -> std.bytes.Bytes {
+    let out = open("issue")
+    pair(mut out, "id", id)
+    pair(mut out, "severity", severity)
+    pair(mut out, "message", message)
+    pair(mut out, "summary", summary)
+    pair(mut out, "explanation", explanation)
+    pair(mut out, "file", file)
+    count(mut out, "line", line.to_i64())
+    count(mut out, "column", column.to_i64())
+    shut(move out)
+}
+
+/// One finding of Android Lint.
+pub fn issue(id: str, severity: str, message: str, summary: str, explanation: str, file: str, line: i32, column: i32) needs { bs.sys.Host } {
+    put(issue_line(id, severity, message, summary, explanation, file, line, column))
+}
+
+/// An event without values: done, stopped or end-of-job.
+pub fn mark(kind: str) needs { bs.sys.Host } { close(open(kind)) }
+
+/// Whether the tests of this run reported their end.
+pub fn finished() -> bool needs { bs.sys.Host } {
+    let last = bs.sys.tail(session("tests.events"), 512)
+    bs.test_xml.has(last, "{\"t\":\"done\"")
+}
+
+/// Whether the worker of this run wrote its last line.
+pub fn over() -> bool needs { bs.sys.Host } {
+    let last = bs.sys.tail(session("tests.events"), 64)
+    bs.test_xml.has(last, "end-of-job")
+}

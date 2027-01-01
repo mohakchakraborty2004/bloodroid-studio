@@ -226,5 +226,32 @@ public class Job implements Runnable {
   // Rules the packager does not follow are refused by name, not skipped.
   edit('app/build.gradle', "excludes += ['kotlin/annotation/**'", "merges += ['META-INF/notes.txt']\n        excludes += ['kotlin/annotation/**'")
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
-  assert.match(build().log, /:app: packaging rules that merge files or change native libraries need Gradle[^]*wrapper/)
+  assert.match(build().log, /:app: packaging rules that merge files need Gradle[^]*wrapper/)
+})
+
+test('resource folders a build file adds to the local tests join their class path', real, t => {
+  const {root, edit, env} = project(t)
+  fs.mkdirSync(path.join(root, 'core/src/test/java'), {recursive:true})
+  fs.writeFileSync(path.join(root, 'core/src/test/java/PlainTest.java'), 'public class PlainTest { }\n')
+  for (const dir of ['shared/data', 'core/more', 'core/src/test/resources']) fs.mkdirSync(path.join(root, dir), {recursive:true})
+  const tests = () => {
+    const child = spawnSync(path.join(bin, 'builder'), ['tests'], {input:'{"trust":true,"set":"test","module":":core"}', env,
+      encoding:'utf8', timeout:300000, maxBuffer:32 << 20})
+    assert.ifError(child.error)
+    return JSON.parse(child.stdout)
+  }
+  const folders = plan => {
+    assert.equal(plan.ok, true, plan.reason || plan.log)
+    return plan.classpath.filter(name => name.startsWith(root)).map(name => path.relative(root, name))
+  }
+  const sets = text => edit('core/build.gradle', /compileSdk 35[^]*?defaultConfig/, `compileSdk 35\n    ${text}\n    defaultConfig`)
+  sets("sourceSets { test.resources.srcDirs '../shared/data', 'more' }")
+  assert.deepEqual(folders(tests()).sort(), ['core/more', 'core/src/test/resources', 'shared/data'])
+  sets("sourceSets { test.resources.srcDirs = ['more'] }")
+  assert.deepEqual(folders(tests()), ['core/more'])
+  // Folders of device tests say nothing about the local ones. Code still does.
+  sets("sourceSets { androidTest.java.srcDir 'more' }")
+  assert.deepEqual(folders(tests()), ['core/src/test/resources'])
+  sets("sourceSets { test.java.srcDir 'more' }")
+  assert.match(tests().reason, /:core: custom source sets of tests need Gradle/)
 })
