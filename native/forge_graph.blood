@@ -51,6 +51,19 @@ pub struct Graph {
     pub predex: Vec<&str>,
     pub res: &str,
     pub sums: &str,
+    // The only ABI to build, or "" for all. Then what the APK takes from native code.
+    pub only: &str,
+    pub native: Vec<&str>,
+    // Builds of tests: "", "unit" or "android", the node whose dependencies
+    // the result runs with, and where the app's own nodes are kept.
+    pub test: &str,
+    pub top: usize,
+    pub shared: &str,
+    pub homes: Vec<&str>,
+    // What the tested app already has, so that its test APK leaves it out.
+    pub given: Vec<&str>,
+    pub extra: Vec<&str>,
+    pub manifest: &str,
 }
 
 fn graph(root: &str, dir: &str) -> Graph {
@@ -58,7 +71,7 @@ fn graph(root: &str, dir: &str) -> Graph {
         models: Vec.new(), kinds: Vec.new(), kotlin: Vec.new(), spaces: Vec.new(), flavors: Vec.new(), want: "", jvm: Vec.new(), libs: Vec.new(), procs: Vec.new(),
         kt: Vec.new(), java: Vec.new(), code: Vec.new(), state: Vec.new(), pids: Vec.new(), abi: Vec.new(),
         built: Vec.new(), kept: Vec.new(), from: Vec.new(), to: Vec.new(), runtime: Vec.new(), predex: Vec.new(),
-        res: "", sums: "" }
+        res: "", sums: "", only: "", native: Vec.new(), test: "", top: 0, shared: "", homes: Vec.new(), given: Vec.new(), extra: Vec.new(), manifest: "" }
 }
 
 fn len(s: &str) -> usize { str_len(s) as usize }
@@ -152,7 +165,24 @@ fn node(g: &Graph, path: &str) -> usize {
     g.paths.len()
 }
 
-fn home(g: &Graph, i: usize) -> &str { sys.join(sys.join(g.dir, "mod"), g.names[i]) }
+fn home(g: &Graph, i: usize) -> &str {
+    if i < g.homes.len() && len(g.homes[i]) > 0 { return g.homes[i]; }
+    sys.join(sys.join(g.dir, "mod"), g.names[i])
+}
+
+// The source sets of a module, lowest priority first, or those that hold its tests.
+fn source_sets(g: &Graph, i: usize) -> Vec<&str> {
+    let prefix = if g.kinds[i] == 5 { "test" } else if i == 0 && str_eq(g.test, "android") { "androidTest" } else { "" };
+    let names = sets_of(if g.kinds[i] == 5 { g.kinds[0] } else { g.kinds[i] }, g.flavors[i]);
+    let src = sys.join(g.dirs[i], "src");
+    let mut out: Vec<&str> = Vec.new();
+    let mut k: usize = 0;
+    while k < names.len() {
+        out.push(sys.join(src, if len(prefix) == 0 { names[k] } else if k == 0 { prefix } else { str_concat(prefix, first_case(names[k], true)) }));
+        k += 1;
+    }
+    out
+}
 
 // --- Machine limits ---------------------------------------------------------
 
@@ -233,7 +263,7 @@ fn budget() -> usize {
 }
 
 fn weight(g: &Graph, i: usize) -> usize {
-    if g.kinds[i] == 4 { return 640; }
+    if g.kinds[i] == 4 && !plain(g) { return 640; }
     if g.kinds[i] == 3 || !g.kotlin[i] || len(g.kt[i]) == 0 { return 384; }
     768
 }
@@ -539,16 +569,13 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         }
         // Only the app's packaging rules shape the APK. Excludes are applied; a
         // file two libraries share is taken from the first, as pickFirst asks.
-        if kind == 0 && (items(json.field(android, "merges")).len() > 0 || items(json.field(android, "jniExcludes")).len() > 0 ||
-           json.boolval(android, "jniLegacyPackaging")) {
-            return str_concat(who, "packaging rules that merge files or change native libraries need Gradle");
+        if kind == 0 && items(json.field(android, "merges")).len() > 0 {
+            return str_concat(who, "packaging rules that merge files need Gradle");
         }
         if json.boolval(json.field(android, "compileOptions"), "coreLibraryDesugaringEnabled") {
             return str_concat(who, "core library desugaring needs Gradle");
         }
-        if sys.exists(sys.join(dir, "src/main/jniLibs")) || sys.exists(sys.join(dir, "src/main/aidl")) {
-            return str_concat(who, "native libraries and AIDL need Gradle");
-        }
+        if sys.exists(sys.join(dir, "src/main/aidl")) { return str_concat(who, "AIDL needs Gradle"); }
     }
     let deps = items(json.field(m, "dependencies"));
     i = 0;
@@ -588,21 +615,31 @@ fn admit(g: &mut Graph, m: &str) -> &str {
 }
 
 // The app and every module it reaches through project dependencies.
-fn collect(g: &mut Graph, mods: &Vec<&str>) -> &str {
+fn collect(g: &mut Graph, mods: &Vec<&str>, wanted: &str) -> &str {
     let mut app = mods.len();
     let mut apps: usize = 0;
     let mut i: usize = 0;
     while i < mods.len() {
-        if has(&strings(json.field(mods[i], "plugins")), "com.android.application") {
+        if has(&strings(json.field(mods[i], "plugins")), "com.android.application") && (len(wanted) == 0 || str_eq(wanted, val(mods[i], "path"))) {
             if apps == 0 || str_eq(val(mods[i], "path"), ":app") { app = i; }
             apps += 1;
         }
         i += 1;
     }
-    if app == mods.len() { return "no Android application module"; }
-    if apps > 1 && !str_eq(val(mods[app], "path"), ":app") { return "several application modules and none is :app"; }
+    if app == mods.len() { return if len(wanted) > 0 { str_concat(wanted, " is not an Android application module") } else { "no Android application module" }; }
+    if apps > 1 && len(wanted) == 0 && !str_eq(val(mods[app], "path"), ":app") { return "several application modules and none is :app"; }
     let first = admit(g, mods[app]);
     if len(first) > 0 { return first; }
+    let more = reach(g, mods);
+    if len(more) > 0 { return more; }
+    let android = json.field(g.models[0], "android");
+    g.min = val(android, "minSdk");
+    if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle"; }
+    ""
+}
+
+// Adds every module the nodes of the graph depend on.
+fn reach(g: &mut Graph, mods: &Vec<&str>) -> &str {
     let mut at: usize = 0;
     while at < g.paths.len() {
         let deps = items(json.field(g.models[at], "dependencies"));
@@ -630,7 +667,6 @@ fn collect(g: &mut Graph, mods: &Vec<&str>) -> &str {
         }
         at += 1;
     }
-    let android = json.field(g.models[0], "android");
     // Each node is one DEX file, and old runtimes load about a hundred.
     if g.paths.len() > 90 { return "more than 90 modules need Gradle"; }
     let have = jdk();
@@ -639,8 +675,6 @@ fn collect(g: &mut Graph, mods: &Vec<&str>) -> &str {
         if have > 0 && number(g.jvm[i]) > have { return cat(g.paths[i], ": Java ", cat(g.jvm[i], " needs a newer JDK than Studio runs", "")); }
         i += 1;
     }
-    g.min = val(android, "minSdk");
-    if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle"; }
     ""
 }
 
@@ -846,12 +880,11 @@ fn snapshot(g: &mut Graph) -> &str {
     while i < g.paths.len() {
         let dir = g.dirs[i];
         let mut found: Vec<&str> = Vec.new();
-        let sets = sets_of(g.kinds[i], g.flavors[i]);
+        let sets = source_sets(&*g, i);
         let mut ok = true;
         let mut s: usize = 0;
         while ok && s < sets.len() {
-            let base = sys.join(sys.join(dir, "src"), sets[s]);
-            ok = apk.gather(sys.join(base, "java"), "", &mut found, 0) && apk.gather(sys.join(base, "kotlin"), "", &mut found, 0);
+            ok = apk.gather(sys.join(sets[s], "java"), "", &mut found, 0) && apk.gather(sys.join(sets[s], "kotlin"), "", &mut found, 0);
             s += 1;
         }
         if !ok { return cat(g.paths[i], ": ", "unsupported symlink or source path"); }
@@ -867,13 +900,12 @@ fn snapshot(g: &mut Graph) -> &str {
         g.kt[i] = joined(&kt, "\n");
         g.java[i] = joined(&java, "\n");
         code_end.push(files.len());
-        if g.kinds[i] != 2 {
-            let mut good = true;
+        if g.kinds[i] < 2 {
+            let mut good = apk.gather(sys.join(dir, "src/main/shaders"), "", &mut files, 0);
             s = 0;
             while good && s < sets.len() {
-                let base = sys.join(sys.join(dir, "src"), sets[s]);
-                good = apk.gather(sys.join(base, "res"), "", &mut files, 0) && apk.gather(sys.join(base, "assets"), "", &mut files, 0);
-                if sys.is_file(sys.join(base, "AndroidManifest.xml")) { files.push(sys.join(base, "AndroidManifest.xml")); }
+                good = apk.gather(sys.join(sets[s], "res"), "", &mut files, 0) && apk.gather(sys.join(sets[s], "assets"), "", &mut files, 0);
+                if sys.is_file(sys.join(sets[s], "AndroidManifest.xml")) { files.push(sys.join(sets[s], "AndroidManifest.xml")); }
                 s += 1;
             }
             if !good { return cat(g.paths[i], ": ", "unsupported symlink or resource path"); }
@@ -900,6 +932,144 @@ fn snapshot(g: &mut Graph) -> &str {
     ""
 }
 
+// --- Native code --------------------------------------------------------------
+
+fn build_type(g: &Graph) -> &str { "debug" }
+
+fn variant_flavors(g: &Graph, i: usize) -> Vec<&str> { words(g.flavors[i]) }
+
+fn packing(g: &Graph) -> forge_ndk.Packing {
+    forge_ndk.packing(json.field(g.models[0], "android"), g.min, build_type(g), &variant_flavors(g, 0))
+}
+
+fn jobs() -> usize {
+    let most = cores();
+    let fit = budget() / 384;
+    if fit < 1 { return 1; }
+    if fit < most { fit } else { most }
+}
+
+// The NDK of a module: the version it names, or its Android plugin's default.
+fn ndk_version(g: &Graph, i: usize) -> &str {
+    let android = json.field(g.models[i], "android");
+    let named = forge_ndk.one(json.field(android, "settings"), "ndkVersion", build_type(g), &variant_flavors(g, i));
+    if len(named) > 0 { named } else { ndk_tools.default_ndk(val(android, "agp")) }
+}
+
+// Compiles the native code of each module, producers of prefab packages
+// first, and finds every library the APK takes. This runs before the Kotlin
+// and Java compilers, so their memory never adds up. `state` receives what
+// the APK key needs to know.
+fn native(g: &mut Graph, state: &mut String, log: &mut String) -> &str {
+    let pack = packing(&*g);
+    let mut done: Vec<bool> = Vec.new();
+    let mut i: usize = 0;
+    while i < g.paths.len() { done.push(false); i += 1; }
+    let mut left = g.paths.len();
+    while left > 0 {
+        let before = left;
+        i = 0;
+        while i < g.paths.len() {
+            let mut wait = done[i];
+            let mut e: usize = 0;
+            while e < g.from.len() {
+                if g.from[e] == i && !done[g.to[e]] { wait = true; }
+                e += 1;
+            }
+            if !wait {
+                let android = json.field(g.models[i], "android");
+                if g.kinds[i] < 2 && !given_node(&*g, i) && forge_ndk.uses(json.field(android, "settings")) {
+                    let own = sys.join(home(&*g, i), "native");
+                    let min = val(android, "minSdk");
+                    let mut plan = forge_ndk.plan(g.paths[i], g.dirs[i], own, android, if len(min) > 0 { min } else { g.min }, build_type(&*g), &variant_flavors(&*g, i));
+                    if plan.prefab {
+                        let parts = items(json.field(sys.read(answer(&*g, i), 33554432), "components"));
+                        let mut k: usize = 0;
+                        while k < parts.len() {
+                            let dir = val(json.field(parts[k], "aar"), "dir");
+                            if len(dir) > 0 && json.boolval(parts[k], "compile") && sys.is_dir(sys.join(dir, "prefab")) { plan.aars.push(dir); }
+                            k += 1;
+                        }
+                        e = 0;
+                        while e < g.from.len() {
+                            if g.from[e] == i {
+                                let other = sys.join(home(&*g, g.to[e]), "native");
+                                if sys.is_file(sys.join(other, "package/prefab.json")) { plan.modules.push(other); }
+                            }
+                            e += 1;
+                        }
+                    }
+                    let error = forge_ndk.build(&plan, g.only, jobs(), log);
+                    if len(error) > 0 { return error; }
+                }
+                done[i] = true;
+                left -= 1;
+            }
+            i += 1;
+        }
+        if left == before { return "Modules depend on each other"; }
+    }
+    let mut found = forge_ndk.found();
+    i = 0;
+    while i < g.paths.len() {
+        let level = if i == 0 { 0 } else { 1 };
+        if g.kinds[i] < 2 && !given_node(&*g, i) {
+            if forge_ndk.uses(json.field(json.field(g.models[i], "android"), "settings")) {
+                forge_ndk.from_list(&mut found, &pack, g.only, sys.join(home(&*g, i), "native/libs.list"), level);
+            }
+            let sets = source_sets(&*g, i);
+            let mut s = sets.len();
+            while s > 0 { s -= 1; forge_ndk.from_dir(&mut found, &pack, g.only, sys.join(sets[s], "jniLibs"), level); }
+        }
+        i += 1;
+    }
+    let parts = items(json.field(sys.read(answer(&*g, 0), 33554432), "components"));
+    i = 0;
+    while i < parts.len() {
+        let dir = val(json.field(parts[i], "aar"), "jni");
+        if len(dir) > 0 && json.boolval(parts[i], "runtime") && !has(&g.given, val(json.field(parts[i], "aar"), "dir")) { forge_ndk.from_dir(&mut found, &pack, g.only, dir, 2); }
+        i += 1;
+    }
+    if len(found.error) > 0 { return found.error; }
+    state.push_str(forge_ndk.identity(&found, &pack));
+    let mut zips: Vec<&str> = Vec.new();
+    let error = forge_ndk.archive(&found, &pack, ndk_version(&*g, 0), sys.join(g.dir, "jni"), &mut zips, log);
+    g.native = zips;
+    error
+}
+
+fn shader_dir(g: &Graph, i: usize) -> &str { sys.join(home(g, i), "shaders/assets") }
+
+// GLSL sources become SPIR-V assets, as the Android plugin does with the NDK's glslc.
+fn shaders(g: &Graph) -> &str {
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        let from = sys.join(g.dirs[i], "src/main/shaders");
+        apk.cleanup(sys.parent(shader_dir(g, i)));
+        if g.kinds[i] < 2 && sys.is_dir(from) {
+            let mut files: Vec<&str> = Vec.new();
+            if !apk.gather(from, "", &mut files, 0) { return str_concat("Unsupported file under ", from); }
+            let wanted = ndk_version(g, i);
+            let glslc = forge_ndk.glslc(wanted);
+            let mut k: usize = 0;
+            while k < files.len() {
+                let f = files[k];
+                k += 1;
+                if !f.ends_with(".vert") && !f.ends_with(".frag") && !f.ends_with(".comp") && !f.ends_with(".geom") && !f.ends_with(".tesc") && !f.ends_with(".tese") { continue; }
+                if len(glslc) == 0 { return cat(g.paths[i], ": shaders need NDK ", str_concat(wanted, ". Open Setup and install Native code (NDK and CMake)")); }
+                let to = cat(sys.join(shader_dir(g, i), "shaders"), sys.slice(f, len(from), len(f)), ".spv");
+                if !sys.mkdirs(sys.parent(to)) { return "Cannot stage shaders"; }
+                let mut a = apk.command(glslc);
+                a.push("-c"); a.push(f); a.push("-o"); a.push(to);
+                let error = run(&a, g.dir, 120000);
+                if len(error) > 0 { return error; }
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
 // --- Resources, R classes and assets -----------------------------------------
 
 fn quoted_list(out: &mut String, list: &Vec<&str>) {
@@ -914,28 +1084,33 @@ fn quoted_list(out: &mut String, list: &Vec<&str>) {
 }
 
 fn module_set(g: &Graph, i: usize, out: &mut String) {
-    let dir = g.dirs[i];
     let android = json.field(g.models[i], "android");
     out.push_str(cat("{\"name\":", json.quote(g.paths[i]), if i == 0 { ",\"kind\":\"app\"" } else { ",\"kind\":\"module\"" }));
     out.push_str(cat(",\"namespace\":", json.quote(g.spaces[i]), ",\"res\":"));
     let mut res: Vec<&str> = Vec.new();
-    let sets = sets_of(g.kinds[i], g.flavors[i]);
+    let sets = source_sets(g, i);
     let mut overlays: Vec<&str> = Vec.new();
     let mut s: usize = 0;
     while s < sets.len() {
-        let base = sys.join(sys.join(dir, "src"), sets[s]);
-        if sys.is_dir(sys.join(base, "res")) { res.push(sys.join(base, "res")); }
+        if sys.is_dir(sys.join(sets[s], "res")) { res.push(sys.join(sets[s], "res")); }
         s += 1;
     }
     // The manifest merger takes the highest priority overlay first.
     s = sets.len();
     while s > 1 {
         s -= 1;
-        let overlay = sys.join(sys.join(sys.join(dir, "src"), sets[s]), "AndroidManifest.xml");
+        let overlay = sys.join(sets[s], "AndroidManifest.xml");
         if sys.is_file(overlay) { overlays.push(overlay); }
     }
     quoted_list(out, &res);
-    let manifest = sys.join(dir, "src/main/AndroidManifest.xml");
+    let mut overlays: Vec<&str> = Vec.new();
+    if sys.is_file(sys.join(over, "AndroidManifest.xml")) { overlays.push(sys.join(over, "AndroidManifest.xml")); }
+    let mut manifest = sys.join(base, "AndroidManifest.xml");
+    if i == 0 && len(g.manifest) > 0 {
+        // A test APK has a generated manifest. The project's own goes on top.
+        if sys.is_file(manifest) { overlays.push(manifest); }
+        manifest = g.manifest;
+    }
     if sys.is_file(manifest) { out.push_str(cat(",\"manifest\":", json.quote(manifest), "")); }
     if overlays.len() > 0 {
         out.push_str(",\"manifestOverlays\":");
@@ -986,7 +1161,8 @@ fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
     if sys.read(sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false") {
         out.push_str(",\"transitiveR\":true");
     }
-    if number(g.min) >= 23 { out.push_str(",\"extractNativeLibs\":false"); }
+    let pack = packing(g);
+    out.push_str(if pack.legacy { ",\"extractNativeLibs\":true" } else { ",\"extractNativeLibs\":false" });
     out.push_str(",\"sets\":[");
     let parts = items(json.field(reply, "components"));
     let mut count: usize = 0;
@@ -994,7 +1170,7 @@ fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
     while i > 0 {
         i -= 1;
         let aar = json.field(parts[i], "aar");
-        if !str_eq(val(parts[i], "kind"), "aar") || !json.is_object(aar) { continue; }
+        if !str_eq(val(parts[i], "kind"), "aar") || !json.is_object(aar) || has(&g.given, val(aar, "dir")) { continue; }
         if len(val(aar, "assets")) > 0 { assets.push(val(aar, "assets")); }
         let manifest = val(aar, "manifest");
         let res = val(aar, "res");
@@ -1011,17 +1187,18 @@ fn resource_model(g: &Graph, reply: &str, assets: &mut Vec<&str>) -> &str {
     i = g.paths.len();
     while i > 0 {
         i -= 1;
-        if g.kinds[i] == 2 { continue; }
+        if g.kinds[i] > 1 || given_node(g, i) { continue; }
         if count > 0 { out.push_str(","); }
         count += 1;
         module_set(g, i, &mut out);
-        let sets = sets_of(g.kinds[i], g.flavors[i]);
+        let sets = source_sets(g, i);
         let mut s = sets.len();
         while s > 0 {
             s -= 1;
-            let dir = sys.join(sys.join(sys.join(g.dirs[i], "src"), sets[s]), "assets");
+            let dir = sys.join(sets[s], "assets");
             if sys.is_dir(dir) { assets.push(dir); }
         }
+        if sys.is_dir(shader_dir(g, i)) { assets.push(shader_dir(g, i)); }
     }
     out.push_str("]}");
     out.as_str()
@@ -1050,11 +1227,7 @@ fn stub(text: &str) -> &str {
     result
 }
 
-fn zip_tree(dir: &str, prefix: &str, zip: &str) -> &str { zip_files(dir, prefix, zip, false) }
-
-// `stored` keeps the files uncompressed, which Android needs to map native
-// libraries straight from the APK.
-fn zip_files(dir: &str, prefix: &str, zip: &str, stored: bool) -> &str {
+fn zip_tree(dir: &str, prefix: &str, zip: &str) -> &str {
     let base = sys.join(dir, prefix);
     let mut files: Vec<&str> = Vec.new();
     if !apk.gather(base, "", &mut files, 0) { return str_concat("Unsupported file under ", base); }
@@ -1063,7 +1236,6 @@ fn zip_files(dir: &str, prefix: &str, zip: &str, stored: bool) -> &str {
     while i < files.len() {
         let mut add = apk.command(apk.tool("aapt"));
         add.push("add");
-        if stored { add.push("-0"); add.push(""); }
         add.push(zip);
         let first = i;
         let mut size: usize = 0;
@@ -1084,10 +1256,10 @@ fn zip_files(dir: &str, prefix: &str, zip: &str, stored: bool) -> &str {
 
 fn res_dirs(g: &Graph, i: usize) -> Vec<&str> {
     let mut res: Vec<&str> = Vec.new();
-    let sets = sets_of(g.kinds[i], g.flavors[i]);
+    let sets = source_sets(g, i);
     let mut s: usize = 0;
     while s < sets.len() {
-        let dir = sys.join(sys.join(sys.join(g.dirs[i], "src"), sets[s]), "res");
+        let dir = sys.join(sets[s], "res");
         if sys.is_dir(dir) { res.push(dir); }
         s += 1;
     }
@@ -1126,12 +1298,15 @@ fn bindings(g: &Graph) -> &str {
     ""
 }
 
+// A node the tested app already holds. Its home then belongs to that build.
+fn given_node(g: &Graph, i: usize) -> bool { str_eq(g.test, "android") && i < g.homes.len() && len(g.homes[i]) > 0 }
+
 fn resources(g: &mut Graph, log: &mut String) -> &str {
     let start = sys.now_ms();
     let out = sys.join(g.dir, "res");
     let mark = sys.join(g.dir, "res.key");
     let tool = forge_helper.stat_id(forge_res.aapt2());
-    let key = cat(cat(g.plan, "\n", g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, "\n"));
+    let key = cat(cat(g.plan, "\n", g.tools), cat(tool, "\n", joined(&g.models, "\n")), cat("\n", g.res, cat("\n", g.manifest, sys.read(g.manifest, 65536))));
     if str_eq(sys.read(mark, 67108864), key) && sys.is_file(sys.join(out, "resources.ap_")) {
         g.sums = sys.read(sys.join(g.dir, "gen.sums"), 33554432);
         log.push_str("Resources unchanged. Kept the linked resources and R classes.\n");
@@ -1143,7 +1318,9 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
     apk.cleanup(sys.join(g.dir, "rfinal"));
     apk.cleanup(sys.join(g.dir, "assets"));
     let mut assets: Vec<&str> = Vec.new();
-    let model = resource_model(&*g, sys.read(answer(&*g, 0), 33554432), &mut assets);
+    let shaded = shaders(&*g);
+    if len(shaded) > 0 { return shaded; }
+    let model = resource_model(&*g, sys.read(answer(&*g, g.top), 33554432), &mut assets);
     let error = forge_res.model(model, out, log);
     if len(error) > 0 { return error; }
     let source = sys.join(out, "gen");
@@ -1156,7 +1333,7 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
     let mut i: usize = 0;
     while i < made.len() {
         let rel = sys.slice(made[i], len(source) + 1, len(made[i]));
-        if made[i].ends_with("/R.java") && !str_eq(made[i], str_concat(own, "R.java")) {
+        if made[i].ends_with("/R.java") && (g.kinds[0] != 0 || !str_eq(made[i], str_concat(own, "R.java"))) {
             let text = sys.read(made[i], 67108864);
             let plain = sys.join(sys.join(g.dir, "rstub"), rel);
             let fixed = sys.join(sys.join(g.dir, "rfinal"), rel);
@@ -1183,24 +1360,6 @@ fn resources(g: &mut Graph, log: &mut String) -> &str {
         if len(failed) > 0 { return failed; }
         if sys.is_file(zip) { list.push_str(zip); list.push_str("\n"); }
         n += 1;
-    }
-    // Native libraries of the libraries the app runs with. The first copy of a path wins.
-    let native = sys.join(g.dir, "jni");
-    apk.cleanup(native);
-    let parts = items(json.field(sys.read(answer(&*g, 0), 33554432), "components"));
-    i = 0;
-    while i < parts.len() {
-        let from = val(json.field(parts[i], "aar"), "jni");
-        if len(from) > 0 && json.boolval(parts[i], "runtime") && sys.is_dir(from) {
-            let mut copy = apk.command("/bin/cp");
-            copy.push("-Rn"); copy.push(str_concat(from, "/.")); copy.push(sys.join(native, "lib"));
-            if !sys.mkdirs(sys.join(native, "lib")) || len(run(&copy, g.dir, 120000)) > 0 { return "Cannot stage native libraries"; }
-        }
-        i += 1;
-    }
-    if sys.is_dir(native) {
-        let failed = zip_files(native, "lib", sys.join(native, "jni.zip"), true);
-        if len(failed) > 0 { return failed; }
     }
     if !put(sys.join(g.dir, "assets.list"), list.as_str()) || !put(sys.join(g.dir, "gen.sums"), g.sums) || !put(mark, key) {
         return "Cannot save the resource state";
@@ -1231,11 +1390,22 @@ fn r_files(g: &Graph) -> Vec<&str> {
     out
 }
 
+// Local tests run on the JVM and need no DEX.
+fn plain(g: &Graph) -> bool { str_eq(g.test, "unit") }
+
 // Everything that decides the output of a node.
 fn key(g: &Graph, i: usize) -> &str {
+    let classes = class_key(g, i);
+    if plain(g) { return str_concat("classes only\n", classes); }
+    // Below API 24 D8 desugars against every library the app runs with.
+    let kind = g.kinds[i];
+    cat(classes, cat("min ", g.min, "\n"), if kind < 3 && number(g.min) < 24 { cat("runtime ", joined(&g.runtime, ":"), "\n") } else { "" })
+}
+
+// Everything that decides the classes of a node.
+fn class_key(g: &Graph, i: usize) -> &str {
     let mut out = String.new();
     out.push_str(g.tools);
-    out.push_str(cat("min ", g.min, "\n"));
     let kind = g.kinds[i];
     if kind == 3 {
         lines_under(g, str_concat(sys.join(g.dir, "rfinal"), "/"), &mut out);
@@ -1254,6 +1424,12 @@ fn key(g: &Graph, i: usize) -> &str {
     out.push_str(cat("processors ", g.procs[i], "\n"));
     // Below API 24 D8 desugars against every library the app runs with.
     if number(g.min) < 24 { out.push_str(cat("runtime ", joined(&g.runtime, ":"), "\n")); }
+    if kind == 5 {
+        // Tests see every R class and the internal Kotlin names of their module.
+        lines_under(g, str_concat(sys.join(g.dir, "rfinal"), "/"), &mut out);
+        out.push_str(g.code[0]);
+    }
+    push_lines(&mut out, "given", &g.extra);
     if kind == 0 {
         lines_under(g, str_concat(sys.join(g.dir, "rfinal"), "/"), &mut out);
         lines_under(g, generated(g, i, "R.java"), &mut out);
@@ -1292,6 +1468,7 @@ fn job(g: &Graph, i: usize) -> &str {
     let mut out = String.new();
     out.push_str(cat("kind=", digits(kind as usize), "\n"));
     out.push_str(cat("min=", g.min, "\n"));
+    if plain(g) { out.push_str("plain=1\n"); }
     if kind == 3 {
         push_lines(&mut out, "java", &r_files(g));
         out.push_str("jvm=8\n");
@@ -1308,7 +1485,9 @@ fn job(g: &Graph, i: usize) -> &str {
     let mut last = len(path);
     while last > 0 && path.as_bytes()[last - 1] != 58 { last -= 1; }
     let simple = sys.slice(path, last, len(path));
-    out.push_str(cat("module=", simple, if kind == 2 { "\n" } else { "_debug\n" }));
+    out.push_str(cat("module=", simple, if kind == 2 || kind == 5 { "\n" } else { "_debug\n" }));
+    if kind == 5 { out.push_str(cat("friend=", sys.join(home(g, 0), "classes"), "\n")); }
+    if i == 0 && str_eq(g.test, "android") { push_lines(&mut out, "friend", &g.extra); }
     out.push_str(cat("jvm=", g.jvm[i], "\n"));
     push_lines(&mut out, "kt", &split(g.kt[i], "\n"));
     push_lines(&mut out, "java", &split(g.java[i], "\n"));
@@ -1328,6 +1507,7 @@ fn job(g: &Graph, i: usize) -> &str {
     push_lines(&mut out, "proc", &split(g.procs[i], ":"));
     push_lines(&mut out, "cp", &split(g.libs[i], ":"));
     push_lines(&mut out, "dexcp", &g.runtime);
+    if i == 0 { push_lines(&mut out, "cp", &g.extra); push_lines(&mut out, "dexcp", &g.extra); }
     let mut e: usize = 0;
     while e < g.from.len() {
         if g.from[e] == i {
@@ -1356,6 +1536,19 @@ fn ready(g: &Graph, i: usize) -> bool {
         if g.from[e] == i && g.state[g.to[e]] != 2 { return false; }
         e += 1;
     }
+    true
+}
+
+// Whether a node needs no work. A test build also takes the classes of the
+// last app build when they are the same.
+fn fresh(g: &mut Graph, i: usize, wanted: &str) -> bool {
+    if given_node(&*g, i) { return true; }
+    let dir = home(&*g, i);
+    if str_eq(sys.read(sys.join(dir, "key"), 268435456), wanted) && sys.is_file(sys.join(dir, "abi")) { return true; }
+    if !plain(&*g) || g.kinds[i] > 2 || len(g.shared) == 0 { return false; }
+    let other = sys.join(sys.join(g.shared, "mod"), g.names[i]);
+    if !sys.is_dir(sys.join(other, "classes")) || !str_eq(sys.read(sys.join(other, "ckey"), 268435456), class_key(&*g, i)) { return false; }
+    g.homes[i] = other;
     true
 }
 
@@ -1393,23 +1586,25 @@ fn schedule(g: &mut Graph, log: &mut String) -> &str {
         let mut i: usize = 0;
         while i < total {
             if looking && g.state[i] == 0 && len(failure) == 0 && ready(&*g, i) {
-                let dir = home(&*g, i);
+                let mut dir = home(&*g, i);
                 let wanted = key(&*g, i);
-                let skip = (g.kinds[i] == 3 && r_files(&*g).len() == 0) || (g.kinds[i] == 4 && g.runtime.len() == 0);
+                let skip = (g.kinds[i] == 3 && r_files(&*g).len() == 0) || (g.kinds[i] == 4 && (g.runtime.len() == 0 || plain(&*g)));
                 if skip {
                     sys.remove(sys.join(dir, "key"));
                     sys.remove(sys.join(dir, "dex.zip"));
                     sys.remove(sys.join(dir, "jres.zip"));
                 }
-                if skip || (str_eq(sys.read(sys.join(dir, "key"), 268435456), wanted) && sys.is_file(sys.join(dir, "abi"))) {
+                if skip || fresh(g, i, wanted) {
                     g.state[i] = 2;
+                    dir = home(&*g, i);
                     g.abi[i] = sys.read(sys.join(dir, "abi"), 4096);
                     if changed_below(&*g, i) { g.kept[i] = true; kept += 1; }
                     finished += 1;
                     moved = true;
                 } else if running == 0 || (running < limit && used + weight(&*g, i) <= room) {
                     sys.remove(sys.join(dir, "result"));
-                    if !sys.mkdirs(dir) || !sys.write(sys.join(dir, "key.new"), wanted) || !sys.write(sys.join(dir, "job"), job(&*g, i)) {
+                    if !sys.mkdirs(dir) || !sys.write(sys.join(dir, "key.new"), wanted) ||
+                       (!plain(&*g) && g.kinds[i] < 3 && !sys.write(sys.join(dir, "ckey.new"), class_key(&*g, i))) || !sys.write(sys.join(dir, "job"), job(&*g, i)) {
                         failure = cat("Cannot stage ", label(&*g, i), "");
                         break;
                     }
@@ -1483,21 +1678,24 @@ fn package(g: &Graph, output: &str, all: &str, log: &mut String) -> &str {
     add_zip(&mut inputs, &mut dex, sys.join(g.dir, "res/resources.ap_"), false);
     let mut i: usize = 0;
     while i < g.paths.len() {
+        if given_node(g, i) { i += 1; continue; }
         add_zip(&mut inputs, &mut dex, sys.join(home(g, i), "dex.zip"), true);
         i += 1;
     }
     i = 0;
     while i < g.paths.len() {
+        if given_node(g, i) { i += 1; continue; }
         add_zip(&mut inputs, &mut dex, sys.join(home(g, i), "jres.zip"), false);
         i += 1;
     }
-    add_zip(&mut inputs, &mut dex, sys.join(g.dir, "jni/jni.zip"), false);
     let assets = split(sys.read(sys.join(g.dir, "assets.list"), 1048576), "\n");
     i = 0;
     while i < assets.len() {
         add_zip(&mut inputs, &mut dex, assets[i], false);
         i += 1;
     }
+    i = 0;
+    while i < g.native.len() { add_zip(&mut inputs, &mut dex, g.native[i], false); i += 1; }
     let joined = forge_zip.merge(&inputs, &dex, sys.join(work, "aligned.apk"));
     if len(joined) > 0 { apk.cleanup(work); return apk.fail(joined); }
     apk.timing(log, "Package and align", start);
@@ -1518,6 +1716,20 @@ fn package(g: &Graph, output: &str, all: &str, log: &mut String) -> &str {
     result
 }
 
+fn app_output(g: &Graph) -> &str {
+    let dir = g.dirs[0];
+    sys.join(dir, cat("build/outputs/apk/debug/", sys.slice(dir, len(sys.parent(dir)) + 1, len(dir)), "-debug.apk"))
+}
+
+fn output_linked(output: &str, root: &str) -> bool {
+    let mut at = output;
+    while len(at) > len(root) {
+        if sys.is_link(at) { return true; }
+        at = sys.parent(at);
+    }
+    false
+}
+
 fn state_dir(root: &str) -> &str {
     let data = sys.env("BS_DATA");
     if !data.starts_with("/") || sys.is_link(data) { return ""; }
@@ -1536,7 +1748,9 @@ fn state_dir(root: &str) -> &str {
 
 // Builds the project when its model describes an app the graph supports.
 // `reason` says why not, and the caller then uses Gradle.
-pub fn build(root: &str, output: &str) -> Outcome {
+// `app` names the app in a project with several, and `output` is then
+// where the Android plugin puts its APK.
+pub fn build(root: &str, target: &str, app: &str, abi: &str) -> Outcome {
     let start = sys.now_ms();
     let rec = model_store.read("{\"full\":true}");
     let state = val(rec, "state");
@@ -1545,29 +1759,48 @@ pub fn build(root: &str, output: &str) -> Outcome {
         let why = val(rec, "summary");
         return Outcome { result: "", reason: if len(why) > 0 { why } else { "The project model is unavailable." } };
     }
-    let dir = state_dir(root);
+    let mut dir = state_dir(root);
+    if len(dir) > 0 && len(app) > 0 {
+        if len(safe_name(app)) == 0 { return Outcome { result: "", reason: "unsupported project path" }; }
+        dir = sys.join(sys.join(dir, "app"), safe_name(app));
+        if !sys.mkdirs(dir) { dir = ""; }
+    }
     if len(dir) == 0 { return Outcome { result: "", reason: "No build state directory." }; }
     let mut g = graph(root, dir);
     let mods = items(json.field(rec, "modules"));
-    let unsupported = collect(&mut g, &mods);
+    let unsupported = collect(&mut g, &mods, app);
     if len(unsupported) > 0 { return Outcome { result: "", reason: unsupported }; }
-    // A single app with its own scripts keeps its wrapper, as documented.
-    if g.paths.len() < 2 { return Outcome { result: "", reason: "" }; }
+    g.only = abi;
+    let output = if len(target) > 0 { target } else { app_output(&g) };
+    if output_linked(output, root) { return Outcome { result: apk.fail("Refusing symlink in APK output path"), reason: "" }; }
+    // A single app with its own scripts keeps its wrapper, as documented,
+    // unless it was named or has native code.
+    if g.paths.len() < 2 && len(app) == 0 && len(target) > 0 && !forge_ndk.uses(json.field(json.field(g.models[0], "android"), "settings")) { return Outcome { result: "", reason: "" }; }
     if len(d8_jar()) == 0 || !sys.is_file(d8_jar()) || len(apk.tool("aapt")) == 0 || len(forge_res.aapt2()) == 0 || !sys.is_file(apk.platform()) {
         return Outcome { result: "", reason: "Install the Android SDK, build tools and D8 in Studio." };
     }
     if has_kotlin(&g) && (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0) {
         return Outcome { result: "", reason: "Install Kotlin tools in Studio." };
     }
+    make(&mut g, output, val(rec, "hash"), start)
+}
+
+// Builds and packages a graph whose nodes are known.
+fn make(g: &mut Graph, output: &str, hash: &str, start: i64) -> Outcome {
+    let dir = g.dir;
     let lock = sys.lock(sys.join(dir, "lock"), true, true);
     let mut log = String.new();
     log.push_str(cat("Module graph of ", digits(g.paths.len()), " modules from the project model.\n"));
-    let failed = resolve(&mut g, val(rec, "hash"), &mut log);
+    let failed = resolve(g, hash, &mut log);
     if len(failed) > 0 { sys.unlock(lock); return Outcome { result: "", reason: failed }; }
+    drop_given(g);
     let key_error = apk.ensure_key();
     if len(key_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(key_error), reason: "" }; }
     g.tools = tools();
-    let broken = snapshot(&mut g);
+    let mut native_state = String.new();
+    let unbuilt = native(g, &mut native_state, &mut log);
+    if len(unbuilt) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), unbuilt)), reason: "" }; }
+    let broken = snapshot(g);
     if len(broken) > 0 { sys.unlock(lock); return Outcome { result: "", reason: broken }; }
     let mut text = String.new();
     text.push_str(g.plan);
@@ -1575,6 +1808,8 @@ pub fn build(root: &str, output: &str) -> Outcome {
     text.push_str(forge_helper.stat_id(apk.key_path()));
     text.push_str(joined(&g.code, "\n"));
     text.push_str(g.res);
+    text.push_str(native_state.as_str());
+    text.push_str(given_state(&*g));
     let all = artifact_digest.hash(text.as_str());
     let record = sys.read(sys.join(dir, "record"), 65536);
     apk.timing(&mut log, "Check inputs and APK", start);
@@ -1584,7 +1819,7 @@ pub fn build(root: &str, output: &str) -> Outcome {
         return Outcome { result: apk.success("APK cache hit. Verified signed APK unchanged.", output,
             json.get(record, "package"), json.get(record, "activity"), json.get(record, "apk")), reason: "" };
     }
-    let res_error = resources(&mut g, &mut log);
+    let res_error = resources(g, &mut log);
     if len(res_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), res_error)), reason: "" }; }
     // Two more nodes: the R classes of modules and libraries, and the libraries themselves.
     let mut extra = 3;
@@ -1609,18 +1844,376 @@ pub fn build(root: &str, output: &str) -> Outcome {
         g.kept.push(false);
         extra += 1;
     }
-    let compile_error = schedule(&mut g, &mut log);
+    let compile_error = schedule(g, &mut log);
     if len(compile_error) > 0 { sys.unlock(lock); return Outcome { result: apk.fail(str_concat(log.as_str(), compile_error)), reason: "" }; }
     // The compilers are done. The helper boots while the APK is put together.
     // Its classes are compiled after the first build has signed, never here.
     if forge_helper.compiled(forge_helper.id()) { forge_helper.start(); }
-    let result = package(&g, output, all, &mut log);
+    let result = package(&*g, output, all, &mut log);
     sys.unlock(lock);
     apk.timing(&mut log, "BloodForge total", start);
     let full = str_concat(log.as_str(), json.get(result, "log"));
     if !json.boolval(result, "ok") { return Outcome { result: apk.fail(full), reason: "" }; }
     Outcome { result: apk.success(full, output, json.get(result, "package"), json.get(result, "activity"), json.get(result, "sha256")), reason: "" }
 }
+
+// --- Tests -------------------------------------------------------------------
+
+// What the tested app runs with stays out of its test APK.
+fn drop_given(g: &mut Graph) {
+    if g.given.len() == 0 { return; }
+    let all = g.runtime;
+    let dex = g.predex;
+    let mut jars: Vec<&str> = Vec.new();
+    let mut ready: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < all.len() {
+        if !has(&g.given, all[i]) {
+            jars.push(all[i]);
+            if dex.len() == all.len() { ready.push(dex[i]); }
+        }
+        i += 1;
+    }
+    g.runtime = jars;
+    g.predex = ready;
+}
+
+fn given_state(g: &Graph) -> &str {
+    let mut out = String.new();
+    out.push_str(sys.read(g.manifest, 65536));
+    let mut i: usize = 0;
+    while i < g.homes.len() {
+        if given_node(g, i) { out.push_str(sys.read(sys.join(g.homes[i], "abi"), 4096)); }
+        i += 1;
+    }
+    push_lines(&mut out, "given", &g.extra);
+    out.as_str()
+}
+
+fn lower_first(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() == 0 || b[0] < 65 || b[0] > 90 { return s; }
+    let mut out = String.new();
+    out.push((b[0] + 32) as char);
+    out.push_str(sys.slice(s, 1, b.len()));
+    out.as_str()
+}
+
+// `testImplementation`, `testDebugApi` and the like as the plain name.
+// Main dependencies stay visible to tests, except compile-only ones.
+fn test_role(conf: &str, prefix: &str) -> &str {
+    let mut c = conf;
+    if c.starts_with(prefix) {
+        c = sys.slice(c, len(prefix), len(c));
+        if c.starts_with("Debug") { c = sys.slice(c, 5, len(c)); }
+        c = lower_first(c);
+        if str_eq(c, "implementation") || str_eq(c, "api") || str_eq(c, "runtimeOnly") || str_eq(c, "compileOnly") { return c; }
+        return if str_eq(c, "annotationProcessor") || str_eq(c, "util") { "" } else { c };
+    }
+    if test_conf(c) || str_eq(c, "compileOnly") || str_eq(c, "compileOnlyApi") || processor_conf(c) { return ""; }
+    c
+}
+
+// The dependencies of the tests of module `m`, as those of a module of its own.
+fn test_deps(m: &str, prefix: &str) -> &str {
+    let mut out = String.new();
+    out.push_str(cat("[{\"configuration\":\"implementation\",\"kind\":\"project\",\"path\":", json.quote(val(m, "path")), "}"));
+    let deps = items(json.field(m, "dependencies"));
+    let mut i: usize = 0;
+    while i < deps.len() {
+        let conf = val(deps[i], "configuration");
+        let role = test_role(conf, prefix);
+        if len(role) > 0 {
+            let named = cat("\"configuration\":", json.quote(conf), "");
+            out.push_str(",");
+            out.push_str(scaffold.replace(deps[i], named, cat("\"configuration\":", json.quote(role), "")));
+        }
+        i += 1;
+    }
+    out.push_str("]");
+    out.as_str()
+}
+
+fn find_module(mods: &Vec<&str>, path: &str) -> &str {
+    let mut i: usize = 0;
+    while i < mods.len() {
+        if str_eq(val(mods[i], "path"), path) { return mods[i]; }
+        i += 1;
+    }
+    ""
+}
+
+fn is_app(m: &str) -> bool { has(&strings(json.field(m, "plugins")), "com.android.application") }
+
+// The app that decides the minimum SDK, so that its compiled modules fit.
+fn min_of(mods: &Vec<&str>, m: &str) -> &str {
+    let own = val(json.field(m, "android"), "minSdk");
+    if is_app(m) { return own; }
+    let mut best = "";
+    let mut i: usize = 0;
+    while i < mods.len() {
+        if is_app(mods[i]) && (len(best) == 0 || str_eq(val(mods[i], "path"), ":app")) { best = val(json.field(mods[i], "android"), "minSdk"); }
+        i += 1;
+    }
+    if len(best) > 0 { best } else if len(own) > 0 { own } else { "24" }
+}
+
+fn array(list: &Vec<&str>) -> &str {
+    let mut out = String.new();
+    quoted_list(&mut out, list);
+    out.as_str()
+}
+
+fn refused(reason: &str) -> &str { cat("{\"ok\":false,\"reason\":", json.quote(reason), "}") }
+fn broke(log: &str, error: &str) -> &str { cat("{\"ok\":false,\"log\":", json.quote(str_concat(log, error)), "}") }
+
+fn setting(m: &str, key: &str) -> &str {
+    let none: Vec<&str> = Vec.new();
+    forge_ndk.one(json.field(json.field(m, "android"), "settings"), key, "debug", &none)
+}
+
+struct Tested { mods: Vec<&str>, hash: &str, model: &str, dir: &str, error: &str }
+
+fn tested(root: &str, path: &str) -> Tested {
+    let mut t = Tested { mods: Vec.new(), hash: "", model: "", dir: "", error: "" };
+    let rec = model_store.read("{\"full\":true}");
+    let state = val(rec, "state");
+    if !str_eq(state, "native") && !str_eq(state, "partial") { t.error = val(rec, "summary"); return t; }
+    t.mods = items(json.field(rec, "modules"));
+    t.hash = val(rec, "hash");
+    t.model = find_module(&t.mods, path);
+    if len(t.model) == 0 { t.error = cat("The project has no module ", path, ""); return t; }
+    if len(safe_name(path)) == 0 { t.error = "unsupported project path"; return t; }
+    t.dir = state_dir(root);
+    if len(t.dir) == 0 { t.error = "No build state directory."; }
+    t
+}
+
+// Compiles the local tests of a module and everything they run with. The
+// answer names the directories and libraries of the class path.
+pub fn unit(root: &str, path: &str) -> &str {
+    let start = sys.now_ms();
+    let t = tested(root, path);
+    if len(t.error) > 0 { return refused(t.error); }
+    let dir = sys.join(sys.join(t.dir, "test"), safe_name(path));
+    if !sys.mkdirs(dir) { return refused("No build state directory."); }
+    let mut g = graph(root, dir);
+    g.test = "unit";
+    g.shared = if is_app(t.model) && !str_eq(path, ":app") { sys.join(sys.join(t.dir, "app"), safe_name(path)) } else { t.dir };
+    g.min = min_of(&t.mods, t.model);
+    let first = admit(&mut g, t.model);
+    if len(first) > 0 { return refused(first); }
+    // The tests are a module that depends on the one they test.
+    let here = str_concat(path, ":unitTest");
+    let model = cat(cat("{\"path\":", json.quote(here), ",\"dependencies\":"), test_deps(t.model, "test"), "}");
+    g.paths.push(here);
+    g.dirs.push(g.dirs[0]);
+    g.names.push(str_concat(g.names[0], "--unitTest"));
+    g.models.push(model);
+    g.kinds.push(5);
+    g.kotlin.push(g.kotlin[0]);
+    g.spaces.push("");
+    g.jvm.push(g.jvm[0]);
+    g.libs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+    g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false);
+    let far = reach(&mut g, &t.mods);
+    if len(far) > 0 { return refused(far); }
+    let mut i: usize = 0;
+    let mut android = false;
+    while i < g.paths.len() {
+        g.homes.push("");
+        if g.kinds[i] < 2 { android = true; }
+        i += 1;
+    }
+    if has_kotlin(&g) && (!sys.is_file(sys.env("BS_KOTLIN_STDLIB")) || len(sys.env("BS_KOTLIN_CP")) == 0) { return refused("Install Kotlin tools in Studio."); }
+    if !sys.is_file(apk.platform()) || (android && len(forge_res.aapt2()) == 0) { return refused("Install the Android SDK and build tools in Studio."); }
+    let lock = sys.lock(sys.join(dir, "lock"), true, true);
+    let mut log = String.new();
+    let failed = resolve(&mut g, t.hash, &mut log);
+    if len(failed) > 0 { sys.unlock(lock); return refused(failed); }
+    g.top = 1;
+    let reply = sys.read(answer(&g, 1), 33554432);
+    g.runtime = strings(json.field(reply, "runtime"));
+    g.tools = tools();
+    let broken = snapshot(&mut g);
+    if len(broken) > 0 { sys.unlock(lock); return refused(broken); }
+    if g.kinds[0] < 2 {
+        let error = resources(&mut g, &mut log);
+        if len(error) > 0 { sys.unlock(lock); return broke(log.as_str(), error); }
+    }
+    let count = g.paths.len();
+    if g.kinds[0] < 2 {
+        g.paths.push("R classes"); g.dirs.push(""); g.names.push(".r"); g.models.push(""); g.kinds.push(3); g.kotlin.push(false);
+        g.spaces.push(""); g.jvm.push("8"); g.libs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+        g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.homes.push("");
+        g.from.push(1);
+        g.to.push(count);
+    }
+    let error = schedule(&mut g, &mut log);
+    if len(error) > 0 { sys.unlock(lock); return broke(log.as_str(), error); }
+    // Class path order is Gradle's: tests, the module, its projects, libraries.
+    let mut cp: Vec<&str> = Vec.new();
+    cp.push(sys.join(home(&g, 1), "classes"));
+    add_dir(&mut cp, sys.join(g.dirs[0], "src/test/resources"));
+    add_dir(&mut cp, sys.join(g.dirs[0], "src/testDebug/resources"));
+    let projects = items(json.field(reply, "projects"));
+    add_dir(&mut cp, sys.join(home(&g, 0), "classes"));
+    add_dir(&mut cp, sys.join(g.dirs[0], "src/main/resources"));
+    i = 0;
+    while i < projects.len() {
+        let at = node(&g, val(projects[i], "path"));
+        if at > 1 && at < count && json.boolval(projects[i], "runtime") {
+            add_dir(&mut cp, sys.join(home(&g, at), "classes"));
+            add_dir(&mut cp, sys.join(g.dirs[at], "src/main/resources"));
+        }
+        i += 1;
+    }
+    if g.kinds[0] < 2 { add_dir(&mut cp, sys.join(home(&g, count), "classes")); }
+    let rich = str_eq(setting(t.model, "unitTests.includeAndroidResources"), "true");
+    if g.kinds[0] < 2 && rich {
+        let made = robolectric(&g);
+        if len(made) == 0 { sys.unlock(lock); return broke(log.as_str(), "Cannot stage the resources of the tests"); }
+        cp.push(made);
+    }
+    apk.extend(&mut cp, &g.runtime);
+    sys.unlock(lock);
+    apk.timing(&mut log, "Prepare tests", start);
+    let mut out = String.new();
+    out.push_str(cat("{\"ok\":true,\"classes\":", json.quote(cp[0]), ",\"classpath\":"));
+    out.push_str(array(&cp));
+    out.push_str(cat(",\"cwd\":", json.quote(g.dirs[0]), ",\"platform\":"));
+    out.push_str(json.quote(if g.kinds[0] < 2 { apk.platform() } else { "" }));
+    out.push_str(cat(",\"returnDefaultValues\":", if str_eq(setting(t.model, "unitTests.returnDefaultValues"), "true") { "true" } else { "false" }, ""));
+    out.push_str(cat(",\"log\":", json.quote(log.as_str()), "}"));
+    out.as_str()
+}
+
+fn add_dir(list: &mut Vec<&str>, dir: &str) { if sys.is_dir(dir) { list.push(dir); } }
+
+// The file Robolectric reads to find the resources, assets and manifest.
+fn robolectric(g: &Graph) -> &str {
+    let dir = sys.join(g.dir, "config");
+    let merged = sys.join(g.dir, "merged-assets");
+    apk.cleanup(merged);
+    if !sys.mkdirs(merged) { return ""; }
+    let zips = split(sys.read(sys.join(g.dir, "assets.list"), 1048576), "\n");
+    let mut i: usize = 0;
+    while i < zips.len() {
+        if sys.is_file(zips[i]) {
+            // The first archive has the highest priority.
+            let mut a = apk.command("/usr/bin/unzip");
+            a.push("-q"); a.push("-n"); a.push(zips[i]); a.push("-d"); a.push(merged);
+            if len(run(&a, g.dir, 120000)) > 0 { return ""; }
+        }
+        i += 1;
+    }
+    let mut text = String.new();
+    text.push_str(cat("android_merged_assets=", sys.join(merged, "assets"), "\n"));
+    text.push_str(cat("android_merged_manifest=", sys.join(g.dir, "res/AndroidManifest.xml"), "\n"));
+    text.push_str(cat("android_custom_package=", g.spaces[0], "\n"));
+    text.push_str(cat("android_resource_apk=", sys.join(g.dir, "res/resources.ap_"), "\n"));
+    if !put(sys.join(dir, "com/android/tools/test_config.properties"), text.as_str()) { return ""; }
+    dir
+}
+
+// Builds the APK with the device tests of a module, and first the app it
+// tests. A library is tested inside its own test APK.
+pub fn device(root: &str, path: &str, abi: &str) -> &str {
+    let start = sys.now_ms();
+    let t = tested(root, path);
+    if len(t.error) > 0 { return refused(t.error); }
+    let android = json.field(t.model, "android");
+    let space = val(android, "namespace");
+    if len(space) == 0 { return refused(str_concat(path, " is not an Android module")); }
+    let app = is_app(t.model);
+    let mut target = "";
+    let mut tested_apk = "";
+    let mut log = "";
+    let mut g = graph(root, "");
+    if app {
+        target = val(android, "applicationId");
+        if len(target) == 0 { target = space; }
+        target = str_concat(target, val(debug_type(android), "applicationIdSuffix"));
+        let usual = str_eq(path, ":app");
+        let built = build(root, "", if usual { "" } else { path }, abi);
+        if len(built.result) == 0 { return refused(built.reason); }
+        if !json.boolval(built.result, "ok") { return broke("", json.get(built.result, "log")); }
+        tested_apk = json.get(built.result, "apk");
+        log = json.get(built.result, "log");
+        // The nodes of that build, as the last one left them.
+        let own = if usual { t.dir } else { sys.join(sys.join(t.dir, "app"), safe_name(path)) };
+        g.shared = own;
+        let reply = sys.read(sys.join(sys.join(own, "deps"), str_concat(safe_name(path), ".json")), 33554432);
+        g.given = strings(json.field(reply, "runtime"));
+        let parts = items(json.field(reply, "components"));
+        let mut i: usize = 0;
+        while i < parts.len() {
+            let aar = val(json.field(parts[i], "aar"), "dir");
+            if len(aar) > 0 { g.given.push(aar); }
+            i += 1;
+        }
+        add_dir(&mut g.extra, sys.join(own, "mod/.r/classes"));
+    }
+    let dir = sys.join(sys.join(t.dir, "device"), safe_name(path));
+    if !sys.mkdirs(dir) { return refused("No build state directory."); }
+    g.dir = dir;
+    g.test = "android";
+    g.only = abi;
+    let named = setting(t.model, "testApplicationId");
+    let id = if len(named) > 0 { named } else { str_concat(if app { target } else { space }, ".test") };
+    if !app { target = id; }
+    let own_space = setting(t.model, "testNamespace");
+    let test_space = if len(own_space) > 0 { own_space } else { str_concat(space, ".test") };
+    let wanted = setting(t.model, "testInstrumentationRunner");
+    let runner = if len(wanted) > 0 { wanted } else { "android.test.InstrumentationTestRunner" };
+    if !scaffold.valid_id(id, false) || !scaffold.valid_id(target, false) || !scaffold.valid_id(runner, false) { return refused("the test application ID or runner is not valid"); }
+    g.manifest = sys.join(dir, "AndroidManifest.xml");
+    let mut xml = String.new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n");
+    xml.push_str(cat("    <instrumentation android:name=\"", runner, "\" android:handleProfiling=\"false\" android:functionalTest=\"false\""));
+    xml.push_str(cat(" android:targetPackage=\"", target, cat("\" android:label=\"Tests for ", target, "\" />\n")));
+    xml.push_str("    <application android:debuggable=\"true\">\n        <uses-library android:name=\"android.test.runner\" />\n    </application>\n</manifest>\n");
+    if !str_eq(sys.read(g.manifest, 65536), xml.as_str()) && !put(g.manifest, xml.as_str()) { return refused("Cannot write the test manifest"); }
+    // The test APK is an app of its own whose sources are src/androidTest.
+    let min = val(android, "minSdk");
+    let mut model = String.new();
+    model.push_str(cat("{\"status\":\"native\",\"path\":", json.quote(str_concat(path, ":androidTest")), ",\"dir\":"));
+    model.push_str(cat(json.quote(val(t.model, "dir")), ",\"plugins\":[\"com.android.application\"", if json.field(t.model, "plugins").contains("kotlin") { ",\"org.jetbrains.kotlin.android\"]" } else { "]" }));
+    model.push_str(cat(",\"java\":", or_null(json.field(t.model, "java")), cat(",\"kotlin\":", or_null(json.field(t.model, "kotlin")), ",\"jvmToolchain\":")));
+    model.push_str(or_null(json.field(t.model, "jvmToolchain")));
+    model.push_str(cat(",\"android\":{\"namespace\":", json.quote(test_space), cat(",\"applicationId\":", json.quote(id), ",\"minSdk\":")));
+    model.push_str(cat(json.quote(if len(min) > 0 { min } else { min_of(&t.mods, t.model) }), ",\"targetSdk\":", or_null(json.field(android, "targetSdk"))));
+    let options = json.field(android, "compileOptions");
+    model.push_str(cat(",\"compileOptions\":", if len(options) > 0 { options } else { "{}" }, "},\"dependencies\":"));
+    model.push_str(cat(test_deps(t.model, "androidTest"), "}", ""));
+    let first = admit(&mut g, model.as_str());
+    if len(first) > 0 { return refused(first); }
+    let far = reach(&mut g, &t.mods);
+    if len(far) > 0 { return refused(far); }
+    g.min = val(json.field(g.models[0], "android"), "minSdk");
+    let mut i: usize = 0;
+    while i < g.paths.len() {
+        let shared = sys.join(sys.join(g.shared, "mod"), g.names[i]);
+        let held = app && i > 0 && sys.is_file(sys.join(shared, "abi"));
+        g.homes.push(if held { shared } else { "" });
+        if held && sys.is_dir(sys.join(shared, "classes")) { g.extra.push(sys.join(shared, "classes")); }
+        i += 1;
+    }
+    let home_dir = g.dirs[0];
+    let name = sys.slice(home_dir, len(sys.parent(home_dir)) + 1, len(home_dir));
+    let output = sys.join(home_dir, cat("build/outputs/apk/androidTest/debug/", name, "-debug-androidTest.apk"));
+    if output_linked(output, root) { return refused("Refusing symlink in APK output path"); }
+    let built = make(&mut g, output, t.hash, start);
+    if len(built.result) == 0 { return refused(built.reason); }
+    if !json.boolval(built.result, "ok") { return broke(log, json.get(built.result, "log")); }
+    let mut out = String.new();
+    out.push_str(cat("{\"ok\":true,\"apk\":", json.quote(tested_apk), cat(",\"testApk\":", json.quote(output), ",\"package\":")));
+    out.push_str(cat(json.quote(target), ",\"testPackage\":", cat(json.quote(id), ",\"runner\":", json.quote(runner))));
+    out.push_str(cat(",\"log\":", json.quote(str_concat(log, json.get(built.result, "log"))), "}"));
+    out.as_str()
+}
+
+fn or_null(text: &str) -> &str { if len(text) > 0 { text } else { "null" } }
 
 // --- Worker: one node in its own process -------------------------------------
 
@@ -1818,6 +2411,8 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         arg(&mut a, if str_eq(jvm, "8") { "1.8" } else { jvm });
         arg(&mut a, "-module-name");
         arg(&mut a, one(job, "module"));
+        let friends = all(job, "friend");
+        if friends.len() > 0 { arg(&mut a, str_concat("-Xfriend-paths=", joined(&friends, ","))); }
         arg(&mut a, "-classpath");
         arg(&mut a, cat(platform, ":", classpath));
         arg(&mut a, "-d");
@@ -1857,7 +2452,7 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         if str_eq(jvm, "8") {
             arg(&mut a, cat("classes", ":", classpath));
             arg(&mut a, "-bootclasspath");
-            arg(&mut a, platform);
+            arg(&mut a, apk.boot());
         } else {
             arg(&mut a, cat("classes:", platform, str_concat(":", classpath)));
         }
@@ -2105,7 +2700,7 @@ fn carry_out(dir: &str, job: &Vec<&str>, log: &mut String) -> &str {
             let failed = zip_tree(classes, "", sys.join(tmp, "jres.zip"));
             if len(failed) > 0 { return failed; }
         }
-        if ordered.len() > 0 {
+        if ordered.len() > 0 && len(one(job, "plain")) == 0 {
             let start = sys.now_ms();
             let failed = d8(tmp, job, &ordered, classes);
             if len(failed) > 0 { return failed; }
@@ -2116,6 +2711,7 @@ fn carry_out(dir: &str, job: &Vec<&str>, log: &mut String) -> &str {
     if len(zipped) > 0 { return zipped; }
     sys.remove(sys.join(dir, "key"));
     sys.remove(sys.join(dir, "abi"));
+    sys.remove(sys.join(dir, "ckey"));
     sys.remove(sys.join(dir, "dex.zip"));
     sys.remove(sys.join(dir, "jres.zip"));
     apk.cleanup(sys.join(dir, "classes"));
@@ -2123,6 +2719,7 @@ fn carry_out(dir: &str, job: &Vec<&str>, log: &mut String) -> &str {
     if sys.is_file(sys.join(tmp, "dex.zip")) && !sys.rename(sys.join(tmp, "dex.zip"), sys.join(dir, "dex.zip")) { return "Cannot publish the DEX archive"; }
     if sys.is_file(sys.join(tmp, "jres.zip")) && !sys.rename(sys.join(tmp, "jres.zip"), sys.join(dir, "jres.zip")) { return "Cannot publish the Java resources"; }
     apk.cleanup(tmp);
+    if sys.is_file(sys.join(dir, "ckey.new")) { sys.rename(sys.join(dir, "ckey.new"), sys.join(dir, "ckey")); }
     if !sys.write(sys.join(dir, "abi"), abi) || !sys.rename(sys.join(dir, "key.new"), sys.join(dir, "key")) { return "Cannot save the node state"; }
     ""
 }

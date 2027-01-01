@@ -62,6 +62,19 @@ pub fn platform() -> &str {
     "/usr/lib/android-sdk/platforms/android-23/android.jar"
 }
 
+// android.jar leaves out the factory that javac links lambdas against when it
+// targets Java 8. Build Tools carry its shape and D8 removes every use.
+pub fn lambda_stubs() -> &str {
+    let dir = sys.parent(tool("aapt"));
+    let jar = sys.join(dir, "core-lambda-stubs.jar");
+    if str_len(dir) > 0 && sys.is_file(jar) { jar } else { "" }
+}
+
+pub fn boot() -> &str {
+    let stubs = lambda_stubs();
+    if str_len(stubs) == 0 { platform() } else { json.cat(platform(), ":", stubs) }
+}
+
 pub fn java(classpath: &str, entry: &str) -> Vec<&str> {
     let mut args = command("java");
     args.push("-XX:TieredStopAtLevel=1");
@@ -193,7 +206,7 @@ pub fn compile(work: &str, sources: &Vec<&str>, kt: &Vec<&str>, libs: &mut Vec<&
     // Debug APKs keep local variable names for the debugger.
     javac.push("-g");
     javac.push("-source"); javac.push("8"); javac.push("-target"); javac.push("8");
-    javac.push("-bootclasspath"); javac.push(platform());
+    javac.push("-bootclasspath"); javac.push(boot());
     javac.push("-classpath"); javac.push(classpath);
     javac.push("-d"); javac.push("classes");
     extend(&mut javac, sources);

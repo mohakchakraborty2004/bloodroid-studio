@@ -21,6 +21,8 @@ mod forge_res;
 mod forge_binding;
 mod forge_pack;
 mod forge_abi;
+mod ndk_tools;
+mod forge_ndk;
 mod forge_graph;
 mod forge_code;
 
@@ -334,6 +336,15 @@ fn build(req: &str) -> &str {
     if !json.boolval(req, "trust") { return apk.fail("Build requires project trust"); }
     let root = sys.env("BS_PROJECT");
     if !root.starts_with("/") || !sys.is_dir(root) { return apk.fail("Open an Android project first"); }
+    // A project with several apps names the module to build. `abi` limits
+    // native code to the connected device.
+    let app_module = json.get(req, "module");
+    let abi = json.get(req, "abi");
+    if str_len(app_module) > 0 && !str_eq(app_module, ":app") {
+        let built = forge_graph.build(root, "", app_module, abi);
+        if str_len(built.result) > 0 { return built.result; }
+        return apk.fail(json.cat("Cannot build ", app_module, json.cat(". ", built.reason, ".")));
+    }
     let output = sys.join(root, "app/build/outputs/apk/debug/app-debug.apk");
     if linked(output, root) { return apk.fail("Refusing symlink in APK output path"); }
     let script = sys.read(sys.join(root, "app/build.gradle"), 131072);
@@ -353,7 +364,7 @@ fn build(req: &str) -> &str {
         // An app with modules or its own scripts builds as a module graph
         // when the project model describes all of it.
         if !str_eq(sys.env("BS_FORGE_GRAPH"), "0") {
-            let graph = forge_graph.build(root, output);
+            let graph = forge_graph.build(root, output, "", abi);
             if str_len(graph.result) > 0 { return graph.result; }
             if str_len(graph.reason) > 0 {
                 return gradle(root, output, json.cat("Custom Android build requires Gradle. ", graph.reason, "."));
@@ -385,6 +396,16 @@ fn build(req: &str) -> &str {
     let log = str_concat(notes.as_str(),json.get(result,"log"));
     if !json.boolval(result, "ok") { return apk.fail(log); }
     apk.success(log,output,json.get(result,"package"),json.get(result,"activity"),json.get(result,"sha256"))
+}
+
+// Compiles the tests of one module for native/tester.blood, which runs them.
+fn tests(req: &str) -> &str {
+    if !json.boolval(req, "trust") { return apk.fail("Tests require project trust"); }
+    let root = sys.env("BS_PROJECT");
+    if !root.starts_with("/") || !sys.is_dir(root) { return apk.fail("Open an Android project first"); }
+    let path = json.get(req, "module");
+    if str_eq(json.get(req, "set"), "androidTest") { return forge_graph.device(root, path, json.get(req, "abi")); }
+    forge_graph.unit(root, path)
 }
 
 // Resources, merged manifest and generated sources for a complete model of
@@ -500,6 +521,7 @@ fn main() -> i32 {
     if !json.valid(req) { println_str(json.error("Invalid request")); return 0; }
     if str_eq(args_get(1), "create") { println_str(create(req)); }
     else if str_eq(args_get(1), "build") { println_str(build(req)); }
+    else if str_eq(args_get(1), "tests") { println_str(tests(req)); }
     else if str_eq(args_get(1), "resources") { println_str(resources(req)); }
     else if str_eq(args_get(1), "code") { println_str(code(req)); }
     else if str_eq(args_get(1), "join") { println_str(join(req)); }

@@ -46,6 +46,9 @@ pub struct Mod {
     pub fscope: Vec<&str>, pub fkind: Vec<&str>, pub ftype: Vec<&str>, pub fname: Vec<&str>, pub fvalue: Vec<&str>,
     pub dconf: Vec<&str>, pub djson: Vec<&str>,
     pub sname: Vec<&str>, pub stype: Vec<&str>, pub sop: Vec<&str>, pub spath: Vec<&str>,
+    // Native code, packaging and test settings: one row per value. The scope is
+    // "", "defaultConfig", "flavor:x" or "buildType:x".
+    pub nscope: Vec<&str>, pub nkey: Vec<&str>, pub nval: Vec<&str>,
     pub vk: Vec<&str>, pub vv: Vec<&str>,
     pub blocks: Vec<&str>, pub block_why: Vec<&str>,
     // Reasons that can reach other projects when this is the root project.
@@ -73,7 +76,7 @@ pub fn new_module(path: &str, dir: &str, file: &str) -> Mod {
     Mod { path: path, dir: dir, file: file, plugins: Vec.new(), reasons: Vec.new(), keys: Vec.new(), vals: Vec.new(),
         types: Vec.new(), flavors: Vec.new(), dims: Vec.new(), fscope: Vec.new(), fkind: Vec.new(), ftype: Vec.new(),
         fname: Vec.new(), fvalue: Vec.new(), dconf: Vec.new(), djson: Vec.new(), sname: Vec.new(), stype: Vec.new(),
-        sop: Vec.new(), spath: Vec.new(), vk: Vec.new(), vv: Vec.new(), blocks: Vec.new(), block_why: Vec.new(), wide: Vec.new(), confined: false, depth: 0,
+        sop: Vec.new(), spath: Vec.new(), nscope: Vec.new(), nkey: Vec.new(), nval: Vec.new(), vk: Vec.new(), vv: Vec.new(), blocks: Vec.new(), block_why: Vec.new(), wide: Vec.new(), confined: false, depth: 0,
         scope: 0, rname: "", frames: 0, fmark: 0, ret: false, retv: "", probing: 0, owner: "", locals: Vec.new(), applied: Vec.new(), after_s: Vec.new(), after_n: Vec.new(),
         after_scope: Vec.new(), after_env: Vec.new(), wp_id: Vec.new(), wp_s: Vec.new(), wp_n: Vec.new(), wp_env: Vec.new(), confs: Vec.new(), steps: 0 }
 }
@@ -1065,7 +1068,7 @@ fn field(sc: &gradle_syntax.Script, st: usize, m: &mut Mod, e: &mut Env, scope: 
 }
 
 fn ignored_variant(p: &str) -> bool {
-    word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
+    word(" testInstrumentationRunner testInstrumentationRunnerArguments testInstrumentationRunnerArgument testApplicationId testHandleProfiling testFunctionalTest shaders multiDexEnabled multiDexKeepProguard multiDexKeepFile proguardFiles proguardFile consumerProguardFiles consumerProguardFile testProguardFiles testProguardFile manifestPlaceholders resourceConfigurations resConfigs resConfig signingConfig missingDimensionStrategy vectorDrawables ndk javaCompileOptions renderscriptTargetApi renderscriptSupportModeEnabled wearAppUnbundled default matchingFallbacks archivesBaseName maxSdk testCoverageEnabled enableUnitTestCoverage enableAndroidTestCoverage crunchPngs jniDebuggable renderscriptDebuggable renderscriptOptimLevel pseudoLocalesEnabled zipAlignEnabled embedMicroApp profileable useSupportLibrary generatedDensities abiFilters arguments aarMetadata lint optimization ", p)
 }
 
 // defaultConfig and product flavors share these properties.
@@ -1077,7 +1080,7 @@ fn variant(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut E
         return;
     }
     if str_eq(p, "buildConfigField") || str_eq(p, "resValue") { field(sc, st, m, e, scope, p); return; }
-    if str_eq(first, "externalNativeBuild") { why(m, sc, st, "native code is built with CMake or ndk-build"); return; }
+    if setting_head(sc, st, h, scope, m, e) { return; }
     if ignored_variant(first) || ignored_variant(p) { return; }
     why(m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)));
 }
@@ -1114,6 +1117,19 @@ fn copy_type(m: &mut Mod, from: &str, name: &str) {
     }
     let scope = str_concat("buildType:", from);
     let target = str_concat("buildType:", name);
+    // initWith replaces what the new type had, as in the Android plugin.
+    let rows = m.nkey.len();
+    i = 0;
+    while i < rows {
+        if str_eq(m.nscope[i], scope) {
+            m.nscope.push(target);
+            let key = m.nkey[i];
+            let value = m.nval[i];
+            m.nkey.push(key);
+            m.nval.push(value);
+        }
+        i += 1;
+    }
     let fields = m.fname.len();
     i = 0;
     while i < fields {
@@ -1137,7 +1153,7 @@ fn build_type(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mu
     }
     if str_eq(p, "initWith") { init_with(sc, st, m, name); return; }
     if str_eq(p, "buildConfigField") || str_eq(p, "resValue") { field(sc, st, m, e, str_concat("buildType:", name), p); return; }
-    if str_eq(prop(lead(h)), "externalNativeBuild") { why(m, sc, st, "native code is built with CMake or ndk-build"); return; }
+    if setting_head(sc, st, h, str_concat("buildType:", name), m, e) { return; }
     if ignored_variant(prop(lead(h))) || ignored_variant(p) || str_eq(p, "postprocessing") { return; }
     why(m, sc, st, cat(cat(label, ".", h), " is not understood: ", quoted(sc, st)));
 }
@@ -1415,6 +1431,7 @@ fn dispatch(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, h: &st
         if (str_eq(p, "sourceCompatibility") || str_eq(p, "targetCompatibility")) && !is_android(m) { java_level(sc, st, m, e, str_concat("java.", p), str_concat("java.", p)); }
     }
     else if scope == 41 || scope == 42 { }
+    else if scope == 60 { setting_in(sc, st, h, lead_bar(name), rest_bar(name), m, e); }
     else { why(m, sc, st, cat("build logic is not understood: ", quoted(sc, st), "")); }
 }
 
@@ -1621,7 +1638,7 @@ fn android(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut E
     if str_eq(p, "compileSdkPreview") { store(sc, st, m, e, "compileSdk", "compileSdk"); return; }
     if str_eq(p, "compileSdkMinor") && !dotted { store(sc, st, m, e, "compileSdkMinor", "compileSdkMinor"); return; }
     if str_eq(first, "flavorDimensions") { dimensions(sc, st, m, e); return; }
-    if str_eq(first, "externalNativeBuild") { why(m, sc, st, "native code is built with CMake or ndk-build"); return; }
+    if setting_head(sc, st, h, "", m, e) { return; }
     if ignored_android(first) { return; }
     script(sc, st, h, m, e);
 }
@@ -2353,7 +2370,7 @@ fn dependency(sc: &gradle_syntax.Script, st: usize, h: &str, set: &str, m: &mut 
     if !any { why(m, sc, st, cat("dependency is not understood: ", quoted(sc, st), "")); }
 }
 
-fn agp_version(e: &Env) -> &str {
+pub fn agp_version(e: &Env) -> &str {
     let known = get(&e.xk, &e.xv, "\x02agp");
     if len(known) > 0 { return known; }
     let mut c: usize = 0;
@@ -2489,6 +2506,158 @@ pub fn finish(m: &mut Mod, e: &mut Env) {
         }
         i += 1;
     }
+}
+
+fn lead_bar(s: &str) -> &str { sub(s, 0, find(s, 0, "|")) }
+fn rest_bar(s: &str) -> &str { sub(s, find(s, 0, "|") + 1, len(s)) }
+
+fn drop_setting(m: &mut Mod, scope: &str, key: &str, value: &str, every: bool) {
+    let mut i: usize = 0;
+    let mut to: usize = 0;
+    let n = m.nkey.len();
+    while i < n {
+        let gone = str_eq(m.nscope[i], scope) && str_eq(m.nkey[i], key) && (every || str_eq(m.nval[i], value));
+        if !gone {
+            if to < i { m.nscope[to] = m.nscope[i]; m.nkey[to] = m.nkey[i]; m.nval[to] = m.nval[i]; }
+            to += 1;
+        }
+        i += 1;
+    }
+    while m.nkey.len() > to { m.nscope.pop(); m.nkey.pop(); m.nval.pop(); }
+}
+
+fn add_setting(m: &mut Mod, scope: &str, key: &str, value: &str) {
+    m.nscope.push(scope);
+    m.nkey.push(key);
+    m.nval.push(value);
+}
+
+// The blocks that hold these settings. Packaging and test options written
+// inside a build type are those of the android block, as Kotlin resolves them.
+fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &mut Mod, e: &mut Env) -> bool {
+    let first = prop(lead(h));
+    let p = prop(h);
+    let wide = len(scope) == 0;
+    if word(" externalNativeBuild packaging packagingOptions testOptions ", first) || (!wide && str_eq(first, "ndk")) || (wide && str_eq(first, "prefab")) {
+        let group = if str_eq(first, "packagingOptions") { "packaging" } else { first };
+        let at = if word(" packaging testOptions ", group) { "" } else { scope };
+        if h.contains(".") { setting_in(sc, st, rest(h), group, at, m, e); }
+        else { run(sc, body(sc, st), 60, cat(group, "|", at), m, e); }
+        return true;
+    }
+    if (wide && word(" ndkVersion ndkPath testNamespace testBuildType ", p)) || (!wide && word(" testInstrumentationRunner testApplicationId ", p)) {
+        setting_value(sc, st, h, p, scope, false, m, e);
+        return true;
+    }
+    if !wide && word(" testInstrumentationRunnerArguments testInstrumentationRunnerArgument ", p) {
+        let mut v = eval(sc, value_node(sc, st), m, e);
+        let second = if kind(sc, st) == 6 { arg(sc, st, 1) } else { 0 };
+        if scalar(&v) && second != 0 {
+            let value = eval(sc, second, m, e);
+            if !scalar(&value) { blame(m, sc, st, p, &value); return true; }
+            add_setting(m, scope, str_concat("testArgument.", v.s), value.s);
+            return true;
+        }
+        if kind(sc, st) == 10 && kind(sc, child(sc, st, 0)) == 14 {
+            // testInstrumentationRunnerArguments["clearPackageData"] = "true"
+            let key = eval(sc, child(sc, child(sc, st, 0), 1), m, e);
+            if scalar(&key) && scalar(&v) { drop_setting(m, scope, str_concat("testArgument.", key.s), "", true); add_setting(m, scope, str_concat("testArgument.", key.s), v.s); return true; }
+        }
+        if v.kind != 13 { blame(m, sc, st, p, &v); return true; }
+        let mut i: usize = 0;
+        while i + 1 < v.items.len() {
+            let value = unpack(v.items[i + 1]);
+            drop_setting(m, scope, str_concat("testArgument.", v.items[i]), "", true);
+            add_setting(m, scope, str_concat("testArgument.", v.items[i]), value.s);
+            i += 2;
+        }
+        return true;
+    }
+    false
+}
+
+// One value or list. `abiFilters "a", "b"`, `add` and `+=` add, `=` and
+// `setX` replace, and the collection calls do what they say.
+fn setting_value(sc: &gradle_syntax.Script, st: usize, h: &str, key: &str, scope: &str, many: bool, m: &mut Mod, e: &mut Env) {
+    let how = tail(h);
+    if str_eq(how, "clear") { drop_setting(m, scope, key, "", true); return; }
+    let call = kind(sc, st) == 6;
+    let removes = call && word(" remove removeAll minusAssign ", how);
+    let setter = call && how.starts_with("set") && upper(byte(how, 3));
+    if !many || setter || (!call && sc.nodes[st].flag == 0) { drop_setting(m, scope, key, "", true); }
+    let mut c = child(sc, st, 1);
+    if call && c == 0 { why(m, sc, st, cat(key, " is not understood: ", quoted(sc, st))); return; }
+    while c != 0 {
+        let v = eval(sc, c, m, e);
+        if scalar(&v) {
+            if removes { drop_setting(m, scope, key, v.s, false); } else { add_setting(m, scope, key, v.s); }
+        } else if v.kind == 5 {
+            let mut i: usize = 0;
+            while i < v.items.len() {
+                if removes { drop_setting(m, scope, key, v.items[i], false); } else { add_setting(m, scope, key, v.items[i]); }
+                i += 1;
+            }
+        } else if v.kind != 4 || many { blame(m, sc, st, key, &v); return; }
+        c = if call { sc.nodes[c].next } else { 0 };
+    }
+}
+
+fn setting_in(sc: &gradle_syntax.Script, st: usize, h: &str, group: &str, scope: &str, m: &mut Mod, e: &mut Env) {
+    // `abiFilters.clear()` names the list and what is done to it.
+    let call = tail(h);
+    let owner = if word(" clear remove removeAll addAll add plusAssign minusAssign ", call) && len(h) > len(call) { sub(h, 0, len(h) - len(call) - 1) } else { h };
+    let p = prop(owner);
+    let first = lead(h);
+    let nested = (str_eq(group, "externalNativeBuild") && word(" cmake ndkBuild ", first)) ||
+        (str_eq(group, "packaging") && word(" jniLibs resources dex ", first)) || (str_eq(group, "testOptions") && str_eq(first, "unitTests"));
+    if nested {
+        if h.contains(".") { setting_in(sc, st, rest(h), first, scope, m, e); }
+        else { run(sc, body(sc, st), 60, cat(first, "|", scope), m, e); }
+        return;
+    }
+    if str_eq(group, "cmake") || str_eq(group, "ndkBuild") {
+        if str_eq(p, "path") || str_eq(p, "version") { setting_value(sc, st, h, cat(group, ".", p), scope, false, m, e); return; }
+        if word(" arguments cFlags cppFlags abiFilters targets ", p) { setting_value(sc, st, h, cat(group, ".", p), scope, true, m, e); return; }
+        if str_eq(p, "buildStagingDirectory") { return; }
+    }
+    if str_eq(group, "ndk") {
+        if str_eq(p, "abiFilters") || str_eq(p, "abiFilter") { setting_value(sc, st, h, "ndk.abiFilters", scope, true, m, e); return; }
+        if word(" debugSymbolLevel moduleName jobs ", p) { return; }
+    }
+    if str_eq(group, "jniLibs") {
+        if str_eq(p, "useLegacyPackaging") { setting_value(sc, st, h, "jniLibs.useLegacyPackaging", scope, false, m, e); return; }
+        if word(" keepDebugSymbols pickFirsts excludes testOnly ", p) { setting_value(sc, st, h, str_concat("jniLibs.", p), scope, true, m, e); return; }
+    }
+    if str_eq(group, "packaging") {
+        // The older calls name both kinds of file. Only the native ones matter here.
+        if word(" doNotStrip ", p) { setting_value(sc, st, h, "jniLibs.keepDebugSymbols", scope, true, m, e); return; }
+        if word(" pickFirst pickFirsts exclude excludes ", p) {
+            setting_value(sc, st, h, if p.starts_with("pick") { "jniLibs.pickFirsts" } else { "jniLibs.excludes" }, scope, true, m, e);
+        }
+        return;
+    }
+    if str_eq(group, "unitTests") {
+        if word(" includeAndroidResources returnDefaultValues ", p) { setting_value(sc, st, h, str_concat("unitTests.", p), scope, false, m, e); }
+        return;
+    }
+    if str_eq(group, "testOptions") {
+        if str_eq(p, "execution") || str_eq(p, "animationsDisabled") { setting_value(sc, st, h, str_concat("testOptions.", p), scope, false, m, e); }
+        return;
+    }
+    if str_eq(group, "prefab") {
+        let item = element(sc, st, h, m, e);
+        if len(item) > 0 {
+            add_setting(m, scope, "prefab", item);
+            run(sc, element_body(sc, st), 60, cat(str_concat("prefab:", item), "|", scope), m, e);
+            return;
+        }
+    }
+    if group.starts_with("prefab:") {
+        if word(" headers headerOnly libraryName ", p) { setting_value(sc, st, h, cat(group, ".", p), scope, false, m, e); return; }
+        if str_eq(p, "name") { return; }
+    }
+    if word(" resources dex ", group) { return; }
+    why(m, sc, st, cat(cat(group, ".", h), " is not understood: ", quoted(sc, st)));
 }
 
 // A block that runs later still sees the variables of the function that queued it.
@@ -2886,6 +3055,12 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         if str_eq(name, "projectDirectory") { return val(1, project_dir(m, e, sname)); }
         if str_eq(name, "settingsDirectory") { return val(1, e.root); }
         return sink();
+    }
+    if scope == 60 {
+        let group = lead_bar(sname);
+        if word(" cmake ndkBuild jniLibs unitTests resources dex ", name) && word(" externalNativeBuild packaging testOptions ", group) { return recv(60, cat(name, "|", rest_bar(sname))); }
+        // Reading back what was set is not followed. It is reported, never dropped.
+        return val(0, "");
     }
     if scope == 46 {
         if str_eq(name, "buildConfigFields") { return recv(48, "bcf"); }
@@ -3839,6 +4014,12 @@ fn method(sc: &gradle_syntax.Script, n: usize, base: &Val, name: &str, m: &mut M
         return out;
     }
     if base.kind == 1 || base.kind == 3 {
+        // File.resolve: only a known absolute path is a file here.
+        if str_eq(name, "resolve") && a0 != 0 && base.s.starts_with("/") {
+            let child = eval(sc, a0, m, e);
+            if !scalar(&child) { return val(0, child.s); }
+            return val(1, if child.s.starts_with("/") { child.s } else { sys.join(base.s, child.s) });
+        }
         let s = base.s;
         if a0 == 0 && block == 0 {
             let v = simple_method(base, name);

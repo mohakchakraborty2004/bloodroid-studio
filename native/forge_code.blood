@@ -180,6 +180,7 @@ pub fn build(root: &str, src: &str, work: &str, java: &Vec<&str>, kt: &Vec<&str>
     }
     push_all(&mut lines, "java", java);
     push(&mut lines, "boot", apk.platform());
+    if str_len(apk.lambda_stubs()) > 0 { push(&mut lines, "boot", apk.lambda_stubs()); }
     push_all(&mut lines, "cp", libs);
     push(&mut lines, "d8", d8);
     if libs.len() > 0 {

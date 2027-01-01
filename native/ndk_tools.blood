@@ -1,0 +1,117 @@
+// Where NDK and CMake are, and which versions a project asks for. Shared by
+// Setup, which installs them, and by the builder, which runs them.
+fn len(s: &str) -> usize { str_len(s) as usize }
+
+fn sdks() -> Vec<&str> {
+    let mut out: Vec<&str> = Vec.new();
+    let data = sys.env("BS_DATA");
+    if data.starts_with("/") { out.push(sys.join(data, "android-sdk")); }
+    if sys.env("ANDROID_HOME").starts_with("/") { out.push(sys.env("ANDROID_HOME")); }
+    if sys.env("ANDROID_SDK_ROOT").starts_with("/") { out.push(sys.env("ANDROID_SDK_ROOT")); }
+    out.push(sys.join(sys.env("HOME"), if sys.mac() { "Library/Android/sdk" } else { "Android/Sdk" }));
+    out
+}
+
+fn number(text: &str) -> i32 {
+    let b = text.as_bytes();
+    let mut n: i32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 && i < 9 {
+        n = n * 10 + ((b[i] - 48) as i32);
+        i += 1;
+    }
+    n
+}
+
+// A version names a directory, so it holds digits and dots only.
+pub fn version_ok(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() == 0 || b.len() > 32 || b[0] == 46 || b[b.len() - 1] == 46 { return false; }
+    let mut i: usize = 0;
+    while i < b.len() {
+        if !(b[i] >= 48 && b[i] <= 57) && b[i] != 46 { return false; }
+        if b[i] == 46 && b[i - 1] == 46 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn newer(a: &str, b: &str) -> bool {
+    let x = a.as_bytes();
+    let y = b.as_bytes();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < x.len() || j < y.len() {
+        let p = number(sys.slice(a, if i < x.len() { i } else { x.len() }, x.len()));
+        let q = number(sys.slice(b, if j < y.len() { j } else { y.len() }, y.len()));
+        if p != q { return p > q; }
+        while i < x.len() && x[i] != 46 { i += 1; }
+        while j < y.len() && y[j] != 46 { j += 1; }
+        i += 1;
+        j += 1;
+    }
+    false
+}
+
+// The NDK each Android Gradle Plugin takes when a project names none
+// (SdkConstants.NDK_DEFAULT_VERSION).
+pub fn default_ndk(agp: &str) -> &str {
+    if len(agp) == 0 { return "27.0.12077973"; }
+    if newer(agp, "8.99") { return "28.2.13676358"; }
+    if newer(agp, "8.6.99") { return "27.0.12077973"; }
+    if newer(agp, "8.3.99") { return "26.1.10909125"; }
+    "25.1.8937393"
+}
+
+pub fn default_cmake() -> &str { "3.22.1" }
+
+pub fn ndk(version: &str) -> &str {
+    if !version_ok(version) { return ""; }
+    let roots = sdks();
+    let mut i: usize = 0;
+    while i < roots.len() {
+        let dir = sys.join(sys.join(roots[i], "ndk"), version);
+        if sys.is_file(sys.join(dir, "build/cmake/android.toolchain.cmake")) { return sys.real(dir); }
+        i += 1;
+    }
+    ""
+}
+
+// The lowest CMake version that satisfies a request.
+pub fn least_cmake(wanted: &str) -> &str {
+    if len(wanted) == 0 { return default_cmake(); }
+    if wanted.ends_with("+") { return sys.slice(wanted, 0, len(wanted) - 1); }
+    wanted
+}
+
+// The CMake that satisfies a request. "3.22.1+" takes the newest one at or
+// above it when that exact version is missing, as the Android plugin does.
+pub fn cmake(wanted: &str) -> &str {
+    let open = wanted.ends_with("+");
+    let least = least_cmake(wanted);
+    if !version_ok(least) { return ""; }
+    let roots = sdks();
+    let mut best = "";
+    let mut best_version = "";
+    let mut i: usize = 0;
+    while i < roots.len() {
+        let home = sys.join(roots[i], "cmake");
+        let exact = sys.join(home, least);
+        if sys.is_file(sys.join(exact, "bin/cmake")) { return sys.real(exact); }
+        if open && sys.is_dir(home) {
+            let names = sys.list(home);
+            let mut k: usize = 0;
+            while k < names.len() {
+                let dir = sys.join(home, names[k]);
+                if version_ok(names[k]) && sys.is_file(sys.join(dir, "bin/cmake")) && newer(names[k], least) &&
+                   (len(best) == 0 || newer(names[k], best_version)) {
+                    best = sys.real(dir);
+                    best_version = names[k];
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    best
+}
