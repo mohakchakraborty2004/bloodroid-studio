@@ -98,6 +98,36 @@ fn sdk_package(repo: &str, path: &str, archive: &str) -> bool {
         package.contains(json.cat("<url>", archive, "</url>")) && !package.contains("<remotePackage")
 }
 
+// One NDK or CMake version in Google's index: "url size sha1" for this host, or
+// "" when the version is not a stable package under the SDK license.
+pub fn index() -> &str {
+    let repo = section(metadata("https://dl.google.com/android/repository/repository2-3.xml"), "<sdk:sdk-repository ", "</sdk:sdk-repository>");
+    if repo.contains("<!") || repo.contains("&") { return ""; }
+    repo
+}
+
+pub fn archive(repo: &str, path: &str) -> &str {
+    let package = section(repo, json.cat("<remotePackage path=\"", path, "\">"), "</remotePackage>");
+    if !str_eq(section(package, "<channelRef", "/>"), " ref=\"channel-0\"") ||
+       !str_eq(section(package, "<uses-license", "/>"), " ref=\"android-sdk-license\"") || package.contains("<remotePackage") { return ""; }
+    let host = if sys.mac() { "<host-os>macosx</host-os>" } else { "<host-os>linux</host-os>" };
+    let n = str_len(package) as usize;
+    let mut at = find(package, "<archive>", 0);
+    while at < n {
+        let end = find(package, "</archive>", at);
+        let part = json.slice(package, at, end);
+        if part.contains(host) && !part.contains("<host-arch>") && !part.contains("<host-bits>32") {
+            let url = section(part, "<url>", "</url>");
+            let size = section(part, "<size>", "</size>");
+            let sum = section(part, "<checksum type=\"sha1\">", "</checksum>");
+            if str_len(url) == 0 || str_len(sum) != 40 || str_len(size) == 0 || str_len(size) > 10 || url.contains("/") || url.contains(" ") { return ""; }
+            return json.cat(url, " ", json.cat(size, " ", sum));
+        }
+        at = find(package, "<archive>", end);
+    }
+    ""
+}
+
 fn sdk_terms() -> &str {
     let url = "https://developer.android.com/studio/terms?hl=en";
     let download = plain(section(metadata(url), "<div class=\"sdk-terms\">", "</div>"));
@@ -114,12 +144,13 @@ fn sdk_terms() -> &str {
     let sdk = section(repo, "<license id=\"android-sdk-license\" type=\"text\">", "</license>");
     if !pinned(sdk, "1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16") { return ""; }
     let first = json.cat("1. Android SDK download\n", url, "\n\n");
-    let second = json.cat("\n\n2. Android SDK packages (Platform 35 and Build Tools 34.0.0)\n", index, "\n\n");
+    let second = json.cat("\n\n2. Android SDK packages (Platform 35, Build Tools 34.0.0, NDK and CMake)\n", index, "\n\n");
     json.cat(first, download, str_concat(second, sdk))
 }
 
 fn supported(component: &str) -> bool {
     str_eq(component, "java") || str_eq(component, "kotlin") ||
+        str_eq(component, "processors") || str_eq(component, "native") ||
         str_eq(component, "gradle") || str_eq(component, "adb")
 }
 

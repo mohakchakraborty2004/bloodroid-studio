@@ -2,6 +2,7 @@
 mod sys;
 mod json;
 mod terms;
+mod ndk_tools;
 
 fn data(name: &str) -> &str { sys.join(sys.env("BS_DATA"), name) }
 fn session(name: &str) -> &str { sys.join(sys.env("BS_SESSION"), name) }
@@ -417,7 +418,101 @@ fn environment(a: &Android, java: &str, cp: &str) -> &str {
     json.cat("{",result,"}")
 }
 
+// "ndk;VERSION" and "cmake;VERSION" that the open project needs and this
+// computer lacks. Without a native project this is the default pair.
+fn native_packages(missing: bool) -> Vec<&str> {
+    let mut wanted: Vec<&str> = Vec.new();
+    let root = sys.env("BS_PROJECT");
+    if absolute(root) && sys.is_dir(root) {
+        let mut args: Vec<&str> = Vec.new();
+        args.push(binary("model"));
+        args.push("read");
+        let r = sys.run(&args,root,"{\"full\":true}",30000,67108864);
+        if r.code == 0 && !r.truncated {
+            let modules = json.field(r.out,"modules");
+            let mut i = json.first(modules);
+            while i != 0 {
+                let end = json.stop(modules,i);
+                if end == 0 { break; }
+                needs(json.field(sys.slice(modules,i,end),"android"),&mut wanted);
+                i = json.after(modules,end);
+            }
+        }
+    }
+    if wanted.len() == 0 {
+        wanted.push(str_concat("ndk;",ndk_tools.default_ndk("")));
+        wanted.push(str_concat("cmake;",ndk_tools.default_cmake()));
+    }
+    if !missing { return wanted; }
+    let mut out: Vec<&str> = Vec.new();
+    let mut i: usize = 0;
+    while i < wanted.len() {
+        if !have_native(wanted[i]) { out.push(wanted[i]); }
+        i += 1;
+    }
+    out
+}
+
+fn have_native(pkg: &str) -> bool {
+    if starts(pkg,"ndk;") { return !empty(ndk_tools.ndk(sys.slice(pkg,4,str_len(pkg) as usize))); }
+    !empty(ndk_tools.cmake(sys.slice(pkg,6,str_len(pkg) as usize)))
+}
+
+fn want(list: &mut Vec<&str>, pkg: &str) {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if str_eq(list[i],pkg) { return; }
+        i += 1;
+    }
+    list.push(pkg);
+}
+
+fn needs(android: &str, out: &mut Vec<&str>) {
+    let rows = json.field(android,"settings");
+    if !rows.contains("\"cmake.path\"") && !rows.contains("\"ndkBuild.path\"") { return; }
+    let mut ndk = "";
+    let mut cmake = "";
+    let mut i = json.first(rows);
+    while i != 0 {
+        let end = json.stop(rows,i);
+        if end == 0 { break; }
+        let row = sys.slice(rows,i,end);
+        if str_eq(json.get(row,"key"),"ndkVersion") { ndk = json.get(row,"value"); }
+        if str_eq(json.get(row,"key"),"cmake.version") { cmake = json.get(row,"value"); }
+        i = json.after(rows,end);
+    }
+    if empty(ndk) { ndk = ndk_tools.default_ndk(json.get(android,"agp")); }
+    want(out,str_concat("ndk;",ndk));
+    // "3.22.1+" accepts any newer one that is installed already.
+    if rows.contains("\"cmake.path\"") { want(out,str_concat("cmake;",or_path(cmake,ndk_tools.default_cmake()))); }
+}
+
+fn native_plan(list: &Vec<&str>) -> &str {
+    let mut out = "";
+    let mut i: usize = 0;
+    while i < list.len() {
+        let pkg = list[i];
+        let size = str_len(pkg) as usize;
+        out = append(out,", ",if starts(pkg,"ndk;") { str_concat("NDK ",sys.slice(pkg,4,size)) }
+            else { str_concat("CMake ",ndk_tools.least_cmake(sys.slice(pkg,6,size))) });
+        i += 1;
+    }
+    out
+}
+
+// Upper bounds for the newest packages. Setup reads exact sizes from Google.
+fn native_mb(list: &Vec<&str>) -> &str {
+    let mut mb: i32 = 0;
+    let mut i: usize = 0;
+    while i < list.len() {
+        mb += if starts(list[i],"ndk;") { if mac() { 1050 } else { 790 } } else { 50 };
+        i += 1;
+    }
+    int_to_string(mb)
+}
+
 fn requires_terms(component: &str, a: &Android) -> bool {
+    if str_eq(component,"native") { return true; }
     if str_eq(component,"adb") { return true; }
     if str_eq(component,"gradle") { return empty(a.platform35) || empty(a.tools34); }
     (str_eq(component,"java") || str_eq(component,"kotlin") || str_eq(component,"processors")) && (empty(a.jar) || empty(a.tools))
@@ -483,6 +578,7 @@ fn status(a: &Android, j: &str, cp: &str) -> &str {
     details = json.cat(details,"\nBuild Tools: ",or_path(a.tools,"missing"));
     details = json.cat(details,"\nADB: ",or_path(a.adb,"missing"));
     details = json.cat(details,"\nKotlin: ",if empty(cp) { "missing or damaged" } else if kotlin_incremental() { kotlin_dir() } else { str_concat(kotlin_dir()," (install again for faster rebuilds)") });
+    details = json.cat(details,"\nNative code: ",native_plan(&native_packages(false)));
     details = json.cat(details,"\nGradle: ",or_path(gradle,"optional"));
     let mut guest = false;
     let mut guest_info = "Virtual device not installed.";
@@ -513,6 +609,11 @@ fn status(a: &Android, j: &str, cp: &str) -> &str {
     result = json.cat(result,",\"javaNeedsSDK\":",truth(requires_terms("java",a)));
     result = json.cat(result,",\"kotlinNeedsSDK\":",truth(requires_terms("kotlin",a)));
     result = json.cat(result,",\"gradleNeedsSDK\":",truth(requires_terms("gradle",a)));
+    let absent = native_packages(true);
+    result = json.cat(result,",\"native\":",truth(absent.len() == 0));
+    result = json.cat(result,",\"nativeNeedsSDK\":",truth(absent.len() > 0));
+    result = json.cat(result,",\"nativePlan\":",json.quote(native_plan(&absent)));
+    result = json.cat(result,",\"nativeMB\":",native_mb(&absent));
     result = json.cat(result,",\"javaMB\":",estimate("java",a,j,cp));
     result = json.cat(result,",\"kotlinMB\":",estimate("kotlin",a,j,cp));
     result = json.cat(result,",\"gradleMB\":",estimate("gradle",a,j,cp));
@@ -787,6 +888,87 @@ fn install_android(a: &Android, gradle: bool) -> bool {
     true
 }
 
+fn sha1(path: &str) -> &str {
+    let mut args: Vec<&str> = Vec.new();
+    if mac() { args.push("/usr/bin/shasum"); args.push("-a"); args.push("1"); }
+    else { args.push("/usr/bin/sha1sum"); }
+    args.push(path);
+    let r = sys.run(&args,"","",180000,8192);
+    if r.code != 0 || str_len(r.out) < 40 { return ""; }
+    json.slice(r.out,0,40)
+}
+
+// SHA-256 of the archives Studio has checked itself. Google's index only
+// carries SHA-1, so these versions are verified twice.
+fn native_pin(file: &str) -> &str {
+    if str_eq(file,"android-ndk-r29-linux.zip") { return "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf"; }
+    if str_eq(file,"cmake-4.1.0-linux.zip") { return "f5e575581e5953ea27bca945fc3580ab1e8bc1ca85fa8aa899e3b6378f4accf3"; }
+    ""
+}
+
+// NDK and CMake come from Google's package index, in the version the project
+// names. The index arrives over TLS and gives the size and checksum.
+fn install_native() -> bool {
+    let list = native_packages(true);
+    if list.len() == 0 { return true; }
+    let index = terms.index();
+    if empty(index) { report("Google's package index could not be verified. Check the connection and retry."); return false; }
+    let mut i: usize = 0;
+    while i < list.len() {
+        let pkg = list[i];
+        i += 1;
+        let ndk = starts(pkg,"ndk;");
+        let version = if ndk { sys.slice(pkg,4,str_len(pkg) as usize) } else { ndk_tools.least_cmake(sys.slice(pkg,6,str_len(pkg) as usize)) };
+        let name = json.cat(if ndk { "ndk;" } else { "cmake;" },version,"");
+        let found = if ndk_tools.version_ok(version) { terms.archive(index,name) } else { "" };
+        if empty(found) { report(json.cat("Google offers no stable package ",name," for this system. Change the version in the build file.")); return false; }
+        let bytes = found.as_bytes();
+        let mut a: usize = 0;
+        while bytes[a] != 32 { a += 1; }
+        let file = sys.slice(found,0,a);
+        let size = decimal(found,a + 1);
+        let sum = sys.slice(found,bytes.len() - 40,bytes.len());
+        let output = stage("partial");
+        if sys.exists(output) && !sys.remove(output) { return false; }
+        report(json.cat("Downloading ",file,json.cat(" (",int_to_string(size / 1000000)," MB)")));
+        let mut args: Vec<&str> = Vec.new();
+        args.push("/usr/bin/curl"); args.push("-q"); args.push("--proto"); args.push("=https");
+        args.push("--fail"); args.push("--silent"); args.push("--show-error"); args.push("--retry"); args.push("3");
+        args.push("--connect-timeout"); args.push("30");
+        // A slow line may take long. A stalled one stops after two minutes.
+        args.push("--speed-limit"); args.push("1024"); args.push("--speed-time"); args.push("120");
+        args.push("--max-filesize"); args.push(int_to_string(size));
+        args.push("--output"); args.push(output);
+        args.push(str_concat("https://dl.google.com/android/repository/",file));
+        if !run_step(&args,14400000) { return false; }
+        let pin = native_pin(file);
+        if !str_eq(sha1(output),sum) || (!empty(pin) && !verified(output,pin)) {
+            report(str_concat("Checksum mismatch. Discarded ",file));
+            return false;
+        }
+        report(str_concat("Verified. Extracting ",file));
+        let dir = stage("native");
+        if sys.exists(dir) && !clear_tree(dir) { return false; }
+        if !sys.mkdirs(dir) { return false; }
+        let mut unpack: Vec<&str> = Vec.new();
+        unpack.push("/usr/bin/unzip"); unpack.push("-q"); unpack.push("-o"); unpack.push(output);
+        unpack.push("-d"); unpack.push(dir);
+        if !run_step(&unpack,1800000) || !sys.remove(output) { return false; }
+        // An NDK archive holds one folder. Older CMake archives have none.
+        let mut from = dir;
+        if ndk {
+            let inside = sys.list(dir);
+            if inside.len() != 1 { report("Unexpected NDK archive."); return false; }
+            from = sys.join(dir,inside[0]);
+        }
+        let marker = if ndk { "build/cmake/android.toolchain.cmake" } else { "bin/cmake" };
+        if !sys.is_file(sys.join(from,marker)) { report(str_concat("Incomplete archive ",file)); return false; }
+        let target = data(json.cat(if ndk { "android-sdk/ndk/" } else { "android-sdk/cmake/" },version,""));
+        if !publish(from,target) { report(str_concat("Cannot install into ",target)); return false; }
+    }
+    native_packages(true).len() == 0
+}
+
 fn install_gradle(java: &str) -> bool {
     let pkg = gradle_package();
     let fresh = empty(gradle_dist());
@@ -820,7 +1002,7 @@ fn provision_guest() -> bool {
 }
 
 fn supported(key: &str) -> bool {
-    str_eq(key,"java") || str_eq(key,"kotlin") || str_eq(key,"processors") || str_eq(key,"adb") ||
+    str_eq(key,"java") || str_eq(key,"kotlin") || str_eq(key,"processors") || str_eq(key,"native") || str_eq(key,"adb") ||
         str_eq(key,"gradle") || (str_eq(key,"guest") && !mac())
 }
 
@@ -832,6 +1014,7 @@ fn install(key: &str, reviewed: bool) -> bool {
         return false;
     }
     if str_eq(key,"adb") { return install_adb(); }
+    if str_eq(key,"native") { return install_native(); }
     if empty(jdk()) && !install_jdk() { return false; }
     let java = jdk();
     if empty(java) { report("JDK 17 could not be located after installation."); return false; }
@@ -882,7 +1065,7 @@ fn worker() -> i32 {
     else {
         if prepare_stage() {
             ok = install(key,reviewed);
-            if ok && !str_eq(key,"guest") && !str_eq(key,"adb") { prepare_compiler(); }
+            if ok && !str_eq(key,"guest") && !str_eq(key,"adb") && !str_eq(key,"native") { prepare_compiler(); }
             clear_tree(stage(""));
         } else { report("The private staging folder is unavailable."); }
         sys.unlock(lock);
