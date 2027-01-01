@@ -112,10 +112,17 @@ Against Gradle's output for the same sources and key
 | App | Android plugin | APK size | DEX bytes | Classes | Methods |
 | --- | --- | --- | --- | --- | --- |
 | AntennaPod `playRelease`, 36 modules | 9.0.1 | -0.26 % | +0.03 % | -0.01 % | 0.00 % |
+| AntennaPod `freeRelease` | 9.0.1 | -0.07 % | +0.04 % | 0.00 % | 0.00 % |
+| AntennaPod `playRelease`, App Bundle | 9.0.1 | -1.99 % | +0.03 % | 0.00 % | 0.00 % |
 | Kotlin sample with coroutines and AppCompat | 8.7.3 | -0.64 % | equal | equal | equal |
 | Variant sample, three minified variants | 8.7.3 | see below | equal | equal | equal |
 | Now in Android `demoRelease`, R8 step only | 9.3.2 | -0.13 % | equal | equal | equal |
 | Thunderbird `fossRelease`, R8 step only | 9.5.3 | +0.01 % packed | equal | equal | equal |
+
+The bundle is smaller because Gradle's resource table also names the source
+file and line of every resource. Studio leaves those out. The tables are
+otherwise equal, down to one Hindi string in which Gradle replaces a thin
+space by a normal one.
 
 The variant sample is a 70 KB file. Its content is within 1 percent and its
 `mapping.txt` is Gradle's byte for byte, but padding before the native
@@ -130,8 +137,14 @@ only the release step was run, on the inputs Gradle gave R8
 | Thunderbird | 1200 MiB | 229 s | 1384 MiB |
 
 A clean AntennaPod release took 174 s and 1660 MiB at most for all build
-processes together. R8 alone stays below 1.5 GB. Together with the Studio
-window, at about 250 MiB, an app of this size does not.
+processes together, and 207 s and 1896 MiB when limited to 2 cores and 4 GB.
+R8 alone stays below 1.5 GB. Together with the Studio window, at about 250
+MiB, an app of this size does not.
+
+Installed on an Android 15 emulator, the release APK and the APK made from
+the bundle start for AntennaPod and for the variant sample.
+
+![AntennaPod's release build, made without Gradle, on Android 15](images/release-antennapod.png)
 
 ## When Gradle still builds
 
