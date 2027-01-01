@@ -1,227 +1,204 @@
 // Source policy shared by workspace, traversal and analysis. Directory descriptors pin
 // each ancestor while names are resolved, including newly created folders.
-mod sys;
-
-bridge "C" Files {
-    fn openat(parent: i32, name: *const u8, flags: i32, mode: i32) -> i32;
-    fn mkdirat(parent: i32, name: *const u8, mode: i32) -> i32;
-    fn fstatat(parent: i32, name: *const u8, buf: *mut u8, flags: i32) -> i32;
-    fn fstat(fd: i32, buf: *mut u8) -> i32;
-}
+namespace bs.files
 
 // Invalid reads carry a NUL-prefixed reason. Empty text is a valid file.
-pub fn failed(s: &str) -> bool { str_len(s) > 0 && s.as_bytes()[0] == 0 }
-pub fn reason(s: &str) -> &str {
-    if !failed(s) { return ""; }
-    sys.slice(s,1,str_len(s) as usize)
-}
+pub fn failed(s: str) -> bool { s.len() > 0 && s.byte(0) == 0 }
+pub fn reason(s: str) -> view str { if failed(s) { s[1..] } else { "" } }
 
-pub fn checked(s: &str) -> &str {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    let invalid = "\0Invalid UTF-8";
-    while i < b.len() {
-        let c = b[i];
-        i += 1;
-        if c == 0 { return "\0Binary file"; }
-        if c < 128 { continue; }
-        if c < 194 || c > 244 { return invalid; }
-        let n: usize = if c < 224 { 1 } else if c < 240 { 2 } else { 3 };
-        if i+n > b.len() { return invalid; }
-        // Exclude overlong encodings, UTF-16 surrogates and values beyond U+10FFFF.
-        if (c == 224 && b[i] < 160) || (c == 237 && b[i] >= 160) ||
-           (c == 240 && b[i] < 144) || (c == 244 && b[i] >= 144) { return invalid; }
-        let end = i+n;
-        while i < end {
-            if b[i] < 128 || b[i] >= 192 { return invalid; }
-            i += 1;
-        }
+const BINARY: str = "\0Binary file"
+const INVALID: str = "\0Invalid UTF-8"
+const UNREADABLE: str = "\0Cannot read file"
+
+// The text of a source file, or the reason it is not one.
+pub fn checked(move data: Vec<u8>) -> str {
+    match bs.mem.utf8(data) {
+        0 => bs.sys.text(move data)
+        1 => "$BINARY"
+        _ => "$INVALID"
     }
-    s
 }
 
-// Editable text extensions, matched without allocating per name.
-pub fn source_at(name: *mut u8, n: usize) -> bool {
-    let mut start = n;
-    while start > 0 && mem.byte(name, start - 1) != 46 { start -= 1; }
-    if start < 2 || start == n || n - start > 10 { return false; }
-    let mut ext = [0u8; 12];
-    ext[0] = 124;
-    let mut len: usize = 1;
-    while start < n {
-        let mut c = mem.byte(name, start);
-        if c >= 65 && c <= 90 { c += 32; }
-        if c < 97 || c > 122 { return false; }
-        ext[len] = c;
-        len += 1;
-        start += 1;
+// Editable text extensions.
+pub fn source_at(name: [u8]) -> bool {
+    let start = name.len()
+    while start > 0 && name[start - 1] != '.' { start -= 1 }
+    if start < 2 || start == name.len() || name.len() - start > 10 { return false }
+    let lower: [u8; 10] = [0; 10]
+    let n: u64 = 0
+    for c in name[start..] {
+        let l = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if l < 'a' || l > 'z' { return false }
+        lower[n] = l
+        n += 1
     }
-    ext[len] = 124;
-    let known = "|java|kt|kts|gradle|xml|txt|properties|pro|json|md|aidl|toml|cpp|c|h|blood|yaml|yml|";
-    let total = str_len(known) as usize;
-    mem.find(mem.ptr(known), total, 0, &mut ext as *mut u8, len + 1) < total
+    let ext: [u8] = lower[0..n]
+    for known in ["java", "kt", "kts", "gradle", "xml", "txt", "properties", "pro", "json", "md", "aidl", "toml", "cpp", "c", "h", "blood", "yaml", "yml"] {
+        if std.bytes.eq(ext, known) { return true }
+    }
+    false
 }
-
-fn source(name: &str) -> bool { source_at(mem.ptr(name), str_len(name) as usize) }
 
 // Folders that can never be opened, listed or saved to.
-pub fn allowed_at(dir: *mut u8, n: usize) -> bool {
-    n > 0 && mem.byte(dir, 0) != 46 && !mem.is(dir, n, "build") && !mem.is(dir, n, "node_modules") &&
-        !mem.is(dir, n, "dist") && !mem.is(dir, n, "__pycache__")
+pub fn allowed_at(dir: [u8]) -> bool {
+    dir.len() > 0 && dir[0] != '.' && !bs.mem.is(dir, "build") && !bs.mem.is(dir, "node_modules") && !bs.mem.is(dir, "dist") && !bs.mem.is(dir, "__pycache__")
 }
-
-fn allowed(dir: &str) -> bool { allowed_at(mem.ptr(dir), str_len(dir) as usize) }
 
 // Tool output that the tree, search and index skip outside a source root.
 // Files inside stay readable, and .bloodroidignore can list them again.
-pub fn generated_at(dir: *mut u8, n: usize) -> bool {
-    mem.is(dir, n, "out") || mem.is(dir, n, "target") || mem.is(dir, n, "bin") || mem.is(dir, n, "obj") ||
-        mem.is(dir, n, "captures") || mem.is(dir, n, "Pods") || mem.is(dir, n, "DerivedData") || mem.is(dir, n, "venv")
-}
-
-pub fn basename(path: &str) -> &str {
-    let b = path.as_bytes();
-    let mut i = b.len();
-    while i > 0 && b[i-1] != 47 { i -= 1; }
-    sys.slice(path,i,b.len())
-}
-
-pub fn valid(path: &str) -> bool {
-    if failed(checked(path)) { return false; }
-    let b = path.as_bytes();
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] == 47 {
-            if !allowed(sys.slice(path,start,i)) { return false; }
-            start = i+1;
-        }
-        i += 1;
+pub fn generated_at(dir: [u8]) -> bool {
+    for name in ["out", "target", "bin", "obj", "captures", "Pods", "DerivedData", "venv"] {
+        if std.bytes.eq(dir, name) { return true }
     }
-    source(sys.slice(path,start,b.len()))
+    false
 }
 
-// Linux x86-64 and the two unadorned Darwin stat ABIs.
-fn dir_flags(os: i32) -> i32 {
-    // O_DIRECTORY | O_NOFOLLOW
-    if os == 0 { return 0x30000; }
-    0x100100
-}
-fn mode_index(os: i32) -> usize {
-    if os == 0 { return 12; }
-    if os == 1 { return 4; }
-    2
-}
-fn mode_at(dir: i32, name: &str, os: i32, buf: &mut [u16;128]) -> i32 {
-    let flags: i32 = if os == 0 { 256 } else { 32 };
-    if Files.fstatat(dir,sys.c(name),buf as *mut u8,flags) != 0 { return -1; }
-    buf[mode_index(os)] as i32
-}
-pub fn mode(fd: i32) -> i32 {
-    let mut buf = [0u16;128];
-    if Files.fstat(fd,&mut buf as *mut u8) != 0 { return -1; }
-    buf[mode_index(sys.platform())] as i32
+pub fn basename(path: str) -> view str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    path[i..]
 }
 
-fn descend(fd: i32, path: &str, create: bool, os: i32) -> i32 {
-    let mut dir = fd;
-    let b = path.as_bytes();
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    while dir >= 0 && i <= b.len() {
-        if i == b.len() || b[i] == 47 {
-            let name = sys.slice(path,start,i);
-            if str_len(name) == 0 || str_eq(name,".") || str_eq(name,"..") {
-                sys.close(dir);
-                return -1;
-            }
-            let part = sys.c(name);
-            let mut next = Files.openat(dir,part,dir_flags(os),0);
-            if next < 0 && create {
-                Files.mkdirat(dir,part,493);
-                next = Files.openat(dir,part,dir_flags(os),0);
-            }
-            sys.close(dir);
-            dir = next;
-            start = i+1;
+pub fn valid(path: str) -> bool {
+    let b: [u8] = path
+    if bs.mem.until(b, 0, 0) < b.len() { return false }
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            if !allowed_at(b[start..i]) { return false }
+            start = i + 1
         }
-        i += 1;
+    }
+    source_at(b[start..])
+}
+
+fn dir_flags() -> i32 { std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC }
+
+// A descriptor for one name inside an open directory, or -1.
+pub fn open_at(dir: i32, name: str, flags: i32, mode: u32) -> i32 needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(dir)
+    let fd: i32 = try { std.os.into_raw(parent.open_at_bytes(name, flags, mode)?) } catch { std.os.Errno { .. } => -1 }
+    std.os.DirFd.into_raw(move parent)
+    fd
+}
+
+// File type and permission bits of a name inside an open directory, or 0.
+pub fn mode_at(dir: i32, name: str) -> u16 needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(dir)
+    let mode: u16 = try { std.sys.stat_mode(parent.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch { std.os.Errno { .. } => 0 }
+    std.os.DirFd.into_raw(move parent)
+    mode
+}
+
+fn stat_fd(fd: i32) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
+    let info: Option<std.sys.CStat> = try { Option.Some(file.fstat()?) } catch { std.os.Errno { .. } => .None }
+    std.os.into_raw(move file)
+    info
+}
+
+// File type and permission bits of a descriptor, or -1.
+pub fn mode(fd: i32) -> i32 needs { std.os.Libc } {
+    if fd < 0 { return -1 }
+    if stat_fd(fd) is .Some(info) { std.sys.stat_mode(info).to_i32() } else { -1 }
+}
+
+// Takes fd. Follows path below it one directory at a time, without links.
+fn descend(fd: i32, path: str, create: bool) -> i32 needs { bs.sys.Host } {
+    let dir = fd
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        if dir < 0 { break }
+        if i < path.len() && path.byte(i) != '/' { continue }
+        let name = bs.sys.slice(path, start, i)
+        if name.len() == 0 || name == "." || name == ".." {
+            bs.sys.close(dir)
+            return -1
+        }
+        let next = open_at(dir, name, dir_flags(), 0)
+        if next < 0 && create {
+            make_dir(dir, name)
+            next = open_at(dir, name, dir_flags(), 0)
+        }
+        bs.sys.close(dir)
+        dir = next
+        start = i + 1
     }
     dir
 }
 
-pub fn root_fd(root: &str) -> i32 {
-    if !root.starts_with("/") || str_len(root) < 2 || failed(checked(root)) { return -1; }
-    let os = sys.platform();
-    let slash = Files.openat(-1,sys.c("/"),dir_flags(os),0);
-    descend(slash,sys.slice(root,1,str_len(root) as usize),false,os)
+fn make_dir(dir: i32, name: str) needs { std.os.Libc } {
+    let parent = std.os.DirFd.from_raw(dir)
+    parent.mkdir_at_bytes(name, 493) catch { std.os.Errno { .. } => () }
+    let _ = std.os.DirFd.into_raw(move parent)
 }
-pub fn parent_fd(root: &str, path: &str, create: bool) -> i32 {
-    if !valid(path) { return -1; }
-    let dir = root_fd(root);
-    if !path.contains("/") { return dir; }
-    descend(dir,sys.parent(path),create,sys.platform())
+
+pub fn root_fd(root: str) -> i32 needs { bs.sys.Host } {
+    if !root.starts_with("/") || root.len() < 2 || bs.mem.until(root, 0, 0) < root.len() { return -1 }
+    descend(bs.sys.open("/", dir_flags()), root[1..], false)
 }
-pub fn open_source(dir: i32, name: &str) -> i32 {
-    let os = sys.platform();
+
+pub fn parent_fd(root: str, path: str, create: bool) -> i32 needs { bs.sys.Host } {
+    if !valid(path) { return -1 }
+    let dir = root_fd(root)
+    if !path.contains("/") { return dir }
+    descend(dir, bs.sys.parent(path), create)
+}
+
+pub fn open_source(dir: i32, name: str) -> i32 needs { bs.sys.Host } {
     // Avoid blocking on FIFOs even if a directory entry changes after fstatat.
-    let mut buf = [0u16;128];
-    if (mode_at(dir,name,os,&mut buf) & 0xf000) != 0x8000 { return -1; }
-    let flags: i32 = if os == 0 { 0x20800 } else { 0x104 };
-    let fd = Files.openat(dir,sys.c(name),flags,0);
-    if fd >= 0 && (mode(fd) & 0xf000) != 0x8000 { sys.close(fd); return -1; }
+    if mode_at(dir, name) & 0xf000 != 0x8000 { return -1 }
+    let fd = open_at(dir, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)
+    if fd >= 0 && mode(fd) & 0xf000 != 0x8000 {
+        bs.sys.close(fd)
+        return -1
+    }
     fd
 }
-pub fn read_source(fd: i32) -> &str {
-    let size = sys.seek(fd,0,2);
-    if size > 524288 { return "\0Select a text file up to 512 KiB"; }
-    if size < 0 || sys.seek(fd,0,0) != 0 { return "\0Cannot read file"; }
-    let data = sys.read_fd(fd,(size as i32)+1);
-    if str_len(data) != size { return "\0Cannot read file"; }
-    checked(data)
+
+pub fn read_source(fd: i32) -> str needs { bs.sys.C } {
+    let size = bs.sys.seek(fd, 0, 2)
+    if size > 524288 { return "\0Select a text file up to 512 KiB" }
+    if size < 0 || bs.sys.seek(fd, 0, 0) != 0 { return "$UNREADABLE" }
+    let data = bs.sys.read_fd_bytes(fd, size.to_u64() + 1)
+    if data.len() != size.to_u64() { return "$UNREADABLE" }
+    checked(move data)
 }
-pub fn read(root: &str, path: &str) -> &str {
-    let dir = parent_fd(root,path,false);
-    if dir < 0 { return "\0Cannot read file"; }
-    let fd = open_source(dir,basename(path));
-    sys.close(dir);
-    if fd < 0 { return "\0Cannot read file"; }
-    let data = read_source(fd);
-    sys.close(fd);
+
+pub fn read(root: str, path: str) -> str needs { bs.sys.Host } {
+    let dir = parent_fd(root, path, false)
+    if dir < 0 { return "$UNREADABLE" }
+    let fd = open_source(dir, basename(path))
+    bs.sys.close(dir)
+    if fd < 0 { return "$UNREADABLE" }
+    let data = read_source(fd)
+    bs.sys.close(fd)
     data
 }
 
-// An index-cache key only. Workspace saves compare the content digest.
-pub fn stamp(root: &str, path: &str) -> &str {
-    let dir = parent_fd(root,path,false);
-    if dir < 0 { return ""; }
-    let os = sys.platform();
-    let mut buf = [0u16;128];
-    let kind = mode_at(dir,basename(path),os,&mut buf) & 0xf000;
-    sys.close(dir);
-    if kind != 0x8000 { return ""; }
-    fingerprint(&buf,os)
+// Identity, size and change times of a file as hex. Access time is left out:
+// it changes on reads.
+pub fn push_stamp(mut key: std.bytes.Bytes, info: std.sys.CStat) {
+    key.push_hex(std.sys.stat_dev(info), 16, .Lower)
+    key.push_hex(std.sys.stat_ino(info), 16, .Lower)
+    key.push_hex(std.sys.stat_size(info).to_u64(), 16, .Lower)
+    for t in [std.sys.stat_mtime(info), std.sys.stat_ctime(info)] {
+        key.push_hex(t.sec.to_u64(), 16, .Lower)
+        key.push_hex(t.nsec.to_u64(), 8, .Lower)
+    }
 }
 
-fn fingerprint(buf: &[u16;128], os: i32) -> &str {
-    // Device/inode, size, mtime and ctime. Omit atime, which changes on reads.
-    let digits = "0123456789abcdef".as_bytes();
-    let mut key = String.new();
-    let mut i: usize = 0;
-    while i < 60 {
-        let include = if os == 0 { i < 8 || (i >= 24 && i < 28) || i >= 44 }
-            else if os == 1 { i < 4 || (i >= 20 && i < 40) }
-            else { i < 8 || (i >= 24 && i < 40) || (i >= 48 && i < 52) };
-        if include {
-            let mut n = buf[i] as usize;
-            let mut j = 0;
-            while j < 4 {
-                key.push(digits[n % 16] as char);
-                n /= 16;
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    key.as_str()
+// An index-cache key only. Workspace saves compare the content digest.
+pub fn stamp(root: str, path: str) -> str needs { bs.sys.Host } {
+    let fd = parent_fd(root, path, false)
+    if fd < 0 { return "" }
+    let dir = std.os.DirFd.from_raw(fd)
+    let key = std.bytes.Bytes.new()
+    try {
+        let info = dir.fstatat_bytes(basename(path), std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.sys.stat_mode(info) & 0xf000 == 0x8000 { push_stamp(mut key, info) }
+    } catch { std.os.Errno { .. } => () }
+    std.os.DirFd.close_quiet(move dir)
+    bs.mem.text(key)
 }

@@ -52,13 +52,13 @@ test('README translations are indexed and share working local paths and consiste
 test('README downloads match the published previews for each platform', () => {
   const release = 'https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v'
   const targets = links(english)
-  assert.equal(targets.get('checksums'), release + '0.3.1/SHA256SUMS')
+  assert.equal(targets.get('checksums'), release + '0.3.2/SHA256SUMS')
   assert.equal(targets.get('win-checksums'), release + '0.2.0/SHA256SUMS')
-  assert.equal(targets.get('source'), release + '0.3.1/bloodroid-studio-0.3.1-source.tar.gz')
+  assert.equal(targets.get('source'), release + '0.3.2/bloodroid-studio-0.3.2-source.tar.gz')
   const packages = [
-    ['ubuntu', '0.3.1', 'bloodroid-studio_0.3.1_amd64.deb', 100251764],
-    ['mac-arm', '0.3.1', 'Bloodroid-Studio-0.3.1-arm64.tar.xz', 84136392],
-    ['mac-intel', '0.3.1', 'Bloodroid-Studio-0.3.1-x64.tar.xz', 93296020],
+    ['ubuntu', '0.3.2', 'bloodroid-studio_0.3.2_amd64.deb', 101004200],
+    ['mac-arm', '0.3.2', 'Bloodroid-Studio-0.3.2-arm64.tar.xz', 84824836],
+    ['mac-intel', '0.3.2', 'Bloodroid-Studio-0.3.2-x64.tar.xz', 93959312],
     ['windows', '0.2.0', 'Bloodroid-Studio-0.2.0-windows-x64.7z', 102430280]
   ]
   for (const [key, version, filename, bytes] of packages) {
@@ -90,5 +90,18 @@ test('README comparisons match the recorded Orbit medians and percentage changes
   for (const file of pages) {
     const markdown = read(file)
     for (const row of expected) assert.ok(markdown.includes(row), `${file}: missing ${row}`)
+  }
+})
+
+test('every README page credits the tooling and links support channels', () => {
+  for (const file of pages) {
+    const lines = read(file).split('\n')
+    assert.match(lines[0], /^# .*Bloodroid Studio$/, file)
+    assert.equal(lines[2], 'Built with [orchestrator.inc](https://orchestrator.inc)', file)
+    assert.match(lines[4], /\*\*\[Buy Me a Coffee\]\[coffee\]\*\*.*\*\*\[[^\]]+\]\[discord\]\*\*/, file)
+    const targets = links(file)
+    assert.equal(targets.get('coffee'), 'https://buymeacoffee.com/cmohak2004z', file)
+    assert.equal(targets.get('discord'), 'https://discord.gg/nXWTCq6Fkk', file)
+    assert.equal(targets.get('license'), path.join(root, 'LICENSE'), file)
   }
 })
