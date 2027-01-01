@@ -193,6 +193,9 @@ fn execute(req: &str) -> &str {
     let progress = call("tools", "progress", "{}");
     if failed(progress) { return progress; }
     if json.boolval(progress, "active") { return json.error("Wait for setup to finish or cancel it before building"); }
+    if build && sys.exists(state("tests.pid")) && json.boolval(call("tester", "testState", "{\"from\":2147483647}"), "active") {
+        return json.error("Wait for the tests to finish or stop them before building");
+    }
     let env = configure();
     if failed(env) { return env; }
     if !emulator && !str_eq(action, "build") && !ready(req) {
@@ -296,6 +299,9 @@ fn scoped(op: &str, req: &str) -> &str {
     if str_eq(op, "model") { return call("model", "read", "{}"); }
     if str_eq(op, "testList") || str_eq(op, "testState") || str_eq(op, "testStop") { return call("tester", op, req); }
     if str_eq(op, "testRun") {
+        // A build and a test run each size their compilers to the free memory,
+        // so only one of them compiles at a time.
+        if sys.lock(state("busy.lock"), true, false) < 0 { return json.error("Wait for the current task to finish"); }
         if !json.boolval(req, "trust") { return json.error("Confirm that you trust this project's build scripts"); }
         let progress = call("tools", "progress", "{}");
         if failed(progress) { return progress; }

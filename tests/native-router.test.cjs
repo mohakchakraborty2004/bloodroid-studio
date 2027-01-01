@@ -1,5 +1,6 @@
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
+const {spawn, spawnSync} = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const {session} = require('./session.cjs')
@@ -118,4 +119,19 @@ test('offline setup status, no implicit download or ambiguous consent', t => {
     denied('install', {component, network:true, review:'unknown', acceptDownload:'true'})
   }
   assert.equal(call('progress').active, false)
+})
+
+test('a build and a test run never compile at the same time', t => {
+  const {create, denied, env} = session(t)
+  create()
+  // A job that is still going: a live process that has not written its last line.
+  const job = spawn('sleep', ['60'])
+  t.after(() => job.kill())
+  fs.writeFileSync(path.join(env.BS_SESSION, 'tests.pid'), String(job.pid))
+  fs.writeFileSync(path.join(env.BS_SESSION, 'tests.events'), '{"t":"log","text":"Running tests"}\n')
+  assert.match(denied('execute', {action:'build', trust:true}), /Wait for the tests to finish or stop them/)
+  const lock = spawn('flock', [path.join(env.BS_SESSION, 'busy.lock'), 'sleep', '60'], {detached:true})
+  t.after(() => process.kill(-lock.pid))
+  for (const end = Date.now() + 5000; spawnSync('flock', ['-n', path.join(env.BS_SESSION, 'busy.lock'), 'true']).status === 0 && Date.now() < end;) ;
+  assert.match(denied('testRun', {set:'test', module:':app', trust:true}), /Wait for the current task to finish/)
 })
