@@ -1,5 +1,9 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
+**프로젝트 후원하기** · **[Buy Me a Coffee][coffee]** · **[Discord에 참여하기][discord]**
+
 **한국어** · [English][en] · **[전체 21개 언어][languages]**
 
 Bloodroid Studio는 Android 개발용 데스크톱 IDE입니다. 샌드박스에서 실행되는 Electron 인터페이스가 Blood로 작성된 네이티브 백엔드에 연결됩니다.
@@ -10,18 +14,56 @@ Android SDK가 없어도 오프라인에서 Java, Kotlin, XML 파일을 편집�
 
 | 플랫폼 | 다운로드 | 설치 방법 |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | [App Center][install]에서 패키지를 엽니다. Ubuntu가 Java 예제 프로젝트를 오프라인으로 빌드하는 데 필요한 도구를 설치합니다. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | 압축을 푼 다음 **Bloodroid Studio.app**을 Applications 폴더로 드래그합니다. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | 압축을 푼 다음 **Bloodroid Studio.app**을 Applications 폴더로 드래그합니다. |
+| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | [App Center][install]에서 패키지를 엽니다. Ubuntu가 Java 예제 프로젝트를 오프라인으로 빌드하는 데 필요한 도구를 설치합니다.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | 압축을 푼 다음 **Bloodroid Studio.app**을 Applications 폴더로 드래그합니다. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | 압축을 푼 다음 **Bloodroid Studio.app**을 Applications 폴더로 드래그합니다. |
 | Windows · x64 · 포터블 · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | `C:\Bloodroid`처럼 ASCII 문자로만 구성된 짧은 로컬 경로에 압축 파일 전체를 풉니다. 프로젝트 경로에도 ASCII 문자만 사용하세요. `Bloodroid Studio.exe`를 실행합니다. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [소스 코드(0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [소스 코드(0.3.2 tar.gz)][source]
 
-[GitHub Releases][releases]에서 수동으로 업데이트하세요. Ubuntu 및 macOS용 0.3.1에서는 검증된 빌드 단계 재사용, 기기 화면 미러링, 코드 탐색, Compose 미리 보기, 로컬 Git 커밋을 지원하며 배포 기능도 개선했습니다. Bash 터미널은 Linux에서만 사용할 수 있습니다. Windows 버전은 빌드가 새로운 대규모 프로젝트 엔진을 지원할 때까지 0.2.0으로 유지됩니다.
+[GitHub Releases][releases]에서 수동으로 업데이트하세요. Ubuntu 및 macOS용 0.3.2에서는 검증된 빌드 단계 재사용, 기기 화면 미러링, 코드 탐색, Compose 미리 보기, 로컬 Git 커밋을 지원하며 배포 기능도 개선했습니다. Bash 터미널은 Linux에서만 사용할 수 있습니다. Windows 버전은 빌드가 새로운 대규모 프로젝트 엔진을 지원할 때까지 0.2.0으로 유지됩니다.
 
 **미리 보기 버전 사용 시 주의 사항**　[macOS 앱][mac]은 임시 서명(ad hoc)만 있고 Apple의 공증을 받지 않아 Gatekeeper가 실행을 차단할 수 있습니다. Windows 버전은 서명되지 않았으며 Wine에서만 테스트했습니다. 신뢰할 수 있는 빌드만 여세요.
 
 ![Orbit의 XML 레이아웃을 편집하는 화면과 오른쪽에 표시된 실시간 미리 보기][workspace]
+
+## 더 빠른 빌드 · [Bloodroid Studio 0.3.2][release-032]
+
+0.3.2에서는 Kotlin 앱과 Java 앱이 더 빠르게 빌드됩니다. Kotlin은 빌드가 끝나면 종료되는 단기 빌드 헬퍼에서 증분 컴파일되고, 리소스는 aapt2로 링크되며, Gradle 빌드 파일은 네이티브로 읽고, 여러 모듈로 된 앱은 Gradle 없이 빌드됩니다.
+
+| 측정 항목 | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin 앱: 코드 수정 후 리빌드 | 5.43 s | 4.03 s |
+| Kotlin 앱: 클린 빌드 | 5.41 s | 4.32 s |
+| Kotlin 앱: 첫 빌드 | 9.21 s | 8.39 s |
+| Kotlin 앱: 컴파일러 클래스 아카이브 없이 첫 빌드 | 9.21 s | 9.89 s |
+| Java 앱: 코드 수정 후 리빌드 | 1.37 s | 1.16 s |
+| Kotlin 앱: XML 수정 후 리빌드 | 914 ms | 403 ms |
+| 변경 사항이 없는 빌드 | 99 ms | 13 ms |
+| 빌드 도구의 최대 메모리(Kotlin 수정) | 270 MiB | 246 MiB |
+| 프로젝트를 연 상태의 유휴 메모리 | 238.5 MiB | 238.7 MiB |
+| 빌드 후 메모리에 남는 빌드 도구 | 없음 | 없음 |
+
+같은 빌드를 CPU 코어 2개와 메모리 4 GiB로 제한한 경우:
+
+| 측정 항목 | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Kotlin 앱: 코드 수정 후 리빌드 | 5.72 s | 4.03 s |
+| Kotlin 앱: 클린 빌드 | 5.78 s | 4.38 s |
+| Kotlin 앱: 첫 빌드 | 10.40 s | 9.20 s |
+| Kotlin 앱: 컴파일러 클래스 아카이브 없이 첫 빌드 | 10.40 s | 10.59 s |
+| Java 앱: 코드 수정 후 리빌드 | 1.42 s | 1.23 s |
+| Kotlin 앱: XML 수정 후 리빌드 | 904 ms | 405 ms |
+| 변경 사항이 없는 빌드 | 97 ms | 13 ms |
+| 빌드 도구의 최대 메모리(Kotlin 수정) | 284 MiB | 245 MiB |
+| 프로젝트를 연 상태의 유휴 메모리 | 238.9 MiB | 239.5 MiB |
+| 빌드 후 메모리에 남는 빌드 도구 | 없음 | 없음 |
+
+4코어 Linux VM 한 대에서 생성한 샘플 앱으로 번갈아 실행한 5회 라운드의 평균입니다. Windows 0.2.0에는 이 변경 사항이 포함되어 있지 않습니다. [측정 방법 및 결과][perf] · 2027-01-01
+
+Studio, JDK 또는 Kotlin을 업데이트하면 설정에서 다음 구성 요소를 설치할 때 컴파일러 클래스 아카이브를 다시 사용할 수 있습니다. 아카이브가 없으면 새 Kotlin 프로젝트의 첫 빌드가 더 오래 걸립니다. 측정에는 Linux에서 실행한 소규모 샘플 앱을 사용했습니다.
+
+그 밖의 새 기능: 실시간 Logcat 패널, Kotlin과 Java용 네이티브 디버거, 설치된 내용을 확인하고 한 번만 설치하는 배포.
 
 ## 대규모 프로젝트 · Bloodroid Studio 0.3.1
 
@@ -92,12 +134,17 @@ npm run test:desktop
 
 [테스트 사전 요구 사항][tests] · [데스크톱 앱 아키텍처 및 패키징][desktop] · [네이티브 라우터][router]
 
+## 라이선스
+
+Bloodroid Studio는 [Apache License 2.0][license]에 따라 배포됩니다. 패키지에는 [서드파티 고지][notices]가 포함되어 있습니다. 돕고 싶다면 [기여 가이드][contributing]를 읽어 보세요.
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
 [mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
+[release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
 [perf]: ../../perf/README.md
 [data]: ../../perf/orbit.json
 [verification]: ../verification.md
@@ -112,11 +159,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md

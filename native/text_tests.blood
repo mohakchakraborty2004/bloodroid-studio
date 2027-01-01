@@ -1,0 +1,20 @@
+namespace bs.text
+
+test "ranges and positions" {
+    assert sub("abcdef", 1, 3) == "bc"
+    assert sub("abc", 2, 9) == ""
+    assert sub("abc", 2, 2) == ""
+    assert byte("a", 0) == 97 && byte("a", 1) == -1
+    assert find("a.b.c", 2, ".") == 3 && find("abc", 0, "x") == 3 && find("abc", 9, "a") == 3
+    assert trim("  a b\n") == "a b" && trim(" \t") == ""
+    assert replace("a-b-c", "-", "+") == "a+b+c" && replace("abc", "", "x") == "abc"
+    assert int(-12) == "-12" && num("42") == 42 && num("x") == 0
+}
+
+test "characters stay whole" {
+    let out = ""
+    let from = "na\u{ef}ve"
+    for i in 0..from.len() { put_at(mut out, from, i) }
+    assert out == from
+    assert sub(from, 0, 3) == "na\u{fffd}"
+}
