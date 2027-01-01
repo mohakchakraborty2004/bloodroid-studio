@@ -33,7 +33,7 @@ pub fn version(agp: &str) -> &str {
 }
 
 fn libraries(version: &str) -> &str {
-    let request = cat("{\"schema\":1,\"root\":\":lint\",\"variant\":{\"buildType\":\"release\",\"flavors\":[]},\"kotlin\":false,\"modules\":{\":lint\":{\"dependencies\":[{\"configuration\":\"implementation\",\"module\":\"com.android.tools.lint:lint:", version, "\"}]}}}");
+    let request = cat("{\"schema\":1,\"root\":\":lint\",\"variant\":{\"buildType\":\"release\",\"flavors\":[]},\"kotlin\":false,\"jvm\":true,\"modules\":{\":lint\":{\"dependencies\":[{\"configuration\":\"implementation\",\"module\":\"com.android.tools.lint:lint:", version, "\"}]}}}");
     let mut args: Vec<&str> = Vec.new();
     args.push(sys.join(sys.env("BS_BIN"), "deps"));
     args.push("graph");
@@ -73,19 +73,97 @@ fn entry(out: &mut String, tag: &str, name: &str, path: &str, more: &str) {
     out.push_str(cat(escape(path), "\"", cat(more, "/>\n", "")));
 }
 
+// Lint wants every source file by name.
+fn code(out: &mut String, dir: &str, more: &str) {
+    let mut list: Vec<&str> = Vec.new();
+    test_scan.files(dir, &mut list, 0);
+    let mut i: usize = 0;
+    while i < list.len() { entry(out, "src", "file", list[i], more); i += 1; }
+}
+
 fn source_set(out: &mut String, dir: &str, set: &str) {
     let base = sys.join(sys.join(dir, "src"), set);
     let more = if set.starts_with("test") || set.starts_with("androidTest") { " test=\"true\"" } else { "" };
-    if sys.is_dir(sys.join(base, "java")) { entry(out, "src", "file", sys.join(base, "java"), more); }
-    if sys.is_dir(sys.join(base, "kotlin")) { entry(out, "src", "file", sys.join(base, "kotlin"), more); }
+    code(out, sys.join(base, "java"), more);
+    code(out, sys.join(base, "kotlin"), more);
     if len(more) > 0 { return; }
     if sys.is_dir(sys.join(base, "res")) { entry(out, "resource", "file", sys.join(base, "res"), ""); }
     if sys.is_dir(sys.join(base, "assets")) { entry(out, "asset", "file", sys.join(base, "assets"), ""); }
-    if sys.is_file(sys.join(base, "AndroidManifest.xml")) { entry(out, "manifest", "file", sys.join(base, "AndroidManifest.xml"), ""); }
+}
+
+fn value(obj: &str, key: &str) -> &str {
+    let v = json.field(obj, key);
+    if len(v) == 0 || str_eq(v, "null") { return ""; }
+    if v.starts_with("\"") { json.unquote(v) } else { v }
+}
+
+// The namespace, SDK levels and version live in the build file. Lint reads
+// them from the manifest, so it gets a copy that has them, line for line.
+fn manifest(work: &str, m: &str, dir: &str) -> &str {
+    let android = json.field(m, "android");
+    let mut text = sys.read(sys.join(dir, "src/main/AndroidManifest.xml"), 4194304);
+    let mut at = find(text, 0, "<manifest");
+    if at >= len(text) { text = "<manifest/>"; at = 0; }
+    let close = test_xml.tag_end(text, at);
+    let mut tag = sys.slice(text, at, close);
+    let single = tag.ends_with("/");
+    tag = sys.slice(tag, 9, if single { len(tag) - 1 } else { len(tag) });
+    let mut out = String.new();
+    out.push_str(sys.slice(text, 0, at + 9));
+    if !tag.contains("xmlns:android=") { out.push_str(" xmlns:android=\"http://schemas.android.com/apk/res/android\""); }
+    if !tag.contains("package=") && len(value(android, "namespace")) > 0 { out.push_str(cat(" package=\"", escape(value(android, "namespace")), "\"")); }
+    if !tag.contains("android:versionCode") { out.push_str(" android:versionCode=\"1\""); }
+    if !tag.contains("android:versionName") { out.push_str(" android:versionName=\"1\""); }
+    out.push_str(tag);
+    out.push_str(">");
+    if !text.contains("<uses-sdk") {
+        let min = value(android, "minSdk");
+        let target = value(android, "targetSdk");
+        out.push_str(cat("<uses-sdk android:minSdkVersion=\"", if len(min) > 0 { escape(min) } else { "21" }, "\""));
+        if len(target) > 0 { out.push_str(cat(" android:targetSdkVersion=\"", escape(target), "\"")); }
+        out.push_str("/>");
+    }
+    out.push_str(if single { "</manifest>" } else { sys.slice(text, close + 1, len(text)) });
+    let home = sys.join(sys.join(work, "manifests"), scaffold.replace(value(m, "path"), ":", "_"));
+    if !sys.mkdirs(home) || !sys.write(sys.join(home, "AndroidManifest.xml"), out.as_str()) { return ""; }
+    sys.join(home, "AndroidManifest.xml")
+}
+
+fn find_module(all: &str, path: &str) -> &str {
+    let mut i = json.first(all);
+    while i != 0 {
+        let end = json.stop(all, i);
+        if end == 0 { break; }
+        if str_eq(json.get(sys.slice(all, i, end), "path"), path) { return sys.slice(all, i, end); }
+        i = json.after(all, end);
+    }
+    ""
+}
+
+// The values of one `lint { }` option of the module.
+fn option(m: &str, name: &str, separator: &str) -> &str {
+    let rows = json.field(json.field(m, "android"), "settings");
+    let mut out = String.new();
+    let mut i = json.first(rows);
+    while i != 0 {
+        let end = json.stop(rows, i);
+        if end == 0 { break; }
+        let row = sys.slice(rows, i, end);
+        if str_eq(json.get(row, "key"), str_concat("lint.", name)) {
+            if len(out.as_str()) > 0 { out.push_str(separator); }
+            out.push_str(json.get(row, "value"));
+        }
+        i = json.after(rows, end);
+    }
+    out.as_str()
+}
+
+fn listed(args: &mut Vec<&str>, flag: &str, value: &str) {
+    if len(value) > 0 { args.push(flag); args.push(value); }
 }
 
 // Checks one module. Returns "" or why it could not run.
-pub fn check(req: &str, m: &str, dir: &str, java: &str) -> &str {
+pub fn check(req: &str, all: &str, m: &str, dir: &str, java: &str) -> &str {
     let root = sys.env("BS_PROJECT");
     let android = json.field(m, "android");
     if !json.is_object(android) { return "Android Lint checks Android modules. Select one."; }
@@ -115,6 +193,7 @@ pub fn check(req: &str, m: &str, dir: &str, java: &str) -> &str {
     source_set(&mut xml, dir, "debug");
     source_set(&mut xml, dir, "test");
     source_set(&mut xml, dir, "androidTest");
+    entry(&mut xml, "manifest", "file", manifest(work, m, dir), "");
     let cp = json.field(plan.out, "classpath");
     let mut i = json.first(cp);
     while i != 0 {
@@ -141,6 +220,7 @@ pub fn check(req: &str, m: &str, dir: &str, java: &str) -> &str {
         entry(&mut xml, "dep", "module", json.get(other, "path"), "");
         others.push_str(cat("  <module name=\"", escape(json.get(other, "path")), cat("\" android=\"", if json.boolval(other, "android") { "true" } else { "false" }, "\" library=\"true\">\n")));
         source_set(&mut others, json.get(other, "dir"), "main");
+        if json.boolval(other, "android") { entry(&mut others, "manifest", "file", manifest(work, find_module(all, json.get(other, "path")), json.get(other, "dir")), ""); }
         others.push_str("  </module>\n");
         i = json.after(modules, end);
     }
@@ -165,7 +245,7 @@ pub fn check(req: &str, m: &str, dir: &str, java: &str) -> &str {
     args.push("--client-id"); args.push("bloodroid");
     args.push("--client-name"); args.push("Bloodroid Studio");
     args.push("--client-version"); args.push(wanted);
-    args.push("--offline");
+    args.push("--offline"); args.push("--fullpath");
     let sdk = sys.env("ANDROID_HOME");
     if sdk.starts_with("/") { args.push("--sdk-home"); args.push(sdk); }
     args.push("--jdk-home"); args.push(sys.parent(sys.parent(java)));
@@ -173,17 +253,25 @@ pub fn check(req: &str, m: &str, dir: &str, java: &str) -> &str {
     let shared = sys.join(root, "lint.xml");
     if sys.is_file(own) { args.push("--config"); args.push(own); }
     else if sys.is_file(shared) { args.push("--config"); args.push(shared); }
+    listed(&mut args, "--disable", option(m, "disable", ","));
+    listed(&mut args, "--enable", option(m, "enable", ","));
+    listed(&mut args, "--check", option(m, "checkOnly", ","));
+    let base = option(m, "baseline", "\n");
+    if len(base) > 0 && !base.contains("\n") {
+        let file = if base.starts_with("/") { base } else { sys.join(dir, base) };
+        if sys.is_file(file) { args.push("--baseline"); args.push(file); }
+    }
     let start = sys.now_ms();
     note(cat("Checking ", name, ""));
     let r = sys.run_group(&args, work, "", 1800000, 65536);
     let text = sys.read(report, 67108864);
     if len(text) == 0 { return cat(if r.code == 137 { "Android Lint was killed, probably for lack of memory.\n" } else { "Android Lint stopped.\n" }, r.err, r.out); }
-    issues(text, root, dir);
+    issues(text, root, dir, sys.join(sys.join(work, "manifests"), scaffold.replace(name, ":", "_")));
     event(cat("{\"t\":\"time\",\"ms\":", int_to_string((sys.now_ms() - start) as i32), "}"));
     ""
 }
 
-fn issues(text: &str, root: &str, dir: &str) {
+fn issues(text: &str, root: &str, dir: &str, staged: &str) {
     let under = str_concat(root, "/");
     let mine = str_concat(dir, "/");
     let mut at = find(text, 0, "<issue\n");
@@ -202,6 +290,7 @@ fn issues(text: &str, root: &str, dir: &str) {
             line = number(test_xml.attribute(spot, "line"));
             column = number(test_xml.attribute(spot, "column"));
         }
+        if str_eq(file, sys.join(staged, "AndroidManifest.xml")) { file = sys.join(dir, "src/main/AndroidManifest.xml"); }
         // A file of another module is reported by that module's own check.
         if file.starts_with(mine) || (!file.starts_with("/") && len(file) > 0) || str_eq(file, dir) {
             if file.starts_with(under) { file = sys.slice(file, len(under), len(file)); }

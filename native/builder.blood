@@ -405,6 +405,7 @@ fn tests(req: &str) -> &str {
     if !root.starts_with("/") || !sys.is_dir(root) { return apk.fail("Open an Android project first"); }
     let path = json.get(req, "module");
     if str_eq(json.get(req, "set"), "androidTest") { return forge_graph.device(root, path, json.get(req, "abi")); }
+    if str_eq(json.get(req, "set"), "lint") { return forge_graph.lint(root, path); }
     forge_graph.unit(root, path)
 }
 

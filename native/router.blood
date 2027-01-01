@@ -51,6 +51,11 @@ fn close_debugger() {
     if sys.exists(state("debug.lock")) { call("debugger", "close", "{}"); }
 }
 
+// A test run belongs to the project and session that started it.
+fn close_tests() {
+    if sys.exists(state("tests.pid")) { call("tester", "testStop", "{}"); }
+}
+
 fn export_tool(env: &str, name: &str) {
     let value = json.get(env, name);
     if str_len(value) > 0 { sys.setenv(name, value); }
@@ -129,6 +134,7 @@ fn switch_project(path: &str, create: bool, req: &str) -> &str {
         activate(old, previous);
         configure();
         close_debugger();
+        close_tests();
     }
     sys.remove(state("artifact.json"));
     if !remember(canonical, token) { return json.error("Cannot save project session"); }
@@ -288,6 +294,17 @@ fn scoped(op: &str, req: &str) -> &str {
     if str_eq(op, "execute") { return execute(req); }
     // Reading build files runs nothing of the project, so it needs no trust.
     if str_eq(op, "model") { return call("model", "read", "{}"); }
+    if str_eq(op, "testList") || str_eq(op, "testState") || str_eq(op, "testStop") { return call("tester", op, req); }
+    if str_eq(op, "testRun") {
+        if !json.boolval(req, "trust") { return json.error("Confirm that you trust this project's build scripts"); }
+        let progress = call("tools", "progress", "{}");
+        if failed(progress) { return progress; }
+        if json.boolval(progress, "active") { return json.error("Wait for setup to finish or cancel it before running tests"); }
+        let env = configure();
+        if failed(env) { return env; }
+        if str_eq(json.get(req, "set"), "androidTest") && !ready(req) { return json.error("Virtual device is not ready"); }
+        return call("tester", op, req);
+    }
     if str_eq(op, "debug") {
         // Waiting for the app to stop can take a long time. Never hold the
         // project while it does. The session already owns its ADB settings.
@@ -361,6 +378,7 @@ fn route(op: &str, req: &str) -> &str {
         activate(json.get(identity, "root"), json.get(identity, "key"));
         configure();
         close_debugger();
+        close_tests();
         call("tools", "close", "{}");
         call("guest", "close", "{}");
         return "{\"ok\":true}";

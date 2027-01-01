@@ -771,7 +771,7 @@ fn plugin_blocks(id: &str) -> &str {
     if str_eq(id, "org.jetbrains.compose") { return " compose "; }
     if str_eq(id, "com.google.devtools.ksp") { return " ksp "; }
     if str_eq(id, "com.google.dagger.hilt.android") { return " hilt "; }
-    if word(" java java-library application ", id) { return " java application "; }
+    if word(" java java-library application ", id) { return " java application test "; }
     if str_eq(id, "androidx.room") { return " room "; }
     if str_eq(id, "com.github.gmazzo.buildconfig") { return " buildConfig "; }
     if str_eq(id, "com.google.protobuf") { return " protobuf "; }
@@ -2538,6 +2538,11 @@ fn setting_head(sc: &gradle_syntax.Script, st: usize, h: &str, scope: &str, m: &
     let first = prop(lead(h));
     let p = prop(h);
     let wide = len(scope) == 0;
+    if wide && word(" lint lintOptions ", first) {
+        if h.contains(".") { setting_in(sc, st, rest(h), "lint", "", m, e); }
+        else { run(sc, body(sc, st), 60, "lint|", m, e); }
+        return true;
+    }
     if word(" externalNativeBuild packaging packagingOptions testOptions ", first) || (!wide && str_eq(first, "ndk")) || (wide && str_eq(first, "prefab")) {
         let group = if str_eq(first, "packagingOptions") { "packaging" } else { first };
         let at = if word(" packaging testOptions ", group) { "" } else { scope };
@@ -2613,6 +2618,21 @@ fn setting_in(sc: &gradle_syntax.Script, st: usize, h: &str, group: &str, scope:
     if nested {
         if h.contains(".") { setting_in(sc, st, rest(h), first, scope, m, e); }
         else { run(sc, body(sc, st), 60, cat(first, "|", scope), m, e); }
+        return;
+    }
+    if str_eq(group, "lint") {
+        // Only a lint run reads these, so a value that is not understood
+        // never keeps the module from being built.
+        if word(" disable enable checkOnly lintConfig baseline baselineFile ", p) {
+            let mut c = child(sc, st, 1);
+            while c != 0 {
+                let v = eval(sc, c, m, e);
+                if scalar(&v) { add_setting(m, scope, str_concat("lint.", p), v.s); }
+                let mut i: usize = 0;
+                while v.kind == 5 && i < v.items.len() { add_setting(m, scope, str_concat("lint.", p), v.items[i]); i += 1; }
+                c = if kind(sc, st) == 6 { sc.nodes[c].next } else { 0 };
+            }
+        }
         return;
     }
     if str_eq(group, "cmake") || str_eq(group, "ndkBuild") {

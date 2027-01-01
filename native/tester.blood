@@ -8,6 +8,7 @@ mod mem;
 mod json;
 mod test_scan;
 mod test_xml;
+mod scaffold;
 mod lint_run;
 
 fn len(s: &str) -> usize { str_len(s) as usize }
@@ -421,6 +422,7 @@ fn on_device(req: &str, plan: &str) {
     if len(w.error) > 0 || !w.code {
         trouble(if len(w.error) > 0 { w.error } else { cat("The device stopped the test run.\n", sys.tail(out, 4096), "") });
     }
+    else if w.start == 0 { note("No tests matched."); }
     event(cat("{\"t\":\"time\",\"ms\":", int_to_string((sys.now_ms() - begin) as i32), "}"));
 }
 
@@ -583,8 +585,9 @@ fn work() -> i32 {
     let req = sys.read(session("tests.request"), 1048576);
     if !sys.remove(session("tests.grant")) || !json.valid(req) { return 1; }
     if str_eq(json.get(req, "set"), "lint") {
-        let m = module_of(model(), json.get(req, "module"));
-        let error = if len(m) == 0 { "The project has no such module" } else { lint_run.check(req, m, module_dir(m), java()) };
+        let all = model();
+        let m = module_of(all, json.get(req, "module"));
+        let error = if len(m) == 0 { "The project has no such module" } else { lint_run.check(req, json.field(all, "modules"), m, module_dir(m), java()) };
         if len(error) > 0 { trouble(error); }
     } else { tests(req); }
     if !finished() { event("{\"t\":\"done\"}"); }

@@ -526,6 +526,7 @@ fn jdk() -> usize {
 fn admit(g: &mut Graph, m: &str) -> &str {
     let path = val(m, "path");
     let who = str_concat(path, ": ");
+    if str_eq(g.test, "lint") { return enlist(g, m); }
     let status = val(m, "status");
     if !str_eq(status, "native") {
         let why = json.unquote(json.at(json.field(m, "reasons"), 0));
@@ -592,7 +593,22 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         }
         i += 1;
     }
-    g.paths.push(path);
+    place(g, m, dir, name, kind, kotlin, space);
+    ""
+}
+
+// Lint only reads a module, so one that Studio cannot build is fine.
+fn enlist(g: &mut Graph, m: &str) -> &str {
+    let name = safe_name(val(m, "path"));
+    if len(name) == 0 { return str_concat(val(m, "path"), ": unsupported project path"); }
+    let plugins = json.field(m, "plugins");
+    let kind = if is_app(m) { 0 } else if json.is_object(json.field(m, "android")) { 1 } else { 2 };
+    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "");
+    ""
+}
+
+fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str) {
+    g.paths.push(val(m, "path"));
     g.dirs.push(dir);
     g.names.push(name);
     g.models.push(m);
@@ -611,7 +627,6 @@ fn admit(g: &mut Graph, m: &str) -> &str {
     g.abi.push("");
     g.built.push(false);
     g.kept.push(false);
-    ""
 }
 
 // The app and every module it reaches through project dependencies.
@@ -656,11 +671,12 @@ fn reach(g: &mut Graph, mods: &Vec<&str>) -> &str {
                         j += 1;
                     }
                     if found == mods.len() { return cat("project ", path, " is not in the settings"); }
-                    if has(&strings(json.field(mods[found], "plugins")), "com.android.application") {
-                        return cat("project ", path, " is a second application");
-                    }
+                    let second = is_app(mods[found]);
+                    // Device tests see the app they test like a library.
+                    if second && !str_eq(g.test, "android") { return cat("project ", path, " is a second application"); }
                     let error = admit(g, mods[found]);
                     if len(error) > 0 { return error; }
+                    if second { g.kinds[g.kinds.len() - 1] = 1; }
                 }
             }
             k += 1;
@@ -671,7 +687,7 @@ fn reach(g: &mut Graph, mods: &Vec<&str>) -> &str {
     if g.paths.len() > 90 { return "more than 90 modules need Gradle"; }
     let have = jdk();
     let mut i: usize = 0;
-    while i < g.paths.len() {
+    while i < g.paths.len() && !str_eq(g.test, "lint") {
         if have > 0 && number(g.jvm[i]) > have { return cat(g.paths[i], ": Java ", cat(g.jvm[i], " needs a newer JDK than Studio runs", "")); }
         i += 1;
     }
@@ -786,8 +802,11 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
     let key = cat(cat("plan-2\n", hash, "\n"), cat(forge_helper.stat_id(sys.join(sys.env("BS_BIN"), "deps")), "\n", cat(kotlin_version(), "\n", g.min)), "");
     let mark = sys.join(g.dir, "plan.key");
     let mut fresh = str_eq(sys.read(mark, 65536), key);
+    // Lint asks for the class path of one module. Only an APK needs DEX files.
+    let count = if str_eq(g.test, "lint") { 1 } else { g.paths.len() };
+    let dexed = len(g.test) == 0 || str_eq(g.test, "android");
     let mut i: usize = 0;
-    while fresh && i < g.paths.len() {
+    while fresh && i < count {
         if !sys.is_file(answer(&*g, i)) { fresh = false; }
         i += 1;
     }
@@ -805,11 +824,12 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
         let modules = request(&*g);
         let kotlin = if has_kotlin(&*g) { "true" } else { "false" };
         i = 0;
-        while i < g.paths.len() {
+        while i < count {
             let mut req = String.new();
             req.push_str(cat("{\"schema\":1,\"root\":", json.quote(g.paths[i]), ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}"));
             req.push_str(cat(",\"kotlin\":", kotlin, ""));
-            if i == 0 { req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, "")); }
+            if !dexed && g.kinds[0] == 2 { req.push_str(",\"jvm\":true"); }
+            if i == 0 && dexed { req.push_str(cat(",\"predex\":true,\"minSdk\":", g.min, "")); }
             req.push_str(cat(",\"modules\":{", modules, "}}"));
             let mut args = apk.command(sys.join(sys.env("BS_BIN"), "deps"));
             args.push("graph");
@@ -830,7 +850,7 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
     }
     g.plan = key;
     i = 0;
-    while i < g.paths.len() {
+    while i < count {
         let reply = sys.read(answer(&*g, i), 33554432);
         if i == 0 {
             g.runtime = strings(json.field(reply, "runtime"));
@@ -1991,7 +2011,21 @@ fn tested(root: &str, path: &str) -> Tested {
 
 // Compiles the local tests of a module and everything they run with. The
 // answer names the directories and libraries of the class path.
-pub fn unit(root: &str, path: &str) -> &str {
+pub fn unit(root: &str, path: &str) -> &str { tests_of(root, path, false) }
+
+// The version in the name of junit-platform-engine-1.10.2.jar, or "".
+fn platform_engine(jars: &Vec<&str>) -> &str {
+    let word = "/junit-platform-engine-";
+    let mut i: usize = 0;
+    while i < jars.len() {
+        let at = find(jars[i], 0, word);
+        if at < len(jars[i]) && jars[i].ends_with(".jar") { return sys.slice(jars[i], at + len(word), len(jars[i]) - 4); }
+        i += 1;
+    }
+    ""
+}
+
+fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let start = sys.now_ms();
     let t = tested(root, path);
     if len(t.error) > 0 { return refused(t.error); }
@@ -2005,7 +2039,14 @@ pub fn unit(root: &str, path: &str) -> &str {
     if len(first) > 0 { return refused(first); }
     // The tests are a module that depends on the one they test.
     let here = str_concat(path, ":unitTest");
-    let model = cat(cat("{\"path\":", json.quote(here), ",\"dependencies\":"), test_deps(t.model, "test"), "}");
+    let engine = sys.join(dir, "engine");
+    let known = sys.read(engine, 64);
+    let mut needs = test_deps(t.model, "test");
+    if len(known) > 0 {
+        needs = cat(sys.slice(needs, 0, len(needs) - 1), ",{\"configuration\":\"runtimeOnly\",\"kind\":\"module\",\"group\":\"org.junit.platform\",\"name\":\"junit-platform-launcher\",\"version\":",
+            cat(json.quote(known), "}]", ""));
+    }
+    let model = cat(cat("{\"path\":", json.quote(here), ",\"dependencies\":"), needs, "}");
     g.paths.push(here);
     g.dirs.push(g.dirs[0]);
     g.names.push(str_concat(g.names[0], "--unitTest"));
@@ -2034,6 +2075,14 @@ pub fn unit(root: &str, path: &str) -> &str {
     g.top = 1;
     let reply = sys.read(answer(&g, 1), 33554432);
     g.runtime = strings(json.field(reply, "runtime"));
+    // Gradle adds the launcher that belongs to the engines of JUnit 5.
+    let now = platform_engine(&g.runtime);
+    if !str_eq(now, known) {
+        let saved = sys.write(engine, now) && sys.remove(sys.join(dir, "plan.key"));
+        sys.unlock(lock);
+        if !saved || again { return refused("Cannot settle the version of the JUnit platform"); }
+        return tests_of(root, path, true);
+    }
     g.tools = tools();
     let broken = snapshot(&mut g);
     if len(broken) > 0 { sys.unlock(lock); return refused(broken); }
@@ -2209,7 +2258,64 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let mut out = String.new();
     out.push_str(cat("{\"ok\":true,\"apk\":", json.quote(tested_apk), cat(",\"testApk\":", json.quote(output), ",\"package\":")));
     out.push_str(cat(json.quote(target), ",\"testPackage\":", cat(json.quote(id), ",\"runner\":", json.quote(runner))));
+    out.push_str(",\"arguments\":[");
+    let rows = items(json.field(android, "settings"));
+    let mut count: usize = 0;
+    i = 0;
+    while i < rows.len() {
+        let key = val(rows[i], "key");
+        if key.starts_with("testArgument.") {
+            if count > 0 { out.push_str(","); }
+            count += 1;
+            out.push_str(cat("{\"key\":", json.quote(sys.slice(key, 13, len(key))), cat(",\"value\":", json.quote(val(rows[i], "value")), "}")));
+        }
+        i += 1;
+    }
+    out.push_str("]");
     out.push_str(cat(",\"log\":", json.quote(str_concat(log, json.get(built.result, "log"))), "}"));
+    out.as_str()
+}
+
+// The compile class path, libraries and projects of a module for Android Lint.
+pub fn lint(root: &str, path: &str) -> &str {
+    let t = tested(root, path);
+    if len(t.error) > 0 { return refused(t.error); }
+    let dir = sys.join(sys.join(t.dir, "lint"), safe_name(path));
+    if !sys.mkdirs(dir) { return refused("No build state directory."); }
+    let mut g = graph(root, dir);
+    g.test = "lint";
+    g.min = min_of(&t.mods, t.model);
+    let first = admit(&mut g, t.model);
+    if len(first) > 0 { return refused(first); }
+    let far = reach(&mut g, &t.mods);
+    if len(far) > 0 { return refused(far); }
+    let lock = sys.lock(sys.join(dir, "lock"), true, true);
+    let mut log = String.new();
+    let failed = resolve(&mut g, t.hash, &mut log);
+    sys.unlock(lock);
+    if len(failed) > 0 { return refused(failed); }
+    let parts = items(json.field(sys.read(answer(&g, 0), 33554432), "components"));
+    let mut out = String.new();
+    out.push_str(cat("{\"ok\":true,\"classpath\":", array(&split(g.libs[0], ":")), ",\"aars\":["));
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let home = val(json.field(parts[i], "aar"), "dir");
+        if len(home) > 0 {
+            if count > 0 { out.push_str(","); }
+            count += 1;
+            out.push_str(cat("{\"file\":", json.quote(val(parts[i], "file")), cat(",\"dir\":", json.quote(home), "}")));
+        }
+        i += 1;
+    }
+    out.push_str("],\"modules\":[");
+    i = 1;
+    while i < g.paths.len() {
+        if i > 1 { out.push_str(","); }
+        out.push_str(cat("{\"path\":", json.quote(g.paths[i]), cat(",\"dir\":", json.quote(g.dirs[i]), cat(",\"android\":", if g.kinds[i] < 2 { "true" } else { "false" }, "}"))));
+        i += 1;
+    }
+    out.push_str("]}");
     out.as_str()
 }
 

@@ -3,7 +3,7 @@
 // shows before the first run and where a double click goes.
 fn word(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128 }
 
-fn files(dir: &str, out: &mut Vec<&str>, depth: i32) {
+pub fn files(dir: &str, out: &mut Vec<&str>, depth: i32) {
     if depth > 40 || out.len() > 20000 || sys.is_link(dir) { return; }
     let names = sys.list(dir);
     let mut i: usize = 0;
@@ -97,7 +97,8 @@ fn scan(p: *mut u8, n: usize, out: &mut mem.Buf) -> usize {
                 names.pop(); depths.pop(); lines.pop(); tests.pop(); old.pop();
             }
             if depth > 0 { depth -= 1; }
-            marked = false;
+            // @ValueSource(ints = {1, 2}) still belongs to the test after it.
+            if round == 0 { marked = false; }
             i += 1;
             continue;
         }
