@@ -117,11 +117,12 @@ Nas inicializações a frio, redefinimos o perfil ou o cache do IDE e preservamo
 
 ## Compilar e testar o Studio
 
-No Linux x86-64, instale Git, Node.js 22.12+, npm, Clang e LLVM 18, GNU coreutils, awk, um vinculador e as ferramentas de compilação padrão. Use um ambiente gráfico com as bibliotecas do Electron e suporte ao sandbox do Chromium. A compilação baixa a [versão fixada da cadeia de ferramentas do Blood][blood], a menos que `BLOOD_ROOT` aponte para uma cópia local dessa revisão.
+No Linux x86-64, instale Git, Node.js 22.12+, npm, Clang e LLVM 18, GNU coreutils, awk, um vinculador e as ferramentas de compilação padrão. Use um ambiente gráfico com as bibliotecas do Electron e suporte ao sandbox do Chromium. A compilação baixa a [versão fixada da cadeia de ferramentas do Anomaly Blood 0.0.30][blood], a menos que `ANOMALY_BLOOD_ROOT` aponte para uma cópia local dessa revisão.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ O Bloodroid Studio é licenciado sob a [Apache License 2.0][license]. Os pacotes
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

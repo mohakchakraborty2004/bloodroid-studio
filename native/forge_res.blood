@@ -167,7 +167,7 @@ fn compile(dir: str, files: [str], crunch: bool, mut log: str) -> Vec<str> needs
         let file = files[i]
         let key = "${hashes[i]}-${bs.forge_helper.hash16("$tool$flags$file")}"
         let flat = flat_in("$dir/f/$key")
-        links.push("f/$key/$flat")
+        links.push(bs.sys.join("f/$key", flat))
         if flat.len() > 0 { continue }
         if work.len() == 0 {
             work = bs.apk.temp(dir)
@@ -192,16 +192,16 @@ fn compile(dir: str, files: [str], crunch: bool, mut log: str) -> Vec<str> needs
         let result = bs.sys.run_tail([aapt2(), "daemon"], work, script, 600000, 30000)
         // A concurrent build may have stored the same file first.
         for k in 0..pending.len() {
-            if flat_in("$work/$k").len() > 0 { bs.sys.rename("$work/$k", bs.sys.join(dir, bs.sys.parent(links[pending[k]]))) }
+            if flat_in("$work/$k").len() > 0 { bs.sys.rename("$work/$k", bs.sys.join(dir, links[pending[k]])) }
         }
         bs.apk.cleanup(work)
         for i in pending {
-            let flat = flat_in(bs.sys.join(dir, bs.sys.parent(links[i])))
+            let flat = flat_in(bs.sys.join(dir, links[i]))
             if flat.len() == 0 {
                 let detail = diagnostics(result.err)
                 fail bs.apk.Refused { why: if detail.len() > 0 { "aapt2 compile failed\n$detail" } else { "aapt2 compile failed for ${files[i]}" } }
             }
-            links[i].push(flat)
+            links[i].push("/$flat")
         }
     }
     log.push("Resources compiled. ${pending.len()} of ${files.len()} files changed.\n")

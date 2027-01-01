@@ -123,13 +123,14 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 ## بناء Studio واختباره
 
-على Linux x86-64، ثبّت Git و<span dir="ltr">Node.js 22.12+</span> وnpm وClang وLLVM 18 وGNU coreutils وawk وأداة ربط وأدوات البناء القياسية. استخدم بيئة سطح مكتب رسومية تتوفر فيها مكتبات Electron وتدعم عزل Chromium. تجلب عملية البناء [الإصدار المحدّد من سلسلة أدوات Blood][blood] ما لم يُشِر `BLOOD_ROOT` إلى نسخة محلية من ذلك الإصدار.
+على Linux x86-64، ثبّت Git و<span dir="ltr">Node.js 22.12+</span> وnpm وClang وLLVM 18 وGNU coreutils وawk وأداة ربط وأدوات البناء القياسية. استخدم بيئة سطح مكتب رسومية تتوفر فيها مكتبات Electron وتدعم عزل Chromium. تجلب عملية البناء [الإصدار المحدّد من سلسلة أدوات Anomaly Blood 0.0.30][blood] ما لم يُشِر `ANOMALY_BLOOD_ROOT` إلى نسخة محلية من ذلك الإصدار.
 
 <div dir="ltr">
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -171,7 +172,7 @@ Bloodroid Studio مرخَّص بموجب [Apache License 2.0][license]. تتضم
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
