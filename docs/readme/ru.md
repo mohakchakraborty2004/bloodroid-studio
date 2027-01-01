@@ -1,27 +1,67 @@
 # <img src="../../web/mark.svg" width="32" alt=""> Bloodroid Studio
 
+Built with [orchestrator.inc](https://orchestrator.inc)
+
 **Русский** · [English][en] · **[Все языки (21)][languages]**
 
 Bloodroid Studio — настольная среда разработки приложений для Android. Интерфейс на Electron работает в песочнице и взаимодействует с нативной частью IDE, написанной на Blood.
 
 Даже без подключения к интернету и без Android SDK можно редактировать код на Java, Kotlin и XML, искать текст в несохранённых изменениях, изучать сообщения диагностики и просматривать макеты.
 
+**Поддержите проект** · [Buy Me a Coffee][coffee] · [Присоединяйтесь к нам в Discord][discord]
+
 ## Загрузки
 
 | Платформа | Скачать | Установка |
 | --- | --- | --- |
-| Ubuntu 24.04 · amd64 · **0.3.1** | [`bloodroid-studio_0.3.1_amd64.deb`][ubuntu]<br>95.6 MiB | Откройте пакет в [App Center][install]. Ubuntu установит инструменты для сборки стартового проекта на Java без подключения к интернету. |
-| macOS 13+ · Apple Silicon · **0.3.1** | [`Bloodroid-Studio-0.3.1-arm64.tar.xz`][mac-arm]<br>80.2 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
-| macOS 13+ · Intel · **0.3.1** | [`Bloodroid-Studio-0.3.1-x64.tar.xz`][mac-intel]<br>89.0 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
+| Ubuntu 24.04 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Откройте пакет в [App Center][install]. Ubuntu установит инструменты для сборки стартового проекта на Java без подключения к интернету. |
+| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
+| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Распакуйте архив и перетащите **Bloodroid Studio.app** в папку Applications. |
 | Windows · x64 · Портативная версия · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Распакуйте весь архив в локальную папку с коротким путём из символов ASCII, например `C:\Bloodroid`. В путях к проектам тоже используйте только символы ASCII. Запустите `Bloodroid Studio.exe`. |
 
-[SHA256SUMS · 0.3.1][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Исходный код (0.3.1 tar.gz)][source]
+[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Исходный код (0.3.2 tar.gz)][source]
 
-Обновляйте вручную через [GitHub Releases][releases]. Версия 0.3.1 для Ubuntu и macOS поддерживает повторное использование проверенных этапов сборки, трансляцию экрана устройства, улучшенное развёртывание, навигацию по коду, предпросмотр Compose и локальные коммиты Git. Терминал Bash доступен только в Linux. Windows остаётся на версии 0.2.0, пока её сборка не будет поддерживать новый движок больших проектов.
+Обновляйте вручную через [GitHub Releases][releases]. Версия 0.3.2 для Ubuntu и macOS поддерживает повторное использование проверенных этапов сборки, трансляцию экрана устройства, улучшенное развёртывание, навигацию по коду, предпросмотр Compose и локальные коммиты Git. Терминал Bash доступен только в Linux. Windows остаётся на версии 0.2.0, пока её сборка не будет поддерживать новый движок больших проектов.
 
 **Предварительные сборки.** [Приложения для macOS][mac] имеют подпись ad hoc без нотарификации Apple. Gatekeeper может заблокировать их запуск. Сборка для Windows не подписана и проверена только в Wine. Запускайте лишь те сборки, которым доверяете.
 
 ![Редактирование XML-макета Orbit с предварительным просмотром изменений в реальном времени на соседней панели][workspace]
+
+## Более быстрые сборки · Bloodroid Studio 0.3.2
+
+В версии 0.3.2 приложения на Kotlin и Java собираются быстрее. Kotlin компилируется инкрементально в короткоживущем помощнике сборки, который завершается вместе со сборкой, ресурсы связываются с помощью aapt2, файлы сборки Gradle читаются нативно, а приложения из нескольких модулей собираются без Gradle.
+
+| Измерение | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Приложение на Kotlin: пересборка после правки кода | 5.43 s | 4.03 s |
+| Приложение на Kotlin: чистая сборка | 5.41 s | 4.32 s |
+| Приложение Kotlin: первая сборка | 9.21 s | 8.39 s |
+| Приложение Kotlin: первая сборка без архива классов компилятора | 9.21 s | 9.89 s |
+| Приложение на Java: пересборка после правки кода | 1.37 s | 1.16 s |
+| Приложение на Kotlin: пересборка после правки XML | 914 ms | 403 ms |
+| Сборка без изменений | 99 ms | 13 ms |
+| Пик памяти инструментов сборки (правка Kotlin) | 270 MiB | 246 MiB |
+| Память в простое с открытым проектом | 238.5 MiB | 238.7 MiB |
+| Инструменты сборки, остающиеся в памяти после сборки | Нет | Нет |
+
+Те же сборки с ограничением в 2 ядра процессора и 4 GiB памяти:
+
+| Измерение | 0.3.1 | 0.3.2 |
+| --- | ---: | ---: |
+| Приложение на Kotlin: пересборка после правки кода | 5.72 s | 4.03 s |
+| Приложение на Kotlin: чистая сборка | 5.78 s | 4.38 s |
+| Приложение Kotlin: первая сборка | 10.40 s | 9.20 s |
+| Приложение Kotlin: первая сборка без архива классов компилятора | 10.40 s | 10.59 s |
+| Приложение на Java: пересборка после правки кода | 1.42 s | 1.23 s |
+| Приложение на Kotlin: пересборка после правки XML | 904 ms | 405 ms |
+| Сборка без изменений | 97 ms | 13 ms |
+| Пик памяти инструментов сборки (правка Kotlin) | 284 MiB | 245 MiB |
+| Память в простое с открытым проектом | 238.9 MiB | 239.5 MiB |
+| Инструменты сборки, остающиеся в памяти после сборки | Нет | Нет |
+
+Средние значения по пяти чередующимся раундам на одной четырёхъядерной виртуальной машине Linux, на сгенерированных примерах приложений. Windows 0.2.0 не содержит этих изменений. [Методика и результаты][perf] · 2027-01-01
+
+Также новое: панель Logcat в реальном времени, нативный отладчик для Kotlin и Java и развёртывание, которое проверяет, что установлено, и устанавливает только один раз.
 
 ## Большие проекты · Bloodroid Studio 0.3.1
 
@@ -92,6 +132,10 @@ npm run test:desktop
 
 [Требования для запуска тестов][tests] · [Архитектура и упаковка настольного приложения][desktop] · [Нативный маршрутизатор][router]
 
+## Лицензия
+
+Bloodroid Studio распространяется по лицензии [Apache License 2.0][license]. Пакеты содержат [уведомления о сторонних компонентах][notices]. Хотите помочь? Прочитайте [руководство для участников][contributing].
+
 [en]: ../../README.md
 [languages]: ../languages.md
 [install]: ../installer.md
@@ -112,11 +156,16 @@ npm run test:desktop
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio_0.3.1_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/Bloodroid-Studio-0.3.1-x64.tar.xz
+[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
+[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
+[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
 [windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.1/bloodroid-studio-0.3.1-source.tar.gz
+[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
+[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
 [win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
+[coffee]: https://buymeacoffee.com/cmohak2004z
+[discord]: https://discord.gg/nXWTCq6Fkk
+[license]: ../../LICENSE
+[notices]: ../../THIRD_PARTY_NOTICES.md
+[contributing]: ../../CONTRIBUTING.md
