@@ -41,8 +41,8 @@ pub fn number(text: str) -> u64 {
 pub fn heap(bytes: u64, asked: u64, free: u64) -> u64 {
     if asked >= 256 { return asked }
     let want = 384 + bytes / 1048576 * 17
-    // With 1200 MiB the process stays under 1.4 GiB. Less when less is free.
-    let top = if free >= 1456 { 1200 } else if free < 768 { 512 } else { free - 256 }
+    // Reserve room for the Studio window, builder and native JVM allocations.
+    let top = if free >= 1256 { 1000 } else if free < 768 { 512 } else { free - 256 }
     std.num.clamp(want, 512, std.num.max(top, 512))
 }
 

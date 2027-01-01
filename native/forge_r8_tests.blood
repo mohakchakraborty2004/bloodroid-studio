@@ -11,11 +11,12 @@ test "the heap follows the size of the code within what is free" {
     // A small app, the largest, and a computer with little memory.
     assert heap(3 * 1048576, 0, 8000) == 512
     assert heap(30 * 1048576, 0, 8000) == 894
-    assert heap(90 * 1048576, 0, 8000) == 1200
-    assert heap(90 * 1048576, 0, 1300) == 1044
+    assert heap(90 * 1048576, 0, 8000) == 1000
+    assert heap(90 * 1048576, 0, 1300) == 1000
+    assert heap(90 * 1048576, 0, 1200) == 944
     assert heap(90 * 1048576, 0, 600) == 512
     assert heap(90 * 1048576, 1500, 600) == 1500
-    assert heap(90 * 1048576, 100, 8000) == 1200
+    assert heap(90 * 1048576, 100, 8000) == 1000
     assert more(894, 8000) is .Some(1117)
     assert more(1200, 1700) is .None
 }

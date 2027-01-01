@@ -27,6 +27,7 @@ pub struct Options {
     pub unpack: bool = true
     pub predex: bool = false
     pub signatures: bool = false
+    pub licenses: bool = false
     pub min_sdk: u64 = 24
     pub consistent: bool = true
     pub forced: Vec<(u64, u64, u64)> = []
@@ -170,6 +171,7 @@ pub fn read(mut w: bs.deps_data.World, doc: str, project_root: str) -> Options n
     }
     variant(mut w, mut o, doc, bs.deps_module.top(b, top, "variant"))
     if starts(b, bs.deps_module.top(b, top, "unpack"), 'f') { o.unpack = false }
+    if starts(b, bs.deps_module.top(b, top, "licenses"), 't') { o.licenses = true }
     if starts(b, bs.deps_module.top(b, top, "predex"), 't') { o.predex = true }
     if starts(b, bs.deps_module.top(b, top, "signatures"), 't') { o.signatures = true }
     if starts(b, bs.deps_module.top(b, top, "offline"), 't') { w.offline = true }

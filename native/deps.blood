@@ -434,6 +434,10 @@ fn nodes(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Answer, m
             bs.mem.put(mut a.out,",\"variant\":")
             text(mut a.out,bs.deps_data.text(w,w.components[c].variant))
         }
+        if (bits & 1) != 0 && w.components[c].pom != 0 {
+            bs.mem.put(mut a.out,",\"pom\":")
+            text(mut a.out,bs.deps_data.text(w,w.components[c].pom))
+        }
         if library && a.fetch {
             let file = bs.deps_fetch.local(w,w.components[c].dir,w.components[c].file,"")
             let digest = bs.sys.read("${file}.sha256",65)
@@ -457,6 +461,7 @@ fn nodes(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Answer, m
                 part(mut a.out,dir,"res","res",true)
                 part(mut a.out,dir,"rtxt","R.txt",false)
                 part(mut a.out,dir,"proguard","proguard.txt",false)
+                part(mut a.out,dir,"profile","baseline-prof.txt",false)
                 part(mut a.out,dir,"jni","jni",true)
                 part(mut a.out,dir,"assets","assets",true)
                 bs.mem.put(mut a.out,",\"jars\":[")
@@ -509,6 +514,7 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
             return refused(mut w)
         }
     }
+    if fetch && options.licenses && !bs.deps_graph.poms(mut w, runtime) { return refused(mut w) }
     if !bs.deps_fetch.verify(mut w) { return refused(mut w) }
     let verified = bs.sys.now_ms()
     let unpacked = bs.deps_aar.aars()
