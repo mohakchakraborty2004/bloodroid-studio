@@ -161,6 +161,23 @@ the counts `native` and `unread`, and the first reason. Source sets list
 only directories that differ from the defaults. A Kotlin project whose compile
 tasks set their own target also has `kotlin.compileTaskJvmTarget`.
 
+`android.agp` is the version of the Android plugin. `android.options` lists
+what release builds need beyond these values, in the order the build files
+set them: rule files, placeholders, fallbacks, resource configurations and
+the signing configuration a build type or flavor names. Each entry has a
+`scope` (`defaultConfig`, `flavor:free`, `buildType:release`, `variants`), a
+`name`, an `op` (`=` starts over, `+` adds, `?` could not be read), a `key`
+for maps and a `value`. An entry that could not be read stops only the builds that need it.
+
+The answer has `variants`: the app module, its default variant and each
+variant with its build type, flavors, and whether it is debuggable and
+minified. See [Release builds](release-builds.md).
+
+Signing settings are not in the model or its cache, because they can hold
+passwords. The builder asks for them with `build/model signing` when it
+signs. That reads the build files again and answers over a pipe. The router
+does not offer the operation.
+
 Router operation: `model` returns the summary and per-project status. It runs
 nothing of the project and needs no trust.
 
