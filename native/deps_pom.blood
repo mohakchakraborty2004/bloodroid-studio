@@ -347,7 +347,7 @@ pub fn load(mut w: bs.deps_data.World, mut ps: Poms, c: u64) -> bool needs { bs.
             if docs.len() == 0 {
                 let dir = bs.deps_fetch.rel_dir(mut w, group, name, version)
                 let file = bs.deps_fetch.file_name(mut w, name, version, ".pom")
-                reason = if bs.deps_fetch.have(mut w, dir, file) == .Yes { "invalid POM" } else { "not found in Google Maven or Maven Central" }
+                reason = if bs.deps_fetch.have(mut w, dir, file) == .Yes { "invalid POM" } else { "not found in ${bs.deps_fetch.repositories(w)}" }
             }
             bs.deps_data.component_error(mut w, c, reason)
             return true

@@ -61,6 +61,8 @@ pub struct World {
     pub offline: bool
     pub kotlin: bool = true
     pub jvm: bool = false
+    pub jitpack: bool = false
+    pub mozilla: bool = false
     pub deadline: i64
     pub rows: Vec<Row> = []
     // Exclusion sets: sorted (group, name) pairs where either side can be

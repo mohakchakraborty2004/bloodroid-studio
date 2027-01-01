@@ -350,7 +350,7 @@ pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } 
         if bs.deps_data.failed(w) { return false }
         let it = w.components[c]
         if bs.deps_fetch.have(mut w, it.dir, it.file) != .Yes {
-            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in Google Maven or Maven Central")
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in ${bs.deps_fetch.repositories(w)}")
             return false
         }
         if it.sha != 0 && bs.sys.read(bs.deps_fetch.local(w, it.dir, it.file, ".sha256"), 65) != bs.deps_data.text(w, it.sha) {
