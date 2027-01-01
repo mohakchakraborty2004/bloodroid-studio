@@ -124,16 +124,59 @@ fn project_dir(sc: &gradle_syntax.Script, st: usize, e: &mut gradle_model.Env, s
 }
 
 fn harmless_settings_plugin(id: &str) -> bool {
-    id.starts_with("org.gradle.toolchains.") || id.starts_with("com.gradle.") || id.ends_with(".ben-manes.versions") || str_eq(id, "org.gradle.toolchains.foojay-resolver-convention")
+    id.starts_with("org.gradle.toolchains.") || id.starts_with("com.gradle.") || str_eq(id, "org.gradle.toolchains.foojay-resolver") ||
+        str_eq(id, "com.autonomousapps.build-health") || str_eq(id, "org.jetbrains.kotlinx.kover.aggregation") || id.ends_with(".ben-manes.versions") || str_eq(id, "org.gradle.toolchains.foojay-resolver-convention")
 }
 
-fn settings(sc: &gradle_syntax.Script, e: &mut gradle_model.Env, s: &mut gradle_model.Mod) {
-    let mut st = sc.nodes[1].first;
+fn strings(sc: &gradle_syntax.Script, n: usize, out: &mut Vec<&str>) {
+    if n == 0 { return; }
+    if sc.nodes[n].kind == 2 { out.push(gradle_syntax.text(sc, n)); }
+    let mut c = sc.nodes[n].first;
+    while c != 0 {
+        strings(sc, c, out);
+        c = sc.nodes[c].next;
+    }
+}
+
+// includeBuild("x") { dependencySubstitution { substitute(module("g:a")).using(project(":p")) } }
+fn substitutions(sc: &gradle_syntax.Script, block: usize, build: &str, e: &mut gradle_model.Env, s: &mut gradle_model.Mod) {
+    let mut st = if block != 0 { sc.nodes[block].first } else { 0 };
+    while st != 0 {
+        if sc.nodes[st].kind == 16 {
+            let t = gradle_model.truth_of(&gradle_model.eval(sc, gradle_model.child(sc, st, 0), s, e));
+            if t < 0 { global(e, sc, st, cat("settings script condition cannot be evaluated: `", gradle_syntax.snippet(sc, gradle_model.child(sc, st, 0)), "`")); }
+            else { substitutions(sc, gradle_model.child(sc, st, if t == 1 { 1 } else { 2 }), build, e, s); }
+        } else if str_eq(gradle_model.head(sc, st), "dependencySubstitution") { substitutions(sc, gradle_model.body(sc, st), build, e, s); }
+        else if str_eq(gradle_model.leftmost(sc, st), "substitute") {
+            let mut found: Vec<&str> = Vec.new();
+            strings(sc, st, &mut found);
+            if found.len() == 2 { e.subs.push(cat(cat(build, "|", found[0]), "|", found[1])); }
+            else { global(e, sc, st, cat("dependency substitution is not understood: `", gradle_syntax.snippet(sc, st), "`")); }
+        }
+        st = sc.nodes[st].next;
+    }
+}
+
+fn included(sc: &gradle_syntax.Script, st: usize, e: &mut gradle_model.Env, s: &mut gradle_model.Mod) {
+    let v = gradle_model.eval(sc, gradle_model.arg(sc, st, 0), s, e);
+    if !gradle_model.scalar(&v) { global(e, sc, st, "included build is chosen by code"); return; }
+    let dir = gradle_model.normalize(sys.join(e.root, v.s), e.root);
+    gradle_model.unique(&mut e.builds, dir);
+    substitutions(sc, gradle_model.body(sc, st), dir, e, s);
+}
+
+fn settings(sc: &gradle_syntax.Script, block: usize, e: &mut gradle_model.Env, s: &mut gradle_model.Mod) {
+    let mut st = if block != 0 { sc.nodes[block].first } else { 0 };
     while st != 0 {
         let k = sc.nodes[st].kind;
         let h = if k == 6 || k == 10 { gradle_model.head(sc, st) } else { "" };
         let inner = gradle_model.body(sc, st);
-        if k == 13 {
+        if k == 16 {
+            let t = gradle_model.truth_of(&gradle_model.eval(sc, gradle_model.child(sc, st, 0), s, e));
+            if t < 0 { global(e, sc, st, cat("settings script condition cannot be evaluated: `", gradle_syntax.snippet(sc, gradle_model.child(sc, st, 0)), "`")); }
+            else { settings(sc, gradle_model.child(sc, st, if t == 1 { 1 } else { 2 }), e, s); }
+        } else if k == 17 || k == 18 || k == 26 {
+        } else if k == 13 {
             let t = gradle_syntax.text(sc, st);
             if !t.starts_with("fun ") && !t.starts_with("def ") { global(e, sc, st, cat("settings script runs code: `", gradle_syntax.snippet(sc, st), "`")); }
         } else if k == 11 {
@@ -142,11 +185,7 @@ fn settings(sc: &gradle_syntax.Script, e: &mut gradle_model.Env, s: &mut gradle_
         } else if str_eq(h, "pluginManagement") && inner != 0 {
             let mut s2 = sc.nodes[inner].first;
             while s2 != 0 {
-                if str_eq(gradle_model.head(sc, s2), "includeBuild") {
-                    let v = gradle_model.eval(sc, gradle_model.arg(sc, s2, 0), s, e);
-                    if gradle_model.scalar(&v) { gradle_model.unique(&mut e.builds, gradle_model.normalize(sys.join(e.root, v.s), e.root)); }
-                    else { global(e, sc, s2, "included build is chosen by code"); }
-                }
+                if str_eq(gradle_model.head(sc, s2), "includeBuild") { included(sc, s2, e, s); }
                 s2 = sc.nodes[s2].next;
             }
         } else if str_eq(h, "dependencyResolutionManagement") && inner != 0 {
@@ -160,7 +199,7 @@ fn settings(sc: &gradle_syntax.Script, e: &mut gradle_model.Env, s: &mut gradle_
             while s2 != 0 {
                 let mut id = first_text(sc, s2);
                 if len(id) == 0 { id = gradle_model.leftmost(sc, s2); }
-                if !harmless_settings_plugin(id) { global(e, sc, s2, cat("settings plugin '", id, "' is not understood by the native reader")); }
+                if !harmless_settings_plugin(id) { global(e, sc, s2, cat("settings plugin '", id, "' is not supported: Bloodroid has no native build for it")); }
                 s2 = sc.nodes[s2].next;
             }
         } else if str_eq(h, "include") && k == 6 {
@@ -174,17 +213,14 @@ fn settings(sc: &gradle_syntax.Script, e: &mut gradle_model.Env, s: &mut gradle_
                 } else { global(e, sc, st, cat("included projects are computed: `", gradle_syntax.snippet(sc, st), "`")); }
                 c = sc.nodes[c].next;
             }
-        } else if str_eq(h, "includeBuild") && k == 6 {
-            let v = gradle_model.eval(sc, gradle_model.arg(sc, st, 0), s, e);
-            if gradle_model.scalar(&v) { gradle_model.unique(&mut e.builds, gradle_model.normalize(sys.join(e.root, v.s), e.root)); }
-            else { global(e, sc, st, "included build is chosen by code"); }
-        } else if str_eq(h, "rootProject.name") && k == 10 {
+        } else if str_eq(h, "includeBuild") && k == 6 { included(sc, st, e, s); }
+        else if str_eq(h, "rootProject.name") && k == 10 {
             let v = gradle_model.eval(sc, gradle_model.child(sc, st, 1), s, e);
             if gradle_model.scalar(&v) { e.name = v.s; }
         } else if str_eq(h, "enableFeaturePreview") {
             if str_eq(first_text(sc, st), "TYPESAFE_PROJECT_ACCESSORS") { e.accessors = true; }
         } else if project_dir(sc, st, e, s) {
-        } else if !gradle_model.word(" check require develocity gradleEnterprise buildCache toolchainManagement buildscript pluginManagement dependencyResolutionManagement ", h) {
+        } else if !gradle_model.word(" check require develocity gradleEnterprise buildCache toolchainManagement buildscript pluginManagement dependencyResolutionManagement println logger apply ", gradle_model.lead(if len(h) > 0 { h } else { gradle_model.leftmost(sc, st) })) {
             global(e, sc, st, cat("settings script is not declarative: `", gradle_syntax.snippet(sc, st), "`"));
         }
         st = sc.nodes[st].next;
@@ -260,8 +296,9 @@ fn declared_ids(e: &mut gradle_model.Env, text: &str, from: &str) {
     }
 }
 
-// Build logic is hashed, never read as a model: any change invalidates the cache.
-fn build_logic(e: &mut gradle_model.Env, dir: &str, from: &str, depth: i32, budget: &mut Vec<usize>) {
+// Every file of the build logic is an input of the model. Its Kotlin and
+// Groovy sources are read for the plugins and functions they declare.
+fn build_logic(e: &mut gradle_model.Env, dir: &str, from: &str, depth: i32, budget: &mut Vec<usize>, ids: &mut Vec<&str>, classes: &mut Vec<&str>) {
     let full = sys.join(e.root, dir);
     if depth > 10 || sys.is_link(full) || !sys.is_dir(full) { return; }
     e.inputs.push(str_concat(dir, "/"));
@@ -276,7 +313,7 @@ fn build_logic(e: &mut gradle_model.Env, dir: &str, from: &str, depth: i32, budg
         i += 1;
         if sys.is_link(path) { continue; }
         if sys.is_dir(path) {
-            if !skipped(name) { build_logic(e, rel, from, depth + 1, budget); }
+            if !skipped(name) { build_logic(e, rel, from, depth + 1, budget, ids, classes); }
             continue;
         }
         if budget[0] == 0 { continue; }
@@ -289,9 +326,32 @@ fn build_logic(e: &mut gradle_model.Env, dir: &str, from: &str, depth: i32, budg
                     e.conv.push(sys.slice(name, 0, end));
                     e.conv_from.push(from);
                 }
-            } else { declared_ids(e, text, from); }
-        }
+                gradle_logic.source(e, rel, text);
+            } else {
+                declared_ids(e, text, from);
+                gradle_logic.declared(e, rel, text, ids, classes);
+            }
+        } else if rel.contains("/src/main/") && (name.ends_with(".kt") || name.ends_with(".kts") || name.ends_with(".groovy")) {
+            gradle_logic.source(e, rel, text);
+        } else if rel.contains("/META-INF/gradle-plugins/") { gradle_logic.descriptor(rel, text, ids, classes); }
     }
+}
+
+// An included build is build logic when it builds Gradle plugins. Others,
+// such as a library that replaces a published module, are projects to build.
+fn logic_build(e: &mut gradle_model.Env, dir: &str) -> bool {
+    if str_eq(dir, "buildSrc") { return true; }
+    let mut names = sys.list(sys.join(e.root, dir));
+    names.push("");
+    let mut i: usize = 0;
+    while i < names.len() {
+        let sub = if len(names[i]) > 0 { sys.join(dir, names[i]) } else { dir };
+        let mut t = sys.read(sys.join(sys.join(e.root, sub), "build.gradle.kts"), 262144);
+        if len(t) == 0 { t = sys.read(sys.join(sys.join(e.root, sub), "build.gradle"), 262144); }
+        if t.contains("kotlin-dsl") || t.contains("gradlePlugin") || t.contains("java-gradle-plugin") || t.contains("groovy-gradle-plugin") { return true; }
+        i += 1;
+    }
+    false
 }
 
 fn build_file(e: &mut gradle_model.Env, dir: &str, custom: &str) -> &str {
@@ -325,7 +385,10 @@ fn shared(sc: &gradle_syntax.Script, all: bool, m: &mut gradle_model.Mod, e: &mu
 pub fn load(root: &str) -> Project {
     let mut e = gradle_model.Env { root: root, pk: Vec.new(), pv: Vec.new(), xk: Vec.new(), xv: Vec.new(), cats: Vec.new(),
         paths: Vec.new(), dirs: Vec.new(), files: Vec.new(), accessors: false, builds: Vec.new(), conv: Vec.new(),
-        conv_from: Vec.new(), inputs: Vec.new(), texts: Vec.new(), global: Vec.new(), name: "" };
+        conv_from: Vec.new(), inputs: Vec.new(), texts: Vec.new(), global: Vec.new(), name: "", scripts: Vec.new(),
+        fnn: Vec.new(), fns: Vec.new(), fnd: Vec.new(), fno: Vec.new(), obn: Vec.new(), obs: Vec.new(), obd: Vec.new(),
+        gvn: Vec.new(), gvs: Vec.new(), gvd: Vec.new(), plid: Vec.new(), pls: Vec.new(), pld: Vec.new(),
+        exts: Vec.new(), subs: Vec.new(), shs: Vec.new(), shn: Vec.new(), shk: Vec.new(), she: Vec.new(), tpk: Vec.new(), tps: Vec.new() };
     let mut mods: Vec<gradle_model.Mod> = Vec.new();
     properties(&mut e);
     gradle_model.read(&mut e, "gradle/wrapper/gradle-wrapper.properties");
@@ -335,30 +398,34 @@ pub fn load(root: &str) -> Project {
     let mut scratch = gradle_model.new_module(":settings", "", "");
     if len(groovy) > 0 {
         let sc = gradle_syntax.parse(groovy, "settings.gradle");
-        settings(&sc, &mut e, &mut scratch);
+        settings(&sc, 1, &mut e, &mut scratch);
     } else if len(kotlin) > 0 {
         let sc = gradle_syntax.parse(kotlin, "settings.gradle.kts");
-        settings(&sc, &mut e, &mut scratch);
+        settings(&sc, 1, &mut e, &mut scratch);
     }
     let mut budget: Vec<usize> = Vec.new();
+    let mut ids: Vec<&str> = Vec.new();
+    let mut classes: Vec<&str> = Vec.new();
     budget.push(4000);
     if sys.is_dir(sys.join(root, "buildSrc")) { gradle_model.unique(&mut e.builds, "buildSrc"); }
     let mut b: usize = 0;
     while b < e.builds.len() {
         let dir = e.builds[b];
-        if len(dir) > 0 { build_logic(&mut e, dir, dir, 0, &mut budget); }
+        if len(dir) > 0 && logic_build(&mut e, dir) { build_logic(&mut e, dir, dir, 0, &mut budget, &mut ids, &mut classes); }
         b += 1;
     }
+    gradle_logic.link(&mut e, &ids, &classes);
     if budget[0] == 0 { gradle_model.unique(&mut e.global, "build logic has more than 4000 files"); }
 
     // The root project comes first: its `ext` values and shared blocks reach every project.
     let root_file = build_file(&mut e, "", "");
     let root_text = if len(root_file) > 0 { gradle_model.read(&mut e, root_file) } else { "" };
-    let root_script = gradle_syntax.parse(root_text, root_file);
+    let root_id = gradle_model.register(&mut e, root_text, root_file);
+    let root_script = e.scripts[root_id];
     let mut top = gradle_model.new_module(":", "", root_file);
     shared(&root_script, true, &mut top, &mut e);
-    gradle_model.run(&root_script, 1, 0, "", &mut top, &mut e);
-    gradle_model.finish(&mut top);
+    gradle_model.run_script(&root_script, &mut top, &mut e);
+    gradle_model.finish(&mut top, &mut e);
     let mut w: usize = 0;
     while w < top.wide.len() {
         if e.global.len() < 8 { gradle_model.unique(&mut e.global, top.wide[w]); }
@@ -373,9 +440,11 @@ pub fn load(root: &str) -> Project {
             let text = gradle_model.read(&mut e, file);
             let mut m = gradle_model.new_module(e.paths[i], dir, file);
             shared(&root_script, true, &mut m, &mut e);
-            let sc = gradle_syntax.parse(text, file);
-            gradle_model.run(&sc, 1, 0, "", &mut m, &mut e);
-            gradle_model.finish(&mut m);
+            gradle_model.replay(&mut m, &mut e);
+            let sid = gradle_model.register(&mut e, text, file);
+            let sc = e.scripts[sid];
+            gradle_model.run_script(&sc, &mut m, &mut e);
+            gradle_model.finish(&mut m, &mut e);
             mods.push(m);
         }
         i += 1;
@@ -570,9 +639,12 @@ fn android(out: &mut String, m: &gradle_model.Mod, e: &gradle_model.Env) {
     while i < m.types.len() { gradle_model.unique(&mut types, m.types[i]); i += 1; }
     gradle_model.sort(&mut types);
     i = 0;
+    let mut shown = 0;
     while i < types.len() {
         let p = cat("bt.", types[i], ".");
-        if i > 0 { out.push_str(","); }
+        if str_eq(gradle_model.get(&m.keys, &m.vals, str_concat(p, "absent")), "true") { i += 1; continue; }
+        if shown > 0 { out.push_str(","); }
+        shown += 1;
         out.push_str("{");
         text(out, "name", types[i], true);
         out.push_str(",");
@@ -693,6 +765,10 @@ pub fn render(m: &gradle_model.Mod, e: &gradle_model.Env) -> &str {
     if gradle_model.has(&m.plugins, "org.jetbrains.kotlin.android") || gradle_model.has(&m.plugins, "org.jetbrains.kotlin.jvm") {
         out.push_str("{");
         item(&mut out, m, "jvmTarget", "kt.jvmTarget");
+        if gradle_model.index(&m.keys, "kt.taskJvmTarget") < m.keys.len() {
+            out.push_str(",");
+            item(&mut out, m, "compileTaskJvmTarget", "kt.taskJvmTarget");
+        }
         out.push_str("}");
     } else { out.push_str("null"); }
     out.push_str(",");

@@ -4,7 +4,10 @@ pub struct Tok { pub kind: i32, pub start: usize, pub end: usize, pub line: i32 
 
 // kind: 1 block, 2 string, 3 number, 4 name, 5 member, 6 call, 7 list, 8 map,
 // 9 named argument, 10 assignment, 11 variable, 12 infix, 13 code, 14 index,
-// 15 concatenation. a..b is a source range. Children form a linked list.
+// 15 concatenation, 16 if, 17 function, 18 class, 19 when, 20 when branch,
+// 21 binary operator, 22 unary operator, 23 for, 24 return, 25 try,
+// 26 lambda parameters, 27 callable reference, 28 throw. a..b is a source range.
+// Children form a linked list.
 pub struct Node {
     pub kind: i32, pub a: usize, pub b: usize,
     pub first: usize, pub last: usize, pub next: usize,
@@ -19,6 +22,8 @@ pub struct Script {
     pub pos: usize,
     pub bad: bool,
     pub depth: i32,
+    // Position in the reader's script table, or -1.
+    pub id: i32,
 }
 
 pub fn byte(s: &str, i: usize) -> i32 {
@@ -57,6 +62,27 @@ fn open_end(s: &str, t: Tok) -> bool {
 
 fn drop_break(toks: &mut Vec<Tok>) {
     if toks.len() > 0 && toks[toks.len() - 1].kind == 5 { toks.pop(); }
+}
+
+// The index of the brace that closes a template opened before `from`.
+pub fn template_end(s: &str, from: usize) -> usize {
+    let n = str_len(s) as usize;
+    let mut i = from;
+    let mut depth: i32 = 1;
+    while i < n {
+        let d = byte(s, i);
+        if d == 34 || d == 39 {
+            i += 1;
+            while i < n && byte(s, i) != d && byte(s, i) != 10 {
+                if byte(s, i) == 92 { i += 1; }
+                else if byte(s, i) == 36 && byte(s, i + 1) == 123 { i = template_end(s, i + 2); }
+                i += 1;
+            }
+        } else if d == 123 { depth += 1; }
+        else if d == 125 { depth -= 1; if depth == 0 { return i; } }
+        i += 1;
+    }
+    n
 }
 
 pub fn lex(s: &str, toks: &mut Vec<Tok>) {
@@ -121,7 +147,18 @@ pub fn lex(s: &str, toks: &mut Vec<Tok>) {
                 if d == 10 { if !triple { break; } line += 1; }
                 if d == 92 && !triple { i += 2; continue; }
                 if d == 36 && c == 34 && (letter(byte(s, i + 1)) || byte(s, i + 1) == 123) { kind = 7; }
-                if d == c && (!triple || (byte(s, i + 1) == c && byte(s, i + 2) == c)) { break; }
+                if d == 36 && c == 34 && byte(s, i + 1) == 123 {
+                    // "${ ... }" can hold braces and strings of its own.
+                    let close = template_end(s, i + 2);
+                    let mut j = i;
+                    while j < close && j < n { if byte(s, j) == 10 { line += 1; } j += 1; }
+                    i = close + 1;
+                    continue;
+                }
+                if d == c && (!triple || (byte(s, i + 1) == c && byte(s, i + 2) == c)) {
+                    while triple && byte(s, i + 3) == c { i += 1; }
+                    break;
+                }
                 i += 1;
             }
             let end = if i > n { n } else { i };
@@ -133,7 +170,7 @@ pub fn lex(s: &str, toks: &mut Vec<Tok>) {
         if at(s, i, "?.") || at(s, i, "?:") || at(s, i, "+=") || at(s, i, "-=") || at(s, i, "==") ||
            at(s, i, "!=") || at(s, i, "->") || at(s, i, "::") || at(s, i, "&&") || at(s, i, "||") ||
            at(s, i, "<=") || at(s, i, ">=") || at(s, i, "!!") || at(s, i, "..") || at(s, i, "++") ||
-           at(s, i, "--") || at(s, i, "<<") { width = 2; }
+           at(s, i, "--") || at(s, i, "<<") || at(s, i, "*.") { width = 2; }
         if at(s, i, "===") || at(s, i, "!==") || at(s, i, "*.") && false { width = 3; }
         if width == 1 {
             if c == 40 || c == 91 || c == 123 { stack.push(c); }
@@ -240,10 +277,12 @@ fn arguments(p: &mut Script, call: usize, close: &str) {
             let value = expression(p);
             link(p, entry, value);
             link(p, call, entry);
-        } else if is(p, p.pos, "*") {
+        } else if is(p, p.pos, "*") && !starts_value(p, p.pos + 1) {
             p.bad = true;
             p.pos += 1;
         } else {
+            // A spread argument is passed as the list itself.
+            if is(p, p.pos, "*") { p.pos += 1; }
             let value = expression(p);
             link(p, call, value);
         }
@@ -259,8 +298,11 @@ fn arguments(p: &mut Script, call: usize, close: &str) {
 fn generic(p: &mut Script, start: usize) -> usize {
     if !is(p, start, "<") { return 0; }
     let mut i = start + 1;
+    let mut depth: i32 = 0;
     loop {
         if kind(p, i) == 1 || is(p, i, ".") || is(p, i, ",") || is(p, i, "*") || is(p, i, "?") { i += 1; }
+        else if is(p, i, "<") { depth += 1; i += 1; }
+        else if is(p, i, ">") && depth > 0 { depth -= 1; i += 1; }
         else { break; }
     }
     if i == start + 1 || !is(p, i, ">") { return 0; }
@@ -268,21 +310,128 @@ fn generic(p: &mut Script, start: usize) -> usize {
     0
 }
 
-fn closure(p: &mut Script) -> usize {
+fn skip_pair(p: &mut Script, open: &str, close: &str) {
+    let mut depth: i32 = 0;
+    loop {
+        if kind(p, p.pos) == 6 { p.bad = true; return; }
+        if is(p, p.pos, open) { depth += 1; }
+        if is(p, p.pos, close) { depth -= 1; }
+        p.pos += 1;
+        if depth <= 0 { return; }
+    }
+}
+
+// A type after `:`, `is` or `as`. Stops where the declaration continues.
+fn skip_type(p: &mut Script) {
+    let mut depth: i32 = 0;
+    loop {
+        let k = kind(p, p.pos);
+        if k == 5 || k == 6 { return; }
+        if k == 4 {
+            let c = byte(p.s, p.toks[p.pos].start);
+            let single = p.toks[p.pos].end - p.toks[p.pos].start == 1;
+            if single && (c == 40 || c == 60 || c == 91) { depth += 1; }
+            else if single && (c == 41 || c == 62 || c == 93) {
+                if depth == 0 { return; }
+                depth -= 1;
+            } else if depth == 0 && single && (c == 44 || c == 61 || c == 123 || c == 125) { return; }
+            else if depth == 0 && (is(p, p.pos, "==") || is(p, p.pos, "!=") || is(p, p.pos, "&&") || is(p, p.pos, "||") || is(p, p.pos, "?:")) { return; }
+        } else if k == 1 && depth == 0 && word(p, p.pos, " by where get set ") { return; }
+        p.pos += 1;
+    }
+}
+
+fn type_node(p: &mut Script) -> usize {
     let t = p.toks[p.pos];
-    let node = add(p, 1, t.start, t.end, t.line);
+    let mut end = t.end;
+    if kind(p, p.pos) != 1 { p.bad = true; return add(p, 13, t.start, t.end, t.line); }
     p.pos += 1;
-    p.depth += 1;
-    if p.depth > 120 { p.bad = true; p.depth -= 1; return node; }
-    // Named parameters mean the block computes with its receiver.
+    while is(p, p.pos, ".") && kind(p, p.pos + 1) == 1 { end = p.toks[p.pos + 1].end; p.pos += 2; }
+    if is(p, p.pos, "<") { skip_pair(p, "<", ">"); }
+    if is(p, p.pos, "?") { p.pos += 1; }
+    let node = add(p, 4, t.start, end, t.line);
+    flag(p, node, 1);
+    node
+}
+
+fn params(p: &mut Script) -> usize {
+    let t = p.toks[p.pos];
+    let list = add(p, 7, t.start, t.end, t.line);
+    p.pos += 1;
+    loop {
+        if is(p, p.pos, ")") { p.pos += 1; break; }
+        if kind(p, p.pos) == 6 { p.bad = true; break; }
+        while is(p, p.pos, "@") && kind(p, p.pos + 1) == 1 {
+            p.pos += 2;
+            while is(p, p.pos, ".") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
+            if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
+        }
+        while word(p, p.pos, " vararg noinline crossinline private public protected internal override val var final open lateinit ") && kind(p, p.pos + 1) == 1 { p.pos += 1; }
+        if kind(p, p.pos) != 1 { p.bad = true; break; }
+        // Groovy: `String name`
+        if kind(p, p.pos + 1) == 1 { p.pos += 1; }
+        let name = leaf(p, 4);
+        if is(p, p.pos, ":") { p.pos += 1; skip_type(p); }
+        if is(p, p.pos, "=") {
+            p.pos += 1;
+            let value = expression(p);
+            link(p, name, value);
+        }
+        link(p, list, name);
+        if is(p, p.pos, ",") { p.pos += 1; continue; }
+        if is(p, p.pos, ")") { p.pos += 1; } else { p.bad = true; }
+        break;
+    }
+    list
+}
+
+// Parameter names of `{ a, b -> ... }`, or 0 when the block has none.
+fn lambda_params(p: &mut Script) -> usize {
     let mut i = p.pos;
     while kind(p, i) == 5 { i += 1; }
-    let mut j = i;
-    while kind(p, j) == 1 && is(p, j + 1, ",") { j += 2; }
-    if kind(p, j) == 1 && is(p, j + 1, "->") {
-        flag(p, node, 1);
-        p.pos = j + 2;
+    let first = i;
+    loop {
+        if is(p, i, "(") {
+            i += 1;
+            while kind(p, i) == 1 { i += 1; if is(p, i, ",") { i += 1; } }
+            if !is(p, i, ")") { return 0; }
+            i += 1;
+        } else if kind(p, i) == 1 {
+            i += 1;
+            if is(p, i, ":") {
+                i += 1;
+                let mut depth: i32 = 0;
+                loop {
+                    if is(p, i, "<") { depth += 1; }
+                    else if is(p, i, ">") { depth -= 1; }
+                    else if !(kind(p, i) == 1 || is(p, i, ".") || is(p, i, "?") || (depth > 0 && is(p, i, ","))) { break; }
+                    i += 1;
+                }
+            }
+        } else { return 0; }
+        if is(p, i, ",") { i += 1; continue; }
+        if is(p, i, "->") { break; }
+        return 0;
     }
+    let t = p.toks[first];
+    let list = add(p, 26, t.start, t.end, t.line);
+    let mut j = first;
+    let mut depth: i32 = 0;
+    while j < i {
+        if is(p, j, "<") { depth += 1; }
+        if is(p, j, ">") { depth -= 1; }
+        if kind(p, j) == 1 && depth == 0 && (j == first || is(p, j - 1, ",") || is(p, j - 1, "(")) {
+            let n = p.toks[j];
+            let name = add(p, 4, n.start, n.end, n.line);
+            link(p, list, name);
+        }
+        j += 1;
+    }
+    p.pos = i + 1;
+    list
+}
+
+fn body_loop(p: &mut Script, node: usize) {
     loop {
         while kind(p, p.pos) == 5 { p.pos += 1; }
         if is(p, p.pos, "}") { p.pos += 1; break; }
@@ -292,6 +441,282 @@ fn closure(p: &mut Script) -> usize {
         link(p, node, st);
         if p.pos == before { p.pos += 1; }
     }
+}
+
+fn closure(p: &mut Script) -> usize {
+    let t = p.toks[p.pos];
+    let node = add(p, 1, t.start, t.end, t.line);
+    p.pos += 1;
+    p.depth += 1;
+    if p.depth > 120 { p.bad = true; p.depth -= 1; return node; }
+    let was = p.bad;
+    let names = lambda_params(p);
+    if names != 0 {
+        flag(p, node, 1);
+        link(p, node, names);
+    }
+    body_loop(p, node);
+    p.bad = was;
+    p.depth -= 1;
+    node
+}
+
+// `{ ... }` or one statement, as a block.
+fn branch(p: &mut Script) -> usize {
+    while kind(p, p.pos) == 5 { p.pos += 1; }
+    if is(p, p.pos, "{") {
+        let t = p.toks[p.pos];
+        let node = add(p, 1, t.start, t.end, t.line);
+        p.pos += 1;
+        p.depth += 1;
+        if p.depth > 120 { p.bad = true; p.depth -= 1; return node; }
+        let was = p.bad;
+        body_loop(p, node);
+        p.bad = was;
+        p.depth -= 1;
+        return node;
+    }
+    let t = p.toks[p.pos];
+    let node = add(p, 1, t.start, t.end, t.line);
+    let st = simple(p);
+    link(p, node, st);
+    node
+}
+
+fn if_node(p: &mut Script) -> usize {
+    let t = p.toks[p.pos];
+    let node = add(p, 16, t.start, t.end, t.line);
+    p.pos += 1;
+    if !is(p, p.pos, "(") { p.bad = true; return node; }
+    p.pos += 1;
+    let cond = expression(p);
+    if is(p, p.pos, ")") { p.pos += 1; } else { p.bad = true; return node; }
+    link(p, node, cond);
+    let then = branch(p);
+    link(p, node, then);
+    if is(p, p.pos, "else") {
+        p.pos += 1;
+        let other = branch(p);
+        link(p, node, other);
+    }
+    node
+}
+
+fn when_node(p: &mut Script) -> usize {
+    let t = p.toks[p.pos];
+    let node = add(p, 19, t.start, t.end, t.line);
+    p.pos += 1;
+    if is(p, p.pos, "(") {
+        p.pos += 1;
+        if word(p, p.pos, " val ") && kind(p, p.pos + 1) == 1 && is(p, p.pos + 2, "=") { p.pos += 3; }
+        let subject = expression(p);
+        if is(p, p.pos, ")") { p.pos += 1; } else { p.bad = true; return node; }
+        link(p, node, subject);
+        flag(p, node, 1);
+    }
+    if !is(p, p.pos, "{") { p.bad = true; return node; }
+    p.pos += 1;
+    loop {
+        while kind(p, p.pos) == 5 { p.pos += 1; }
+        if is(p, p.pos, "}") { p.pos += 1; break; }
+        if kind(p, p.pos) == 6 { p.bad = true; break; }
+        let before = p.pos;
+        let b = p.toks[p.pos];
+        let br = add(p, 20, b.start, b.end, b.line);
+        if is(p, p.pos, "else") && is(p, p.pos + 1, "->") {
+            flag(p, br, 1);
+            p.pos += 2;
+        } else {
+            loop {
+                let negated = is(p, p.pos, "!") && (is(p, p.pos + 1, "is") || is(p, p.pos + 1, "in"));
+                if negated { p.pos += 1; }
+                if is(p, p.pos, "is") || is(p, p.pos, "in") {
+                    let check = leaf(p, 22);
+                    if negated { flag(p, check, 1); }
+                    let what = if is(p, p.pos - 1, "is") { type_node(p) } else { expression(p) };
+                    link(p, check, what);
+                    link(p, br, check);
+                } else {
+                    let value = expression(p);
+                    link(p, br, value);
+                }
+                if is(p, p.pos, ",") { p.pos += 1; continue; }
+                if is(p, p.pos, "->") { p.pos += 1; } else { p.bad = true; }
+                break;
+            }
+        }
+        if p.bad { break; }
+        let body = branch(p);
+        link(p, br, body);
+        link(p, node, br);
+        if p.pos == before { p.pos += 1; }
+    }
+    node
+}
+
+fn for_node(p: &mut Script, start: usize) -> usize {
+    let t = p.toks[p.pos];
+    let node = add(p, 23, t.start, t.end, t.line);
+    p.pos += 2;
+    if is(p, p.pos, "(") {
+        p.pos += 1;
+        while kind(p, p.pos) == 1 {
+            let name = leaf(p, 4);
+            link(p, node, name);
+            if is(p, p.pos, ",") { p.pos += 1; }
+        }
+        if !is(p, p.pos, ")") { return code(p, start); }
+        p.pos += 1;
+        flag(p, node, 1);
+    } else {
+        if kind(p, p.pos) == 1 && kind(p, p.pos + 1) == 1 && !is(p, p.pos + 1, "in") { p.pos += 1; }
+        if kind(p, p.pos) != 1 { return code(p, start); }
+        let name = leaf(p, 4);
+        link(p, node, name);
+        if is(p, p.pos, ":") && !p.file.ends_with(".gradle") { p.pos += 1; skip_type(p); }
+    }
+    if !is(p, p.pos, "in") && !is(p, p.pos, ":") { return code(p, start); }
+    p.pos += 1;
+    let items = expression(p);
+    if !is(p, p.pos, ")") { return code(p, start); }
+    p.pos += 1;
+    link(p, node, items);
+    let body = branch(p);
+    link(p, node, body);
+    node
+}
+
+// `fun Recv.name(params): T { }`, `def name(params) { }` and `val Recv.name get() = x`.
+fn fn_node(p: &mut Script, property: bool) -> usize {
+    if is(p, p.pos, "<") { skip_pair(p, "<", ">"); }
+    let mut first: usize = 0;
+    let mut last: usize = 0;
+    let mut parts: i32 = 0;
+    loop {
+        if kind(p, p.pos) != 1 { break; }
+        last = p.pos;
+        if parts == 0 { first = p.pos; }
+        parts += 1;
+        p.pos += 1;
+        if is(p, p.pos, "<") { skip_pair(p, "<", ">"); }
+        if is(p, p.pos, "?") { p.pos += 1; }
+        if is(p, p.pos, ".") || is(p, p.pos, "?.") { p.pos += 1; continue; }
+        break;
+    }
+    if parts == 0 { p.bad = true; return add(p, 13, 0, 0, 0); }
+    let t = p.toks[last];
+    let node = add(p, 17, t.start, t.end, t.line);
+    let mut list: usize = 0;
+    if is(p, p.pos, "(") && !property { list = params(p); }
+    else { list = add(p, 7, t.start, t.end, t.line); }
+    link(p, node, list);
+    if is(p, p.pos, ":") { p.pos += 1; skip_type(p); }
+    if property {
+        let mut i = p.pos;
+        while kind(p, i) == 5 { i += 1; }
+        if is(p, i, "get") && is(p, i + 1, "(") && is(p, i + 2, ")") {
+            p.pos = i + 3;
+            if is(p, p.pos, ":") { p.pos += 1; skip_type(p); }
+        } else { p.bad = true; return node; }
+    }
+    if is(p, p.pos, "{") {
+        let body = branch(p);
+        link(p, node, body);
+    } else if is(p, p.pos, "=") {
+        p.pos += 1;
+        let b = p.toks[p.pos];
+        let body = add(p, 1, b.start, b.end, b.line);
+        let value = expression(p);
+        link(p, body, value);
+        link(p, node, body);
+    } else {
+        let body = add(p, 1, t.start, t.end, t.line);
+        link(p, node, body);
+    }
+    let mut bits = if property { 2 } else { 0 };
+    if parts > 1 {
+        let r = p.toks[first];
+        let recv = add(p, 4, r.start, r.end, r.line);
+        flag(p, recv, 1);
+        link(p, node, recv);
+        bits += 1;
+    }
+    flag(p, node, bits);
+    node
+}
+
+// flag: 1 object, 2 enum, 3 class, 4 interface. Children: parameters, body.
+fn class_node(p: &mut Script) -> usize {
+    let mut what = 3;
+    if is(p, p.pos, "enum") { what = 2; p.pos += 1; }
+    if is(p, p.pos, "companion") { p.pos += 1; }
+    if is(p, p.pos, "object") { what = 1; }
+    if is(p, p.pos, "interface") { what = 4; }
+    p.pos += 1;
+    let t = p.toks[p.pos];
+    let mut node: usize = 0;
+    if kind(p, p.pos) == 1 { node = leaf(p, 18); } else { node = add(p, 18, t.start, t.start, t.line); }
+    flag(p, node, what);
+    if is(p, p.pos, "<") { skip_pair(p, "<", ">"); }
+    while word(p, p.pos, " private internal public protected constructor ") || is(p, p.pos, "@") {
+        if is(p, p.pos, "@") { p.pos += 1; }
+        p.pos += 1;
+    }
+    let mut list: usize = 0;
+    if is(p, p.pos, "(") { list = params(p); } else { list = add(p, 7, t.start, t.start, t.line); }
+    link(p, node, list);
+    // Groovy: class X extends Y implements Plugin<Project> {
+    if is(p, p.pos, "extends") || is(p, p.pos, "implements") {
+        while kind(p, p.pos) != 6 && kind(p, p.pos) != 5 && !is(p, p.pos, "{") { p.pos += 1; }
+    }
+    if is(p, p.pos, ":") {
+        let mut depth: i32 = 0;
+        loop {
+            let k = kind(p, p.pos);
+            if k == 6 || (k == 5 && depth == 0) { break; }
+            if is(p, p.pos, "(") || is(p, p.pos, "<") { depth += 1; }
+            if is(p, p.pos, ")") || is(p, p.pos, ">") { depth -= 1; }
+            if is(p, p.pos, "{") && depth == 0 { break; }
+            p.pos += 1;
+        }
+    }
+    let b = p.toks[p.pos];
+    let body = add(p, 1, b.start, b.end, b.line);
+    link(p, node, body);
+    if !is(p, p.pos, "{") { return node; }
+    p.pos += 1;
+    p.depth += 1;
+    if p.depth > 120 { p.bad = true; p.depth -= 1; return node; }
+    let was = p.bad;
+    if what == 2 {
+        loop {
+            while kind(p, p.pos) == 5 { p.pos += 1; }
+            while is(p, p.pos, "@") && kind(p, p.pos + 1) == 1 {
+                p.pos += 2;
+                if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
+                while kind(p, p.pos) == 5 { p.pos += 1; }
+            }
+            if is(p, p.pos, ";") { p.pos += 1; break; }
+            if kind(p, p.pos) != 1 { break; }
+            let next_is_entry = is(p, p.pos + 1, "(") || is(p, p.pos + 1, ",") || is(p, p.pos + 1, ";") ||
+                is(p, p.pos + 1, "}") || is(p, p.pos + 1, "{") || kind(p, p.pos + 1) == 5;
+            if !next_is_entry { break; }
+            let e = p.toks[p.pos];
+            let entry = add(p, 6, e.start, e.end, e.line);
+            flag(p, entry, 3);
+            let name = leaf(p, 4);
+            link(p, entry, name);
+            if is(p, p.pos, "(") {
+                p.pos += 1;
+                arguments(p, entry, ")");
+            }
+            if is(p, p.pos, "{") { skip_pair(p, "{", "}"); }
+            link(p, body, entry);
+            if is(p, p.pos, ",") { p.pos += 1; }
+        }
+    }
+    body_loop(p, body);
+    p.bad = was;
     p.depth -= 1;
     node
 }
@@ -303,9 +728,22 @@ fn primary(p: &mut Script, command: bool) -> usize {
         node = leaf(p, 2);
         if k == 7 { flag(p, node, 1); }
     } else if k == 3 { node = leaf(p, 3); }
+    else if k == 1 && is(p, p.pos, "if") && is(p, p.pos + 1, "(") { node = if_node(p); }
+    else if k == 1 && is(p, p.pos, "when") && (is(p, p.pos + 1, "(") || is(p, p.pos + 1, "{")) { node = when_node(p); }
+    else if k == 1 && (is(p, p.pos, "throw") || is(p, p.pos, "return")) && !is(p, p.pos + 1, "=") && !is(p, p.pos + 1, ".") {
+        let jump = leaf(p, if is(p, p.pos, "throw") { 28 } else { 24 });
+        if is(p, p.pos, "@") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
+        if !finished(p) && !is(p, p.pos, "else") && !is(p, p.pos, ")") && !is(p, p.pos, ",") {
+            let value = expression(p);
+            link(p, jump, value);
+        }
+        return jump;
+    }
     else if k == 1 {
         if is(p, p.pos, "new") && kind(p, p.pos + 1) == 1 { p.pos += 1; }
         node = leaf(p, 4);
+        // this@configureKotlin
+        if is(p, p.pos, "@") && kind(p, p.pos + 1) == 1 && p.toks[p.pos].start == p.nodes[node].b { p.pos += 2; }
     } else if is(p, p.pos, "(") {
         p.pos += 1;
         node = expression(p);
@@ -326,6 +764,9 @@ fn primary(p: &mut Script, command: bool) -> usize {
         p.pos += 1;
         node = leaf(p, 3);
         flag(p, node, 1);
+    } else if is(p, p.pos, "::") && kind(p, p.pos + 1) == 1 {
+        p.pos += 1;
+        node = leaf(p, 27);
     } else {
         p.bad = true;
         let t = p.toks[p.pos];
@@ -334,7 +775,7 @@ fn primary(p: &mut Script, command: bool) -> usize {
     }
     loop {
         let base = p.nodes[node].kind;
-        if (is(p, p.pos, ".") || is(p, p.pos, "?.")) && (kind(p, p.pos + 1) == 1 || kind(p, p.pos + 1) == 2) {
+        if (is(p, p.pos, ".") || is(p, p.pos, "?.") || is(p, p.pos, "*.")) && (kind(p, p.pos + 1) == 1 || kind(p, p.pos + 1) == 2) {
             p.pos += 1;
             let member = leaf(p, 5);
             link(p, member, node);
@@ -342,8 +783,15 @@ fn primary(p: &mut Script, command: bool) -> usize {
             continue;
         }
         if is(p, p.pos, "::") && kind(p, p.pos + 1) == 1 {
-            p.pos += 2;
-            if is(p, p.pos, ".") && is(p, p.pos + 1, "java") { p.pos += 2; }
+            if is(p, p.pos + 1, "class") {
+                p.pos += 2;
+                if is(p, p.pos, ".") && (is(p, p.pos + 1, "java") || is(p, p.pos + 1, "javaObjectType")) { p.pos += 2; }
+                continue;
+            }
+            p.pos += 1;
+            let reference = leaf(p, 27);
+            link(p, reference, node);
+            node = reference;
             continue;
         }
         if is(p, p.pos, "!!") { p.pos += 1; continue; }
@@ -403,43 +851,95 @@ fn primary(p: &mut Script, command: bool) -> usize {
     node
 }
 
-fn expression(p: &mut Script) -> usize { operand(p, false) }
+fn unary(p: &mut Script, command: bool) -> usize {
+    if is(p, p.pos, "!") || (is(p, p.pos, "-") && kind(p, p.pos + 1) != 3) {
+        let op = leaf(p, 22);
+        let value = unary(p, false);
+        link(p, op, value);
+        return op;
+    }
+    primary(p, command)
+}
 
-fn operand(p: &mut Script, command: bool) -> usize {
+fn level(p: &mut Script, i: usize) -> i32 {
+    let k = kind(p, i);
+    if k == 1 {
+        if is(p, i, "in") || is(p, i, "is") { return 4; }
+        if word(p, i, " to version apply until downTo step ") && kind(p, i + 1) != 5 && !is(p, i + 1, "=") &&
+           !is(p, i + 1, "(") && !is(p, i + 1, ".") && kind(p, i + 1) != 6 && !is(p, i + 1, ")") && !is(p, i + 1, ",") { return 6; }
+        return -1;
+    }
+    if k != 4 { return -1; }
+    if is(p, i, "||") { return 0; }
+    if is(p, i, "&&") { return 1; }
+    if is(p, i, "==") || is(p, i, "!=") || is(p, i, "===") || is(p, i, "!==") { return 2; }
+    if is(p, i, "<") || is(p, i, ">") || is(p, i, "<=") || is(p, i, ">=") { return 3; }
+    if is(p, i, "!") && (is(p, i + 1, "in") || is(p, i + 1, "is")) { return 4; }
+    if is(p, i, "?:") { return 5; }
+    if is(p, i, "..") { return 7; }
+    if is(p, i, "+") || is(p, i, "-") || is(p, i, "<<") { return 8; }
+    if is(p, i, "*") || is(p, i, "/") || is(p, i, "%") { return 9; }
+    -1
+}
+
+fn binary(p: &mut Script, least: i32, command: bool) -> usize {
     p.depth += 1;
     if p.depth > 120 { p.bad = true; p.depth -= 1; return add(p, 13, 0, 0, 0); }
-    let mut left = primary(p, command);
+    let mut left = unary(p, command);
     loop {
-        if is(p, p.pos, "+") {
-            let t = p.toks[p.pos];
+        if is(p, p.pos, "as") && (kind(p, p.pos + 1) == 1 || is(p, p.pos + 1, "?")) {
             p.pos += 1;
-            let sum = add(p, 15, t.start, t.end, t.line);
-            link(p, sum, left);
-            let right = primary(p, false);
-            link(p, sum, right);
-            left = sum;
-            continue;
-        }
-        if is(p, p.pos, "as") && kind(p, p.pos + 1) == 1 {
-            p.pos += 2;
-            while is(p, p.pos, ".") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
             if is(p, p.pos, "?") { p.pos += 1; }
+            type_node(p);
             continue;
         }
-        if word(p, p.pos, " to version apply ") && kind(p, p.pos + 1) != 5 && !is(p, p.pos + 1, "=") &&
-           !is(p, p.pos + 1, "(") && !is(p, p.pos + 1, ".") {
+        let lv = level(p, p.pos);
+        if lv < 0 || lv < least { break; }
+        if lv == 6 {
             let join = leaf(p, 12);
             link(p, join, left);
-            let right = primary(p, false);
+            let right = binary(p, 7, false);
             link(p, join, right);
             left = join;
             continue;
         }
-        break;
+        let negated = is(p, p.pos, "!");
+        if negated { p.pos += 1; }
+        let t = p.toks[p.pos];
+        let op = add(p, if lv == 8 && is(p, p.pos, "+") { 15 } else { 21 }, t.start, t.end, t.line);
+        if negated { flag(p, op, 1); }
+        p.pos += 1;
+        link(p, op, left);
+        let right = if is(p, p.pos - 1, "is") { type_node(p) } else { binary(p, lv + 1, false) };
+        link(p, op, right);
+        left = op;
+    }
+    // Groovy: condition ? a : b
+    if least == 0 && is(p, p.pos, "?") && p.file.ends_with(".gradle") {
+        let t = p.toks[p.pos];
+        p.pos += 1;
+        let node = add(p, 16, t.start, t.end, t.line);
+        link(p, node, left);
+        let a = add(p, 1, t.start, t.end, t.line);
+        let yes = binary(p, 0, false);
+        link(p, a, yes);
+        link(p, node, a);
+        if is(p, p.pos, ":") {
+            p.pos += 1;
+            let b = add(p, 1, t.start, t.end, t.line);
+            let no = binary(p, 0, false);
+            link(p, b, no);
+            link(p, node, b);
+        } else { p.bad = true; }
+        left = node;
     }
     p.depth -= 1;
     left
 }
+
+fn expression(p: &mut Script) -> usize { binary(p, 0, false) }
+
+fn operand(p: &mut Script, command: bool) -> usize { binary(p, 0, command) }
 
 // Stop at the end of the statement without entering it.
 fn skip(p: &mut Script) {
@@ -475,33 +975,87 @@ fn finished(p: &mut Script) -> bool {
     kind(p, p.pos) == 5 || kind(p, p.pos) == 6 || is(p, p.pos, "}")
 }
 
-fn statement(p: &mut Script) -> usize {
-    let start = p.pos;
-    p.bad = false;
-    if is(p, start, "import") || is(p, start, "package") {
+// A Groovy method: `def name(a, b) {`.
+fn method_ahead(p: &mut Script, at: usize) -> bool {
+    if kind(p, at) != 1 || !is(p, at + 1, "(") { return false; }
+    let mut i = at + 1;
+    let mut depth: i32 = 0;
+    loop {
+        if kind(p, i) == 6 || kind(p, i) == 5 { return false; }
+        if is(p, i, "(") { depth += 1; }
+        if is(p, i, ")") { depth -= 1; if depth == 0 { break; } }
+        i += 1;
+    }
+    is(p, i + 1, "{")
+}
+
+fn getter_ahead(p: &mut Script, at: usize) -> bool {
+    if is(p, at + 1, ".") || is(p, at + 1, "<") { return true; }
+    let keep = p.pos;
+    let bad = p.bad;
+    p.pos = at + 1;
+    if is(p, p.pos, ":") { p.pos += 1; skip_type(p); }
+    let mut i = p.pos;
+    p.pos = keep;
+    p.bad = bad;
+    while kind(p, i) == 5 { i += 1; }
+    is(p, i, "get") && is(p, i + 1, "(") && is(p, i + 2, ")")
+}
+
+// One statement, without looking at what follows it.
+fn simple(p: &mut Script) -> usize {
+    let first = p.pos;
+    if is(p, first, "import") || is(p, first, "package") {
         skip(p);
         return 0;
     }
     // Annotations such as @Suppress("UnstableApiUsage") describe the next statement.
-    if is(p, start, "@") && kind(p, start + 1) == 1 {
-        p.pos = start + 2;
+    if is(p, first, "@") && kind(p, first + 1) == 1 {
+        p.pos = first + 2;
+        if is(p, p.pos, ":") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
         while is(p, p.pos, ".") && kind(p, p.pos + 1) == 1 { p.pos += 2; }
-        if is(p, p.pos, "(") {
-            let mut depth: i32 = 0;
-            loop {
-                if is(p, p.pos, "(") { depth += 1; }
-                if is(p, p.pos, ")") { depth -= 1; }
-                if kind(p, p.pos) == 6 { break; }
-                p.pos += 1;
-                if depth == 0 { break; }
-            }
-        }
+        if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
         while kind(p, p.pos) == 5 { p.pos += 1; }
         if kind(p, p.pos) == 6 || is(p, p.pos, "}") { return 0; }
-        return statement(p);
+        return simple(p);
     }
-    if word(p, start, " if for while do try switch when fun class object interface return throw static private public protected abstract enum typealias data sealed open internal override inline suspend ") {
-        return code(p, start);
+    let mut start = first;
+    while word(p, start, " private public protected internal abstract open override inline suspend data sealed final const lateinit tailrec operator infix external actual expect annotation inner value static ") && kind(p, start + 1) == 1 { start += 1; }
+    if start > first && !word(p, start, " fun val var class object interface enum companion def void typealias ") { start = first; }
+    p.pos = start;
+    if is(p, start, "if") && is(p, start + 1, "(") { return primary(p, false); }
+    if is(p, start, "when") && (is(p, start + 1, "(") || is(p, start + 1, "{")) { return primary(p, false); }
+    if is(p, start, "for") && is(p, start + 1, "(") { return for_node(p, first); }
+    if is(p, start, "try") && is(p, start + 1, "{") {
+        let t = p.toks[start];
+        let node = add(p, 25, t.start, t.end, t.line);
+        p.pos += 1;
+        let body = branch(p);
+        link(p, node, body);
+        while is(p, p.pos, "catch") || is(p, p.pos, "finally") {
+            p.pos += 1;
+            if is(p, p.pos, "(") { skip_pair(p, "(", ")"); }
+            if is(p, p.pos, "{") { skip_pair(p, "{", "}"); } else { p.bad = true; break; }
+        }
+        return node;
+    }
+    if is(p, start, "return") || is(p, start, "throw") { return primary(p, false); }
+    if is(p, start, "typealias") && kind(p, start + 1) == 1 { skip(p); return 0; }
+    if word(p, start, " while do switch break continue ") && !is(p, start + 1, "=") && !is(p, start + 1, ".") { return code(p, first); }
+    if is(p, start, "fun") && (kind(p, start + 1) == 1 || is(p, start + 1, "<")) {
+        p.pos = start + 1;
+        return fn_node(p, false);
+    }
+    let named_type = kind(p, start + 1) == 1 || is(p, start + 1, "{") || is(p, start + 1, ":");
+    if (is(p, start, "class") || is(p, start, "interface") || is(p, start, "object")) && named_type { return class_node(p); }
+    if (is(p, start, "enum") && is(p, start + 1, "class")) || (is(p, start, "companion") && is(p, start + 1, "object")) { return class_node(p); }
+    if (is(p, start, "def") || is(p, start, "void") || start > first) && method_ahead(p, start + 1) && !word(p, start, " val var ") {
+        p.pos = start + 1;
+        return fn_node(p, false);
+    }
+    if word(p, start, " val var ") && kind(p, start + 1) == 1 && getter_ahead(p, start + 1) {
+        p.pos = start + 1;
+        return fn_node(p, true);
     }
     let mut declared: usize = 0;
     if word(p, start, " def val var ") && kind(p, start + 1) == 1 { declared = start + 1; }
@@ -514,8 +1068,17 @@ fn statement(p: &mut Script) -> usize {
         p.pos = declared + 1;
         if is(p, p.pos, ":") {
             p.pos += 1;
-            while kind(p, p.pos) == 1 || is(p, p.pos, ".") || is(p, p.pos, "?") || is(p, p.pos, "<") ||
-                  is(p, p.pos, ">") || is(p, p.pos, ",") { p.pos += 1; }
+            let at = p.pos;
+            skip_type(p);
+            if !is(p, p.pos, "=") && !is(p, p.pos, "by") && kind(p, at) == 1 {
+                // `val x: Type` with no value: the type is all that is known.
+                let after = p.pos;
+                p.pos = at;
+                let ty = type_node(p);
+                if !p.bad && p.pos <= after { link(p, node, ty); flag(p, node, 2); }
+                p.bad = false;
+                p.pos = after;
+            }
         }
         if is(p, p.pos, "=") || is(p, p.pos, "by") {
             if is(p, p.pos, "by") { flag(p, node, 1); }
@@ -523,9 +1086,9 @@ fn statement(p: &mut Script) -> usize {
             let value = expression(p);
             link(p, node, value);
         }
-        if p.bad || !finished(p) { return code(p, start); }
         return node;
     }
+    p.pos = first;
     let mut node = operand(p, true);
     if !p.bad && (is(p, p.pos, "=") || is(p, p.pos, "+=") || is(p, p.pos, "-=")) {
         let t = p.toks[p.pos];
@@ -538,13 +1101,21 @@ fn statement(p: &mut Script) -> usize {
         link(p, assign, value);
         node = assign;
     }
+    node
+}
+
+fn statement(p: &mut Script) -> usize {
+    let start = p.pos;
+    p.bad = false;
+    let node = simple(p);
+    if node == 0 && !p.bad { return 0; }
     if p.bad || !finished(p) { return code(p, start); }
     node
 }
 
 // Node 0 is "none" and node 1 is the script body.
 pub fn parse(text: &str, file: &str) -> Script {
-    let mut p = Script { s: text, file: file, toks: Vec.new(), nodes: Vec.new(), pos: 0, bad: false, depth: 0 };
+    let mut p = Script { s: text, file: file, toks: Vec.new(), nodes: Vec.new(), pos: 0, bad: false, depth: 0, id: -1 };
     lex(text, &mut p.toks);
     add(&mut p, 13, 0, 0, 0);
     let root = add(&mut p, 1, 0, 0, 1);

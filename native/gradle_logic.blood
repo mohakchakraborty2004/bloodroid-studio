@@ -1,0 +1,129 @@
+// Index of build logic: the functions, objects and plugins that buildSrc,
+// build-logic and other included builds declare. Sources are parsed, never
+// compiled or run. See docs/project-model.md.
+fn len(s: &str) -> usize { str_len(s) as usize }
+fn byte(s: &str, i: usize) -> i32 { gradle_syntax.byte(s, i) }
+
+fn walk(e: &mut gradle_model.Env, sid: usize, block: usize, owner: &str, top: bool) {
+    let sc = e.scripts[sid];
+    let mut st = sc.nodes[block].first;
+    while st != 0 {
+        let k = sc.nodes[st].kind;
+        if k == 17 { gradle_model.register_fn(e, sid as i32, st, gradle_syntax.text(&sc, st), owner); }
+        else if k == 18 {
+            let name = gradle_syntax.text(&sc, st);
+            let q = if len(name) == 0 { owner } else if len(owner) == 0 { name } else { json.cat(owner, ".", name) };
+            if len(name) > 0 {
+                e.obn.push(q);
+                e.obs.push(sid as i32);
+                e.obd.push(st);
+            }
+            walk(e, sid, gradle_syntax.child(&sc, st, 1), q, false);
+        } else if k == 11 {
+            let name = gradle_syntax.text(&sc, st);
+            e.gvn.push(if top { name } else { json.cat(owner, ".", name) });
+            e.gvs.push(sid as i32);
+            e.gvd.push(st);
+        }
+        st = sc.nodes[st].next;
+    }
+}
+
+fn package_of(text: &str) -> &str {
+    let mut at = if text.starts_with("package ") { 0 } else { scaffold.find(text, 0, "\npackage ") + 1 };
+    if at >= len(text) { return ""; }
+    at += 8;
+    let mut end = at;
+    while end < len(text) && byte(text, end) != 10 && byte(text, end) != 59 && byte(text, end) != 13 { end += 1; }
+    scaffold.trim(sys.slice(text, at, end))
+}
+
+// A Kotlin or Groovy source under src/main of a build logic project.
+pub fn source(e: &mut gradle_model.Env, rel: &str, text: &str) {
+    let sid = gradle_model.register(e, text, rel);
+    let script = rel.ends_with(".gradle.kts") || rel.ends_with(".gradle");
+    if !script {
+        walk(e, sid, 1, "", true);
+        return;
+    }
+    // A precompiled script plugin: its id is the file name after the package.
+    let mut start = len(rel);
+    while start > 0 && byte(rel, start - 1) != 47 { start -= 1; }
+    let mut id = sys.slice(rel, start, scaffold.find(rel, start, ".gradle"));
+    let package = package_of(text);
+    if len(package) > 0 { id = json.cat(package, ".", id); }
+    if gradle_model.has(&e.plid, id) { return; }
+    e.plid.push(id);
+    e.pls.push(sid as i32);
+    e.pld.push(1);
+}
+
+// gradlePlugin { plugins { register("x") { id = "..."; implementationClass = "..." } } }
+pub fn declared(e: &mut gradle_model.Env, rel: &str, text: &str, ids: &mut Vec<&str>, classes: &mut Vec<&str>) {
+    if !text.contains("implementationClass") { return; }
+    let sc = gradle_syntax.parse(text, rel);
+    let mut scratch = gradle_model.new_module(":build-logic", "", rel);
+    let mut st = sc.nodes[1].first;
+    while st != 0 {
+        if sc.nodes[st].kind == 6 && str_eq(gradle_model.head(&sc, st), "gradlePlugin") {
+            let mut s2 = sc.nodes[gradle_model.body(&sc, st)].first;
+            while s2 != 0 {
+                if str_eq(gradle_model.head(&sc, s2), "plugins") && gradle_model.body(&sc, s2) != 0 {
+                    let mut s3 = sc.nodes[gradle_model.body(&sc, s2)].first;
+                    while s3 != 0 {
+                        let mut block = gradle_model.body(&sc, s3);
+                        if sc.nodes[s3].kind == 11 { block = gradle_model.body(&sc, gradle_model.child(&sc, s3, 0)); }
+                        let mut id = "";
+                        let mut class = "";
+                        let mut s4 = if block != 0 { sc.nodes[block].first } else { 0 };
+                        while s4 != 0 {
+                            let h = gradle_model.head(&sc, s4);
+                            let value = if sc.nodes[s4].kind == 10 { gradle_model.child(&sc, s4, 1) } else { gradle_model.arg(&sc, s4, 0) };
+                            if str_eq(h, "id") || str_eq(h, "implementationClass") {
+                                let v = gradle_model.eval(&sc, value, &mut scratch, e);
+                                let mut t = v.s;
+                                if v.kind == 11 { t = sys.slice(t, 0, scaffold.find(t, 0, ":")); }
+                                if v.kind == 1 || v.kind == 11 {
+                                    if str_eq(h, "id") { id = t; } else { class = t; }
+                                }
+                            }
+                            s4 = sc.nodes[s4].next;
+                        }
+                        if len(id) > 0 && len(class) > 0 { ids.push(id); classes.push(class); }
+                        s3 = sc.nodes[s3].next;
+                    }
+                }
+                s2 = sc.nodes[s2].next;
+            }
+        }
+        st = sc.nodes[st].next;
+    }
+}
+
+// META-INF/gradle-plugins/<id>.properties names the class of a plugin.
+pub fn descriptor(rel: &str, text: &str, ids: &mut Vec<&str>, classes: &mut Vec<&str>) {
+    let mut start = len(rel);
+    while start > 0 && byte(rel, start - 1) != 47 { start -= 1; }
+    let at = scaffold.find(text, 0, "implementation-class");
+    if at >= len(text) || !rel.ends_with(".properties") { return; }
+    let eq = scaffold.find(text, at, "=");
+    let mut end = eq;
+    while end < len(text) && byte(text, end) != 10 { end += 1; }
+    if eq >= len(text) { return; }
+    ids.push(sys.slice(rel, start, len(rel) - 11));
+    classes.push(scaffold.trim(sys.slice(text, eq + 1, end)));
+}
+
+// Ids are known once every source of the build logic has been read.
+pub fn link(e: &mut gradle_model.Env, ids: &Vec<&str>, classes: &Vec<&str>) {
+    let mut i: usize = 0;
+    while i < ids.len() {
+        let o = gradle_model.ob_index(e, gradle_model.tail(classes[i]));
+        if o < e.obn.len() && !gradle_model.has(&e.plid, ids[i]) {
+            e.plid.push(ids[i]);
+            e.pls.push(e.obs[o]);
+            e.pld.push(e.obd[o]);
+        }
+        i += 1;
+    }
+}

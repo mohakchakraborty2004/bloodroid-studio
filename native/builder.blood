@@ -10,6 +10,7 @@ mod forge_dex;
 mod gradle_syntax;
 mod gradle_toml;
 mod gradle_model;
+mod gradle_logic;
 mod project_model;
 mod model_store;
 mod mem;
