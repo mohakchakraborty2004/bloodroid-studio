@@ -216,14 +216,10 @@ fn execute(req: &str) -> &str {
     let mut done = json.field(result, "ok");
     let mut notes = json.get(result, "log");
     if debug {
-        let session = call("debugger", "debug", "{\"command\":\"state\"}");
-        let held = str_eq(json.get(session, "status"), "stopped");
-        if failed(result) || (!str_eq(done, "true") && !held) {
+        if failed(result) || !str_eq(done, "true") {
             close_debugger();
             return result;
         }
-        // A breakpoint during startup keeps Android from confirming the launch.
-        if held { notes = "Installed. The app stopped at a breakpoint while starting."; }
         result = call("debugger", "result", "{}");
         done = json.field(result, "ok");
         notes = json.cat(notes, "\n", json.get(result, "log"));

@@ -424,6 +424,38 @@ test('a device without -T is read from the start and still shows nothing twice',
   assert.deepEqual(texts(await s.until(r => r.entries === 3)), ['one', 'two', 'three'])
 })
 
+test('a phone on the network starts with its newest entries, then resumes like any other', async t => {
+  const tail = ['logcat', '-v', 'long', '-T', '3000']
+  for (const serial of ['192.168.1.20:5555', 'adb-R5CT1-aBcD._adb-tls-connect._tcp']) {
+    const f = fixture(t)
+    f.set('devices', serial + ' device')
+    const s = f.start(serial)
+    assert.equal((await s.send({op:'open', query:''})).state, 'live')
+    const feed = await f.feed()
+    assert.deepEqual(feed.info.args, tail)
+    feed.write(long({time:1, tag:'A', text:'one'}))
+    await s.until(r => r.entries === 1)
+    await s.send({op:'pause', on:true})
+    await s.send({op:'pause', on:false})
+    assert.deepEqual((await f.feed(1)).info.args, ['logcat', '-v', 'long', '-T', stamp(1)])
+  }
+  // USB phones and emulators keep their whole history.
+  for (const serial of ['phone', 'emulator-5554']) {
+    const f = fixture(t)
+    f.set('devices', serial + ' device')
+    const s = f.start(serial)
+    await s.send({op:'open', query:''})
+    assert.deepEqual((await f.feed()).info.args, ['logcat', '-v', 'long'])
+  }
+  // A phone that does not know the option is read from the start.
+  const f = fixture(t)
+  f.set('devices', '10.0.0.2:5555 device')
+  f.set('refuse', '-T')
+  const s = f.start('10.0.0.2:5555')
+  await s.send({op:'open', query:''})
+  assert.deepEqual((await f.feed()).info.args, ['logcat', '-v', 'long'])
+})
+
 test('clear empties the view, and a reopened panel does not bring cleared rows back', async t => {
   const {s, feed} = await opened(t)
   feed.write(Buffer.concat([long({time:1, tag:'A', text:'old'}), long({time:2, level:'E', tag:'AndroidRuntime', text:'FATAL EXCEPTION: main'})]))
@@ -558,6 +590,8 @@ test('the Studio guest is read through its private ADB server only', async t => 
   assert.equal((await s.send({op:'open', query:''})).state, 'live')
   const feed = await f.feed()
   assert.equal(feed.info.serial, '127.0.0.1:15555')
+  // Its address is local, so the whole history is quick to read.
+  assert.deepEqual(feed.info.args, ['logcat', '-v', 'long'])
   for (const e of f.events()) {
     assert.equal(e.socket, 'localfilesystem:./guest-adb.sock')
     assert.equal(e.cwd, guest)

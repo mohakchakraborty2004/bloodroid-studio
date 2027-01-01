@@ -53,6 +53,10 @@ pub fn serial(s: &str) -> bool {
     true
 }
 
+// ADB names a phone on the network by address and port, or by its service
+// name after pairing. USB phones and emulators have neither.
+pub fn network(s: &str) -> bool { s.contains(":") || s.contains("._adb-tls-connect") }
+
 pub fn avd(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() == 0 || !word(b[0]) { return false; }

@@ -236,10 +236,9 @@ fn set_in_class(c: &mut debug_core.Ctx, ci: usize, w: &Want) -> &str {
     if targets.len() == 0 && own { targets.push(w.line); }
     if targets.len() == 0 { return ""; }
     let mut ids = "";
-    debug_core.methods(c,ci);
+    debug_core.all_lines(c,ci);
     let mut mi: usize = 0;
     while mi < c.classes[ci].methods.len() {
-        debug_core.lines(c,ci,mi);
         let mut t: usize = 0;
         while t < targets.len() {
             let mut best: i64 = -1;

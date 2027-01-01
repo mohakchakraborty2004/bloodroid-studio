@@ -66,12 +66,13 @@ fn refused(reason: &str) -> sys.Output {
     sys.run(&args,"","",5000,1024)
 }
 
-// Starts an activity and waits for it. `extras` are whole `am start` words,
+// Starts an activity and, with `wait`, waits until it is drawn. `extras` are whole `am start` words,
 // such as "--es", "screen", "home". With `front` a running instance is
 // brought forward instead of being created again.
-pub fn start(t: &Phone, component: &str, extras: &Vec<&str>, front: bool) -> sys.Output {
+pub fn start(t: &Phone, component: &str, extras: &Vec<&str>, front: bool, wait: bool) -> sys.Output {
     let mut args = command(t);
-    args.push("shell"); args.push("am"); args.push("start"); args.push("-W");
+    args.push("shell"); args.push("am"); args.push("start");
+    if wait { args.push("-W"); }
     if front { args.push("--activity-single-top"); }
     args.push("-n");
     if !word(component) { return refused("Activity name is not valid."); }
@@ -170,6 +171,19 @@ fn inspect(t: &Phone, pid: bool) -> Proof {
     Proof { identity:identity, sha:fields[0], pid:running }
 }
 
+// Without -W there is no status, only a line that names the intent and then
+// any error.
+fn accepted(r: &sys.Output) -> bool {
+    if !clean(r) { return false; }
+    let lines = device_text.split(output(r),true);
+    let mut found = false;
+    for i in 0..lines.len() {
+        if lines[i].starts_with("Error") || lines[i].starts_with("java.") { return false; }
+        if lines[i].starts_with("Starting:") { found = true; }
+    }
+    found
+}
+
 fn confirm(r: &sys.Output, installing: bool) -> bool {
     if !clean(r) { return false; }
     let lines = device_text.split(output(r),true);
@@ -240,7 +254,7 @@ fn prune(record: &str) {
     }
 }
 
-pub fn run(adb: &str, serial: &str, cwd: &str, artifact: &str, component: &str, apply: bool) -> Result {
+pub fn run(adb: &str, serial: &str, cwd: &str, artifact: &str, component: &str, apply: bool, debug: bool) -> Result {
     let file = json.get(artifact,"apk");
     let sha = json.get(artifact,"sha256");
     let package = json.get(artifact,"package");
@@ -295,10 +309,13 @@ pub fn run(adb: &str, serial: &str, cwd: &str, artifact: &str, component: &str, 
     } else {
         let plain: Vec<&str> = Vec.new();
         let launch_start = sys.now_ms();
-        let launch = start(&t,component,&plain,reuse);
+        // A debugger holds the app before its first line, for long on a slow
+        // connection, and a breakpoint may keep it there. Android would report
+        // a timeout. The attached debugger shows that the app started.
+        let launch = start(&t,component,&plain,reuse,!debug);
         log = line(log,output(&launch));
         log = line(log,elapsed("Launch",launch_start));
-        if !confirm(&launch,false) { return fail(line(log,"Android did not confirm launch.")); }
+        if !(if debug { accepted(&launch) } else { confirm(&launch,false) }) { return fail(line(log,"Android did not confirm launch.")); }
     }
     if !state.sha.is_empty() {
         let head = json.cat("{\"scope\":",key,",\"identity\":");

@@ -67,6 +67,9 @@ seconds. A restarted app is followed without any polling.
 
 - The worker keeps the newest 50,000 entries in at most 8 MiB of text. Older
   entries are dropped, and the panel says how many.
+- A phone connected over the network starts with its newest 3,000 entries,
+  because its whole log can take a slow connection many seconds. USB phones and
+  emulators start with everything they still have.
 - One entry holds up to 8 KiB. A row shows up to 2,048 bytes of a line; the
   entry view shows all that was kept.
 - Bytes that are not text are shown as replacement characters. Control

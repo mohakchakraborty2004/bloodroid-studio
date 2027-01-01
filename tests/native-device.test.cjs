@@ -163,6 +163,26 @@ test('deploy trusts only the build artifact, stops the selected package and chec
   assert.equal(actions().length,count)
 })
 
+test('a debug launch does not wait for the app to draw and still reports a refused start',t=>{
+  const {call,env,actions}=fixture(t)
+  const debug=()=>call('execute',{action:'debug',serial:'phone'})
+  const starts=()=>actions().filter(a=>a[4]==='start')
+  env.LAUNCH='Starting: Intent { cmp=org.example/.MainActivity }'
+  const result=debug()
+  assert.equal(result.ok,true,result.log)
+  assert.deepEqual(starts(),[['-s','phone','shell','am','start','-n','org.example/.MainActivity']])
+  for(const more of ['Error type 3\nError: Activity class {org.example/.MainActivity} does not exist.','java.lang.SecurityException: Permission Denial']) {
+    env.LAUNCH='Starting: Intent { cmp=org.example/.MainActivity }\n'+more
+    assert.equal(debug().ok,false)
+  }
+  env.LAUNCH=''
+  assert.equal(debug().ok,false)
+  // Run still needs Android's own confirmation.
+  env.LAUNCH='Starting: Intent { cmp=org.example/.MainActivity }'
+  assert.equal(call('execute',{action:'run',serial:'phone'}).ok,false)
+  assert.equal(starts().at(-1)[5],'-W')
+})
+
 test('logcat requires exactly one positive app PID and never falls back to device logs',t=>{
   const {call,env,actions}=fixture(t)
   const read=()=>call('execute',{action:'logcat',serial:'phone'})

@@ -46,7 +46,7 @@ To use an existing virtual device, choose its name in Devices. Studio verifies t
 - **Run** builds the app, [checks the installed APK](deploy.md), installs when needed and starts the launcher with `am start -W`. If launch fails, the APK stays installed.
 - **Stop** force-stops the selected package for the current Android user.
 - **Logcat** streams the device log into a virtualized, filterable list. See [Logcat](logcat.md).
-- **Debug** deploys and launches a debuggable build with the [debugger](debugger.md) in place. Set breakpoints beside line numbers in Kotlin or Java files, then step, inspect variables and evaluate expressions in the Debug panel. **Attach to running app** joins an app without restarting it.
+- **Debug** deploys and launches a debuggable build with the [debugger](debugger.md) in place. It does not wait for Android to confirm the launch, because a breakpoint or a slow connection can hold the app before it draws: the attached debugger shows that it started. Set breakpoints beside line numbers in Kotlin or Java files, then step, inspect variables and evaluate expressions in the Debug panel. **Attach to running app** joins an app without restarting it.
 
 The debugger is a native JDWP client. It needs no JDK. It reuses an existing matching TCP forward when possible. Otherwise it requests an unused port with `forward --no-rebind tcp:0 jdwp:PID` and removes only a forward it created, and only while the serial, port and process still match.
 

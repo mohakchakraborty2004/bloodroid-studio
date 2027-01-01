@@ -351,3 +351,55 @@ test('conditions, exception breakpoints and a class that loads later', async t =
   assert.equal(fs.readFileSync(f.env.MAPPING, 'utf8'), 'theirs')
   assert.equal(f.actions().some(a => a[2] === 'forward' && a[3] !== '--list'), false)
 })
+
+test('the line tables of a large class are requested together, not one by one', async t => {
+  if (!fs.existsSync(worker)) return t.skip('Build the native workers first')
+  if (!jdk) return t.skip('JDK unavailable')
+  const f = fixture(t)
+  const body = Array.from({length:40}, (_, i) => `  static int m${i}(int n) {\n    return n + ${i};\n  }`).join('\n')
+  const text = `public class Many {\n${body}\n  public static void main(String[] args) throws Exception {\n` +
+    '    while (true) { Thread.sleep(40); m39(1); }\n  }\n}\n'
+  await jvm(t, f, 'Many', text)
+  // A slow connection: each line table request is held for 50 ms. The worker
+  // calls block this process, so the connection lives in its own.
+  const proxy = spawn(process.execPath, ['-e', `
+    const net = require('node:net'), fs = require('node:fs')
+    let held = 0, most = 0, total = 0
+    net.createServer(near => {
+      const far = net.connect(Number(process.argv[1]), '127.0.0.1')
+      far.pipe(near)
+      let data = Buffer.alloc(0), greeted = false, last = Promise.resolve()
+      const pass = (bytes, wait) => {
+        const ready = wait ? new Promise(done => setTimeout(done, 50)) : null
+        last = last.then(() => ready).then(() => { if (wait) held--; far.write(bytes) })
+      }
+      near.on('data', chunk => {
+        data = Buffer.concat([data, chunk])
+        for (;;) {
+          const size = greeted ? (data.length >= 11 ? data.readUInt32BE() : Infinity) : 14
+          if (data.length < size) break
+          const bytes = data.subarray(0, size)
+          data = data.subarray(size)
+          const table = greeted && bytes[8] === 0 && bytes[9] === 6 && bytes[10] === 1
+          greeted = true
+          if (table) { total++; most = Math.max(most, ++held); fs.writeFileSync(process.argv[2], JSON.stringify({most, total})) }
+          pass(bytes, table)
+        }
+      })
+      for (const [a, b] of [[near, far], [far, near]]) a.on('error', () => b.destroy()).on('close', () => b.destroy())
+    }).listen(0, '127.0.0.1', function () { console.log(this.address().port) })
+  `, f.env.PORT, f.join('tables')], {stdio:['ignore', 'pipe', 'inherit']})
+  t.after(() => proxy.kill('SIGKILL'))
+  const [port] = await once(proxy.stdout, 'data', {signal:AbortSignal.timeout(15000)})
+  f.env.PORT = port.toString().trim()
+  const start = f.call('attach', {serial:'phone'})
+  assert.equal(start.ok, true, start.log)
+  const at = text.split('\n').findIndex(row => row.includes('return n + 39')) + 1
+  const state = setBreakpoints(f, [{path:'src/Many.java', line:at, classes:['Many'], enabled:true, condition:''}])
+  assert.equal(state.breakpoints[0].verified, true)
+  assert.equal((await stopped(f, 'breakpoint')).at.method, 'm39')
+  // 40 methods, main and the constructor, at most 32 on their way at once.
+  const tables = JSON.parse(fs.readFileSync(f.join('tables'), 'utf8'))
+  assert.equal(tables.most, 32)
+  assert.ok(tables.total >= 42)
+})

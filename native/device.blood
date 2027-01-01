@@ -244,7 +244,7 @@ fn execute(req: &str) -> &str {
         if !apk.starts_with("/") || !apk.ends_with(".apk") || !sys.is_file(apk) {
             return result(false,"APK not found. Build the app first.",artifact);
         }
-        let deployed = deploy.run(t.adb,t.serial,t.cwd,artifact,component,action == "apply");
+        let deployed = deploy.run(t.adb,t.serial,t.cwd,artifact,component,action == "apply",action == "debug");
         if !deployed.error.is_empty() { return result(false, deployed.error,artifact); }
         // The router attaches the debugger around a debug launch.
         return result(true,deployed.rows,artifact);

@@ -80,7 +80,6 @@ The debugger reuses an existing ADB forward to the app when there is one. Otherw
 
 ## Known limits
 
-- A breakpoint that stops the app while it is starting keeps Android from confirming the launch. The Debug panel shows the stop at once, but the toolbar stays busy for about 15 seconds and the next run installs again.
 - Attach needs an app that Studio built or ran in this session, so it knows the package.
 - Changing a local's value, hot swap and watchpoints are not implemented.
 - Debug builds now pass `-g` to `javac` so Java locals have names. Kotlin already kept them.

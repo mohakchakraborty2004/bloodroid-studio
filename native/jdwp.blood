@@ -252,7 +252,10 @@ fn keep(stash: i32, r: &Rd) {
     if stash >= 0 { write_all(stash,r.p,r.len); }
 }
 
-pub fn call(vm: &mut Vm, set: i32, command: i32, body: &mut mem.Buf) -> Rd {
+// Sends a command without waiting. Several may be on their way at once, which
+// saves a slow connection one round trip each. Take every reply with receive()
+// in the same order. Returns 0 when the connection is gone.
+pub fn send(vm: &mut Vm, set: i32, command: i32, body: &mut mem.Buf) -> i32 {
     let id = vm.next;
     vm.next += 1;
     let mut out = mem.new(body.len + 16);
@@ -260,8 +263,13 @@ pub fn call(vm: &mut Vm, set: i32, command: i32, body: &mut mem.Buf) -> Rd {
     w32(&mut out,id);
     w8(&mut out,0); w8(&mut out,set); w8(&mut out,command);
     mem.copy(&mut out,body.p,body.len);
+    if vm.fd < 0 || !write_all(vm.fd,out.p,out.len) { return 0; }
+    id
+}
+
+pub fn receive(vm: &mut Vm, id: i32) -> Rd {
     vm.err = -1;
-    if vm.fd < 0 || !write_all(vm.fd,out.p,out.len) { return empty(); }
+    if id == 0 { return empty(); }
     let end = sys.now_ms() + vm.wait as i64;
     loop {
         let left = end - sys.now_ms();
@@ -294,6 +302,11 @@ pub fn call(vm: &mut Vm, set: i32, command: i32, body: &mut mem.Buf) -> Rd {
         return r;
     }
     empty()
+}
+
+pub fn call(vm: &mut Vm, set: i32, command: i32, body: &mut mem.Buf) -> Rd {
+    let id = send(vm,set,command,body);
+    receive(vm,id)
 }
 
 pub fn simple(vm: &mut Vm, set: i32, command: i32) -> Rd {

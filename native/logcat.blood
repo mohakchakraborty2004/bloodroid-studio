@@ -71,10 +71,12 @@ struct App {
     null_device: *const u8,
     run_all: *mut u8,
     run_since: *mut u8,
+    run_recent: *mut u8,
     run_list: *mut u8,
     run_wait: *mut u8,
     serial: &str,
     guest: bool,
+    remote: bool,
     mac: bool,
     guard: bool,
     state: i32,
@@ -99,6 +101,7 @@ struct App {
     resume: i64,
     skip: i64,
     timed: bool,
+    recent: bool,
     plain: bool,
     started: i64,
     parsed: i64,
@@ -136,13 +139,13 @@ fn create(serial: &str, ring: &mut logcat_ring.Ring, procs: &mut logcat_procs.Pr
         query: OS.calloc(1, 1024), query_n: 0, draft: OS.calloc(1, 1024),
         errors: OS.calloc(1, 512), errors_n: 0, listing: OS.calloc(1, 262144), listing_n: 0,
         since: OS.calloc(1, 32), mine: OS.calloc(1, 256), adb: sys.c(""), null_device: sys.c("/dev/null"),
-        run_all: OS.calloc(1, 8), run_since: OS.calloc(1, 8), run_list: OS.calloc(1, 8), run_wait: OS.calloc(1, 8),
-        serial: serial, guest: false, mac: mac,
+        run_all: OS.calloc(1, 8), run_since: OS.calloc(1, 8), run_recent: OS.calloc(1, 8), run_list: OS.calloc(1, 8), run_wait: OS.calloc(1, 8),
+        serial: serial, guest: false, remote: false, mac: mac,
         // PR_SET_PDEATHSIG is system call 157 on Linux x86-64 only.
         guard: !mac && sys.env("BS_ARCH") == "x64",
         state: 0, log_pid: -1, log_fd: -1, err_fd: -1, list_pid: -1, list_fd: -1, wait_pid: -1, wait_fd: -1,
         version: 1, epoch: 1, parked: false, p_seen: 0, p_from: 0, p_count: 0, p_tail: false,
-        last: -1, same: 0, resume: -1, skip: 0, timed: false, plain: false, started: 0, parsed: 0,
+        last: -1, same: 0, resume: -1, skip: 0, timed: false, recent: false, plain: false, started: 0, parsed: 0,
         failures: 0, asked: 0, ask: false, settle: 0, pipes: 0 }
 }
 
@@ -351,7 +354,8 @@ fn start_logcat(app: &mut App) -> bool {
         OS.memmove(app.since, o.p as *const u8, 18);
         mem.set(app.since, 18, 0);
     }
-    let pid = launch(app, if app.timed { app.run_since } else { app.run_all }, true);
+    app.recent = app.remote && app.resume < 0 && !app.plain;
+    let pid = launch(app, if app.timed { app.run_since } else if app.recent { app.run_recent } else { app.run_all }, true);
     if pid < 1 { return false; }
     app.log_pid = pid;
     app.log_fd = logcat_ring.g32(app.scratch, 16);
@@ -397,7 +401,7 @@ fn log_ended(app: &mut App) {
         app.err_fd = -1;
     }
     let quick = app.parsed == 0 && now(app) - app.started < 1500;
-    if quick && app.timed && !app.plain {
+    if quick && (app.timed || app.recent) && !app.plain {
         app.plain = true;
         if start_logcat(app) { return; }
     }
@@ -645,6 +649,7 @@ fn open(app: &mut App, t: *mut u8, n: usize) -> bool {
         if OS.chdir(sys.c(target.cwd)) != 0 { refuse(app, "Virtual device disconnected", true); return false; }
         app.guest = true;
     }
+    app.remote = !app.guest && device_text.network(target.serial);
     app.adb = sys.c(target.adb);
     let mut base = device_target.argv(target.adb, target.serial);
     let mut all = device_target.argv(target.adb, target.serial);
@@ -652,12 +657,15 @@ fn open(app: &mut App, t: *mut u8, n: usize) -> bool {
     app.run_all = vector(&all, @unsafe { 0 as *mut u8 });
     all.push("-T");
     app.run_since = vector(&all, app.since);
+    // A phone's whole history takes a slow connection many seconds.
+    all.push("3000");
+    app.run_recent = vector(&all, @unsafe { 0 as *mut u8 });
     let mut list = device_target.argv(target.adb, target.serial);
     list.push("shell"); list.push("ps -A -o PID,NAME 2>/dev/null || ps");
     app.run_list = vector(&list, @unsafe { 0 as *mut u8 });
     base.push("wait-for-device");
     app.run_wait = vector(&base, @unsafe { 0 as *mut u8 });
-    if mem.null(app.run_all) || mem.null(app.run_since) || mem.null(app.run_list) || mem.null(app.run_wait) {
+    if mem.null(app.run_all) || mem.null(app.run_since) || mem.null(app.run_recent) || mem.null(app.run_list) || mem.null(app.run_wait) {
         refuse(app, "Insufficient memory for Logcat", true);
         return false;
     }
