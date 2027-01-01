@@ -107,8 +107,10 @@ A project is `unread`, with file, line and cause, when it has:
   on build tasks) or sources that a custom task generates
 - values that come from running a program other than `git`, from the
   network, or from code the reader cannot follow
-- native builds with CMake or ndk-build
 - a settings script that computes the project list from the file system
+
+A value that only a test run or Android Lint uses never makes a project
+`unread`. It is kept with its reason, and the test run goes to Gradle.
 
 An unknown plugin at the root can change every project, so all of them are
 refused. A root project that builds nothing and only registers its own tasks

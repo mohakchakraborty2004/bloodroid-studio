@@ -293,9 +293,11 @@ fn stl_of(p: &Plan) -> &str {
 
 // Whether a library built with one C++ runtime can be used with another.
 fn fits(theirs: &str, ours: &str, shared: bool) -> bool {
-    if len(theirs) == 0 || str_eq(theirs, "none") || str_eq(theirs, "system") || str_eq(theirs, ours) { return true; }
-    // A shared library that hides its own static runtime works everywhere.
-    shared && str_eq(theirs, "c++_static")
+    if len(theirs) == 0 || str_eq(theirs, "none") || str_eq(theirs, "system") { return true; }
+    // One runtime in a process: libc++ with libc++, and nothing else.
+    if !theirs.starts_with("c++_") || !ours.starts_with("c++_") { return str_eq(theirs, ours); }
+    // A static library takes the runtime of what it is linked into.
+    !shared || (str_eq(theirs, "c++_shared") && str_eq(ours, "c++_shared"))
 }
 
 struct Library { file: &str, shared: bool, error: &str }
@@ -854,8 +856,29 @@ fn add(f: &mut Found, k: &Packing, only: &str, abi: &str, file: &str, level: i32
     f.level.push(level);
 }
 
-pub fn from_list(f: &mut Found, k: &Packing, only: &str, file: &str, level: i32) {
+// The libraries an app builds for its tests. They go into the test APK alone.
+pub fn for_tests(f: &mut Found, android: &str, build: &str, flavors: &Vec<&str>, only: &str, file: &str) {
+    let mut k = packing(android, "", build, flavors);
+    if k.testonly.len() == 0 { return; }
     let text = sys.read(file, 1048576);
+    let mut wanted = String.new();
+    let mut i: usize = 0;
+    while i < len(text) {
+        let end = scaffold.find(text, i, "\n");
+        let tab = scaffold.find(text, i, "\t");
+        if tab < end && any(&k.testonly, cat("lib/", sys.slice(text, i, tab), str_concat("/", base(sys.slice(text, tab + 1, end))))) {
+            wanted.push_str(sys.slice(text, i, end));
+            wanted.push_str("\n");
+        }
+        i = end + 1;
+    }
+    k.testonly = Vec.new();
+    listed(f, &k, only, wanted.as_str(), 1);
+}
+
+pub fn from_list(f: &mut Found, k: &Packing, only: &str, file: &str, level: i32) { listed(f, k, only, sys.read(file, 1048576), level); }
+
+fn listed(f: &mut Found, k: &Packing, only: &str, text: &str, level: i32) {
     let mut i: usize = 0;
     while i < len(text) {
         let end = scaffold.find(text, i, "\n");

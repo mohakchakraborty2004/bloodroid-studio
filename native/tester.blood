@@ -584,7 +584,9 @@ fn tests(req: &str) {
     let plan = r.out;
     if r.code != 0 || !json.valid(plan) { trouble(cat("The build worker stopped.\n", r.err, "")); return; }
     if !json.boolval(plan, "ok") {
-        let reason = json.get(plan, "reason");
+        let mut reason = json.get(plan, "reason");
+        // The project's own Kotlin reads what Studio's older compiler cannot.
+        if len(reason) == 0 && json.get(plan, "log").contains("compiled with an incompatible version of Kotlin") { reason = "its libraries need a newer Kotlin than Studio's"; }
         if len(reason) == 0 { trouble(json.get(plan, "log")); return; }
         let m = module_of(model(), json.get(req, "module"));
         if len(m) == 0 { trouble(reason); return; }

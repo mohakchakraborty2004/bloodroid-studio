@@ -1,0 +1,108 @@
+# Tests and Android Lint
+
+Select **Tests** in the bottom dock. The panel runs the local tests and the
+device tests of a module, shows each result as it arrives, and checks a
+module with Android Lint. Nothing of it runs while no test is running.
+
+![The Tests panel after a run with a failed test](images/tests/panel.png)
+
+## Running tests
+
+Choose **Unit tests** or **Device tests**, then the module. The list shows the
+test files, their classes and their methods, read from the sources without a
+build. Select the play button of a file, a class or a method to run only
+that, or **Run all** for the module. **Rerun failed** runs the methods that
+failed last time. **Stop** ends the run and everything it started.
+
+Select a test to read its error and its output. Frames of a stack trace that
+belong to the project are links to the line in the editor.
+
+Files with unsaved changes are saved before a run. Like a build, a run
+executes code of the project, so the project must be trusted first.
+
+### Unit tests
+
+JUnit 3 and 4, JUnit 5 and other engines of the JUnit platform, and
+Robolectric work for Android and JVM modules. Studio compiles the module, its
+tests and the modules below it through the [module graph](module-builds.md):
+what has not changed is not compiled again. The tests then run in one JVM that
+ends with the run:
+
+- at most 512 MiB of heap and 512 MiB of class metadata, the limit Gradle
+  uses by default. `BS_TEST_HEAP_MB` changes the heap.
+- the JDK Studio builds with, and the module's folder as working directory.
+- `android.jar` with methods that throw "not mocked", or return defaults with
+  `unitTests.returnDefaultValues`. It is prepared once per platform.
+- merged resources, assets and manifest for Robolectric with
+  `unitTests.includeAndroidResources`.
+- test dependencies before those of the app, in Gradle's order.
+
+If the project uses JUnit 5 without the platform launcher, Studio adds the
+launcher of the same version, as Gradle does.
+
+### Device tests
+
+Studio builds the app and its `androidTest` APK, installs both on the selected
+device and runs `am instrument` with the runner and the arguments of the
+build file. Results are read while the tests run. Only the test APK is
+removed and installed again when its signature does not fit. The app is never
+uninstalled, because that deletes its data: the panel says so and stops.
+
+### Modules that need Gradle
+
+A module that Studio cannot compile itself, for example one with Compose or
+KSP, runs the same selection through the Gradle build of the project. The
+panel starts with the reason, and the results look the same. Gradle runs
+without a daemon, so none of it stays in memory after the run. This is much
+slower.
+
+## Android Lint
+
+**Run Android Lint** checks the selected module with the lint version that
+belongs to its Android plugin. The first run downloads lint through the
+[native resolver](dependencies.md) (about 110 MB). Lint runs in one JVM with
+at most 1 GiB of heap and ends with the run. Gradle does not run.
+
+Findings are marked in the editor and listed under **Problems** with their
+issue ID and an explanation. They stay until the file is edited or lint runs
+again. Lint never runs by itself.
+
+`disable`, `enable`, `checkOnly`, `baseline` and `lintConfig` of the `lint`
+block are followed.
+
+Differences from `gradlew lintDebug`:
+
+- Build files are not checked, so there is no `GradleDependency` or
+  `AndroidGradlePluginVersion`. Findings about the target SDK are shown in the
+  manifest.
+- Test sources are not checked.
+- One module is checked at a time. Modules below it are seen as classes.
+
+## How it works
+
+`build/tester` is a native worker. `testRun` starts one detached job that
+compiles through `builder tests`, runs the JVM or `am instrument` and writes
+one JSON line per event to the private session folder. The panel reads new
+events every 300 ms while a job runs and holds no timer otherwise. One job
+runs at a time. Closing the project or the window ends it.
+
+| Request | Purpose |
+| --- | --- |
+| `testList` | The test files, classes and methods of every module |
+| `testRun` | Starts a job: `set` is `test`, `androidTest` or `lint`, with `module`, and optionally `classes`, `methods` and `serial` |
+| `testState` | Events after the offset `from`, and whether the job is running |
+| `testStop` | Ends the job and every process it started |
+
+## Limits
+
+- The debug variant only, with the flavor a build uses.
+- Tests run one after the other in one JVM. `maxParallelForks`, `forkEvery`,
+  sharding and the Android Test Orchestrator are not used.
+- Test options set on Gradle tasks, such as `tasks.withType<Test>`, are not
+  read.
+- There is no code coverage, and tests cannot be debugged from the panel.
+
+## Checks
+
+`tests/tester.test.cjs` covers the worker, and `tests/tests-panel.test.cjs`
+drives the panel in a browser with a scripted worker.

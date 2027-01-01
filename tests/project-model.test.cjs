@@ -527,7 +527,7 @@ android {
   }
   buildTypes { debug { ndk { abiFilters.clear(); abiFilters 'x86' } } }
   externalNativeBuild { ndkBuild { path 'jni/Android.mk' } }
-  packagingOptions { jniLibs { useLegacyPackaging true; pickFirsts += ['**/libc++_shared.so'] } }
+  packagingOptions { jniLibs { useLegacyPackaging true; testOnly += ['**/libt.so']; pickFirsts += ['**/libc++_shared.so'] } }
   testOptions { unitTests { includeAndroidResources = true; returnDefaultValues true } }
   lint { disable 'HardcodedText', 'NewApi' }
 }
@@ -556,7 +556,7 @@ android {
     'defaultConfig cmake.arguments -DA=1', 'defaultConfig cmake.arguments -DB=2', 'defaultConfig cmake.cppFlags -Wall',
     'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig ndk.abiFilters x86_64',
     'defaultConfig testArgument.clearPackageData true', 'defaultConfig testInstrumentationRunner org.example.Runner',
-    'jniLibs.pickFirsts **/libc++_shared.so', 'jniLibs.useLegacyPackaging true',
+    'jniLibs.pickFirsts **/libc++_shared.so', 'jniLibs.testOnly **/libt.so', 'jniLibs.useLegacyPackaging true',
     'lint.disable HardcodedText', 'lint.disable NewApi', 'ndkBuild.path jni/Android.mk', 'ndkVersion 27.0.12077973',
     // Only a test run needs this one, so only a test run is refused for it.
     'tests.unread a/build.gradle line 9: testInstrumentationRunnerArgument cannot be read: environment variables are not read',

@@ -340,7 +340,9 @@ fn plugin_ok(id: &str) -> bool {
     str_eq(id, "com.android.application") || str_eq(id, "com.android.library") ||
     str_eq(id, "org.jetbrains.kotlin.android") || str_eq(id, "kotlin-android") ||
     str_eq(id, "org.jetbrains.kotlin.jvm") || str_eq(id, "kotlin") ||
-    str_eq(id, "java-library") || str_eq(id, "java")
+    str_eq(id, "java-library") || str_eq(id, "java") ||
+    // On a JVM module this plugin only adds lint's own tasks.
+    str_eq(id, "com.android.lint")
 }
 
 fn before(a: &str, b: &str) -> bool {
@@ -1042,6 +1044,9 @@ fn native(g: &mut Graph, state: &mut String, log: &mut String) -> &str {
             let sets = source_sets(&*g, i);
             let mut s = sets.len();
             while s > 0 { s -= 1; forge_ndk.from_dir(&mut found, &pack, g.only, sys.join(sets[s], "jniLibs"), level); }
+        }
+        if g.kinds[i] < 2 && given_node(&*g, i) {
+            forge_ndk.for_tests(&mut found, json.field(g.models[i], "android"), build_type(&*g), &variant_flavors(&*g, i), g.only, sys.join(home(&*g, i), "native/libs.list"));
         }
         i += 1;
     }
@@ -2265,6 +2270,10 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let dims = json.field(android, "flavorDimensions");
     let flavors = json.field(android, "productFlavors");
     if items(flavors).len() > 0 { model.push_str(cat(cat(",\"flavorDimensions\":", or_null(dims), ""), ",\"productFlavors\":", flavors)); }
+    // The NDK that strips the native libraries of the tests.
+    let ndk = setting(t.model, "ndkVersion");
+    if len(ndk) > 0 { model.push_str(cat(",\"settings\":[{\"scope\":\"\",\"key\":\"ndkVersion\",\"value\":", json.quote(ndk), "}]")); }
+    if len(val(android, "agp")) > 0 { model.push_str(cat(",\"agp\":", json.quote(val(android, "agp")), "")); }
     model.push_str("},\"dependencies\":");
     model.push_str(cat(deps, "}", ""));
     let first = admit(&mut g, model.as_str());

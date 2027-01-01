@@ -1580,7 +1580,7 @@ fn packaging(sc: &gradle_syntax.Script, st: usize, path: &str, m: &mut Mod, e: &
     if str_eq(p, "excludes") || str_eq(p, "exclude") { name = "excludes"; }
     if str_eq(p, "pickFirsts") || str_eq(p, "pickFirst") { name = "pickFirsts"; }
     if str_eq(p, "merges") || str_eq(p, "merge") { name = "merges"; }
-    if str_eq(p, "keepDebugSymbols") || str_eq(p, "doNotStrip") { return; }
+    if str_eq(p, "keepDebugSymbols") || str_eq(p, "doNotStrip") || (str_eq(p, "testOnly") && str_eq(group, "jni.")) { return; }
     if len(name) == 0 { why(m, sc, st, cat("packaging rule is not understood: ", quoted(sc, st), "")); return; }
     let key = cat("pk.", group, name);
     let mut list = if kind(sc, st) == 10 && sc.nodes[st].flag == 0 { "" } else { get(&m.keys, &m.vals, key) };

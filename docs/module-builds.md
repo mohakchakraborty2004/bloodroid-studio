@@ -28,19 +28,21 @@ external libraries.
   from the app's classpath and run inside the same `javac` process as the
   module's compile. A dependency that only carries annotations starts no
   processing.
-- Native libraries of Android libraries, stored uncompressed and aligned on
-  16 KB pages.
+- Native code with CMake and `ndk-build`, prefab packages, ABI filters,
+  prebuilt libraries and those of Android libraries. See [Native
+  code](native-builds.md).
 - Maven dependencies of every module, including Android libraries, through
   the [native resolver](dependencies.md). Resources and manifests go through
   [aapt2 and the manifest merger](android-resources.md).
 - The debug variant, a minimum SDK of 21 or higher, and the Java level the
   build files ask for.
 
+The same graph compiles the [tests](tests.md) of a module.
+
 Anything else uses Gradle, and the Gradle log starts with the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
 source sets, Compose, data binding, AIDL, Kotlin annotation processors
-(kapt, KSP), core library desugaring, native libraries in the project
-itself, packaging rules that merge files or change native libraries, file
+(kapt, KSP), core library desugaring, packaging rules that merge files, file
 dependencies, a Java level above Studio's JDK, plugins the graph does not
 know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
 debug builds](android-build.md), and a single app with custom scripts keeps

@@ -251,7 +251,10 @@ pub fn check(req: &str, all: &str, m: &str, dir: &str, java: &str) -> &str {
     args.push("--jdk-home"); args.push(sys.parent(sys.parent(java)));
     let own = sys.join(dir, "lint.xml");
     let shared = sys.join(root, "lint.xml");
-    if sys.is_file(own) { args.push("--config"); args.push(own); }
+    let named = option(m, "lintConfig", "\n");
+    let chosen = if len(named) == 0 || named.starts_with("/") { named } else { sys.join(dir, named) };
+    if sys.is_file(chosen) { args.push("--config"); args.push(chosen); }
+    else if sys.is_file(own) { args.push("--config"); args.push(own); }
     else if sys.is_file(shared) { args.push("--config"); args.push(shared); }
     listed(&mut args, "--disable", option(m, "disable", ","));
     listed(&mut args, "--enable", option(m, "enable", ","));
