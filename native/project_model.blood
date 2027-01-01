@@ -461,7 +461,9 @@ pub fn load(root: &str) -> Project {
     let mut i: usize = 0;
     while i < e.paths.len() {
         if apart {
-            let end = if i + 8 < e.paths.len() { i + 8 } else { e.paths.len() };
+            // Four at a time keeps a copy's garbage near 3 MB at little cost in forks.
+            let step: usize = 4;
+            let end = if i + step < e.paths.len() { i + step } else { e.paths.len() };
             if !batch(&mut e, &root_script, i, end, &mut rows) {
                 let mut j = i;
                 while j < end {

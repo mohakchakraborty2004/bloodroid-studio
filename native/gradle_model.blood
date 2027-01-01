@@ -182,7 +182,6 @@ pub fn get(keys: &Vec<&str>, vals: &Vec<&str>, k: &str) -> &str {
 pub fn val(kind: i32, s: &str) -> Val { Val { kind: kind, s: s, items: Vec.new(), flag: 0 } }
 pub fn scalar(v: &Val) -> bool { v.kind == 1 || v.kind == 3 }
 
-pub fn trace(a: &str, b: &str) { if len(sys.env("BS_TRACE")) > 0 { sys.write_fd(2, cat(cat("TRACE ", a, " "), b, "\n")); } }
 fn kts(sc: &gradle_syntax.Script) -> bool { sc.file.ends_with(".kts") || sc.file.ends_with(".kt") }
 pub fn kind(sc: &gradle_syntax.Script, n: usize) -> i32 { sc.nodes[n].kind }
 pub fn text(sc: &gradle_syntax.Script, n: usize) -> &str { gradle_syntax.text(sc, n) }
@@ -4363,7 +4362,6 @@ fn reserved(name: &str) -> bool {
 
 fn statement(sc: &gradle_syntax.Script, st: usize, scope: i32, name: &str, m: &mut Mod, e: &mut Env) {
     if m.ret { return; }
-    if m.probing < 0 { trace(cat(sc.file, ":", int_to_string(sc.nodes[st].line)), cat(int_to_string(scope), cat(" k=", int_to_string(kind(sc, st)), " "), quoted(sc, st))); }
     m.steps += 1;
     if m.steps > 300000 {
         if m.steps == 300001 { why(m, sc, st, "build logic does not finish"); }
