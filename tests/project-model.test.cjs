@@ -926,6 +926,145 @@ protobuf {
   assert.deepEqual(grpc, { protoc: 'com.google.protobuf:protoc:4.29.2', languages: ['-java'], plugins: true })
 })
 
+test('multiplatform modules, included builds, and what build logic generates', t => {
+  const f = fixture(t)
+  f.write('settings.gradle.kts', `pluginManagement { includeBuild("build-logic"); repositories { google(); mavenCentral() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "Many"
+includeBuild("parts") {
+    dependencySubstitution { substitute(module("x.parts:kit")).using(project(":ui:kit")) }
+}
+include(":app", ":flags", ":rules")
+`)
+  f.write('gradle.properties', 'rules.on=true\n')
+  f.write('gradle/libs.versions.toml', '[libraries]\npoet = { module = "com.squareup:kotlinpoet", version = "2.0.0" }\n')
+  f.write('app/build.gradle.kts', `plugins { id("com.android.application") version "9.0.0"; id("sample.rules") }
+android { namespace = "a.app"; compileSdk = 36; defaultConfig { minSdk = 26 } }
+dependencies { implementation("x.parts:kit:1.0"); implementation(project(":flags")) }
+`)
+  f.write('parts/settings.gradle.kts', 'rootProject.name = "parts"\ninclude(":ui:kit", ":base")\n')
+  f.write('parts/base/build.gradle.kts', 'plugins { id("org.jetbrains.kotlin.jvm") version "2.3.0" }\n')
+  f.write('parts/ui/kit/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform"); id("com.android.kotlin.multiplatform.library") }
+kotlin {
+    android { namespace = "x.kit"; compileSdk = 36; minSdk = 26; androidResources.enable = true }
+    jvm()
+    sourceSets {
+        val here = rootProject.name == "parts"
+        commonMain.dependencies { if (here) api(project(":base")) else api("wrong:name:1") }
+        androidMain.dependencies { implementation("androidx.core:core:1.15.0") }
+        jvmMain.dependencies { implementation("only:desktop:1") }
+        commonTest.dependencies { implementation("only:tests:1") }
+    }
+}
+`)
+  f.write('flags/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform"); id("com.android.kotlin.multiplatform.library"); id("sample.flags") }
+kotlin { android { namespace = "a.flags"; compileSdk = 36; minSdk = 26 } }
+`)
+  f.write('rules/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.jvm"); id("com.github.gmazzo.buildconfig") version "5.5.1" }
+buildConfig {
+    packageName("a.rules")
+    val on = try { providers.gradleProperty("rules.on").get().toBooleanStrict() } catch (e: IllegalArgumentException) { throw GradleException("bad") }
+    buildConfigField(name = "ON", value = on)
+    buildConfigField(name = "NAME", value = "rules")
+}
+`)
+  f.write('build-logic/settings.gradle.kts', `dependencyResolutionManagement { versionCatalogs { create("libs") { from(files("../gradle/libs.versions.toml")) } } }
+include(":plugin")
+`)
+  f.write('build-logic/plugin/build.gradle.kts', `plugins { \`kotlin-dsl\` }
+dependencies { implementation(libs.poet); implementation("g:n:1"); compileOnly("not:this:1"); testImplementation("nor:this:1") }
+gradlePlugin { plugins {
+    register("flags") { id = "sample.flags"; implementationClass = "logic.FlagsPlugin" }
+    register("rules") { id = "sample.rules"; implementationClass = "logic.RulesPlugin" }
+} }
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/Write.kt', `package logic
+
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.*
+
+abstract class WriteFlags : DefaultTask() {
+    @get:Input abstract val label: Property<String>
+    @get:InputFile abstract val list: RegularFileProperty
+    @get:OutputDirectory abstract val into: DirectoryProperty
+    @TaskAction fun write() {}
+}
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/FlagsPlugin.kt', `package logic
+
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.kotlin.dsl.getByType
+import org.gradle.kotlin.dsl.register
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+
+class FlagsPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        val owner = name
+        val task = tasks.register<WriteFlags>("writeFlags") {
+            label.set(owner)
+            list.set(rootProject.layout.projectDirectory.file("flags.txt"))
+            into.set(layout.buildDirectory.dir("generated/flags"))
+        }
+        extensions.getByType<KotlinMultiplatformExtension>().sourceSets.named("commonMain") {
+            kotlin.srcDir(task.flatMap { it.into })
+        }
+    }
+}
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/RulesPlugin.kt', `package logic
+
+import org.gradle.api.Project
+import org.gradle.api.provider.Provider
+import org.jetbrains.kotlin.gradle.plugin.*
+
+class RulesPlugin : KotlinCompilerPluginSupportPlugin {
+    override fun apply(target: Project) {
+        target.configurations.configureEach {
+            resolutionStrategy.dependencySubstitution { substitute(module("a:rules")).using(project(":rules")) }
+        }
+    }
+    override fun getCompilerPluginId(): String = "a.rules"
+    override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(groupId = "a", artifactId = "rules", version = "1")
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean = true
+    override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> =
+        kotlinCompilation.target.project.provider { emptyList() }
+}
+`)
+  const model = f.call()
+  assert.deepEqual(model.modules.filter(m => m.reasons.length).map(m => [m.path, m.reasons]), [])
+  const deps = m => m.dependencies.map(d => `${d.configuration} ${d.path || [d.group, d.name].join(':')}`).sort()
+  const app = f.module(model, ':app')
+  assert.deepEqual(deps(app), ['implementation :flags', 'implementation :parts:ui:kit'])
+  assert.deepEqual(app.compilerPlugins, [{ project: ':rules' }])
+  const kit = f.module(model, ':parts:ui:kit')
+  assert.equal(kit.dir, 'parts/ui/kit')
+  assert.equal(kit.android.namespace, 'x.kit')
+  assert.equal(kit.multiplatform.target, 'android')
+  assert.deepEqual(kit.multiplatform.sourceSets, ['commonMain', 'androidMain'])
+  assert.ok(deps(kit).includes('commonMainApi :parts:base'), deps(kit).join())
+  assert.ok(deps(kit).includes('androidMainImplementation androidx.core:core'))
+  assert.ok(f.module(model, ':parts:base'))
+  const [made] = f.module(model, ':flags').generated
+  assert.equal(made.into, 'commonMain|kotlin')
+  assert.equal(made.task, 'WriteFlags')
+  assert.equal(made.output, 'into')
+  assert.equal(made.file, 'build-logic/plugin/src/main/kotlin/logic/Write.kt')
+  assert.deepEqual(made.libraries, ['com.squareup:kotlinpoet:2.0.0', 'g:n:1'])
+  assert.equal(made.properties.label, 'flags')
+  assert.equal(made.properties.list, path.join(f.root, 'flags.txt'))
+  assert.deepEqual(f.module(model, ':rules').constants, { package: 'a.rules', class: null,
+    fields: [{ type: 'Boolean', name: 'ON', value: 'true' }, { type: 'String', name: 'NAME', value: 'rules' }] })
+  // What only looks supported is refused by name.
+  f.write('flags/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform") }
+kotlin { jvm(); sourceSets { val shared by creating { dependsOn(commonMain.get()) } } }
+`)
+  assert.notDeepEqual(f.module(f.call(), ':flags').reasons, [])
+})
+
 test('control flow, functions and properties in build scripts', t => {
   const { write, call, module, root } = fixture(t)
   write('settings.gradle.kts', `rootProject.name = "Flow"

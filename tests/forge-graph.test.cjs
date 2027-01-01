@@ -51,7 +51,7 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
   edit('core/build.gradle', "compileSdk 35", "compileSdk 35\n    buildFeatures { dataBinding true }")
   const binding = build()
   assert.equal(binding.ok, false)
-  assert.match(binding.log, /:core: data binding and AIDL need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
+  assert.match(binding.log, /:core: data binding, RenderScript and ML model binding need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
   edit('core/build.gradle', 'dataBinding true', 'dataBinding false')
   edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    kapt 'com.example:processor:1.0'")
   assert.match(build().log, /wrapper --console=plain/)
@@ -392,3 +392,230 @@ class NoteTest {
   for (const name of ['Lcom/example/util/proto/Note;', 'Lcom/example/feature/CardJsonAdapter;']) assert.ok(code.includes(name), name)
 })
 
+test('multiplatform modules, Compose resources, tasks of the build logic, a project\'s own compiler plugin and AIDL build without Gradle', real, t => {
+  const {root, build, edit, env} = project(t)
+  const write = (name, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true})
+    fs.writeFileSync(path.join(root, name), text)
+  }
+  const run = (cmd, ...args) => execFileSync(cmd, args, {env, maxBuffer:64 << 20}).toString('latin1')
+  edit('settings.gradle', "include ':app'", "pluginManagement { includeBuild('build-logic') }\ninclude ':shared', ':rules', ':app'")
+  edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    implementation project(':shared')")
+  edit('app/src/main/java/com/example/multi/MainActivity.kt', 'title = ',
+    'title = com.example.shared.Hello.words + com.example.shared.flags.Flags.FIRST.key + com.example.util.build.BuildConfig2.label + ')
+  // A multiplatform module: an expected function, a source set between common and Android, resources.
+  write('shared/build.gradle.kts', `plugins {
+    id("org.jetbrains.kotlin.multiplatform")
+    id("com.android.kotlin.multiplatform.library")
+    id("org.jetbrains.compose") version "1.8.2"
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("sample.flags")
+    id("sample.rules")
+}
+compose.resources { packageOfResClass = "com.example.shared.res" }
+kotlin {
+    android { namespace = "com.example.shared"; compileSdk = 35; minSdk = 23; androidResources.enable = true
+        compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+    sourceSets {
+        commonMain.dependencies {
+            implementation("org.jetbrains.compose.runtime:runtime:1.8.2")
+            implementation("org.jetbrains.compose.components:components-resources:1.8.2")
+        }
+    }
+}
+`)
+  write('shared/src/commonMain/kotlin/com/example/shared/Hello.kt', `package com.example.shared
+
+expect fun place(): String
+
+object Hello {
+    val words: String = place() + "MARK-ME" + com.example.shared.res.Res.string.hello.key
+}
+`)
+  write('shared/src/androidMain/kotlin/com/example/shared/Place.kt', 'package com.example.shared\n\nactual fun place(): String = "on Android " + R.raw.flag_list\n')
+  write('shared/src/commonMain/composeResources/values/strings.xml', '<resources>\n    <string name="hello">Hello %1$s</string>\n</resources>\n')
+  write('flags.txt', 'first\nsecond\n')
+  // Two tasks of the build logic, one for sources and one for resources. The
+  // file also holds what only Gradle can run.
+  write('build-logic/build.gradle.kts', `plugins { \`kotlin-dsl\` }
+dependencies { implementation("com.squareup:kotlinpoet:2.0.0") }
+gradlePlugin { plugins {
+    register("flags") { id = "sample.flags"; implementationClass = "logic.FlagsPlugin" }
+    register("rules") { id = "sample.rules"; implementationClass = "logic.RulesPlugin" }
+} }
+`)
+  write('build-logic/settings.gradle.kts', 'rootProject.name = "build-logic"\n')
+  write('build-logic/src/main/kotlin/logic/Names.kt', 'package logic\n\ntypealias Names = List<String>\n\nfun enumName(name: String) = name.uppercase()\n')
+  write('build-logic/src/main/kotlin/logic/Tasks.kt', `package logic
+
+import com.squareup.kotlinpoet.*
+import java.io.File
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.Project
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.ProviderFactory
+import org.gradle.api.tasks.*
+
+@CacheableTask
+abstract class WriteFlags @Inject constructor(private val providers: ProviderFactory) : DefaultTask() {
+    @get:Input abstract val pkg: Property<String>
+    @get:InputFile abstract val list: RegularFileProperty
+    @get:OutputDirectory abstract val into: DirectoryProperty
+
+    @TaskAction
+    fun write() {
+        val names: Names = providers.fileContents(list).asText.get().trim().lines()
+        val type = TypeSpec.enumBuilder("Flags")
+            .primaryConstructor(FunSpec.constructorBuilder().addParameter("key", String::class).build())
+            .addProperty(PropertySpec.builder("key", String::class).initializer("key").build())
+        for (name in names) type.addEnumConstant(enumName(name), TypeSpec.anonymousClassBuilder().addSuperclassConstructorParameter("%S", name).build())
+        FileSpec.builder(pkg.get(), "Flags").addType(type.build()).build().writeTo(into.get().asFile)
+    }
+}
+
+abstract class CopyFlags : DefaultTask() {
+    @get:InputFile abstract val list: RegularFileProperty
+    @get:OutputDirectory abstract val into: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val raw: File = into.get().asFile.resolve("raw")
+        raw.mkdirs()
+        list.get().asFile.copyTo(raw.resolve("flag_list.txt"), overwrite = true)
+    }
+}
+
+fun Project.onlyForGradle() = configurations.names
+`)
+  write('build-logic/src/main/kotlin/logic/FlagsPlugin.kt', `package logic
+
+import com.android.build.api.variant.KotlinMultiplatformAndroidComponentsExtension
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.kotlin.dsl.getByType
+import org.gradle.kotlin.dsl.register
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+
+class FlagsPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        val flags = rootProject.layout.projectDirectory.file("flags.txt")
+        val sources = tasks.register<WriteFlags>("writeFlags") {
+            pkg.set("com.example.shared.flags")
+            list.set(flags)
+            into.set(layout.buildDirectory.dir("generated/flags"))
+        }
+        val raw = tasks.register<CopyFlags>("copyFlags") {
+            list.set(flags)
+            into.set(layout.buildDirectory.dir("generated/res"))
+        }
+        extensions.getByType<KotlinMultiplatformExtension>().sourceSets.named("commonMain") {
+            kotlin.srcDir(sources.flatMap { it.into })
+        }
+        extensions.getByType<KotlinMultiplatformAndroidComponentsExtension>().onVariants { variant ->
+            variant.sources.res?.addGeneratedSourceDirectory(raw, CopyFlags::into)
+        }
+    }
+}
+`)
+  write('build-logic/src/main/kotlin/logic/RulesPlugin.kt', `package logic
+
+import org.gradle.api.Project
+import org.gradle.api.provider.Provider
+import org.jetbrains.kotlin.gradle.plugin.*
+
+class RulesPlugin : KotlinCompilerPluginSupportPlugin {
+    override fun apply(target: Project) {
+        target.configurations.configureEach {
+            resolutionStrategy.dependencySubstitution { substitute(module("com.example:rules")).using(project(":rules")) }
+        }
+    }
+    override fun getCompilerPluginId(): String = "com.example.rules"
+    override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(groupId = "com.example", artifactId = "rules", version = "1")
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean = true
+    override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> =
+        kotlinCompilation.target.project.provider { emptyList() }
+}
+`)
+  // The compiler plugin replaces one string.
+  write('rules/build.gradle.kts', 'plugins { id("org.jetbrains.kotlin.jvm") }\nkotlin { jvmToolchain(17) }\ndependencies { compileOnly("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.1.21") }\n')
+  const services = 'rules/src/main/resources/META-INF/services/org.jetbrains.kotlin.compiler.plugin.'
+  write(`${services}CommandLineProcessor`, 'com.example.rules.Options\n')
+  write(`${services}CompilerPluginRegistrar`, 'com.example.rules.Registrar\n')
+  write('rules/src/main/kotlin/com/example/rules/Rules.kt', `@file:OptIn(org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi::class)
+package com.example.rules
+
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.compiler.plugin.*
+import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.expressions.*
+import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.visitors.*
+
+class Options : CommandLineProcessor {
+    override val pluginId = "com.example.rules"
+    override val pluginOptions: Collection<AbstractCliOption> = emptyList()
+}
+
+class Registrar : CompilerPluginRegistrar() {
+    override val supportsK2 = true
+    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) { IrGenerationExtension.registerExtension(Marker()) }
+}
+
+class Marker : IrGenerationExtension {
+    override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+        moduleFragment.transformChildrenVoid(object : IrElementTransformerVoid() {
+            override fun visitConst(expression: IrConst): IrExpression =
+                if (expression.value != "MARK-ME") super.visitConst(expression)
+                else IrConstImpl.string(expression.startOffset, expression.endOffset, expression.type, "MARKED")
+        })
+    }
+}
+`)
+  // Constants that com.github.gmazzo.buildconfig writes into a Kotlin module.
+  edit('util/build.gradle', "id 'org.jetbrains.kotlin.jvm'", "id 'org.jetbrains.kotlin.jvm'\n    id 'com.github.gmazzo.buildconfig' version '5.5.1'")
+  fs.appendFileSync(path.join(root, 'util/build.gradle'), `buildConfig {
+    packageName('com.example.util.build')
+    buildConfigField('String', 'LABEL', '"costs $5"')
+    buildConfigField('boolean', 'ON', 'true')
+}
+`)
+  write('util/src/main/java/com/example/util/Label.kt', 'package com.example.util.build\n\nobject BuildConfig2 { val label: String = if (BuildConfig.ON) BuildConfig.LABEL else "off" }\n')
+  // AIDL in a library module, used by Kotlin.
+  edit('feature/build.gradle', 'compileSdk 35', 'compileSdk 35\n    buildFeatures { aidl true }')
+  write('feature/src/main/aidl/com/example/feature/IEcho.aidl', 'package com.example.feature;\n\ninterface IEcho { String echo(String text); }\n')
+  write('feature/src/main/java/com/example/feature/Echo.kt', 'package com.example.feature\n\nclass Echo : IEcho.Stub() { override fun echo(text: String?): String? = text }\n')
+
+  const built = build()
+  assert.equal(built.ok, true, built.log)
+  assert.doesNotMatch(built.log, /wrapper|Gradle build/)
+  assert.match(built.log, /Generated sources of :shared/)
+  assert.match(built.log, /AIDL interfaces of :feature/)
+  const apk = path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')
+  const names = run('unzip', '-Z1', apk).split('\n')
+  const dex = run('unzip', '-p', apk, 'classes*.dex')
+  for (const made of ['Lcom/example/shared/PlaceKt;', 'Lcom/example/shared/flags/Flags;', 'Lcom/example/shared/res/Res;', 'Lcom/example/feature/IEcho$Stub;', 'costs $5']) assert.ok(dex.includes(made), made)
+  assert.ok(dex.includes('MARKED') && !dex.includes('MARK-ME'), 'the compiler plugin ran')
+  assert.ok(!dex.includes('Lcom/example/rules/'), 'the compiler plugin stays out of the app')
+  assert.ok(!names.some(name => name.includes('org.jetbrains.kotlin.compiler.plugin')))
+  assert.ok(names.includes('assets/composeResources/com.example.shared.res/values/strings.commonMain.cvr'), names.join('\n'))
+  assert.match(run('aapt2', 'dump', 'resources', apk), /raw\/flag_list/)
+  // A changed input runs the tasks again, and a changed plugin compiles its users again.
+  write('flags.txt', 'first\nthird\n')
+  edit('rules/src/main/kotlin/com/example/rules/Rules.kt', '"MARKED"', '"CHANGED"')
+  const again = build()
+  assert.equal(again.ok, true, again.log)
+  assert.match(again.log, /Generated sources of :shared/)
+  const after = run('unzip', '-p', apk, 'classes*.dex')
+  assert.ok(after.includes('THIRD') && !after.includes('SECOND'))
+  assert.ok(after.includes('CHANGED') && !after.includes('MARKED'))
+  // A task that needs more of Gradle is refused by name, with what it uses.
+  edit('build-logic/src/main/kotlin/logic/Tasks.kt', 'raw.mkdirs()', 'raw.mkdirs()\n        project.copy { from(list); into(raw) }')
+  const refused = build()
+  assert.equal(refused.ok, false)
+  assert.match(refused.log, /:shared: the task CopyFlags of the build logic cannot run without Gradle: it uses more of Gradle than Studio provides:[^]*unresolved reference 'project'/)
+})

@@ -635,7 +635,6 @@ fn task_setting(sc: &gradle_syntax.Script, st: usize, name: &str, h: &str, m: &m
     set(&mut m.keys, &mut m.vals, cat("made.", id, str_concat(".p.", prop)), if v.kind == 5 { string_list(&v.items) } else { json.quote(v.s) });
 }
 
-// Works out the tasks whose output the build compiles or packages.
 // What the build logic that holds `file` compiles against, as a JSON list of
 // "group:name:version". Only libraries written out or taken from the version
 // catalog: Gradle plugins are no use outside Gradle.
@@ -680,6 +679,7 @@ fn logic_libraries(e: &mut Env, file: &str) -> &str {
     out.as_str()
 }
 
+// Works out the tasks whose output the build compiles or packages.
 fn finish_tasks(m: &mut Mod, e: &mut Env) {
     let mut i: usize = 0;
     while i < m.made_by.len() && i < 32 {
@@ -4033,6 +4033,11 @@ fn scope_member(scope: i32, sname: &str, name: &str, m: &mut Mod, e: &mut Env) -
         return sink();
     }
     if scope == 51 || scope == 52 { return sink(); }
+    // A task knows its project, and the block that sets it up was written in one.
+    if scope == 90 && str_eq(name, "project") { return recv(0, ""); }
+    if scope == 90 && str_eq(name, "rootProject") { return recv(0, "root"); }
+    if scope == 90 && str_eq(name, "layout") { return recv(47, ""); }
+    if scope == 90 && str_eq(name, "providers") { return recv(41, ""); }
     if scope == 90 { return recv(90, cat(sname, ".", name)); }
     if scope == 49 && len(sname) == 0 { return recv(49, name); }
     if scope == 8 {

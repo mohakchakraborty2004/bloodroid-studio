@@ -2266,7 +2266,7 @@ fn interfaces(g: &Graph, i: usize, log: &mut String) -> &str {
             while k < imports.len() { a.push(str_concat("-I", imports[k])); k += 1; }
             a.push(files[d]);
             let done = sys.run(&a, g.dirs[i], "", 60000, 1048576);
-            if done.code != 0 { return str_concat("\x01the AIDL compiler failed:\n", done.out); }
+            if done.code != 0 { return str_concat("\x01the AIDL compiler failed:\n", str_concat(done.err, done.out)); }
             d += 1;
         }
         apk.timing(log, cat("AIDL interfaces of ", g.paths[i], ""), start);
@@ -4112,8 +4112,16 @@ fn compile(tmp: &str, job: &Vec<&str>, log: &mut String) -> &str {
         }
         args(&mut a, &all(job, "kopt"));
         args(&mut a, &kt);
+        let split_up = after(joined(&all(job, "kopt"), "\n"), "-Xfragments=");
+        if len(split_up) > 0 {
+            // A multiplatform module: every source belongs to a source set, and
+            // folders with Java sources have an option of their own.
+            let names = split(split_up, ",");
+            let mut j: usize = 0;
+            while j < java.len() { arg(&mut a, cat("-Xfragment-sources=", names[names.len() - 1], str_concat(":", java[j]))); j += 1; }
+            if roots.len() > 0 { arg(&mut a, str_concat("-Xjava-source-roots=", joined(&roots, ","))); }
+        } else { args(&mut a, &roots); }
         args(&mut a, &java);
-        args(&mut a, &roots);
         if !sys.write(sys.join(tmp, "kotlin.args"), a.as_str()) { return "Cannot stage Kotlin arguments"; }
         let kotlinc = one(job, "kotlinc");
         let mut kotlin = tool(kotlinc, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", &share("kotlinc", kotlinc, ""));

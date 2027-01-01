@@ -56,6 +56,8 @@ fn open_end(s: &str, t: Tok) -> bool {
     let c = byte(s, t.start);
     let n = t.end - t.start;
     if n == 2 { return !at(s, t.start, "!!") && !at(s, t.start, "++") && !at(s, t.start, "--"); }
+    // `import a.b.*` is complete.
+    if c == 42 && t.start > 0 && byte(s, t.start - 1) == 46 { return false; }
     c == 44 || c == 61 || c == 43 || c == 46 || c == 58 || c == 40 || c == 91 || c == 123 ||
         c == 63 || c == 45 || c == 42 || c == 60
 }

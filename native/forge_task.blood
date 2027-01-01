@@ -131,7 +131,8 @@ fn divide(path: &str, file: usize, toks: &mut Vec<gradle_syntax.Tok>, parts: &mu
                 complete = true;
             }
             if is(text, &*toks, i, "@") && is(text, &*toks, i + 1, "file") { header = true; complete = true; }
-        } else if !complete && depth == 0 && toks[i].kind == 1 && declares(token(text, toks[i])) {
+        }
+        if !complete && depth == 0 && toks[i].kind == 1 && declares(token(text, toks[i])) {
             name = named(text, &*toks, i, toks.len());
             complete = true;
         }
@@ -423,7 +424,7 @@ pub fn build(s: &Slice, work: &str, kotlinc: &str, libraries: &str, plugin: &str
         i += 1;
     }
     let done = sys.run(&a, work, "", 600000, 1048576);
-    if done.code != 0 { return str_concat("it uses more of Gradle than Studio provides:\n", brief(done.out)); }
+    if done.code != 0 { return str_concat("it uses more of Gradle than Studio provides:\n", brief(str_concat(done.err, done.out))); }
     ""
 }
 
@@ -441,6 +442,6 @@ pub fn run(s: &Slice, work: &str, root: &str, libraries: &str, values: &str, out
     a.push(output);
     a.push(to);
     let done = sys.run(&a, root, "", 600000, 1048576);
-    if done.code != 0 { return str_concat("it failed:\n", brief(done.out)); }
+    if done.code != 0 { return str_concat("it failed:\n", brief(str_concat(done.err, done.out))); }
     ""
 }
