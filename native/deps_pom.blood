@@ -1,0 +1,418 @@
+// Maven POM reader: parents, properties, dependency management, imported
+// BOMs, exclusions and relocation. It never evaluates a profile, a plugin
+// or any expression other than ${property} lookups.
+namespace bs.deps_pom
+
+// One XML element. Its body has no surrounding white space. next jumps past
+// the whole subtree.
+@derive(Copy)
+struct Node { tag: u64, tag_end: u64, body: u64, body_end: u64, next: u64 }
+
+// A raw dependency entry. Every field is a name of the pool, 0 when absent.
+@derive(Copy)
+struct Entry { group: u64, name: u64, version: u64, scope: u64, optional: u64, excl: u64 }
+
+// An effective managed entry.
+@derive(Copy)
+struct Managed { version: u64, scope: u64, excl: u64 }
+
+// A parsed document.
+struct Doc {
+    group: u64
+    name: u64
+    version: u64
+    packaging: u64
+    parent: (u64, u64, u64)
+    moved: (u64, u64, u64)
+    props: Vec<(u64, u64)>
+    deps: Vec<Entry>
+    managed: Vec<Entry>
+    // Dependency management with parents and imports, in order of
+    // precedence. None until the document was used as the first of a chain.
+    effective: Option<Map<(u64, u64), Managed>> = .None
+}
+
+// What looking for a document answers: its index, a download that was
+// queued, or no usable POM in any repository.
+@derive(Copy, Eq)
+enum Found { At(u64), Wait, Missing }
+
+pub struct Poms {
+    priv nodes: Vec<Node> = []
+    priv by_gav: Map<(u64, u64, u64), Found>
+    priv docs: Vec<Doc> = []
+    priv depth: u64 = 0
+}
+
+pub fn poms() -> Poms { Poms { by_gav: Map.new() } }
+
+fn name_char(c: u8) -> bool { bs.deps_pool.alnum(c) || c == '.' || c == '-' || c == '_' || c == ':' }
+
+// Position after a comment, processing instruction or CDATA section at
+// open, 0 when it is none of them and past the end when unterminated.
+// CDATA is text (plugin configuration uses it). No field this reader
+// interprets is taken from an element that contains one.
+fn skipped(b: [u8], open: u64) -> u64 {
+    for (start, end) in [("<!--", "-->"), ("<?", "?>"), ("<![CDATA[", "]]>")] {
+        if bs.mem.starts(b[open..], start) {
+            let at = bs.mem.find(b, open + start.len(), end)
+            return if at < b.len() { at + end.len() } else { b.len() + 1 }
+        }
+    }
+    0
+}
+
+// Index elements in document order. False when the document is damaged.
+fn index(mut nodes: Vec<Node>, b: [u8]) -> bool {
+    nodes.clear()
+    let stack: Vec<u64> = []
+    let n = b.len()
+    let i: u64 = 0
+    loop {
+        let open = bs.mem.until(b, i, '<')
+        if open >= n { break }
+        let past = skipped(b, open)
+        if past > n { return false }
+        if past > 0 {
+            i = past
+            continue
+        }
+        // A DOCTYPE could define entities, which this reader never expands.
+        if bs.mem.byte(b, open + 1) == '!' { return false }
+        let end = bs.mem.until(b, open, '>')
+        if end >= n { return false }
+        i = end + 1
+        let closing = b[open + 1] == '/'
+        let start = if closing { open + 2 } else { open + 1 }
+        let stop = start
+        while name_char(bs.mem.byte(b, stop)) { stop += 1 }
+        if stop == start { return false }
+        if closing {
+            let .Some(at) = stack.try_pop() else { return false }
+            let node = nodes[at]
+            if !std.bytes.eq(b[node.tag..node.tag_end], b[start..stop]) { return false }
+            let from = node.body
+            while from < open && bs.deps_pool.space(b[from]) { from += 1 }
+            let to = open
+            while to > from && bs.deps_pool.space(b[to - 1]) { to -= 1 }
+            nodes[at] = Node { body: from, body_end: to, next: nodes.len(), ..node }
+        } else {
+            if stack.len() >= 64 || nodes.len() >= 65536 { return false }
+            nodes.push(Node { tag: start, tag_end: stop, body: i, body_end: i, next: nodes.len() + 1 })
+            if b[end - 1] != '/' { stack.push(nodes.len() - 1) }
+        }
+    }
+    stack.len() == 0 && nodes.len() > 0
+}
+
+fn tagged(node: Node, b: [u8], name: str) -> bool { std.bytes.eq(b[node.tag..node.tag_end], name) }
+
+// First direct child with this tag, or the element count when absent.
+fn child(nodes: [Node], b: [u8], parent: u64, name: str) -> u64 {
+    if parent >= nodes.len() { return nodes.len() }
+    let i = parent + 1
+    while i < nodes[parent].next {
+        if tagged(nodes[i], b, name) { return i }
+        i = nodes[i].next
+    }
+    nodes.len()
+}
+
+// Interned text of a leaf child, 0 when absent or empty.
+fn field(mut p: bs.deps_pool.Pool, nodes: [Node], doc: str, parent: u64, name: str) -> u64 {
+    let i = child(nodes, doc, parent, name)
+    if i >= nodes.len() || nodes[i].next != i + 1 { return 0 }
+    bs.deps_pool.id(mut p, doc[nodes[i].body..nodes[i].body_end])
+}
+
+fn gav(mut p: bs.deps_pool.Pool, nodes: [Node], doc: str, parent: u64) -> (u64, u64, u64) {
+    let group = field(mut p, nodes, doc, parent, "groupId")
+    let name = field(mut p, nodes, doc, parent, "artifactId")
+    (group, name, field(mut p, nodes, doc, parent, "version"))
+}
+
+// The dependency entries below an element.
+fn entries(mut w: bs.deps_data.World, nodes: [Node], doc: str, parent: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let list = child(nodes, doc, parent, "dependencies")
+    if list >= nodes.len() { return out }
+    let dep = list + 1
+    while dep < nodes[list].next {
+        let i = dep
+        dep = nodes[dep].next
+        if !tagged(nodes[i], doc, "dependency") { continue }
+        let items: Vec<(u64, u64)> = []
+        let ex = child(nodes, doc, i, "exclusions")
+        if ex < nodes.len() {
+            let k = ex + 1
+            while k < nodes[ex].next {
+                let (g, a, _) = gav(mut w.pool, nodes, doc, k)
+                items.push(bs.deps_data.exclusion(w, g, a))
+                k = nodes[k].next
+            }
+        }
+        let (group, name, version) = gav(mut w.pool, nodes, doc, i)
+        let scope = field(mut w.pool, nodes, doc, i, "scope")
+        let optional = field(mut w.pool, nodes, doc, i, "optional")
+        out.push(Entry { group, name, version, scope, optional, excl: bs.deps_data.set_of(mut w, move items) })
+    }
+    out
+}
+
+fn parse(mut w: bs.deps_data.World, mut ps: Poms, doc: str) -> Found {
+    if !index(mut ps.nodes, doc) || !tagged(ps.nodes[0], doc, "project") { return .Missing }
+    let nodes: [Node] = ps.nodes
+    let (group, name, version) = gav(mut w.pool, nodes, doc, 0)
+    let packaging = field(mut w.pool, nodes, doc, 0, "packaging")
+    let parent = gav(mut w.pool, nodes, doc, child(nodes, doc, 0, "parent"))
+    let relocation = child(nodes, doc, child(nodes, doc, 0, "distributionManagement"), "relocation")
+    let moved = gav(mut w.pool, nodes, doc, relocation)
+    // A relocation with no fields still redirects to the same coordinate.
+    if relocation < nodes.len() && moved == (0, 0, 0) { moved.1 = name }
+    let props: Vec<(u64, u64)> = []
+    let list = child(nodes, doc, 0, "properties")
+    if list < nodes.len() {
+        let i = list + 1
+        while i < nodes[list].next {
+            let it = nodes[i]
+            if it.next == i + 1 {
+                let key = bs.deps_data.id(mut w, doc[it.tag..it.tag_end])
+                props.push((key, bs.deps_data.id(mut w, doc[it.body..it.body_end])))
+            }
+            i = it.next
+        }
+    }
+    let deps = entries(mut w, nodes, doc, 0)
+    let managed = entries(mut w, nodes, doc, child(nodes, doc, 0, "dependencyManagement"))
+    ps.docs.push(Doc { group, name, version, packaging, parent, moved, props, deps, managed })
+    .At(ps.docs.len() - 1)
+}
+
+fn document(mut w: bs.deps_data.World, mut ps: Poms, id: (u64, u64, u64)) -> Found needs { bs.sys.Host } {
+    let (group, name, version) = id
+    if !bs.deps_pool.safe(w.pool, group) || !bs.deps_pool.safe(w.pool, name) || !bs.deps_pool.safe(w.pool, version) { return .Missing }
+    if ps.by_gav.lookup(id) is .Some(found) { return found }
+    let dir = bs.deps_fetch.rel_dir(mut w, group, name, version)
+    let file = bs.deps_fetch.file_name(mut w, name, version, ".pom")
+    let cached = bs.deps_fetch.have(mut w, dir, file)
+    if bs.deps_data.failed(w) { return .Missing }
+    if cached == .No {
+        if bs.deps_fetch.asked(w, dir, file) == .Answered { return .Missing }
+        bs.deps_fetch.want(mut w, dir, file, group, 0)
+        return .Wait
+    }
+    let text = if cached == .Yes { bs.deps_fetch.load(mut w, dir, file) } else { "" }
+    let found = if text == "" { Found.Missing } else { parse(mut w, mut ps, text) }
+    ps.by_gav.insert(id, found)
+    found
+}
+
+// Collect the document and its parents. Answers the document.
+fn chain(mut w: bs.deps_data.World, mut ps: Poms, id: (u64, u64, u64), mut out: Vec<u64>) -> Found needs { bs.sys.Host } {
+    let next = id
+    loop {
+        match document(mut w, mut ps, next) {
+            .At(d) => {
+                out.push(d)
+                next = ps.docs[d].parent
+                if next.1 == 0 { return .At(out[0]) }
+                if out.len() > 24 { return .Missing }
+            }
+            other => return other
+        }
+    }
+}
+
+fn own_group(d: Doc) -> u64 { if d.group != 0 { d.group } else { d.parent.0 } }
+fn own_version(d: Doc) -> u64 { if d.version != 0 { d.version } else { d.parent.2 } }
+
+fn property(mut w: bs.deps_data.World, ps: Poms, docs: [u64], name: str) -> u64 {
+    let d = ps.docs[docs[0]]
+    match name {
+        "project.version" | "pom.version" | "version" => return own_version(d)
+        "project.groupId" | "pom.groupId" | "groupId" => return own_group(d)
+        "project.artifactId" | "pom.artifactId" | "artifactId" => return d.name
+        "project.parent.version" | "parent.version" => return d.parent.2
+        "project.parent.groupId" | "parent.groupId" => return d.parent.0
+        _ => ()
+    }
+    let key = bs.deps_data.id(mut w, name)
+    for at in docs { for (k, v) in ps.docs[at].props { if k == key { return v } } }
+    0
+}
+
+// Replace ${name} from the nearest document that defines it. An unknown
+// property stays in place and makes the coordinate invalid.
+fn expand(mut w: bs.deps_data.World, ps: Poms, docs: [u64], id: u64) -> u64 {
+    let value = id
+    for _ in 0..8 {
+        if !bs.deps_data.text(w, value).contains("$${") { return value }
+        let text = "${bs.deps_data.text(w, value)}"
+        let out = ""
+        let i: u64 = 0
+        let changed = false
+        loop {
+            let open = bs.mem.find(text, i, "$${")
+            out.push(text[i..open])
+            let close = bs.mem.until(text, open, '}')
+            if close >= text.len() {
+                out.push(text[open..])
+                break
+            }
+            let found = property(mut w, ps, docs, text[open + 2..close])
+            if found != 0 {
+                out.push(bs.deps_data.text(w, found))
+                changed = true
+            } else { out.push(text[open..close + 1]) }
+            i = close + 1
+        }
+        if !changed { return value }
+        value = bs.deps_data.id(mut w, out)
+    }
+    value
+}
+
+// Effective dependencyManagement of a document chain: the nearest
+// declaration of a library wins, and an imported BOM contributes what the
+// chain does not declare itself. Cached on the first document.
+fn manage(mut w: bs.deps_data.World, mut ps: Poms, docs: [u64]) -> Found needs { bs.sys.Host } {
+    let first = docs[0]
+    if ps.docs[first].effective is .Some(_) { return .At(first) }
+    if ps.depth > 12 { return .Missing }
+    let out: Map<(u64, u64), Managed> = Map.new()
+    let import = bs.deps_data.id(mut w, "import")
+    let waiting = false
+    for d in docs {
+        for i in 0..ps.docs[d].managed.len() {
+            let e = ps.docs[d].managed[i]
+            let group = expand(mut w, ps, docs, e.group)
+            let name = expand(mut w, ps, docs, e.name)
+            let version = expand(mut w, ps, docs, e.version)
+            let scope = expand(mut w, ps, docs, e.scope)
+            if scope != import {
+                if !out.contains((group, name)) { out.insert((group, name), Managed { version, scope, excl: e.excl }) }
+                continue
+            }
+            let inner: Vec<u64> = []
+            let bom = chain(mut w, mut ps, (group, name, version), mut inner)
+            if bom is .At(_) {
+                ps.depth += 1
+                bom = manage(mut w, mut ps, inner)
+                ps.depth -= 1
+            }
+            match bom {
+                .At(from) => if ps.docs[from].effective is .Some(theirs) {
+                    theirs.for_each { key, entry => if !out.contains(key) { out.insert(key, entry) } }
+                }
+                .Wait => waiting = true
+                .Missing => ()
+            }
+        }
+    }
+    if waiting { return .Wait }
+    ps.docs[first].effective = .Some(move out)
+    .At(first)
+}
+
+// A bracketed single version means that version.
+pub fn plain(mut w: bs.deps_data.World, version: u64) -> u64 {
+    if bs.deps_version.kind(bs.deps_data.text(w, version)) != 1 { return version }
+    let text = "${bs.deps_data.text(w, version)}"
+    bs.deps_data.id(mut w, text[1..text.len() - 1])
+}
+
+// Fill in a component from its POM. Returns false while files are queued.
+pub fn load(mut w: bs.deps_data.World, mut ps: Poms, c: u64) -> bool needs { bs.sys.Host } {
+    let bs.deps_data.Component { group, name, version, .. } = w.components[c]
+    let docs: Vec<u64> = []
+    match chain(mut w, mut ps, (group, name, version), mut docs) {
+        .At(_) => ()
+        .Wait => return false
+        .Missing => {
+            let reason = "parent POM is missing or invalid"
+            if docs.len() == 0 {
+                let dir = bs.deps_fetch.rel_dir(mut w, group, name, version)
+                let file = bs.deps_fetch.file_name(mut w, name, version, ".pom")
+                reason = if bs.deps_fetch.have(mut w, dir, file) == .Yes { "invalid POM" } else { "not found in Google Maven or Maven Central" }
+            }
+            bs.deps_data.component_error(mut w, c, reason)
+            return true
+        }
+    }
+    match manage(mut w, mut ps, docs) {
+        .At(_) => ()
+        .Wait => return false
+        .Missing => {
+            bs.deps_data.component_error(mut w, c, "imported BOM is missing or invalid")
+            return true
+        }
+    }
+    fill(mut w, ps, docs, c)
+    true
+}
+
+fn fill(mut w: bs.deps_data.World, ps: Poms, docs: [u64], c: u64) {
+    let bs.deps_data.Component { group, name, version, .. } = w.components[c]
+    let first = ps.docs[docs[0]]
+    // A POM that describes another library is damaged or misplaced.
+    if first.name != name || expand(mut w, ps, docs, own_group(first)) != group || expand(mut w, ps, docs, own_version(first)) != version {
+        return bs.deps_data.component_error(mut w, c, "POM coordinate mismatch")
+    }
+    let row = w.rows.len()
+    if first.moved != (0, 0, 0) {
+        // Relocated: the library is published under another coordinate.
+        let g = if first.moved.0 != 0 { first.moved.0 } else { group }
+        let a = if first.moved.1 != 0 { first.moved.1 } else { name }
+        let v = if first.moved.2 != 0 { first.moved.2 } else { version }
+        if g == group && a == name && v == version { return bs.deps_data.component_error(mut w, c, "POM relocates the library to itself") }
+        w.rows.push(bs.deps_data.Row { group: g, name: a, version: v, strict: 0, flags: bs.deps_data.API, excl: 0 })
+        let end = w.rows.len()
+        w.components[c] = bs.deps_data.Component { state: .Loaded, row, row_end: end, plat: end, plat_end: end, ..w.components[c] }
+        return
+    }
+    let .Some(managed) = first.effective else { return }
+    let runtime = bs.deps_data.id(mut w, "runtime")
+    let compile = bs.deps_data.id(mut w, "compile")
+    let yes = bs.deps_data.id(mut w, "true")
+    let seen: Map<(u64, u64), ()> = Map.new()
+    for d in docs {
+        for e in ps.docs[d].deps {
+            let g = expand(mut w, ps, docs, e.group)
+            let a = expand(mut w, ps, docs, e.name)
+            if seen.contains((g, a)) { continue }
+            seen.insert((g, a), ())
+            let v = expand(mut w, ps, docs, e.version)
+            let scope = expand(mut w, ps, docs, e.scope)
+            let excl = e.excl
+            if managed.lookup((g, a)) is .Some(m) {
+                if v == 0 { v = m.version }
+                if scope == 0 { scope = m.scope }
+                excl = bs.deps_data.set_union(mut w, excl, m.excl)
+            }
+            let flags = if scope == 0 || scope == compile { bs.deps_data.API } else if scope == runtime { bs.deps_data.RUNTIME } else { 0 }
+            if flags == 0 || expand(mut w, ps, docs, e.optional) == yes { continue }
+            let fixed = plain(mut w, v)
+            w.rows.push(bs.deps_data.Row { group: g, name: a, version: fixed, strict: 0, flags, excl })
+        }
+    }
+    // Used as a platform, the managed versions become constraints.
+    let plat = w.rows.len()
+    managed.for_each { key, m =>
+        let fixed = plain(mut w, m.version)
+        w.rows.push(bs.deps_data.Row { group: key.0, name: key.1, version: fixed, strict: 0, flags: bs.deps_data.API | bs.deps_data.CONSTRAINT, excl: m.excl })
+    }
+    let kind: bs.deps_data.Kind = match bs.deps_data.text(w, first.packaging) {
+        "pom" => .None
+        "aar" => .Aar
+        _ => .Jar
+    }
+    let dir: u64 = 0
+    let file: u64 = 0
+    if kind != .None {
+        dir = bs.deps_fetch.rel_dir(mut w, group, name, version)
+        file = bs.deps_fetch.file_name(mut w, name, version, if kind == .Aar { ".aar" } else { ".jar" })
+    }
+    w.components[c] = bs.deps_data.Component {
+        state: .Loaded, row, row_end: plat, plat, plat_end: w.rows.len(), kind, dir, file, ..w.components[c]
+    }
+}

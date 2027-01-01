@@ -15,7 +15,7 @@ const options = {skip: !supported && 'No Anomaly Blood release for this host'}
 
 function run(file, args = [], env = {}) {
   const clean = {...process.env}
-  for (const name of ['BLOOD_ROOT', 'ANOMALY_BLOOD_ARCHIVE']) delete clean[name]
+  delete clean.BLOOD_ROOT
   const r = spawnSync(file, args, {cwd: root, env: {...clean, ...env}, encoding: 'utf8', timeout: 300000})
   return {code: r.status, out: r.stdout, err: r.stderr}
 }
@@ -31,8 +31,9 @@ function refused(result, reason) {
 function copy(t) {
   const good = run(script)
   assert.equal(good.code, 0, good.err)
+  fs.mkdirSync(path.join(root, '.tools'), {recursive: true})
   const dir = fs.mkdtempSync(path.join(root, '.tools/check-'))
-  t.after(() => { spawnSync('chmod', ['-R', 'u+w', dir]); fs.rmSync(dir, {recursive: true, force: true}) })
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}))
   const release = path.join(dir, 'release')
   const source = good.out.trim()
   for (const entry of fs.readdirSync(source, {recursive: true, withFileTypes: true})) {
@@ -94,6 +95,22 @@ test('directories without the release and the previous variable are refused', op
   refused(run(script, [], {ANOMALY_BLOOD_ROOT: dir}), /holds no Anomaly Blood compiler/)
   refused(run(script, [], {ANOMALY_BLOOD_ROOT: path.join(dir, 'none')}), /is not a directory/)
   refused(run('sh', ['build.sh'], {BLOOD_ROOT: dir}), /BLOOD_ROOT is set/)
+})
+
+test('a fresh install verifies the archive and reuses the installed release', {
+  skip: options.skip || (!process.env.ANOMALY_BLOOD_ARCHIVE && 'Set ANOMALY_BLOOD_ARCHIVE to exercise offline installation')
+}, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-install-'))
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}))
+  const installer = path.join(dir, 'packaging/toolchain.sh')
+  fs.mkdirSync(path.dirname(installer))
+  fs.copyFileSync(script, installer)
+  const env = {ANOMALY_BLOOD_ROOT: ''}
+  const install = run(installer, [], env)
+  assert.equal(install.code, 0, install.err)
+  assert.equal(install.out.trim(), path.join(fs.realpathSync(dir), '.tools/anomaly-blood-0.0.30'))
+  assert.deepEqual(fs.readdirSync(path.join(dir, '.tools')), ['anomaly-blood-0.0.30'])
+  assert.deepEqual(run(installer, [], {...env, ANOMALY_BLOOD_ARCHIVE: '/missing'}), install)
 })
 
 test('an archive other than the official one is refused and leaves nothing behind', options, t => {

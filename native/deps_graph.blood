@@ -1,0 +1,363 @@
+// Graph resolution. Each pass walks the graph from the root project using
+// the versions the previous pass selected, records every version that a
+// reachable edge or constraint asks for, and then selects per library:
+// a forced version, else a strict one, else the highest requested. Passes
+// repeat until the selection is stable, which also drops requests that came
+// only from a version that lost. Metadata the walk needs is downloaded
+// between passes, a whole wave at a time.
+//
+// A graph is resolved for one classpath. The runtime graph follows every
+// runtime edge. The compile graph follows what the root declares and then
+// only api edges, so a library that a dependency uses as implementation is
+// not on the compile classpath. Gradle resolves the two separately, and
+// they can select different versions unless the compile graph is aligned
+// with the runtime one (the Android plugin's default before version 9).
+namespace bs.deps_graph
+
+// Reach bits say how a node is used.
+pub const LIBRARY: u64 = 1
+const PLATFORM: u64 = 4
+const ENFORCED: u64 = 16
+
+// What is known about one library. A version is 0 while there is none.
+@derive(Copy)
+struct Unit {
+    sel: u64 = 0       // selected by the previous pass
+    before: u64 = 0
+    floor: u64 = 0     // lower bound from an aligned graph
+    fixed: u64 = 0     // from the request's force list
+    // Asked for in this pass.
+    want: u64 = 0
+    strict: u64 = 0
+    forced: u64 = 0
+    seen: bool = false
+}
+
+// A project (index below the project count) or a library after them.
+@derive(Copy)
+struct Node {
+    bits: u64 = 0
+    context: Option<u64> = .None   // exclusion set, None until reached
+    queued: bool = false
+}
+
+@derive(Copy)
+struct Constraint { unit: u64, version: u64, strict: u64, forced: bool }
+
+pub struct Graph {
+    priv units: Vec<Unit> = []
+    priv nodes: Vec<Node> = []
+    priv queue: Vec<u64> = []
+    // Reached nodes, in order.
+    pub order: Vec<u64> = []
+    priv constraints: Vec<Constraint> = []
+    priv ranges: Map<(u64, u64, u64), u64>
+    pub projects: u64
+    priv root: u64
+    priv compile: bool
+    priv waiting: bool = false
+    pub passes: u64 = 0
+    // The set that excludes everything.
+    priv all: u64
+}
+
+pub fn graph(mut w: bs.deps_data.World, root: u64, compile: bool) -> Graph {
+    let star = w.star
+    Graph { ranges: Map.new(), projects: w.projects.len(), root, compile, all: bs.deps_data.set_of(mut w, [(star, star)]) }
+}
+
+fn sized(w: bs.deps_data.World, mut g: Graph) {
+    while g.units.len() < w.units.len() { g.units.push(Unit {}) }
+    while g.nodes.len() < g.projects + w.units.len() { g.nodes.push(Node {}) }
+}
+
+// A version every pass must select, from the request's force list.
+pub fn force(mut w: bs.deps_data.World, mut g: Graph, group: u64, name: u64, version: u64) {
+    let m = bs.deps_data.unit(mut w, group, name)
+    sized(w, mut g)
+    g.units[m].fixed = version
+}
+
+fn visit(mut w: bs.deps_data.World, mut g: Graph, node: u64, bits: u64, context: u64) {
+    let now = g.nodes[node]
+    if now.context is .Some(known) {
+        let merged = bs.deps_data.set_common(mut w, known, context)
+        if merged == known && now.bits | bits == now.bits { return }
+        g.nodes[node].context = .Some(merged)
+    } else {
+        g.nodes[node].context = .Some(context)
+        g.order.push(node)
+    }
+    g.nodes[node].bits |= bits
+    if !now.queued {
+        g.nodes[node].queued = true
+        g.queue.push(node)
+    }
+}
+
+// Highest listed version inside a range or prefix selector, 0 while the
+// listing is being downloaded or when nothing matches.
+fn listed(mut w: bs.deps_data.World, mut g: Graph, group: u64, name: u64, selector: u64) -> u64 needs { bs.sys.Host } {
+    // Only validated segments may form a URL and a cache path.
+    if !bs.deps_pool.safe(w.pool, group) || !bs.deps_pool.safe(w.pool, name) { return 0 }
+    if g.ranges.lookup((group, name, selector)) is .Some(known) { return known }
+    let dir = bs.deps_fetch.rel_dir(mut w, group, name, 0)
+    let file = bs.deps_data.id(mut w, "maven-metadata.xml")
+    let cached = bs.deps_fetch.have(mut w, dir, file)
+    if cached == .No && bs.deps_fetch.asked(w, dir, file) != .Answered {
+        bs.deps_fetch.want(mut w, dir, file, group, 0)
+        g.waiting = true
+        return 0
+    }
+    let best: u64 = 0
+    if cached == .Yes {
+        let text = bs.deps_fetch.load(mut w, dir, file)
+        let i = bs.mem.find(text, 0, "<version>")
+        while i < text.len() {
+            let end = bs.mem.until(text, i + 9, '<')
+            let version: view str = text[i + 9..end]
+            if version != "" && !version.ends_with("-SNAPSHOT") && bs.deps_pool.segment(version) &&
+                bs.deps_version.within(bs.deps_data.text(w, selector), version) {
+                let candidate = bs.deps_data.id(mut w, version)
+                best = bs.deps_version.higher(w.pool, best, candidate)
+            }
+            i = bs.mem.find(text, end, "<version>")
+        }
+    }
+    g.ranges.insert((group, name, selector), best)
+    best
+}
+
+fn edge(mut w: bs.deps_data.World, mut g: Graph, row: bs.deps_data.Row, context: u64, enforced: bool) needs { bs.sys.Host } {
+    let flags = row.flags
+    if (flags & bs.deps_data.PROJECT) != 0 {
+        let .Some(target) = w.by_path.lookup(row.name) else { return bs.deps_data.fail(mut w, "unknown project ${bs.deps_data.text(w, row.name)}") }
+        let inner = bs.deps_data.set_union(mut w, context, row.excl)
+        let own = w.projects[target].excl
+        inner = bs.deps_data.set_union(mut w, inner, own)
+        return visit(mut w, mut g, target, LIBRARY, if (flags & bs.deps_data.FLAT) != 0 { g.all } else { inner })
+    }
+    if row.group == 0 || row.name == 0 { return }
+    let m = bs.deps_data.unit(mut w, row.group, row.name)
+    sized(w, mut g)
+    let version = row.version
+    if bs.deps_version.kind(bs.deps_data.text(w, version)) == 2 { version = listed(mut w, mut g, row.group, row.name, version) }
+    if (flags & bs.deps_data.CONSTRAINT) != 0 {
+        g.constraints.push(Constraint { unit: m, version, strict: row.strict, forced: enforced || (flags & bs.deps_data.ENFORCED) != 0 })
+        return
+    }
+    if bs.deps_data.excluded(w, context, row.group, row.name) { return }
+    let u = g.units[m]
+    u.seen = true
+    u.want = bs.deps_version.higher(w.pool, u.want, version)
+    u.strict = bs.deps_version.higher(w.pool, u.strict, row.strict)
+    if u.sel == 0 { u.sel = version }
+    g.units[m] = u
+    if u.sel == 0 { return }
+    let bits = if (flags & bs.deps_data.PLATFORM) == 0 { LIBRARY } else if (flags & bs.deps_data.ENFORCED) == 0 { PLATFORM } else { PLATFORM | ENFORCED }
+    let inner = if (flags & bs.deps_data.FLAT) != 0 { g.all } else { bs.deps_data.set_union(mut w, context, row.excl) }
+    let node = g.projects + m
+    visit(mut w, mut g, node, bits, inner)
+}
+
+// Metadata of one version of a library: module metadata first, then the POM.
+// False while a download is queued.
+fn load(mut w: bs.deps_data.World, mut ps: bs.deps_pom.Poms, c: u64) -> bool needs { bs.sys.Host } {
+    let it = w.components[c]
+    if it.state == .Loaded || it.state == .Failed { return true }
+    if !bs.deps_pool.safe(w.pool, it.group) || !bs.deps_pool.safe(w.pool, it.name) || !bs.deps_pool.safe(w.pool, it.version) {
+        bs.deps_data.component_error(mut w, c, "unsupported coordinate")
+        return true
+    }
+    let dir = bs.deps_fetch.rel_dir(mut w, it.group, it.name, it.version)
+    let file = bs.deps_fetch.file_name(mut w, it.name, it.version, ".module")
+    let cached = bs.deps_fetch.have(mut w, dir, file)
+    if bs.deps_data.failed(w) { return true }
+    if cached == .Yes {
+        let text = bs.deps_fetch.load(mut w, dir, file)
+        if bs.deps_data.failed(w) || bs.deps_module.load(mut w, text, c) { return true }
+    } else if cached == .No && !w.offline && bs.deps_fetch.asked(w, dir, file) != .Answered {
+        if bs.deps_fetch.asked(w, dir, file) == .Never {
+            bs.deps_fetch.want(mut w, dir, file, it.group, 0)
+            let pom = bs.deps_fetch.file_name(mut w, it.name, it.version, ".pom")
+            if bs.deps_fetch.have(mut w, dir, pom) == .No { bs.deps_fetch.want(mut w, dir, pom, it.group, 0) }
+        }
+        return false
+    }
+    bs.deps_pom.load(mut w, mut ps, c)
+}
+
+fn rows(mut w: bs.deps_data.World, mut g: Graph, from: u64, to: u64, need: u64, context: u64, enforced: bool) needs { bs.sys.Host } {
+    for r in from..to {
+        let row = w.rows[r]
+        if (row.flags & need) != 0 { edge(mut w, mut g, row, context, enforced) }
+    }
+}
+
+fn walk(mut w: bs.deps_data.World, mut ps: bs.deps_pom.Poms, mut g: Graph) needs { bs.sys.Host } {
+    // What a consumer sees of a dependency: its runtime rows, or the rows
+    // it exports to compilation.
+    let seen = if g.compile { bs.deps_data.EXPORT } else { bs.deps_data.RUNTIME }
+    let head: u64 = 0
+    while head < g.queue.len() && !bs.deps_data.failed(w) {
+        let node = g.queue[head]
+        head += 1
+        g.nodes[node].queued = false
+        let Node { bits, context, .. } = g.nodes[node]
+        let .Some(excl) = context else { continue }
+        if node < g.projects {
+            // The root compiles against everything it declares.
+            let need = if node == g.root && g.compile { bs.deps_data.COMPILE } else { seen }
+            let p = w.projects[node]
+            rows(mut w, mut g, p.row, p.row_end, need, excl, false)
+            continue
+        }
+        let m = node - g.projects
+        if g.units[m].sel == 0 { continue }
+        let (group, name) = w.units[m]
+        let c = bs.deps_data.component(mut w, group, name, g.units[m].sel)
+        if !load(mut w, mut ps, c) {
+            g.waiting = true
+            continue
+        }
+        let it = w.components[c]
+        if it.state != .Loaded { continue }
+        if (bits & LIBRARY) != 0 { rows(mut w, mut g, it.row, it.row_end, seen, excl, false) }
+        if (bits & PLATFORM) != 0 {
+            let enforced = (bits & ENFORCED) != 0
+            rows(mut w, mut g, it.row, it.row_end, seen, excl, enforced)
+            rows(mut w, mut g, it.plat, it.plat_end, seen, excl, enforced)
+        }
+    }
+}
+
+// One pass. True when the selection changed or metadata is still missing.
+fn pass(mut w: bs.deps_data.World, mut ps: bs.deps_pom.Poms, mut g: Graph) -> bool needs { bs.sys.Host } {
+    sized(w, mut g)
+    for u in mut g.units { u = Unit { sel: u.sel, before: u.before, floor: u.floor, fixed: u.fixed } }
+    for n in mut g.nodes { n = Node {} }
+    g.queue.clear()
+    g.order.clear()
+    g.constraints.clear()
+    g.waiting = false
+    let root = g.root
+    let context = w.projects[root].excl
+    visit(mut w, mut g, root, LIBRARY, context)
+    walk(mut w, mut ps, mut g)
+    // A constraint only matters for a library that is in the graph.
+    for k in g.constraints {
+        let u = g.units[k.unit]
+        if !u.seen { continue }
+        u.want = bs.deps_version.higher(w.pool, u.want, k.version)
+        u.strict = bs.deps_version.higher(w.pool, u.strict, k.strict)
+        if k.forced { u.forced = bs.deps_version.higher(w.pool, u.forced, k.version) }
+        g.units[k.unit] = u
+    }
+    let changed = false
+    for u in mut g.units {
+        let chosen = if !u.seen { 0 } else if u.fixed != 0 { u.fixed } else if u.forced != 0 { u.forced }
+            else if u.strict != 0 { u.strict } else { bs.deps_version.higher(w.pool, u.want, u.floor) }
+        if chosen != u.before { changed = true }
+        u.sel = chosen
+        u.before = chosen
+    }
+    changed || g.waiting
+}
+
+// Resolve until stable. Errors are left in the world.
+//
+// A run that waits for downloads walks the graph in another order than a
+// run that finds everything in the cache, and so reads other intermediate
+// versions. After downloads, selection therefore starts again from nothing
+// until one whole round needs no download: the cache then holds every file
+// a later offline run reads.
+pub fn resolve(mut w: bs.deps_data.World, mut ps: bs.deps_pom.Poms, mut g: Graph) -> bool needs { bs.sys.Host } {
+    for _ in 0..8 {
+        let waved = false
+        loop {
+            g.passes += 1
+            if g.passes > 400 {
+                bs.deps_data.fail(mut w, "version selection did not settle")
+                return false
+            }
+            let again = pass(mut w, mut ps, mut g)
+            if bs.deps_data.failed(w) { return false }
+            if bs.deps_fetch.pending(w) {
+                if !bs.deps_fetch.wave(mut w) { return false }
+                waved = true
+            } else if !again { break }
+        }
+        if !waved { break }
+        for u in mut g.units { u.sel = 0; u.before = 0 }
+    }
+    // A requested library with no version anywhere is an error, not a gap.
+    for m in 0..g.units.len() {
+        if g.units[m].seen && g.units[m].sel == 0 {
+            let (group, name) = w.units[m]
+            bs.deps_data.fail(mut w, "no version for ${bs.deps_data.text(w, group)}:${bs.deps_data.text(w, name)}")
+            return false
+        }
+    }
+    // Every selected library must have been understood.
+    for i in 0..g.order.len() {
+        if selected(w, g, i) is .Some(c) && w.components[c].state != .Loaded {
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – ${bs.deps_data.text(w, w.components[c].error)}")
+            return false
+        }
+    }
+    true
+}
+
+// The selected component of the i-th reached node, None for a project.
+pub fn selected(w: bs.deps_data.World, g: Graph, i: u64) -> Option<u64> {
+    let node = g.order[i]
+    if node < g.projects { return .None }
+    let (group, name) = w.units[node - g.projects]
+    w.by_gav.lookup((group, name, g.units[node - g.projects].sel))
+}
+
+// Use the versions another graph selected as lower bounds, which is how the
+// Android plugin aligns the compile classpath with the runtime one.
+pub fn align(w: bs.deps_data.World, mut g: Graph, other: Graph) {
+    sized(w, mut g)
+    for m in 0..other.units.len() { g.units[m].floor = other.units[m].sel }
+}
+
+// The component of the i-th reached node when it is used as a library.
+pub fn library(w: bs.deps_data.World, g: Graph, i: u64) -> Option<u64> {
+    if (g.nodes[g.order[i]].bits & LIBRARY) == 0 { .None } else { selected(w, g, i) }
+}
+
+// Components that are used as a library and have an artifact, in order.
+pub fn artifacts(w: bs.deps_data.World, g: Graph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.order.len() { if library(w, g, i) is .Some(c) && w.components[c].kind != .None { out.push(c) } }
+    out
+}
+
+// Queue the artifacts of the final graph. The caller runs the wave.
+pub fn want(mut w: bs.deps_data.World, g: Graph) needs { bs.sys.Host } {
+    for c in artifacts(w, g) {
+        let it = w.components[c]
+        if bs.deps_fetch.have(mut w, it.dir, it.file) == .No { bs.deps_fetch.want(mut w, it.dir, it.file, it.group, it.sha) }
+    }
+}
+
+// After the wave: every artifact is present and is the file its metadata
+// names. The caller then verifies all files of the run against their pins.
+pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } {
+    for c in artifacts(w, g) {
+        if bs.deps_data.failed(w) { return false }
+        let it = w.components[c]
+        if bs.deps_fetch.have(mut w, it.dir, it.file) != .Yes {
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in Google Maven or Maven Central")
+            return false
+        }
+        if it.sha != 0 && bs.sys.read(bs.deps_fetch.local(w, it.dir, it.file, ".sha256"), 65) != bs.deps_data.text(w, it.sha) {
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact does not match its module metadata")
+            return false
+        }
+        bs.deps_fetch.used(mut w, it.dir, it.file)
+    }
+    !bs.deps_data.failed(w)
+}

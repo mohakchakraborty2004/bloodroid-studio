@@ -1,0 +1,25 @@
+namespace bs.scaffold
+
+test "scaffold identifiers" {
+    assert valid_id("com.example.app_1", true) && valid_id("a.b", false)
+    assert !valid_id("app", false) && !valid_id("com..app", false) && !valid_id("com.1app", false) && !valid_id("com.app.", false)
+    assert !valid_id("com.class.app", false) && !valid_id("com.é", false)
+    assert valid_id("com.object.app", false) && !valid_id("com.object.app", true)
+}
+
+test "scaffold text" {
+    assert trim(" \t a b \n") == "a b" && trim(" \n ") == "" && trim("é ") == "é"
+    assert find("abcabc", 1, "a") == 3 && find("abc", 1, "a") == 3 && find("abc", 9, "a") == 3
+    assert word(" a bc d ", "bc") && word(" a bc d ", "d") && !word(" a bc d ", "b") && !word(" a bc d ", "") && !word(" a ", " ")
+    assert printable("é a") && !printable("a\n") && !printable("\u{7f}")
+    assert label("A & B") == "A &amp; B" && label("Bob's") == "\"Bob's\"" && label(" a") == "\" a\"" && label("a\"\\") == "a\\\"\\\\"
+}
+
+test "scaffold files" {
+    assert settings().starts_with("pluginManagement {\n    repositories {\n        google()\n") && settings().ends_with("}\n\nrootProject.name = 'AndroidApp'\ninclude ':app'\n")
+    let java = gradle("a.b", false)
+    assert java.starts_with("plugins {\n    id 'com.android.application' version '8.7.3'\n}\n\nandroid {\n    namespace 'a.b'\n")
+    assert java.ends_with("        versionName '1.0'\n    }\n}\n")
+    let kotlin = gradle("a.b", true)
+    assert kotlin.contains("'8.7.3'\n    id 'org.jetbrains.kotlin.android' version '2.1.21'\n}\n") && kotlin.ends_with("    }\n    kotlinOptions { jvmTarget = '1.8' }\n}\n")
+}

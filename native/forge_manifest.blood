@@ -1,0 +1,224 @@
+// The manifest aapt2 links against. A lone manifest without merge rules or
+// placeholders is staged directly. Everything else goes through Google's
+// manifest merger in the helper JVM, and the result is kept until an input
+// changes.
+namespace bs.forge_manifest
+
+fn text(path: str) -> str needs { bs.sys.Host } { bs.sys.read(path, 4194304) }
+
+// The generated project leaves the package to the build script.
+pub fn simple(src: str, work: str, id: str) -> str needs { bs.sys.Host } {
+    let xml = text(bs.sys.join(src, "AndroidManifest.xml"))
+    if !xml.contains("<manifest") { return "Invalid AndroidManifest.xml at line 1. Expected <manifest>" }
+    if bs.sys.write(bs.sys.join(work, "AndroidManifest.xml"), with_package(xml, id)) { "" } else { "Cannot stage Android resources" }
+}
+
+// Whether the root element names its package. Modern projects leave that to
+// the namespace in the build script.
+fn packaged(xml: str) -> bool {
+    let start = bs.mem.find(xml, 0, "<manifest")
+    xml[start..bs.mem.find(xml, start, ">")].contains("package=")
+}
+
+fn with_package(xml: str, id: str) -> str {
+    let start = bs.mem.find(xml, 0, "<manifest")
+    if start == xml.len() || id.len() == 0 || packaged(xml) { return "$xml" }
+    "${xml[..start + 9]} package=\"$id\"${xml[start + 9..]}"
+}
+
+fn digits(s: [u8]) -> bool {
+    for c in s { if c < '0' || c > '9' { return false } }
+    s.len() > 0 && s.len() < 4
+}
+
+// Gradle writes a module's minimum SDK into its manifest. Without one the
+// merger treats the module as written for the first Android release and
+// adds the permissions such old code received implicitly.
+fn with_sdk(xml: str, sdk: str) -> str {
+    if xml.contains("<uses-sdk") || !digits(sdk) { return "$xml" }
+    let start = bs.mem.find(xml, 0, "<manifest")
+    let end = bs.mem.find(xml, start, ">")
+    if start == xml.len() || end == xml.len() { return "$xml" }
+    // The namespace belongs on the root, where Gradle writes it.
+    if !xml[start..end].contains("xmlns:android=") {
+        return with_sdk("${xml[..start + 9]} xmlns:android=\"http://schemas.android.com/apk/res/android\"${xml[start + 9..]}", sdk)
+    }
+    let element = "<uses-sdk android:minSdkVersion=\"$sdk\" />"
+    if xml.byte(end - 1) == '/' { return "${xml[..end - 1]}>$element</manifest>${xml[end + 1..]}" }
+    "${xml[..end + 1]}$element${xml[end + 1..]}"
+}
+
+// A module manifest as the merger expects a library manifest: with the
+// module namespace as its package and its minimum SDK. Returns the path to
+// merge.
+fn library(manifest: str, space: str, sdk: str, out: str, index: u64) -> str needs { bs.sys.Host } {
+    let xml = text(manifest)
+    let wanted = with_sdk(with_package(xml, space), sdk)
+    if wanted == xml { return "$manifest" }
+    let dir = bs.sys.join(bs.sys.parent(out), "manifests")
+    let staged = "$dir/$index.xml"
+    if text(staged) != wanted && (!bs.sys.mkdirs(dir) || !bs.sys.atomic(staged, wanted)) { "" } else { staged }
+}
+
+fn plain(path: str) -> bool needs { bs.sys.Host } {
+    let xml = text(path)
+    xml.contains("<manifest") && !xml.contains("tools:") && !xml.contains("$${")
+}
+
+fn push(mut lines: Vec<str>, key: str, value: str) { if value.len() > 0 { lines.push("$key=$value") } }
+
+fn valid(path: str) -> bool needs { bs.sys.Host } {
+    path.starts_with("/") && bs.scaffold.printable(path) && bs.sys.is_file(path)
+}
+
+// Waits for a helper that is still starting. The first start after an
+// install also compiles it.
+fn ask(lines: [str]) -> bs.forge_helper.Reply needs { bs.sys.Host } {
+    let id = bs.forge_helper.id()
+    let end = bs.sys.now_ms() + 60000
+    let started: i64 = 0
+    loop {
+        let reply = bs.forge_helper.request(lines, id, 120000)
+        if reply.state != 2 || bs.sys.now_ms() >= end { return reply }
+        if bs.sys.now_ms() - started > 5000 {
+            bs.forge_helper.start()
+            started = bs.sys.now_ms()
+        }
+        bs.sys.sleep_ms(20)
+    }
+}
+
+// The manifests of a model, or what is wrong with them.
+struct Inputs { main: str, overlays: Vec<str>, libraries: Vec<str>, files: Vec<str> }
+
+fn inputs(model: str, out: str) -> Inputs needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let found = Inputs { main: "", overlays: [], libraries: [], files: [] }
+    let raw = bs.json.field(model, "sets").to_owned()
+    let sets = bs.json.items(raw)
+    let oldest = bs.json.get(model, "minSdk")
+    for i in 0..sets.len() {
+        let set = sets[i]
+        let manifest = bs.json.get(set, "manifest")
+        let kind = bs.json.get(set, "kind")
+        let overlays = bs.json.strings(bs.json.field(set, "manifestOverlays"))
+        if kind == "app" {
+            found.main = manifest
+            found.overlays = overlays
+            continue
+        }
+        if manifest.len() == 0 { continue }
+        if !valid(manifest) { fail bs.apk.Refused { why: "Missing manifest $manifest" } }
+        let name = bs.json.get(set, "name")
+        if name.contains("\t") || name.contains("\n") { fail bs.apk.Refused { why: "Unsupported set name" } }
+        let space = bs.json.get(set, "namespace")
+        let own = bs.json.get(set, "minSdk")
+        let sdk = if own.len() > 0 { own } else { oldest.clone() }
+        let ready = if kind == "aar" { manifest.clone() } else { library(manifest, space, sdk, out, i) }
+        if !valid(ready) { fail bs.apk.Refused { why: "Cannot stage manifest $manifest" } }
+        found.libraries.push("$name\t$ready")
+        found.files.push(ready)
+        // A module's build type and flavor manifests rank above its main one.
+        for j in 0..overlays.len() {
+            let overlay = overlays[j]
+            if !valid(overlay) { fail bs.apk.Refused { why: "Missing manifest $overlay" } }
+            let staged = library(overlay, space, sdk, out, (i + 1) * 1000 + j)
+            if !valid(staged) { fail bs.apk.Refused { why: "Cannot stage manifest $overlay" } }
+            found.libraries.push("$name\t$staged")
+            found.files.push(staged)
+        }
+    }
+    if !valid(found.main) { fail bs.apk.Refused { why: "The resource model has no app manifest" } }
+    found.files.push(found.main.clone())
+    for overlay in found.overlays {
+        if !valid(overlay) { fail bs.apk.Refused { why: "Missing manifest $overlay" } }
+        found.files.push(overlay.clone())
+    }
+    found
+}
+
+// The request for the merger, without the output path.
+fn arguments(model: str, found: Inputs) -> Vec<str> fails { bs.apk.Refused } {
+    let lines: Vec<str> = []
+    push(mut lines, "main", found.main)
+    for overlay in found.overlays { push(mut lines, "overlay", overlay) }
+    // Sets are listed lowest priority first. The merger wants the reverse.
+    let i = found.libraries.len()
+    while i > 0 {
+        i -= 1
+        push(mut lines, "library", found.libraries[i])
+    }
+    push(mut lines, "namespace", bs.json.get(model, "namespace"))
+    lines.push("property=PACKAGE=${identity(model)}")
+    for (key, property) in [("minSdk", "MIN_SDK_VERSION"), ("targetSdk", "TARGET_SDK_VERSION"), ("versionCode", "VERSION_CODE"), ("versionName", "VERSION_NAME")] {
+        let value = bs.json.get(model, key)
+        if value.len() > 0 { lines.push("property=$property=$value") }
+    }
+    let extract = bs.json.field(model, "extractNativeLibs")
+    if extract == "true" || extract == "false" { lines.push("property=EXTRACT_NATIVE_LIBS=$extract") }
+    if bs.json.boolval(model, "debuggable") { lines.push("feature=DEBUGGABLE") }
+    let holders = bs.json.field(model, "placeholders")
+    for name in bs.json.keys(holders) {
+        if name.contains("=") { fail bs.apk.Refused { why: "Unsupported manifest placeholder name" } }
+        lines.push("placeholder=$name=${bs.json.get(holders, name)}")
+    }
+    for feature in bs.json.strings(bs.json.field(model, "manifestFeatures")) { push(mut lines, "feature", feature) }
+    for line in lines { if line.contains("\n") || line.contains("\r") { fail bs.apk.Refused { why: "Unsupported manifest merge value" } } }
+    lines
+}
+
+fn identity(model: str) -> str {
+    let id = bs.json.get(model, "applicationId")
+    if id.len() > 0 { id } else { bs.json.get(model, "namespace") }
+}
+
+pub fn model(model: str, out: str, mut log: str) -> str needs { bs.sys.Host } {
+    try { merge(model, out, mut log)?; "" } catch { bs.apk.Refused { why } => why }
+}
+
+fn merge(model: str, out: str, mut log: str) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let found = inputs(model, out)?
+    let lines = arguments(model, found)?
+    if out.contains("\n") || out.contains("\r") { fail bs.apk.Refused { why: "Unsupported manifest merge value" } }
+    if bs.forge_helper.merger().len() == 0 || !bs.forge_helper.enabled() {
+        if found.files.len() > 1 || bs.json.keys(bs.json.field(model, "placeholders")).len() > 0 || !plain(found.main) {
+            fail bs.apk.Refused { why: "Manifest merging needs the Gradle tools. Install Gradle in Studio." }
+        }
+        if !bs.sys.write(out, with_package(text(found.main), identity(model))) { fail bs.apk.Refused { why: "Cannot stage Android resources" } }
+        log.push("Manifest staged without merging.\n")
+        return
+    }
+    // The key covers the merger, every argument and every manifest's bytes.
+    let args = bs.artifact_digest.checksum()
+    bs.apk.extend(mut args, found.files)
+    let list = bs.sys.run(args, "", "", 30000, 1048576)
+    if list.code != 0 || list.truncated || list.timed_out { fail bs.apk.Refused { why: "Cannot fingerprint manifests" } }
+    let request = "forge-manifest-v1\n${bs.forge_helper.id()}merge\n"
+    for line in lines { request.push("$line\n") }
+    request.push(list.out)
+    let key = bs.artifact_digest.hash(request)
+    let store = bs.forge_res.store()
+    let dir = bs.sys.join(store, "m")
+    if store.len() == 0 || !bs.sys.mkdirs(dir) { fail bs.apk.Refused { why: "Manifest cache unavailable" } }
+    let cached = "$dir/$key.xml"
+    let known = text(cached)
+    if known.len() > 0 && !bs.sys.is_link(cached) {
+        if !bs.sys.write(out, known) { fail bs.apk.Refused { why: "Cannot stage Android resources" } }
+        log.push("Manifest cache hit.\n")
+        return
+    }
+    bs.sys.remove(out)
+    let wanted: Vec<str> = ["merge", "out=$out"]
+    bs.apk.extend(mut wanted, lines)
+    let reply = ask(wanted)
+    if reply.state == 2 { fail bs.apk.Refused { why: "Manifest merger unavailable. Build again." } }
+    if reply.state != 0 { fail bs.apk.Refused { why: reply.text } }
+    let merged = text(out)
+    if !merged.contains("<manifest") { fail bs.apk.Refused { why: "Manifest merger produced no document" } }
+    // Keep only the newest results for this project.
+    let old = bs.sys.list(dir)
+    if old.len() > 32 { for name in old { bs.sys.remove("$dir/$name") } }
+    bs.sys.atomic(cached, merged)
+    let notes = bs.scaffold.trim(reply.text)
+    if notes.len() > 0 { log.push("$notes\n") }
+    log.push("Manifest merged.\n")
+}
