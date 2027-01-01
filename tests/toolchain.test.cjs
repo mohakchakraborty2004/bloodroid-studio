@@ -58,6 +58,22 @@ test('the verified release is accepted', options, () => {
   assert.match(run(script, ['stamp']).out, /^anomaly-blood 0\.0\.30 [a-z0-9_-]+ [0-9a-f]{64} [0-9a-f]{64}\n$/)
 })
 
+test('a relative release directory remains usable from the native package', options, () => {
+  const release = run(script).out.trim()
+  const relative = path.relative(root, release)
+  const result = run(script, [], {ANOMALY_BLOOD_ROOT: relative})
+  assert.equal(result.code, 0, result.err)
+  assert.equal(result.out.trim(), fs.realpathSync(release))
+})
+
+test('worker arguments must be literal manifest entries', options, () => {
+  for (const worker of ['.*', 'missing']) {
+    const result = run('sh', ['build.sh', worker])
+    assert.equal(result.code, 2)
+    assert.match(result.err, /build.sh: (invalid|unknown) worker/)
+  }
+})
+
 test('another compiler is refused, even if it reports the pinned version', options, t => {
   const c = copy(t)
   c.replace('blood', stub)

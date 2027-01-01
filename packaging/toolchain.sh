@@ -108,7 +108,7 @@ case "${1:-root}" in
         root=${ANOMALY_BLOOD_ROOT:-"$here/.tools/anomaly-blood-$version"}
         if [ ! -e "$root" ] && [ -z "${ANOMALY_BLOOD_ROOT:-}" ]; then fetch "$root"; fi
         verify "$root"
-        echo "$root" ;;
+        (cd "$root" && pwd -P) ;;
     verify)
         [ "$#" -eq 2 ] || { echo "Usage: $0 verify DIR" >&2; exit 2; }
         verify "$2"
