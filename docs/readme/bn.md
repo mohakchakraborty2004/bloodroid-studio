@@ -117,11 +117,12 @@ Studio, JDK বা Kotlin আপডেটের পর সেটআপ কোন
 
 ## Studio বিল্ড ও পরীক্ষা করুন
 
-Linux x86-64-এ Git, Node.js 22.12+, npm, Clang ও LLVM 18, GNU coreutils, awk, একটি লিংকার এবং স্ট্যান্ডার্ড বিল্ড টুলগুলো ইনস্টল করুন। এমন গ্রাফিক্যাল ডেস্কটপ ব্যবহার করুন যাতে Electron লাইব্রেরি আছে এবং Chromium স্যান্ডবক্স সমর্থিত। বিল্ডের সময় [Blood টুলচেইনের নির্দিষ্ট সংস্করণ][blood] ডাউনলোড হয়। `BLOOD_ROOT` দিয়ে ওই সংস্করণের চেকআউটের পাথ দেওয়া থাকলে সেটিই ব্যবহার করা হয়।
+Linux x86-64-এ Git, Node.js 22.12+, npm, Clang ও LLVM 18, GNU coreutils, awk, একটি লিংকার এবং স্ট্যান্ডার্ড বিল্ড টুলগুলো ইনস্টল করুন। এমন গ্রাফিক্যাল ডেস্কটপ ব্যবহার করুন যাতে Electron লাইব্রেরি আছে এবং Chromium স্যান্ডবক্স সমর্থিত। বিল্ডের সময় [Anomaly Blood 0.0.30 টুলচেইনের নির্দিষ্ট সংস্করণ][blood] ডাউনলোড হয়। `ANOMALY_BLOOD_ROOT` দিয়ে ওই সংস্করণের আনজিপ করা রিলিজের পাথ দেওয়া থাকলে সেটিই ব্যবহার করা হয়।
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio [Apache License 2.0][license]-এর অধীনে লাই�
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

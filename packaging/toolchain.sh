@@ -31,6 +31,10 @@ case "$(uname -sm)" in
         compiler_sum=6619fcfba4e84a667992238244ff1f5ee4976969926751c405ee6ff948d14f4e
         tree_sum=3c42d9bb4893bb549b27b47099b30f0b9dc5cd1712fe0aaaa3d5163a4ff772dd ;;
     "Darwin arm64")
+        if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 15 ]; then
+            echo "toolchain: Anomaly Blood $version requires macOS 15 or newer to compile. The packaged app targets macOS 13." >&2
+            exit 1
+        fi
         host=macos-arm64
         archive_sum=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
         compiler_sum=f2e9986967b3ada0822e812c0e2bb3642258170ad10f06b35ed996df7ad625c8
@@ -104,7 +108,7 @@ case "${1:-root}" in
         root=${ANOMALY_BLOOD_ROOT:-"$here/.tools/anomaly-blood-$version"}
         if [ ! -e "$root" ] && [ -z "${ANOMALY_BLOOD_ROOT:-}" ]; then fetch "$root"; fi
         verify "$root"
-        echo "$root" ;;
+        (cd "$root" && pwd -P) ;;
     verify)
         [ "$#" -eq 2 ] || { echo "Usage: $0 verify DIR" >&2; exit 2; }
         verify "$2"

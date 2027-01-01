@@ -117,11 +117,12 @@ Soğuk başlatmalarda IDE profilini sıfırladık veya IDE önbelleğini temizle
 
 ## Studio’yu derleme ve test etme
 
-Linux x86-64 üzerinde Git, Node.js 22.12+, npm, Clang ve LLVM (sürüm 18), GNU coreutils, awk, bir bağlayıcı ve standart derleme araçlarını kurun. Electron kitaplıklarını içeren ve Chromium’un korumalı alanını destekleyen bir grafik masaüstü ortamı kullanın. Derleme sırasında [Blood araç zincirinin sabitlenmiş sürümü][blood] indirilir. `BLOOD_ROOT` bu sürümün yerel kopyasını gösteriyorsa indirme adımı atlanır.
+Linux x86-64 üzerinde Git, Node.js 22.12+, npm, Clang ve LLVM (sürüm 18), GNU coreutils, awk, bir bağlayıcı ve standart derleme araçlarını kurun. Electron kitaplıklarını içeren ve Chromium’un korumalı alanını destekleyen bir grafik masaüstü ortamı kullanın. Derleme sırasında [Anomaly Blood 0.0.30 araç zincirinin sabitlenmiş sürümü][blood] indirilir. `ANOMALY_BLOOD_ROOT` bu sürümün yerel kopyasını gösteriyorsa indirme adımı atlanır.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

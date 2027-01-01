@@ -26,7 +26,7 @@ The desktop boundary is now IPC. The router suites launch native executables wit
 
 ## Optional offline checks
 
-Set `PLAYWRIGHT_CORE` to an absolute path to an existing `playwright-core` module with matching Chromium, or make it resolvable by Node. Set `BLOOD_ROOT` to the pinned Blood source checkout for the terms fixtures.
+Set `PLAYWRIGHT_CORE` to an absolute path to an existing `playwright-core` module with matching Chromium, or make it resolvable by Node. The Linux terms fixtures use the same verified Anomaly Blood release as `sh build.sh`. Run `npm run check:native` for the Blood unit and offline guest tests.
 
 For a Linux development machine with a local JDK and Android SDK, including aapt, zipalign and apksigner, run the following from the repository root. Adjust the example paths to match existing installations.
 

@@ -52,7 +52,7 @@ Use an existing pinned Blood checkout and installed tools. From the repo root,
 run the following commands.
 
 ```sh
-perf/native.sh "$BLOOD_ROOT" native/diagnostics.blood build/diagnostics
+sh build.sh diagnostics
 node --test tests/p23-diagnostics.test.cjs
 ```
 

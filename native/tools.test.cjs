@@ -205,7 +205,7 @@ test('Kotlin setup plans a compatible D8 and leaves Java available after a netwo
 // Build a disposable worker. Only the download transport, agreement text and
 // pins are fixtures. The installed binary has no URL or checksum overrides.
 test('offline macOS JDK and API archive install retries after a corrupt download', {
-  skip: !process.env.BLOOD_ROOT && 'set BLOOD_ROOT to the pinned Linux compiler checkout'
+  skip: process.platform !== 'linux' && 'Linux build fixture'
 }, async t => {
   const {execFileSync} = require('node:child_process')
   const {createHash} = require('node:crypto')
@@ -230,20 +230,19 @@ test('offline macOS JDK and API archive install retries after a corrupt download
   const platformFile = path.join(home,'platform-35_r02.zip')
   execFileSync('jar',['cf',platformFile,'android-35'],{cwd:dir})
   const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
-  for (const file of ['sys.blood','json.blood']) fs.copyFileSync(path.join(__dirname,file),path.join(dir,file))
   const source = name => fs.readFileSync(path.join(__dirname,name+'.blood'),'utf8')
-  const terms = source('terms').replace(/fn agreements\([^]*?\n}/,
-    'fn agreements(component: &str) -> &str { str_concat("Fixture only ",component) }')
+  const terms = source('terms').replace(/fn agreements\(.*$/m,
+    'fn agreements(component: str) -> str needs { bs.sys.Host } { "Fixture only $component" }')
     .replaceAll('/usr/bin/curl','/bin/false')
   const main = source('tools')
-    .replace(/args.push\("\/usr\/bin\/curl"\);[^]*?args.push\(pkg.url\);/,
-      'args.push("/bin/cp"); args.push(home(if pkg.url.ends_with(".tar.gz") { "JDK fixture.tar.gz" } else { pkg.name })); args.push(output);')
+    .replace(/"\/usr\/bin\/curl",[^]*?pkg.url.clone\(\),/,
+      '"/bin/cp", home(if pkg.url.ends_with(".tar.gz") { "JDK fixture.tar.gz" } else { pkg.name.clone() }), output.clone(),')
     .replace(/let pin = if arm \{ "[0-9a-f]{64}"/,'let pin = if arm { "'+hash(jdkFile)+'"')
-    .replace(/google\("platform-35_r02.zip","[0-9a-f]{64}"/,'google("platform-35_r02.zip","'+hash(platformFile)+'"')
+    .replace(/google\("platform-35_r02.zip", "[0-9a-f]{64}"/,'google("platform-35_r02.zip","'+hash(platformFile)+'"')
   assert.ok(!main.includes('/usr/bin/curl') && main.includes(hash(jdkFile)) && main.includes(hash(platformFile)))
   write(path.join(dir,'tools.blood'),main)
   write(path.join(dir,'terms.blood'),terms)
-  execFileSync(path.join(app,'perf/native.sh'),[path.resolve(process.env.BLOOD_ROOT),path.join(dir,'tools.blood'),worker])
+  require('../tests/blood-fixture.cjs')(dir, 'bs.tools.main', worker)
   const req = {network:true,component:'java'}
   function review() {
     const license = call('license',req)

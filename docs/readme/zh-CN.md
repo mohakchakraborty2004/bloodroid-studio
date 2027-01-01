@@ -117,11 +117,12 @@ Bloodroid Studio 是一款用于 Android 开发的桌面 IDE。运行在沙盒�
 
 ## 构建和测试 Studio
 
-在 Linux x86-64 上安装 Git、Node.js 22.12+、npm、Clang 和 LLVM（均为 18 版）、GNU coreutils、awk、链接器和标准构建工具。请使用配有 Electron 所需库且支持 Chromium 沙盒的图形桌面环境。构建时会获取[指定版本的 Blood 工具链][blood]。如果 `BLOOD_ROOT` 已指向该版本的本地源码目录，则直接使用本地副本。
+在 Linux x86-64 上安装 Git、Node.js 22.12+、npm、Clang 和 LLVM（均为 18 版）、GNU coreutils、awk、链接器和标准构建工具。请使用配有 Electron 所需库且支持 Chromium 沙盒的图形桌面环境。构建时会获取[指定版本的 Anomaly Blood 0.0.30 工具链][blood]。如果 `ANOMALY_BLOOD_ROOT` 已指向该版本的本地解压目录，则直接使用本地副本。
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio 基于 [Apache License 2.0][license] 授权。安装包中包�
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

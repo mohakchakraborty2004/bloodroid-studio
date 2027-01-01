@@ -117,11 +117,12 @@ Voor een koude start stelden we het IDE-profiel opnieuw in of wisten we de cache
 
 ## Studio bouwen en testen
 
-Installeer op Linux x86-64 Git, Node.js 22.12+, npm, Clang en LLVM versie 18, GNU coreutils, awk, een linker en de gebruikelijke buildtools. Gebruik een grafische desktopomgeving met de bibliotheken voor Electron en ondersteuning voor de sandbox van Chromium. Tijdens het bouwen wordt de [vastgelegde versie van de Blood-toolchain][blood] opgehaald, tenzij `BLOOD_ROOT` naar een lokale kopie van die versie verwijst.
+Installeer op Linux x86-64 Git, Node.js 22.12+, npm, Clang en LLVM versie 18, GNU coreutils, awk, een linker en de gebruikelijke buildtools. Gebruik een grafische desktopomgeving met de bibliotheken voor Electron en ondersteuning voor de sandbox van Chromium. Tijdens het bouwen wordt de [vastgelegde versie van de Anomaly Blood 0.0.30-toolchain][blood] opgehaald, tenzij `ANOMALY_BLOOD_ROOT` naar een lokale kopie van die versie verwijst.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio valt onder de [Apache License 2.0][license]. De pakketten bevat
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
