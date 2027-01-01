@@ -593,7 +593,7 @@ fn admit(g: &mut Graph, m: &str) -> &str {
         }
         i += 1;
     }
-    place(g, m, dir, name, kind, kotlin, space);
+    place(g, m, dir, name, kind, kotlin, space, flavors);
     ""
 }
 
@@ -603,11 +603,13 @@ fn enlist(g: &mut Graph, m: &str) -> &str {
     if len(name) == 0 { return str_concat(val(m, "path"), ": unsupported project path"); }
     let plugins = json.field(m, "plugins");
     let kind = if is_app(m) { 0 } else if json.is_object(json.field(m, "android")) { 1 } else { 2 };
-    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "");
+    let flavors = if kind == 2 { "" } else { pick_flavors(json.field(m, "android"), g.want) };
+    if g.paths.len() == 0 { g.want = flavors; }
+    place(g, m, sys.join(g.root, val(m, "dir")), name, kind, plugins.contains("kotlin"), "", flavors);
     ""
 }
 
-fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str) {
+fn place(g: &mut Graph, m: &str, dir: &str, name: &str, kind: i32, kotlin: bool, space: &str, flavors: &str) {
     g.paths.push(val(m, "path"));
     g.dirs.push(dir);
     g.names.push(name);
@@ -840,7 +842,7 @@ fn resolve(g: &mut Graph, hash: &str, log: &mut String) -> &str {
                 return cat(g.paths[i], ": ", if len(why) > 0 && len(why) < 4096 { why } else { "unsupported dependencies" });
             }
             if !put(answer(&*g, i), child.out) { return "cannot save the dependency plan"; }
-            let path = processors(&*g, i);
+            let path = if str_eq(g.test, "lint") { "" } else { processors(&*g, i) };
             if path.starts_with("\x01") { return cat(g.paths[i], ": ", sys.slice(path, 1, len(path))); }
             if !put(str_concat(answer(&*g, i), ".processors"), path) { return "cannot save the dependency plan"; }
             i += 1;
@@ -1123,9 +1125,7 @@ fn module_set(g: &Graph, i: usize, out: &mut String) {
         if sys.is_file(overlay) { overlays.push(overlay); }
     }
     quoted_list(out, &res);
-    let mut overlays: Vec<&str> = Vec.new();
-    if sys.is_file(sys.join(over, "AndroidManifest.xml")) { overlays.push(sys.join(over, "AndroidManifest.xml")); }
-    let mut manifest = sys.join(base, "AndroidManifest.xml");
+    let mut manifest = sys.join(sets[0], "AndroidManifest.xml");
     if i == 0 && len(g.manifest) > 0 {
         // A test APK has a generated manifest. The project's own goes on top.
         if sys.is_file(manifest) { overlays.push(manifest); }
@@ -1852,6 +1852,7 @@ fn make(g: &mut Graph, output: &str, hash: &str, start: i64) -> Outcome {
         g.kotlin.push(false);
         g.spaces.push("");
         g.jvm.push("8");
+        g.flavors.push("");
         g.libs.push("");
         g.procs.push("");
         g.kt.push("");
@@ -1910,39 +1911,28 @@ fn given_state(g: &Graph) -> &str {
     out.as_str()
 }
 
-fn lower_first(s: &str) -> &str {
-    let b = s.as_bytes();
-    if b.len() == 0 || b[0] < 65 || b[0] > 90 { return s; }
-    let mut out = String.new();
-    out.push((b[0] + 32) as char);
-    out.push_str(sys.slice(s, 1, b.len()));
-    out.as_str()
-}
-
-// `testImplementation`, `testDebugApi` and the like as the plain name.
-// Main dependencies stay visible to tests, except compile-only ones.
-fn test_role(conf: &str, prefix: &str) -> &str {
-    let mut c = conf;
-    if c.starts_with(prefix) {
-        c = sys.slice(c, len(prefix), len(c));
-        if c.starts_with("Debug") { c = sys.slice(c, 5, len(c)); }
-        c = lower_first(c);
-        if str_eq(c, "implementation") || str_eq(c, "api") || str_eq(c, "runtimeOnly") || str_eq(c, "compileOnly") { return c; }
-        return if str_eq(c, "annotationProcessor") || str_eq(c, "util") { "" } else { c };
+// `testImplementation`, `testFreeApi` and the like as the plain name, or ""
+// when the tests of this variant do not have it. Main dependencies stay
+// visible to tests, except compile-only ones and processors.
+fn test_role(conf: &str, prefix: &str, flavors: &str) -> &str {
+    if conf.starts_with(prefix) {
+        let role = base_of(flavors, first_case(sys.slice(conf, len(prefix), len(conf)), false));
+        return if str_eq(role, "coreLibraryDesugaring") { "" } else { role };
     }
-    if test_conf(c) || str_eq(c, "compileOnly") || str_eq(c, "compileOnlyApi") || processor_conf(c) { return ""; }
-    c
+    if test_conf(conf) { return ""; }
+    let role = base_of(flavors, conf);
+    if str_eq(role, "implementation") || str_eq(role, "api") || str_eq(role, "runtimeOnly") { role } else { "" }
 }
 
 // The dependencies of the tests of module `m`, as those of a module of its own.
-fn test_deps(m: &str, prefix: &str) -> &str {
+fn test_deps(m: &str, prefix: &str, flavors: &str) -> &str {
     let mut out = String.new();
     out.push_str(cat("[{\"configuration\":\"implementation\",\"kind\":\"project\",\"path\":", json.quote(val(m, "path")), "}"));
     let deps = items(json.field(m, "dependencies"));
     let mut i: usize = 0;
     while i < deps.len() {
         let conf = val(deps[i], "configuration");
-        let role = test_role(conf, prefix);
+        let role = test_role(conf, prefix, flavors);
         if len(role) > 0 {
             let named = cat("\"configuration\":", json.quote(conf), "");
             out.push_str(",");
@@ -1952,6 +1942,19 @@ fn test_deps(m: &str, prefix: &str) -> &str {
     }
     out.push_str("]");
     out.as_str()
+}
+
+// Why Studio cannot compile the tests of a module itself, or "".
+fn odd_tests(m: &str, deps: &str) -> &str {
+    if deps.contains("\"configuration\":\"kapt\"") || deps.contains("\"configuration\":\"ksp\"") { return cat(val(m, "path"), ": ", "Kotlin annotation processors of tests need Gradle"); }
+    if deps.contains("\"testFixtures\":true") { return cat(val(m, "path"), ": ", "test fixtures need Gradle"); }
+    let custom = items(json.field(json.field(m, "android"), "sourceSets"));
+    let mut i: usize = 0;
+    while i < custom.len() {
+        if test_conf(val(custom[i], "name")) { return cat(val(m, "path"), ": ", "custom source sets of tests need Gradle"); }
+        i += 1;
+    }
+    ""
 }
 
 fn find_module(mods: &Vec<&str>, path: &str) -> &str {
@@ -2037,11 +2040,18 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     g.min = min_of(&t.mods, t.model);
     let first = admit(&mut g, t.model);
     if len(first) > 0 { return refused(first); }
+    if g.kinds[0] < 2 && !sys.is_file(sys.join(g.dirs[0], "src/main/AndroidManifest.xml")) {
+        // A library may have none, as its namespace is in the build file.
+        g.manifest = sys.join(dir, "AndroidManifest.xml");
+        if !sys.is_file(g.manifest) && !put(g.manifest, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n") { return refused("No build state directory."); }
+    }
     // The tests are a module that depends on the one they test.
     let here = str_concat(path, ":unitTest");
     let engine = sys.join(dir, "engine");
     let known = sys.read(engine, 64);
-    let mut needs = test_deps(t.model, "test");
+    let mut needs = test_deps(t.model, "test", g.flavors[0]);
+    let odd = odd_tests(t.model, needs);
+    if len(odd) > 0 { return refused(odd); }
     if len(known) > 0 {
         needs = cat(sys.slice(needs, 0, len(needs) - 1), ",{\"configuration\":\"runtimeOnly\",\"kind\":\"module\",\"group\":\"org.junit.platform\",\"name\":\"junit-platform-launcher\",\"version\":",
             cat(json.quote(known), "}]", ""));
@@ -2055,7 +2065,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     g.kotlin.push(g.kotlin[0]);
     g.spaces.push("");
     g.jvm.push(g.jvm[0]);
-    g.libs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+    g.flavors.push(g.flavors[0]); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
     g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false);
     let far = reach(&mut g, &t.mods);
     if len(far) > 0 { return refused(far); }
@@ -2093,7 +2103,7 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     let count = g.paths.len();
     if g.kinds[0] < 2 {
         g.paths.push("R classes"); g.dirs.push(""); g.names.push(".r"); g.models.push(""); g.kinds.push(3); g.kotlin.push(false);
-        g.spaces.push(""); g.jvm.push("8"); g.libs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
+        g.spaces.push(""); g.jvm.push("8"); g.flavors.push(""); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("");
         g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.homes.push("");
         g.from.push(1);
         g.to.push(count);
@@ -2103,8 +2113,9 @@ fn tests_of(root: &str, path: &str, again: bool) -> &str {
     // Class path order is Gradle's: tests, the module, its projects, libraries.
     let mut cp: Vec<&str> = Vec.new();
     cp.push(sys.join(home(&g, 1), "classes"));
-    add_dir(&mut cp, sys.join(g.dirs[0], "src/test/resources"));
-    add_dir(&mut cp, sys.join(g.dirs[0], "src/testDebug/resources"));
+    let sets = source_sets(&g, 1);
+    i = sets.len();
+    while i > 0 { i -= 1; add_dir(&mut cp, sys.join(sets[i], "resources")); }
     let projects = items(json.field(reply, "projects"));
     add_dir(&mut cp, sys.join(home(&g, 0), "classes"));
     add_dir(&mut cp, sys.join(g.dirs[0], "src/main/resources"));
@@ -2180,14 +2191,12 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     let mut log = "";
     let mut g = graph(root, "");
     if app {
-        target = val(android, "applicationId");
-        if len(target) == 0 { target = space; }
-        target = str_concat(target, val(debug_type(android), "applicationIdSuffix"));
         let usual = str_eq(path, ":app");
         let built = build(root, "", if usual { "" } else { path }, abi);
         if len(built.result) == 0 { return refused(built.reason); }
         if !json.boolval(built.result, "ok") { return broke("", json.get(built.result, "log")); }
         tested_apk = json.get(built.result, "apk");
+        target = json.get(built.result, "package");
         log = json.get(built.result, "log");
         // The nodes of that build, as the last one left them.
         let own = if usual { t.dir } else { sys.join(sys.join(t.dir, "app"), safe_name(path)) };
@@ -2224,6 +2233,9 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     xml.push_str("    <application android:debuggable=\"true\">\n        <uses-library android:name=\"android.test.runner\" />\n    </application>\n</manifest>\n");
     if !str_eq(sys.read(g.manifest, 65536), xml.as_str()) && !put(g.manifest, xml.as_str()) { return refused("Cannot write the test manifest"); }
     // The test APK is an app of its own whose sources are src/androidTest.
+    let deps = test_deps(t.model, "androidTest", pick_flavors(android, ""));
+    let odd = odd_tests(t.model, deps);
+    if len(odd) > 0 { return refused(odd); }
     let min = val(android, "minSdk");
     let mut model = String.new();
     model.push_str(cat("{\"status\":\"native\",\"path\":", json.quote(str_concat(path, ":androidTest")), ",\"dir\":"));
@@ -2233,8 +2245,12 @@ pub fn device(root: &str, path: &str, abi: &str) -> &str {
     model.push_str(cat(",\"android\":{\"namespace\":", json.quote(test_space), cat(",\"applicationId\":", json.quote(id), ",\"minSdk\":")));
     model.push_str(cat(json.quote(if len(min) > 0 { min } else { min_of(&t.mods, t.model) }), ",\"targetSdk\":", or_null(json.field(android, "targetSdk"))));
     let options = json.field(android, "compileOptions");
-    model.push_str(cat(",\"compileOptions\":", if len(options) > 0 { options } else { "{}" }, "},\"dependencies\":"));
-    model.push_str(cat(test_deps(t.model, "androidTest"), "}", ""));
+    model.push_str(cat(",\"compileOptions\":", if len(options) > 0 { options } else { "{}" }, ""));
+    let dims = json.field(android, "flavorDimensions");
+    let flavors = json.field(android, "productFlavors");
+    if items(flavors).len() > 0 { model.push_str(cat(cat(",\"flavorDimensions\":", or_null(dims), ""), ",\"productFlavors\":", flavors)); }
+    model.push_str("},\"dependencies\":");
+    model.push_str(cat(deps, "}", ""));
     let first = admit(&mut g, model.as_str());
     if len(first) > 0 { return refused(first); }
     let far = reach(&mut g, &t.mods);

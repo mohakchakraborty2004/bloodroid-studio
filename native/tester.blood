@@ -309,11 +309,24 @@ fn serial_ok(s: &str) -> bool {
     true
 }
 
-fn install(serial: &str, apk: &str) -> bool {
+// `own` is the package of a test APK. It holds no data, so one that was
+// signed with another key is replaced. The app itself never is.
+fn install(serial: &str, apk: &str, own: &str) -> bool {
     let mut args = adb(serial);
     args.push("install"); args.push("-r"); args.push("-t"); args.push("-g"); args.push(apk);
-    let r = sys.run_group(&args, "", "", 600000, 16384);
+    let mut r = sys.run_group(&args, "", "", 600000, 16384);
     if r.code == 0 && !r.out.contains("Failure") { return true; }
+    if str_concat(r.out, r.err).contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+        if len(own) == 0 {
+            trouble("The device has this app signed with another key. Uninstall it there first. That deletes its data.");
+            return false;
+        }
+        let mut drop = adb(serial);
+        drop.push("uninstall"); drop.push(own);
+        sys.run_group(&drop, "", "", 120000, 4096);
+        r = sys.run_group(&args, "", "", 600000, 16384);
+        if r.code == 0 && !r.out.contains("Failure") { return true; }
+    }
     trouble(cat("The APK could not be installed.\n", r.out, r.err));
     false
 }
@@ -357,8 +370,8 @@ fn on_device(req: &str, plan: &str) {
     if !serial_ok(serial) { trouble("Select a device first."); return; }
     let apk = json.get(plan, "apk");
     note(cat("Installing on ", serial, ""));
-    if len(apk) > 0 && !install(serial, apk) { return; }
-    if !install(serial, json.get(plan, "testApk")) { return; }
+    if len(apk) > 0 && !install(serial, apk, "") { return; }
+    if !install(serial, json.get(plan, "testApk"), json.get(plan, "testPackage")) { return; }
     let mut args = adb(serial);
     args.push("shell"); args.push("am"); args.push("instrument"); args.push("-w"); args.push("-r");
     let extra = items(json.field(plan, "arguments"));

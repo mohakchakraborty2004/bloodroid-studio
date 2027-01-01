@@ -1601,7 +1601,11 @@ fn android(sc: &gradle_syntax.Script, st: usize, h: &str, m: &mut Mod, e: &mut E
     let first = lead(h);
     let inner = body(sc, st);
     let dotted = h.contains(".");
-    if str_eq(first, "packaging") || str_eq(first, "packagingOptions") { packaging(sc, st, if dotted { rest(h) } else { "" }, m, e); return; }
+    if str_eq(first, "packaging") || str_eq(first, "packagingOptions") {
+        packaging(sc, st, if dotted { rest(h) } else { "" }, m, e);
+        setting_head(sc, st, h, "", m, e);
+        return;
+    }
     if str_eq(first, "defaultConfig") { if dotted { statement_at(sc, st, 2, rest(h), m, e); } else { run(sc, inner, 2, "", m, e); } return; }
     if str_eq(h, "buildTypes") { run(sc, inner, 3, "", m, e); return; }
     if str_eq(h, "productFlavors") { run(sc, inner, 5, "", m, e); return; }
