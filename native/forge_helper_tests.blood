@@ -1,0 +1,24 @@
+namespace bs.forge_helper
+
+test "helper text rules" {
+    assert hash16("") == "000000070000000b" && hash16("a") != hash16("b")
+    let sum = PINS[0][PINS[0].len() - 64..]
+    let list = "$sum  /a\n\\${sum}  /b\\nc\nshort\n"
+    let at: u64 = 0
+    assert next_digest(list, mut at) == sum && next_digest(list, mut at) == sum && next_digest(list, mut at) == "" && at == list.len()
+    assert body(["a", "b=c"], "id") == "id\na\nb=c\n" && body(["a\nb"], "id") == ""
+}
+
+test "helper file identity" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-helper")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = "${bs.sys.real(t.path())}/a"
+        assert stat_id(file) == "" && bs.sys.write(file, "one")
+        let id = stat_id(file)
+        assert id.starts_with("$file:") && id.split(":").len() == 14
+        assert bs.sys.read(file, 9) == "one" && stat_id(file) == id
+        assert bs.sys.write(file, "three") && stat_id(file) != id
+        assert request(["ping"], "", 100).state == 2
+    }
+}

@@ -295,3 +295,19 @@ pub fn after(s: str, end: u64) -> u64 {
     if end == 0 || byte(s, i) != ',' { return 0 }
     space(s, i + 1)
 }
+
+// Every element of an array as it is written.
+pub fn items(array: str) -> Vec<view str> from { array } {
+    let out: Vec<view str> = []
+    let i = first(array)
+    while i > 0 {
+        let end = stop(array, i)
+        if end == 0 { break }
+        out.push(array[i..end])
+        i = after(array, end)
+    }
+    out
+}
+
+// Every element of an array of strings, decoded.
+pub fn strings(array: str) -> Vec<str> { [unquote(item) for item in items(array)] }

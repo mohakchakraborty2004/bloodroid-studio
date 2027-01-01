@@ -1,0 +1,661 @@
+// aapt2 resources for the direct build.
+//
+// compile: every file of an app or module set becomes one .flat, stored under
+//   a name made of its SHA-256 and its path, so only changed files recompile.
+//   A library (AAR) set is immutable and compiles once into one archive.
+// link: all sets go to `aapt2 link` as overlays, lowest priority first, which
+//   is the order Android uses: libraries, then modules, then the app.
+// R: aapt2 writes the complete symbol table. Each namespace gets an R class
+//   with only the symbols its own set declares, carrying the final IDs.
+//
+// The cache is private to Studio. Nothing here trusts a file in the project
+// build directory.
+namespace bs.forge_res
+
+const VERSION: str = "forge-res-v2"
+
+pub fn aapt2() -> str needs { bs.sys.Host } { bs.apk.tool("aapt2") }
+
+// ---- Inputs ----
+
+// The default ignore pattern of the Android asset tools.
+fn ignored(name: str, dir: bool) -> bool {
+    if name.starts_with(".") || name.ends_with("~") { return true }
+    if dir { return name.starts_with("_") || name == "CVS" }
+    std.text.eq_ignore_ascii_case(name, "thumbs.db") || std.text.eq_ignore_ascii_case(name, "picasa.ini") || name.ends_with(".scc")
+}
+
+fn sorted(move names: Vec<str>) -> Vec<str> {
+    names.sort()
+    names
+}
+
+// Resource files of one res directory in a stable order: type directories
+// by name, then files by name.
+fn scan(res: str, mut files: Vec<str>) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    if bs.sys.is_link(res) { fail bs.apk.Refused { why: "Refusing symlink $res" } }
+    for folder in sorted(bs.sys.list(res)) {
+        let dir = bs.sys.join(res, folder)
+        if bs.sys.is_link(dir) { fail bs.apk.Refused { why: "Refusing symlink $dir" } }
+        if ignored(folder, true) || !bs.sys.is_dir(dir) { continue }
+        for name in sorted(bs.sys.list(dir)) {
+            let file = bs.sys.join(dir, name)
+            if ignored(name, false) { continue }
+            if bs.sys.is_link(file) || !bs.scaffold.printable(file) { fail bs.apk.Refused { why: "Unsupported resource path $file" } }
+            if bs.sys.is_file(file) { files.push(file) }
+        }
+    }
+}
+
+// SHA-256 of every file, in order, in batches that fit a command line.
+fn digests(files: [str]) -> Vec<str> needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let out: Vec<str> = []
+    while out.len() < files.len() {
+        let start = out.len()
+        let end = start
+        let args = bs.artifact_digest.checksum()
+        let bytes: u64 = 0
+        while end < files.len() && (end == start || (bytes < 131072 && end - start < 1024)) {
+            args.push(files[end].clone())
+            bytes += files[end].len() + 1
+            end += 1
+        }
+        let list = bs.sys.run(args, "", "", 60000, (end - start) * 80 + bytes * 2 + 4096)
+        let ok = list.code == 0 && !list.truncated && !list.timed_out
+        let at: u64 = 0
+        while ok && at < list.out.len() {
+            let digest = bs.forge_helper.next_digest(list.out, mut at)
+            ok = digest.len() == 64
+            out.push(digest.to_owned())
+        }
+        if !ok || out.len() != end { fail bs.apk.Refused { why: "Cannot fingerprint resources" } }
+    }
+    out
+}
+
+pub fn store() -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    let project = bs.sys.env("BS_PROJECT")
+    if !data.starts_with("/") || !project.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let root = bs.sys.join(data, "forge-res")
+    if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { return "" }
+    let dir = bs.sys.join(root, bs.forge_helper.hash16(project))
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs("$dir/f") || !bs.sys.mkdirs("$dir/a") { "" } else { dir }
+}
+
+fn tool_id() -> str needs { bs.sys.Host } {
+    bs.forge_helper.hash16("$VERSION\n${bs.forge_helper.stat_id(bs.sys.real(aapt2()))}")
+}
+
+fn flat_in(dir: str) -> str needs { bs.sys.Host } {
+    for name in bs.sys.list(dir) { if name.ends_with(".flat") { return name.clone() } }
+    ""
+}
+
+// ---- Escaped characters outside the basic plane ----
+fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { (l - 87).to_u32() } else { 99 }
+}
+
+// The UTF-16 unit of a \uXXXX escape at `at`, or 0.
+fn unit(p: [u8], at: u64) -> u32 {
+    if at + 6 > p.len() || p[at] != '\\' || p[at + 1] != 'u' { return 0 }
+    let value: u32 = 0
+    for c in p[at + 2..at + 6] {
+        let digit = hex(c)
+        if digit > 15 { return 0 }
+        value = value * 16 + digit
+    }
+    value
+}
+
+// aapt2 drops an emoji written as two \u escapes, where Gradle's compiler
+// keeps it. Such a pair is replaced by the character itself. Returns nothing
+// for a text that holds none.
+fn paired(p: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    let i = bs.mem.until(p, 0, '\\')
+    while i < p.len() {
+        let high = unit(p, i)
+        let low = if high >= 0xd800 && high <= 0xdbff { unit(p, i + 6) } else { 0 }
+        if low >= 0xdc00 && low <= 0xdfff {
+            out.push_bytes(p[kept..i])
+            out.push_scalar(0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00))
+            i += 12
+            kept = i
+        } else {
+            // An escaped character, such as a second backslash, stays whole.
+            i += 2
+        }
+        i = bs.mem.until(p, i, '\\')
+    }
+    if kept > 0 { out.push_bytes(p[kept..]) }
+    out
+}
+
+// The rewritten text of a values file that needs it, or nothing.
+fn repaired(file: str) -> std.bytes.Bytes needs { bs.sys.Host } {
+    if !bs.files.basename(bs.sys.parent(file)).starts_with("values") || !file.ends_with(".xml") { return std.bytes.Bytes.new() }
+    let text = bs.sys.read_bytes(file, 33554432)
+    if text.len() >= 33554432 { std.bytes.Bytes.new() } else { paired(text) }
+}
+
+// The daemon ends every command with a line saying Done or Error. Only the
+// diagnostics are worth showing.
+fn diagnostics(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") { if line.len() > 0 && line != "Done" && line != "Error" { out.push("$line\n") } }
+    bs.scaffold.trim(out).to_owned()
+}
+
+// ---- Compile ----
+
+// Compiles what the cache lacks. Returns one path per file, relative to the
+// store, in input order: f/KEY/NAME.flat.
+fn compile(dir: str, files: [str], crunch: bool, mut log: str) -> Vec<str> needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let hashes = digests(files)?
+    let tool = tool_id()
+    let flags = if crunch { "crunch" } else { "plain" }
+    let script = ""
+    let links: Vec<str> = []
+    let pending: Vec<u64> = []
+    let work = ""
+    for i in 0..files.len() {
+        let file = files[i]
+        let key = "${hashes[i]}-${bs.forge_helper.hash16("$tool$flags$file")}"
+        let flat = flat_in("$dir/f/$key")
+        links.push("f/$key/$flat")
+        if flat.len() > 0 { continue }
+        if work.len() == 0 {
+            work = bs.apk.temp(dir)
+            if work.len() == 0 { fail bs.apk.Refused { why: "Cannot stage compiled resources" } }
+        }
+        let stage = "$work/${pending.len()}"
+        if !bs.sys.mkdirs(stage) { fail bs.apk.Refused { why: "Cannot stage compiled resources" } }
+        script.push("c\n-o\n$stage\n--legacy\n")
+        if !crunch { script.push("--no-crunch\n") }
+        script.push("--output-text-symbols\n$stage/symbols.txt\n")
+        let fixed = repaired(file)
+        if fixed.len() > 0 {
+            // The compiled name comes from the folder and file name.
+            let folder = "$stage/src/${bs.files.basename(bs.sys.parent(file))}"
+            let input = "$folder/${bs.files.basename(file)}"
+            if !bs.sys.mkdirs(folder) || !bs.sys.write(input, fixed) { fail bs.apk.Refused { why: "Cannot stage compiled resources" } }
+            script.push("--source-path\n$file\n$input\n\n")
+        } else { script.push("$file\n\n") }
+        pending.push(i)
+    }
+    if pending.len() > 0 {
+        let result = bs.sys.run_tail([aapt2(), "daemon"], work, script, 600000, 30000)
+        // A concurrent build may have stored the same file first.
+        for k in 0..pending.len() {
+            if flat_in("$work/$k").len() > 0 { bs.sys.rename("$work/$k", bs.sys.join(dir, bs.sys.parent(links[pending[k]]))) }
+        }
+        bs.apk.cleanup(work)
+        for i in pending {
+            let flat = flat_in(bs.sys.join(dir, bs.sys.parent(links[i])))
+            if flat.len() == 0 {
+                let detail = diagnostics(result.err)
+                fail bs.apk.Refused { why: if detail.len() > 0 { "aapt2 compile failed\n$detail" } else { "aapt2 compile failed for ${files[i]}" } }
+            }
+            links[i].push(flat)
+        }
+    }
+    log.push("Resources compiled. ${pending.len()} of ${files.len()} files changed.\n")
+    links
+}
+
+// One archive per immutable library set. The model may name the set with a
+// content key (e.g. the AAR digest). Otherwise the listing stamps name it.
+// Returns its path relative to the store, or "" for a set without resources.
+fn archive(dir: str, res: str, key: str) -> str needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let files: Vec<str> = []
+    scan(res, mut files)?
+    if files.len() == 0 { return "" }
+    let id = tool_id()
+    if key.len() > 0 { id.push("$key$res") } else { for file in files { id.push("${bs.forge_helper.stat_id(file)}\n") } }
+    let relative = "a/${bs.forge_helper.hash16(id)}.flata"
+    let target = "$dir/$relative"
+    if bs.sys.is_file(target) { return relative }
+    let part = "$target.part"
+    bs.sys.remove(part)
+    // A library with such escapes compiles from a corrected copy.
+    let source = "$res"
+    let copy = ""
+    for file in files {
+        let fixed = repaired(file)
+        if fixed.len() == 0 { continue }
+        if copy.len() == 0 {
+            copy = bs.apk.temp(dir)
+            if copy.len() == 0 { fail bs.apk.Refused { why: "Cannot stage compiled resources" } }
+            source = "$copy/res"
+            let copied = bs.apk.step(["cp", "-R", "$res", source.clone()], dir)
+            if copied.len() > 0 { fail bs.apk.Refused { why: copied } }
+        }
+        let staged = "$source/${file[res.len() + 1..]}"
+        bs.sys.remove(staged)
+        if !bs.sys.write(staged, fixed) { fail bs.apk.Refused { why: "Cannot stage compiled resources" } }
+    }
+    // Gradle crunches the images of libraries, also in debug builds.
+    let failed = bs.apk.step([aapt2(), "compile", "--legacy", "--dir", source, "-o", part.clone()], dir)
+    bs.apk.cleanup(copy)
+    if failed.len() > 0 {
+        bs.sys.remove(part)
+        fail bs.apk.Refused { why: failed }
+    }
+    if !bs.sys.rename(part, target) { fail bs.apk.Refused { why: "Cannot store compiled library resources" } }
+    relative
+}
+
+// ---- Platform ----
+// Linking reads only the resource table and manifest of android.jar. A stored
+// copy of those two entries opens in a quarter of the time.
+pub fn include(platform: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    let id = bs.forge_helper.stat_id(bs.sys.real(platform))
+    if !data.starts_with("/") || bs.sys.is_link(data) || id.len() == 0 { return "$platform" }
+    let dir = bs.sys.join(data, "forge-res/platform")
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { return "$platform" }
+    let target = "$dir/${bs.forge_helper.hash16("$VERSION\n$id")}.apk"
+    if bs.sys.is_file(target) && !bs.sys.is_link(target) { return target }
+    if platform.contains("*") || platform.contains("?") || platform.contains("[") { return "$platform" }
+    let names: [str; 2] = ["AndroidManifest.xml", "resources.arsc"]
+    let parts: Vec<Vec<u8>> = []
+    for name in names {
+        let bytes = bs.sys.run_bytes(["/usr/bin/unzip", "-p", "$platform", name.clone()], "", "", 20000, 134217728)
+        if bytes.code != 0 || bytes.truncated || bytes.out.len() == 0 { return "$platform" }
+        parts.push(bytes.out)
+    }
+    let part = "$target.part"
+    bs.sys.remove(part)
+    if bs.forge_zip.store(names, parts, part).len() > 0 || !bs.sys.rename(part, target) {
+        bs.sys.remove(part)
+        return "$platform"
+    }
+    target
+}
+
+// ---- Generated sources ----
+fn java_dir(out: str, space: str) -> str { bs.sys.join(out, space.replace(".", "/")) }
+
+// Adds `type name`, or a slice of it that is already right.
+fn own(mut owned: Set<str>, key: view str) {
+    if key.contains(".") { let _ = owned.insert(key.to_owned().replace(".", "_")) } else { let _ = owned.insert_str_view(key) }
+}
+
+// Adds the `type name` keys a set declares. Three formats:
+//   aapt2 partial symbols     `default int[] styleable Foo`
+//   library R.txt             `int string name 0x7f010000`
+//   Gradle symbols by package `string name` and `styleable Foo attr android:text`
+//                             after a first line with the package name
+fn declare(mut owned: Set<str>, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = bs.mem.until(text, at, '\n')
+        let line: view str = text[at..stop]
+        at = stop + 1
+        let end = line.len()
+        let a = bs.mem.until(line, 0, ' ')
+        let first: view str = line[..a]
+        let scoped = first == "default" || first == "public" || first == "private"
+        if scoped { a = bs.mem.until(line, a + 1, ' ') }
+        if a >= end { continue }
+        let b = bs.mem.until(line, a + 1, ' ')
+        if scoped || first == "int" || first == "int[]" {
+            if b < end { own(mut owned, line[a + 1..bs.mem.until(line, b + 1, ' ')]) }
+            continue
+        }
+        own(mut owned, line[..b])
+        if first != "styleable" { continue }
+        // Children of a styleable are fields of their own.
+        let parent = line[..b].clone().replace(".", "_")
+        while b < end {
+            let next = bs.mem.until(line, b + 1, ' ')
+            let attr = line[b + 1..next].clone().replace(".", "_").replace(":", "_")
+            if attr.len() > 0 { owned.insert("${parent}_$attr") }
+            b = next
+        }
+    }
+}
+
+// The symbols of one compiled file. aapt2 lists them for XML. An image or
+// a raw file is named by its compiled file: folder, underscore, file name.
+fn declare_file(mut owned: Set<str>, file: str) needs { bs.sys.Host } {
+    let listed = bs.sys.read(bs.sys.join(bs.sys.parent(file), "symbols.txt"), 16777216)
+    if listed.len() > 0 {
+        declare(mut owned, listed)
+        return
+    }
+    let flat = bs.files.basename(file)
+    if flat.ends_with(".arsc.flat") || !flat.ends_with(".flat") { return }
+    let name: view str = flat[..flat.len() - 5]
+    let cut = bs.mem.until(name, 0, '_')
+    if cut == name.len() { return }
+    // The folder without its configuration, the file without its extension.
+    let kind = bs.mem.until(name[..cut], 0, '-')
+    let stop = bs.mem.until(name, cut + 1, '.')
+    let _ = owned.insert("${name[..kind]} ${name[cut + 1..stop]}")
+}
+
+// R.java for one namespace from the final table.
+fn write_r(out: str, space: str, table: str, owned: Set<str>, all: bool) -> bool needs { bs.sys.Host } {
+    let java = bs.mem.new(65536)
+    java.push_str("/* Generated by Bloodroid Studio from the linked resource table. */\npackage $space;\n\npublic final class R {\n")
+    let current: view str = ""
+    let group = false
+    let at: u64 = 0
+    while at < table.len() {
+        let stop = bs.mem.until(table, at, '\n')
+        let line: view str = table[at..stop]
+        at = stop + 1
+        // TYPE KIND NAME VALUE
+        let a = bs.mem.until(line, 0, ' ')
+        let b = bs.mem.until(line, a + 1, ' ')
+        let c = bs.mem.until(line, b + 1, ' ')
+        if c >= line.len() { continue }
+        let kind: view str = line[a + 1..b]
+        let take = all || owned.contains_str(line[a + 1..c])
+        // The index fields follow their styleable. As in Gradle, a set that
+        // declares a styleable gets every attribute the merged one holds.
+        if kind == "styleable" { if line[..a] == "int[]" { group = take } else { take = all || group } }
+        if !take { continue }
+        if kind != current {
+            if current.len() > 0 { java.push_str("    }\n") }
+            java.push_str("    public static final class ")
+            java.push_str(kind)
+            java.push_str(" {\n")
+            current = kind
+        }
+        java.push_str("        public static final ")
+        java.push_str(line[..a])
+        java.push_byte(' ')
+        java.push_str(line[b + 1..c])
+        java.push_str(" = ")
+        java.push_str(line[c + 1..])
+        java.push_str(";\n")
+    }
+    if current.len() > 0 { java.push_str("    }\n") }
+    java.push_str("}\n")
+    let dir = java_dir(out, space)
+    bs.sys.mkdirs(dir) && bs.sys.write("$dir/R.java", java)
+}
+
+fn valid_type(text: [u8]) -> bool {
+    for c in text { if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && bs.mem.until(b"._<>[], ?", 0, c) == 9 { return false } }
+    text.len() > 0
+}
+
+fn identifier(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        let c = text[i]
+        if !std.text.is_ascii_alpha(c) && c != '_' && c != '$' && (i == 0 || !std.text.is_ascii_digit(c)) { return false }
+    }
+    text.len() > 0
+}
+
+// A version code as aapt2 takes it: a number without sign.
+fn number(text: [u8]) -> bool {
+    let value: u64 = 0
+    for c in text {
+        if !std.text.is_ascii_digit(c) || value > 100000000 { return false }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    text.len() > 0
+}
+
+// Field values are Java expressions from the build model, as in Gradle.
+// A line break cannot end the declaration early.
+fn write_config(out: str, set: str, model: str, app: bool) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let config = bs.json.field(set, "buildConfig")
+    if !bs.json.is_object(config) { return }
+    let space = bs.json.get(set, "namespace")
+    let debug = bs.json.boolval(model, "debuggable")
+    let java = "/* Generated by Bloodroid Studio from the build model. */\npackage $space;\n\npublic final class BuildConfig {\n"
+    java.push("    public static final boolean DEBUG = Boolean.parseBoolean(\"$debug\");\n")
+    if app { java.push("    public static final String APPLICATION_ID = ${bs.json.quote(bs.json.get(model, "applicationId"))};\n") } else {
+        java.push("    public static final String LIBRARY_PACKAGE_NAME = ${bs.json.quote(space)};\n")
+    }
+    java.push("    public static final String BUILD_TYPE = ${bs.json.quote(bs.json.get(config, "buildType"))};\n")
+    let flavor = bs.json.get(config, "flavor")
+    if flavor.len() > 0 { java.push("    public static final String FLAVOR = ${bs.json.quote(flavor)};\n") }
+    if app {
+        let code = bs.json.get(model, "versionCode")
+        if number(code) { java.push("    public static final int VERSION_CODE = $code;\n") }
+        java.push("    public static final String VERSION_NAME = ${bs.json.quote(bs.json.get(model, "versionName"))};\n")
+    }
+    let fields = bs.json.field(config, "fields").to_owned()
+    for item in bs.json.items(fields) {
+        let kind = bs.json.get(item, "type")
+        let name = bs.json.get(item, "name")
+        let value = bs.json.get(item, "value")
+        if !valid_type(kind) || !identifier(name) || value.contains("\n") || value.contains("\r") || value.len() == 0 {
+            fail bs.apk.Refused { why: "Unsupported BuildConfig field $name" }
+        }
+        java.push("    public static final $kind $name = $value;\n")
+    }
+    java.push("}\n")
+    let dir = java_dir(out, space)
+    if !bs.sys.mkdirs(dir) || !bs.sys.write("$dir/BuildConfig.java", java) { fail bs.apk.Refused { why: "Cannot write BuildConfig.java" } }
+}
+
+// resValue entries become one values file in a generated directory that
+// sits below the set's own sources. Rewrite it only when it changes.
+// Returns whether there is such a directory.
+fn write_values(dir: str, set: str) -> bool needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let raw = bs.json.field(set, "resValues").to_owned()
+    let items = bs.json.items(raw)
+    if items.len() == 0 { return false }
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n"
+    for item in items {
+        let kind = bs.json.get(item, "type")
+        let name = bs.json.get(item, "name")
+        if !identifier(kind) || name.len() == 0 || name.contains("\"") || name.contains("<") || name.contains("&") {
+            fail bs.apk.Refused { why: "Unsupported resValue" }
+        }
+        let value = bs.json.get(item, "value").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if kind == "string" { xml.push("    <string name=\"$name\" translatable=\"false\">$value</string>\n") } else {
+            xml.push("    <item name=\"$name\" type=\"$kind\">$value</item>\n")
+        }
+    }
+    xml.push("</resources>\n")
+    let file = bs.sys.join(dir, "values/gradleResValues.xml")
+    if bs.sys.read(file, 4194304) != xml && (!bs.sys.mkdirs(bs.sys.parent(file)) || !bs.sys.atomic(file, xml)) {
+        fail bs.apk.Refused { why: "Cannot write generated values" }
+    }
+    true
+}
+
+// Drop cache entries that no current input uses once they outnumber it.
+fn prune(dir: str, links: [str]) needs { bs.sys.Host } {
+    let names = bs.sys.list("$dir/f")
+    if names.len() <= links.len() * 2 + 64 { return }
+    let used: Set<str> = Set.with_capacity(links.len())
+    for link in links { used.insert(bs.files.basename(bs.sys.parent(link)).to_owned()) }
+    for name in names { if !used.contains(name) { bs.apk.cleanup("$dir/f/$name") } }
+}
+
+fn link_base(output: str, platform: str, manifest: str, list: str) -> Vec<str> needs { bs.sys.Host } {
+    [
+        aapt2(), "link", "-o", "$output", "-I", include(platform), "--manifest", "$manifest",
+        "--auto-add-overlay", "-0", "apk", "-R", "@$list",
+    ]
+}
+
+fn write_list(file: str, links: [str]) -> bool needs { bs.sys.Host } {
+    let text = ""
+    for link in links {
+        // aapt2 splits an argument file on spaces only. Cache names have none.
+        if link.contains(" ") { return false }
+        text.push("$link ")
+    }
+    bs.sys.write(file, text)
+}
+
+// The generated single-app project: one res directory, assets, one R class.
+// Writes work/unsigned.apk and work/gen like the aapt step it replaces.
+pub fn simple(src: str, work: str, manifest: str, mut log: str) -> str needs { bs.sys.Host } {
+    try { link_simple(src, work, manifest, mut log)?; "" } catch { bs.apk.Refused { why } => why }
+}
+
+fn link_simple(src: str, work: str, manifest: str, mut log: str) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let dir = store()
+    if dir.len() == 0 { fail bs.apk.Refused { why: "Resource cache unavailable" } }
+    let files: Vec<str> = []
+    scan(bs.sys.join(src, "res"), mut files)?
+    let links = compile(dir, files, false, mut log)?
+    let list = bs.sys.join(work, "resources.txt")
+    let gen = bs.sys.join(work, "gen")
+    if !write_list(list, links) || !bs.sys.mkdirs(gen) { fail bs.apk.Refused { why: "Cannot stage Android resources" } }
+    let args = link_base(bs.sys.join(work, "unsigned.apk"), bs.apk.platform(), manifest, list)
+    bs.apk.extend(mut args, ["--debug-mode", "--version-code", "1", "--version-name", "1.0", "--java", gen])
+    let assets = bs.sys.join(src, "assets")
+    if bs.sys.is_dir(assets) { bs.apk.extend(mut args, ["-A", assets]) }
+    let failed = bs.apk.step(args, dir)
+    if failed.len() > 0 { fail bs.apk.Refused { why: failed } }
+    prune(dir, links)
+}
+
+fn option(mut args: Vec<str>, flag: str, value: str) { if value.len() > 0 { bs.apk.extend(mut args, ["$flag", "$value"]) } }
+
+fn allowed(flag: str) -> bool {
+    match flag {
+        "--no-version-vectors" | "--no-version-transitions" | "--no-auto-version" | "--no-resource-deduping" => true
+        "--no-resource-removal" | "--no-xml-namespaces" | "--no-compress" | "--warn-manifest-validation" => true
+        "--enable-sparse-encoding" | "--keep-raw-values" => true
+        _ => false
+    }
+}
+
+// One set of the model. Its compiled files are files[first..last].
+struct Part { space: str, kind: str, first: u64, last: u64 }
+
+// What the linker reads, in priority order.
+enum Source { Library(str), File(u64) }
+
+// A complete resource model: every set of the app variant, lowest priority
+// first. Writes resources.ap_, R.txt, AndroidManifest.xml and gen/ into out.
+pub fn model(model: str, out: str, mut log: str) -> str needs { bs.sys.Host } {
+    try { link(model, out, mut log)?; "" } catch { bs.apk.Refused { why } => why }
+}
+
+fn link(model: str, out: str, mut log: str) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let start = bs.sys.now_ms()
+    let dir = store()
+    if dir.len() == 0 || aapt2().len() == 0 { fail bs.apk.Refused { why: "Install Android build tools with aapt2 in Studio" } }
+    let space = bs.json.get(model, "namespace")
+    if !bs.scaffold.valid_id(space, false) { fail bs.apk.Refused { why: "Missing or invalid namespace" } }
+    if !out.starts_with("/") || bs.sys.is_link(out) || !bs.sys.mkdirs(bs.sys.join(out, "gen")) { fail bs.apk.Refused { why: "Cannot create resource output" } }
+    let raw = bs.json.field(model, "sets").to_owned()
+    let sets = bs.json.items(raw)
+    let files: Vec<str> = []
+    let order: Vec<Source> = []
+    // Libraries compile per set. Module and app files are collected so one
+    // checksum batch and one aapt2 process serve all of them.
+    let parts = collect(sets, dir, out, mut files, mut order)?
+    if parts.len() == 0 { fail bs.apk.Refused { why: "The resource model has no sets" } }
+    bs.apk.timing(mut log, "Scan resources and compile libraries", start)
+    let compiling = bs.sys.now_ms()
+    let compiled = compile(dir, files, bs.json.boolval(model, "crunch"), mut log)?
+    let links: Vec<str> = []
+    for source in order {
+        match source {
+            .Library(path) => links.push(path.clone())
+            .File(i) => links.push(compiled[i].clone())
+        }
+    }
+    bs.apk.timing(mut log, "Compile resources", compiling)
+    let merging = bs.sys.now_ms()
+    let manifest = bs.sys.join(out, "AndroidManifest.xml")
+    let unmerged = bs.forge_manifest.model(model, manifest, mut log)
+    if unmerged.len() > 0 { fail bs.apk.Refused { why: unmerged } }
+    bs.apk.timing(mut log, "Manifest", merging)
+    let linking = bs.sys.now_ms()
+    let list = bs.sys.join(out, "resources.txt")
+    let table = bs.sys.join(out, "R.txt")
+    if !write_list(list, links) { fail bs.apk.Refused { why: "Cannot stage Android resources" } }
+    let platform = bs.json.get(model, "platform")
+    let args = link_base(bs.sys.join(out, "resources.ap_"), if platform.len() > 0 { platform } else { bs.apk.platform() }, manifest, list)
+    bs.apk.extend(mut args, ["--output-text-symbols", table.clone(), "--custom-package", space])
+    option(mut args, "--min-sdk-version", bs.json.get(model, "minSdk"))
+    option(mut args, "--target-sdk-version", bs.json.get(model, "targetSdk"))
+    option(mut args, "--version-code", bs.json.get(model, "versionCode"))
+    option(mut args, "--version-name", bs.json.get(model, "versionName"))
+    if bs.json.boolval(model, "debuggable") { args.push("--debug-mode") }
+    option(mut args, "-c", std.text.join(bs.json.strings(bs.json.field(model, "resConfigs")), ","))
+    for suffix in bs.json.strings(bs.json.field(model, "noCompress")) { bs.apk.extend(mut args, ["-0", suffix.clone()]) }
+    for flag in bs.json.strings(bs.json.field(model, "linkOptions")) {
+        if !allowed(flag) { fail bs.apk.Refused { why: "Unsupported aapt2 link option $flag" } }
+        args.push(flag.clone())
+    }
+    bs.sys.remove(table)
+    let failed = bs.apk.step(args, dir)
+    if failed.len() > 0 { fail bs.apk.Refused { why: failed } }
+    bs.apk.timing(mut log, "Link resources", linking)
+    let generating = bs.sys.now_ms()
+    classes(model, sets, parts, dir, compiled, bs.sys.read(table, 268435456), bs.sys.join(out, "gen"))?
+    bs.apk.timing(mut log, "Generate R classes", generating)
+    prune(dir, compiled)
+    bs.apk.timing(mut log, "Resources total", start)
+}
+
+fn collect(sets: [view str], dir: str, out: str, mut files: Vec<str>, mut order: Vec<Source>) -> Vec<Part> needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let parts: Vec<Part> = []
+    for set in sets {
+        let space = bs.json.get(set, "namespace")
+        if space.len() > 0 && !bs.scaffold.valid_id(space, false) { fail bs.apk.Refused { why: "Invalid namespace $space" } }
+        let kind = bs.json.get(set, "kind")
+        let first = files.len()
+        let fixed = kind == "aar"
+        if !fixed {
+            let generated = bs.sys.join(out, "generated/${parts.len()}")
+            if write_values(generated, set)? { scan(generated, mut files)? }
+        }
+        for res in bs.json.strings(bs.json.field(set, "res")) {
+            if !res.starts_with("/") || !bs.scaffold.printable(res) { fail bs.apk.Refused { why: "Unsupported resource directory $res" } }
+            if fixed {
+                let path = archive(dir, res, bs.json.get(set, "key"))?
+                if path.len() > 0 { order.push(.Library(path)) }
+            } else { scan(res, mut files)? }
+        }
+        for i in first..files.len() { order.push(.File(i)) }
+        parts.push(Part { space, kind, first, last: files.len() })
+    }
+    parts
+}
+
+// BuildConfig and one R class per namespace.
+fn classes(model: str, sets: [view str], parts: [Part], dir: str, compiled: [str], table: str, out: str) needs { bs.sys.Host } fails { bs.apk.Refused } {
+    let transitive = bs.json.boolval(model, "transitiveR")
+    let written: Set<str> = Set.new()
+    for i in 0..parts.len() {
+        let space = parts[i].space
+        let app = parts[i].kind == "app"
+        if space.len() == 0 { continue }
+        write_config(out, sets[i], model, app)?
+        if !written.insert("$space") { continue }
+        // With transitive R classes, app and module classes carry every
+        // symbol. A library keeps the list it was published with.
+        let everything = transitive && parts[i].kind != "aar"
+        // Sets that share a namespace share one class.
+        let mine: Set<str> = Set.new()
+        for k in 0..parts.len() {
+            if everything { break }
+            let part = parts[k]
+            let same = part.space == space
+            if same && part.kind == "aar" {
+                let file = bs.json.get(sets[k], "symbols")
+                if file.len() > 0 { declare(mut mine, bs.sys.read(file, 67108864)) }
+            }
+            // Gradle rewrites the navigation graphs of modules into the
+            // app, so the app class names them and their ids as well.
+            let graphs = app && part.kind == "module"
+            for file in compiled[part.first..part.last] {
+                if same || (graphs && bs.files.basename(file).starts_with("navigation")) { declare_file(mut mine, "$dir/$file") }
+            }
+        }
+        if !write_r(out, space, table, mine, everything) { fail bs.apk.Refused { why: "Cannot write R.java for $space" } }
+    }
+}

@@ -1,0 +1,224 @@
+// Shared direct and Gradle APK tooling. All user paths are individual argv entries.
+namespace bs.apk
+
+// Why a step cannot go on, as the build reports it.
+pub struct Refused { pub why: str }
+
+pub fn temp(parent: str) -> str needs { bs.sys.Host } { bs.sys.mkdtemp(bs.sys.join(parent, ".build-XXXXXX")) }
+
+// Remove a directory tree. Links inside it are removed, never followed.
+pub fn cleanup(path: str) needs { bs.sys.Host } {
+    if bs.sys.is_link(path) || !bs.sys.is_dir(path) { return }
+    std.os.remove_all(path) catch { std.os.Errno { .. } => () }
+}
+
+pub fn command(program: str) -> Vec<str> { ["$program"] }
+
+pub fn extend(mut args: Vec<str>, items: [str]) { for item in items { args.push(item.clone()) } }
+
+pub fn step(args: [str], work: str) -> str needs { bs.sys.Host } {
+    let result = bs.sys.run_tail(args, work, "", 120000, 30000)
+    if result.code == 0 { return "" }
+    if result.timed_out { return "${args[0]} timed out" }
+    "${args[0]} exited with ${result.code}\n${result.err}\n${result.out}"
+}
+
+pub fn tool(name: str) -> str needs { bs.sys.Host } {
+    let resolved = bs.sys.which(name)
+    if resolved.len() > 0 { resolved } else { bs.sys.which("/usr/lib/android-sdk/build-tools/debian/$name") }
+}
+
+pub fn platform() -> str needs { bs.sys.Host } {
+    let jar = bs.sys.env("BS_ANDROID_JAR")
+    if jar.len() > 0 { jar } else { "/usr/lib/android-sdk/platforms/android-23/android.jar" }
+}
+
+pub fn java(classpath: str, entry: str) -> Vec<str> {
+    ["java", "-XX:TieredStopAtLevel=1", "-Xmx512m", "-cp", "$classpath", "$entry"]
+}
+
+fn signer(verb: str) -> Vec<str> needs { bs.sys.Host } {
+    let path = bs.sys.real(tool("apksigner"))
+    let dir = bs.sys.parent(path)
+    for jar in [bs.sys.join(dir, "lib/apksigner.jar"), bs.sys.join(dir, "apksigner.jar")] {
+        if bs.sys.is_file(jar) { return ["java", "-XX:TieredStopAtLevel=1", "-jar", jar.clone(), "$verb"] }
+    }
+    ["$path", "$verb"]
+}
+
+pub fn key_path() -> str needs { bs.sys.Host } { bs.sys.join(bs.sys.env("HOME"), ".android/debug.keystore") }
+
+pub fn ensure_key() -> str needs { bs.sys.Host } {
+    let key = key_path()
+    if bs.sys.is_file(key) { return "" }
+    let parent = bs.sys.parent(key)
+    if !bs.sys.mkdirs(parent) { return "Cannot create debug keystore directory" }
+    let work = temp(parent)
+    if work.len() == 0 { return "Cannot stage debug key" }
+    let args: Vec<str> = [
+        "keytool", "-genkeypair", "-keystore", "debug.keystore", "-storepass", "android", "-keypass", "android",
+        "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+        "-dname", "CN=Android Debug,O=Android,C=US",
+    ]
+    let err = step(args, work)
+    let staged = "$work/debug.keystore"
+    // Atomic, no-clobber publication even with concurrent first builds.
+    if err.len() == 0 && bs.sys.chmod(staged, 384) { bs.sys.link(staged, key) }
+    cleanup(work)
+    if bs.sys.is_file(key) { "" } else { "Cannot create debug keystore. $err" }
+}
+
+pub fn gather(dir: str, suffix: str, mut files: Vec<str>, depth: i32) -> bool needs { bs.sys.Host } {
+    if depth > 64 || bs.sys.is_link(dir) { return false }
+    for name in bs.sys.list(dir) {
+        let path = bs.sys.join(dir, name)
+        if bs.sys.is_link(path) || !bs.scaffold.printable(path) { return false }
+        if bs.sys.is_dir(path) {
+            if !gather(path, suffix, mut files, depth + 1) { return false }
+        } else if !bs.sys.is_file(path) { return false } else if path.ends_with(suffix) { files.push(path) }
+    }
+    true
+}
+
+pub fn resources(src: str, work: str, id: str) -> str needs { bs.sys.Host } {
+    let xml = bs.sys.read(bs.sys.join(src, "AndroidManifest.xml"), 1048576)
+    if !xml.contains("<manifest") { return "Invalid AndroidManifest.xml at line 1. Expected <manifest>" }
+    if !xml.contains("package=") { xml = xml.replace("<manifest", "<manifest package=\"$id\"") }
+    if !bs.sys.write(bs.sys.join(work, "AndroidManifest.xml"), xml) || !bs.sys.mkdirs(bs.sys.join(work, "gen")) { return "Cannot stage Android resources" }
+    let args: Vec<str> = [
+        tool("aapt"), "package", "--debug-mode", "--version-code", "1", "--version-name", "1.0",
+        "-M", "AndroidManifest.xml", "-I", platform(), "-S", bs.sys.join(src, "res"),
+    ]
+    let assets = bs.sys.join(src, "assets")
+    if bs.sys.is_dir(assets) { extend(mut args, ["-A", assets]) }
+    extend(mut args, ["-J", "gen", "-F", "unsigned.apk"])
+    step(args, work)
+}
+
+pub fn timing(mut log: str, label: str, start: i64) { log.push("$label · ${bs.sys.now_ms() - start} ms\n") }
+
+pub fn compile(work: str, sources: [str], kt: [str], libs: [str], mut log: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.mkdirs(bs.sys.join(work, "classes")) { return "Cannot create classes directory" }
+    let classpath = "classes"
+    for lib in libs { classpath.push(":$lib") }
+    if kt.len() > 0 {
+        let kotlin = java(bs.sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler")
+        extend(mut kotlin, [
+            "-no-jdk", "-no-stdlib", "-no-reflect", "-jvm-target", "1.8",
+            "-classpath", "${platform()}:$classpath", "-d", "classes",
+        ])
+        extend(mut kotlin, kt)
+        extend(mut kotlin, sources)
+        let start = bs.sys.now_ms()
+        let err = step(kotlin, work)
+        timing(mut log, "Kotlin", start)
+        if err.len() > 0 { return err }
+    }
+    // Debug APKs keep local variable names for the debugger (-g).
+    let javac: Vec<str> = [
+        "javac", "-J-XX:TieredStopAtLevel=1", "-encoding", "UTF-8", "-proc:none", "-g", "-source", "8", "-target", "8",
+        "-bootclasspath", platform(), "-classpath", classpath, "-d", "classes",
+    ]
+    extend(mut javac, sources)
+    let start = bs.sys.now_ms()
+    let err = step(javac, work)
+    timing(mut log, "Java", start)
+    err
+}
+
+pub fn dex(work: str, libs: [str]) -> str needs { bs.sys.Host } {
+    let d8 = tool("d8")
+    let r8 = bs.sys.env("BS_R8")
+    if r8.len() == 0 && d8.len() > 0 {
+        let jar = bs.sys.join(bs.sys.parent(d8), "lib/d8.jar")
+        if bs.sys.is_file(jar) { r8 = jar }
+    }
+    let args: Vec<str> = []
+    if d8.len() > 0 || r8.len() > 0 {
+        args = if r8.len() > 0 { java(r8, "com.android.tools.r8.D8") } else { command(d8) }
+        extend(mut args, ["--lib", platform(), "--min-api", "23", "--output", "."])
+        if !gather(bs.sys.join(work, "classes"), ".class", mut args, 0) { return "Invalid class file path" }
+    } else {
+        let dx = tool("dx")
+        args = [if dx.len() > 0 { dx } else { "dalvik-exchange" }, "--dex", "--output=classes.dex", "classes"]
+    }
+    extend(mut args, libs)
+    step(args, work)
+}
+
+// Adds classes.dex, classes2.dex and so on from `dir` to an archive.
+pub fn add_dex(zip: str, dir: str) -> str needs { bs.sys.Host } {
+    let add: Vec<str> = [tool("aapt"), "add", "$zip", "classes.dex"]
+    let i: u64 = 2
+    while bs.sys.is_file("$dir/classes$i.dex") {
+        add.push("classes$i.dex")
+        i += 1
+    }
+    step(add, dir)
+}
+
+pub fn pack(work: str, mut log: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let err = add_dex("unsigned.apk", work)
+    if err.len() > 0 { return err }
+    let failure = step([tool("zipalign"), "4", "unsigned.apk", "aligned.apk"], work)
+    timing(mut log, "Package and align", start)
+    if failure.len() > 0 { return failure }
+    let signing = bs.sys.now_ms()
+    let signed = sign(work)
+    timing(mut log, "Sign", signing)
+    signed
+}
+
+pub fn sign(work: str) -> str needs { bs.sys.Host } {
+    let args = signer("sign")
+    extend(mut args, [
+        "--ks", key_path(), "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android",
+        "--out", "signed.apk", "aligned.apk",
+    ])
+    step(args, work)
+}
+
+// The text between a prefix and the next end mark, or "".
+pub fn between(text: str, prefix: str, end: str) -> view str from { text } {
+    let start = bs.mem.find(text, 0, prefix) + prefix.len()
+    let stop = bs.mem.find(text, start, end)
+    if stop == text.len() { "" } else { bs.sys.slice(text, start, stop) }
+}
+
+pub fn fail(reason: str) -> str {
+    "{\"ok\":false,\"apk\":\"\",\"package\":\"\",\"activity\":\"\",\"log\":${bs.json.quote(reason)}}"
+}
+
+pub fn success(log: str, path: str, id: str, activity: str, sha: str) -> str {
+    "{\"ok\":true,\"log\":${bs.json.quote(log)},\"apk\":${bs.json.quote(path)},\"package\":${bs.json.quote(id)},\"activity\":${bs.json.quote(activity)},\"sha256\":${bs.json.quote(sha)}}"
+}
+
+pub fn verify(input: str, log: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.is_file(input) || bs.sys.is_link(input) { return bs.apk.fail("Missing debug APK") }
+    let sha = bs.artifact_digest.content(input)
+    if sha.len() != 64 { return bs.apk.fail("Cannot fingerprint the APK") }
+    let check = signer("verify")
+    check.push("$input")
+    let err = step(check, bs.sys.parent(input))
+    if err.len() > 0 { return bs.apk.fail("apksigner verification failed. $err") }
+    inspect(input, log, sha)
+}
+
+// The helper JVM verified the signatures of a file with this digest right
+// after signing it. Anything else gets the full command-line verification.
+pub fn attested(input: str, log: str, digest: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.is_file(input) || bs.sys.is_link(input) { return bs.apk.fail("Missing debug APK") }
+    let sha = bs.artifact_digest.content(input)
+    if sha.len() != 64 || sha != digest { return verify(input, log) }
+    inspect(input, log, sha)
+}
+
+pub fn inspect(input: str, log: str, sha: str) -> str needs { bs.sys.Host } {
+    let result = bs.sys.run([tool("aapt"), "dump", "badging", "$input"], bs.sys.parent(input), "", 15000, 262144)
+    let id = between(result.out, "package: name='", "'")
+    let activity = between(result.out, "\nlaunchable-activity: name='", "'")
+    if result.code != 0 || result.truncated || result.timed_out || id.len() == 0 { return bs.apk.fail("Cannot read APK package name") }
+    if bs.artifact_digest.content(input) != sha { return bs.apk.fail("APK changed during verification. Build again.") }
+    success(log, input, id, activity, sha)
+}

@@ -1,0 +1,42 @@
+// Interned text for the dependency resolver. A name is a small integer: its
+// index in the pool. Equal identifiers are equal strings and 0 is "".
+namespace bs.deps_pool
+
+pub struct Pool { priv names: Map<str, ()> }
+
+pub fn new() -> Pool {
+    let names: Map<str, ()> = Map.new()
+    names.insert("", ())
+    Pool { names }
+}
+
+pub fn id(mut p: Pool, s: str) -> u64 { p.names.ensure_str(s, ()) }
+
+pub fn text(p: Pool, id: u64) -> view str { p.names.keys_view()[id] }
+
+pub fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+pub fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+pub fn alnum(c: u8) -> bool { digit(c) || upper(c) || (c >= 'a' && c <= 'z') }
+
+// True for size lower-case hex digits at start.
+pub fn hex(s: [u8], start: u64, size: u64) -> bool {
+    if start + size > s.len() { return false }
+    for c in s[start..start + size] { if !digit(c) && (c < 'a' || c > 'f') { return false } }
+    true
+}
+
+// A Maven group, artifact or version segment that is also a safe file name
+// and URL path segment: no slash, percent, query, control or shell syntax.
+pub fn segment(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 200 || !alnum(s[0]) { return false }
+    for i in 1..s.len() {
+        let c = s[i]
+        if c == '.' {
+            if bs.mem.byte(s, i + 1) == '.' { return false }
+        } else if !alnum(c) && c != '-' && c != '_' && c != '+' { return false }
+    }
+    true
+}
+
+pub fn safe(p: Pool, id: u64) -> bool { segment(text(p, id)) }

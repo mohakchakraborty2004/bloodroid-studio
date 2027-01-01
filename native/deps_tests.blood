@@ -1,0 +1,46 @@
+namespace bs.deps
+
+fn cmp(a: str, b: str) -> i32 { bs.deps_version.order(a, b) }
+
+test "deps interned names" {
+    let pool = bs.deps_pool.new()
+    let a = bs.deps_pool.id(mut pool, "androidx.core")
+    let b = bs.deps_pool.id(mut pool, "core-ktx")
+    assert bs.deps_pool.id(mut pool, "") == 0 && bs.deps_pool.text(pool, 0) == ""
+    assert a != 0 && a != b && bs.deps_pool.id(mut pool, "androidx.core") == a
+    for i: u64 in 0..5000 { bs.deps_pool.id(mut pool, "k$i") }
+    let k = bs.deps_pool.id(mut pool, "k4321")
+    assert bs.deps_pool.text(pool, k) == "k4321"
+    assert bs.deps_pool.id(mut pool, "androidx.core") == a && bs.deps_pool.text(pool, a) == "androidx.core"
+    for good in ["a", "androidx.core", "1.0-rc1", "a_b+c"] { assert bs.deps_pool.segment(good) }
+    for bad in ["", ".", "..", "a..b", "-a", "a/b", "a%2f", "a b", "a\n", "a\"", "é", "a:b"] { assert !bs.deps_pool.segment(bad) }
+    assert bs.deps_pool.segment(std.text.repeat("a", 200)) && !bs.deps_pool.segment(std.text.repeat("a", 201))
+}
+
+test "deps version order" {
+    assert cmp("1.10", "1.9") == 1 && cmp("1.0", "1.0.1") == -1
+    assert cmp("1.0", "1.0-beta1") == 1 && cmp("1.0-rc1", "1.0-beta1") == 1
+    assert cmp("1.0-alpha01", "1.0-alpha02") == -1 && cmp("1.0-SNAPSHOT", "1.0-rc1") == 1
+    assert cmp("33.0.0-jre", "33.0.0-android") == 1 && cmp("1.0-dev", "1.0-alpha") == -1
+    assert cmp("1.0-RC1", "1.0-rc1") == 0 && cmp("2.0.0", "2.0") == 1
+    assert cmp("1.a", "1.1") == -1 && cmp("1.0.0-final", "1.0.0-ga") == -1
+    assert cmp("1.9.0", "1.10.0-alpha01") == -1 && cmp("1.2.3", "1.2.3") == 0
+    assert cmp("2024.09.00", "2024.10.01") == -1 && cmp("1.0_1", "1.0.1") == 0
+    assert cmp("1.007", "1.7") == 0 && cmp("1.99999999999999999999999", "1.100000000000000000000000") == -1
+    assert cmp("1-sp", "1-release") == 1 && cmp("1-ga", "1-zz") == 1 && cmp("", "1") == -1 && cmp("", "a") == 1
+    let pool = bs.deps_pool.new()
+    let old = bs.deps_pool.id(mut pool, "1.0-RC1")
+    let new = bs.deps_pool.id(mut pool, "1.0-rc1")
+    assert bs.deps_version.higher(pool, old, new) == old && bs.deps_version.higher(pool, new, old) == new
+    assert bs.deps_version.compare(pool, 0, old) == -1 && bs.deps_version.compare(pool, 0, 0) == 0
+}
+
+test "deps version selectors" {
+    let inside = [("[1.0,2.0)", "1.5"), ("[1.0,2.0]", "2.0"), ("(1.0,)", "9"), ("(,2.0]", "0.1"), ("1.+", "1.7.2"), ("latest.release", "3"), ("+", "4")]
+    for (selector, version) in inside { assert bs.deps_version.within(selector, version) }
+    let outside = [("[1.0,2.0)", "2.0"), ("(1.0,)", "1.0"), ("1.+", "2.0"), ("1.2.+", "1.20"), ("]1,2[", "1")]
+    for (selector, version) in outside { assert !bs.deps_version.within(selector, version) }
+    assert bs.deps_version.kind("[1.2]") == 1 && bs.deps_version.kind("[1,2)") == 2
+    assert bs.deps_version.kind("1.2.3") == 0 && bs.deps_version.kind("1.+") == 2 && bs.deps_version.kind("latest.release") == 2
+    assert bs.deps_version.kind("") == 0 && bs.deps_version.kind("[") == 2 && bs.deps_version.kind("[]") == 2
+}
