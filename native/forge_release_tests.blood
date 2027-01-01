@@ -145,3 +145,17 @@ test "the bundle helper gets the splits, the key and only archives that exist" {
         assert lines == "work=/w\nout=/w/signed.aab\nres=/w/t.ap_\ndex=/w/dex.zip\nroot=/w/jres.zip\nassets=/w/a.zip\nnocompress=.bin\nnosplit=LANGUAGE\n"
     }
 }
+
+test "compiler plugin classes and Java resources stay out of the release" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-compiler-plugin")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let text = STAGE.replace("\"/elsewhere/kit\"", "\"@/plugin\"").replace("\"native\":[]", "\"native\":[],\"side\":[false,true]")
+        let p = staged(r, text)?
+        std.sys.Fs.make_dir_all("$r/plugin/classes")?
+        let job = p.request("$r/w", "$r/w/report", false, site(r))?
+        assert job.contains("program=$r/v/mod/app/classes")
+        assert !job.contains("$r/plugin/classes") && !job.contains("$r/plugin/jres.zip")
+    }
+}

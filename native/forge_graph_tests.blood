@@ -12,3 +12,11 @@ test "kotlin-test gets exactly one framework adapter for the selected suite" {
     assert test_framework([base], "androidTest", "", "", "").is_empty()
     assert test_framework([jupiter], "test", "", "", "2.1.21").is_empty()
 }
+
+test "a test framework from a different flavor does not select the adapter" {
+    let base = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test\"}"
+    let ng = "{\"configuration\":\"testPaidImplementation\",\"group\":\"org.testng\",\"name\":\"testng\"}"
+    let free = test_framework([ng.clone(), base.clone()], "test", "debug", "free", "2.1.21")
+    assert free.contains("\"kotlin-test-junit\"") && free.contains("\"2.1.21\"")
+    assert test_framework([ng, base], "test", "debug", "paid", "2.1.21").contains("\"kotlin-test-testng\"")
+}
