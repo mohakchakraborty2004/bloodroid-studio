@@ -367,3 +367,32 @@ test('unused resource constants stay out of R8 and the app is the same', real, t
   const every = shrink('every', '-keepclassmembers class **.R$* { public static <fields>; }')
   for (const name of ['unused', 'Row_gone', 'asked']) assert.ok(every.dex.toString('latin1').includes(name), name)
 })
+
+test('optimized shrinking keeps the app resource IDs used by live code in APK and bundle', real, t => {
+  const {home, root, env, build, edit} = project(t)
+  // Plugin 9 enables optimized shrinking. The only use of greeting is a
+  // getString call in the app itself, with no library or XML reference.
+  edit('build.gradle', files['build.gradle'], files['build.gradle'].replaceAll('8.7.3', '9.5.3'))
+  edit('app/build.gradle', 'signingConfig signingConfigs.upload', '')
+  const run = (cmd, ...args) => execFileSync(cmd, args, {env, cwd:home, maxBuffer:16 << 20})
+  for (const bundle of [false, true]) {
+    const result = build('paidPlayRelease', {bundle})
+    assert.equal(result.ok, true, result.log)
+    let archive = result.apk
+    if (bundle) {
+      // aapt2 expects the proto table and manifest at the archive root.
+      fs.writeFileSync(path.join(home, 'resources.pb'), run('unzip', '-p', archive, 'base/resources.pb'))
+      fs.writeFileSync(path.join(home, 'AndroidManifest.xml'), run('unzip', '-p', archive, 'base/manifest/AndroidManifest.xml'))
+      run('jar', 'cf', 'base.apk', 'resources.pb', 'AndroidManifest.xml')
+      archive = 'base.apk'
+    }
+    const table = run('aapt2', 'dump', 'resources', archive).toString()
+    // An empty entry in the proto table is not a usable string.
+    const live = table.match(/resource (0x7f[0-9a-f]+) string\/greeting[^\n]*\n\s+\(\) "play"/)
+    assert.ok(live, 'missing greeting value in ' + result.apk)
+    assert.doesNotMatch(table, /string\/unused_text[^\n]*\n\s+\(\) "never shown"/)
+    fs.writeFileSync(path.join(home, 'classes.dex'), run('unzip', '-p', result.apk, bundle ? 'base/dex/classes.dex' : 'classes.dex'))
+    const code = run('dexdump', '-d', 'classes.dex').toString()
+    assert.match(code, new RegExp('const v[0-9]+, [^\\n]*' + live[1]))
+  }
+})

@@ -44,6 +44,8 @@ pub struct Graph {
     // R8 over the whole app instead of D8 over each module.
     pub release: bool
     pub minify: bool
+    // Keep field references visible to R8's optimized resource shrinker.
+    pub trace_r: bool = false
     // Whether the linked resources are protocol buffers, for R8 and bundles.
     pub proto: bool
     pub desugar: str = ""
@@ -834,6 +836,12 @@ fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
         g.code[i] = joined(code, "\n")
         i += 1
     }
+    if g.minify {
+        let android = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+        let shrink = bs.json.boolval(android.type_of(g.types[0]), "shrinkResources")
+        g.trace_r = bs.forge_r8.traced(shrink, val(android.raw, "agp"), bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576))
+        if g.trace_r { res.push("R references") }
+    }
     g.res = joined(res, "\n")
     bs.mem.release(mut out)
     ""
@@ -1208,7 +1216,10 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     if !failed.is_empty() { return failed }
     let made: Vec<str> = []
     if !bs.apk.gather(source, ".java", mut made, 0) { return "Invalid generated files" }
-    let own = "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/"
+    // Normally the app compiles its own R.java. When R8 traces resources,
+    // stage the app alongside libraries so neither javac nor Kotlin inlines
+    // IDs before R8 can associate their uses with the linked table.
+    let own = if g.trace_r { "" } else { "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/" }
     let hashed: Vec<str> = []
     let i: u64 = 0
     while i < made.len() {
@@ -1319,8 +1330,12 @@ fn key(g: Graph, i: u64) -> str {
     // Below API 24 D8 desugars against every library the app runs with.
     if number(g.min) < 24 { out.push("runtime ${joined(g.runtime, ":")}\n") }
     if kind == 0 {
-        lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
-        lines_under(g, generated(g, i, "R.java"), mut out)
+        if g.trace_r {
+            lines_under(g, "${bs.sys.join(g.dir, "rstub")}/", mut out)
+        } else {
+            lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
+            lines_under(g, generated(g, i, "R.java"), mut out)
+        }
         lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
         lines_under(g, generated(g, i, "databinding/"), mut out)
     } else if kind == 1 {
@@ -1375,11 +1390,11 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     out.push("jvm=${g.jvm[i]}\n")
     push_lines(mut out, "kt", split(g.kt[i], "\n"))
     push_lines(mut out, "java", split(g.java[i], "\n"))
-    if kind == 0 {
+    if kind == 0 && !g.trace_r {
         if bs.sys.is_file(generated(g, i, "R.java")) { out.push("java=${generated(g, i, "R.java")}\n") }
         if bs.sys.is_dir(bs.sys.join(g.dir, "rfinal")) { out.push("root=${bs.sys.join(g.dir, "rfinal")}\n") }
     }
-    if kind == 1 && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
+    if (kind == 1 || (kind == 0 && g.trace_r)) && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
     if kind != 2 && bs.sys.is_file(generated(g, i, "BuildConfig.java")) {
         out.push("java=${generated(g, i, "BuildConfig.java")}\n")
     }
