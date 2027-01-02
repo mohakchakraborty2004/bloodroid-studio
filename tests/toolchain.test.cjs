@@ -74,6 +74,20 @@ test('worker arguments must be literal manifest entries', options, () => {
   }
 })
 
+test('guest integration entry points are discoverable by blood build', () => {
+  // The compiler excludes *_tests.blood, *_spec.blood and tests.blood
+  // outside blood test. The guest drivers must run as standalone programs.
+  const native = path.join(root, 'native')
+  const files = fs.readdirSync(native, {recursive: true})
+    .filter(name => name.endsWith('.blood') && !/(?:^|\/|_)tests\.blood$|_spec\.blood$/.test(name))
+    .map(name => fs.readFileSync(path.join(native, name), 'utf8'))
+  for (const driver of ['guest_test', 'disk_test']) {
+    const entries = files.filter(source => source.includes('namespace bs.' + driver + '\n') &&
+      /^pub fn main\(\)/m.test(source))
+    assert.equal(entries.length, 1, 'expected one build entry for bs.' + driver + '.main')
+  }
+})
+
 test('another compiler is refused, even if it reports the pinned version', options, t => {
   const c = copy(t)
   c.replace('blood', stub)
