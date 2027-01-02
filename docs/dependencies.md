@@ -7,12 +7,12 @@ It has three operations.
 | Operation | Used by | What it does |
 | --- | --- | --- |
 | `graph` | The BloodForge build pipeline | Resolves a whole multi-module project from a JSON request and returns classpaths, unpacked AARs and dex archives |
-| `resolve` | Today's direct builder | Resolves the literal `dependencies` block of a generated single-app project into class JARs |
-| `local` | Today's direct builder | Validates the JARs in `app/libs` |
+| `resolve` | Direct starter build | Resolves the literal `dependencies` block of a generated single-app project into class JARs |
+| `local` | Direct starter build | Validates the JARs in `app/libs` |
 
 ## Declaring dependencies in a generated app
 
-Append one block to `app/build.gradle` or `app/build.gradle.kts`. Keep the generated settings and the rest of the script unchanged.
+Append one block to the generated `app/build.gradle`. Keep the generated settings and the rest of the script unchanged.
 
 ```groovy
 dependencies {
@@ -25,8 +25,12 @@ dependencies {
 
 - Declarations use `implementation`, `api` or `runtimeOnly` with one literal `group:artifact:version`. A `platform("group:artifact:version")` supplies versions, and a library it manages can then be written as `group:artifact`. Single or double quotes, parentheses, line comments, newlines and semicolons work.
 - The whole graph is resolved as described below: transitive dependencies, version conflicts, BOMs, exclusions and module metadata all work, with no limit on the number of JARs.
-- The direct builder compiles and dexes class JARs only. If the graph contains an Android library (AAR), or a JAR with service providers, native libraries, alternate class versions or a manifest classpath, the helper returns a reason and an empty classpath and the trusted builder uses its Gradle path. The `graph` operation has no such restriction: it is how the next BloodForge stages consume AARs.
-- Anything else in the block (variables, catalogs, closures, other configurations) is not evaluated and also goes to Gradle.
+- The direct builder compiles and dexes class JARs. The [module graph](module-builds.md)
+  handles Android libraries (AARs). A dependency the builder cannot use
+  stops the build with a reason. Check the [project model](project-model.md)
+  for scripts that go beyond literal dependencies.
+- For custom or unsupported resolution logic, run the original project
+  build separately. Studio's builder does not launch Gradle.
 
 ## What the resolver supports
 
@@ -46,7 +50,7 @@ Not supported: custom or authenticated repositories, snapshots, classifiers and 
 
 ## The graph request
 
-The request describes the project instead of the resolver reading build scripts. The native Gradle build-file reader produces it; until that is wired in, `perf/deps-request.cjs` converts a Gradle model dump for comparison runs. The resolver reads the request from stdin, the absolute project root from `BS_PROJECT` and the Studio data directory from `BS_DATA`.
+The request describes the project instead of the resolver reading build scripts. The module graph prepares the request from the [project model](project-model.md). For comparison runs, `perf/deps-request.cjs` converts a Gradle model dump. The resolver reads the request from stdin, the absolute project root from `BS_PROJECT` and the Studio data directory from `BS_DATA`.
 
 ```json
 {
@@ -164,7 +168,7 @@ To use only local libraries, append this exact line to the generated `app/build.
 dependencies { implementation fileTree(dir: 'libs', include: ['*.jar']) }
 ```
 
-Place regular JAR files directly under `app/libs`. The builder calls `build/deps local`, which sorts the paths and applies the class-only checks without contacting a repository. Missing or empty directories give an empty classpath. Symlinks, nested directories, other files and mixed local and Maven declarations require Gradle. The project owner supplies and trusts local files. The builder includes their contents in its cache key.
+Place regular JAR files directly under `app/libs`. The builder calls `build/deps local`, which sorts the paths and applies the class-only checks without contacting a repository. Missing or empty directories give an empty classpath. Symlinks, nested directories, other files and mixed local and Maven declarations are outside this direct build path. The project owner supplies and trusts local files. The builder includes their contents in its cache key.
 
 ## Developer checks
 

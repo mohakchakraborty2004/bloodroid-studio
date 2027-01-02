@@ -1,16 +1,47 @@
 # Bloodroid Studio desktop
 
-For an installed build, see [Ubuntu installation](installer.md) or [macOS packaging](../packaging/macos/README.md).
+For packaged builds, follow [installation and upgrades](installer.md).
 
 ## Run from source on Linux x64
 
-Use Node.js 22.12 or later, npm, LLVM and Clang 18, GNU coreutils, awk and a graphical session with Electron's system libraries and Chromium sandbox support. The build downloads [Anomaly Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The installer verifies the archive, compiler binary and complete unpacked release against pinned SHA-256 values. Set `ANOMALY_BLOOD_ROOT` to an unpacked official release or `ANOMALY_BLOOD_ARCHIVE` to a local release tarball for offline installation. Run `packaging/toolchain.sh release` to check the pinned tag and checksums against upstream. CI also verifies the signed release with `gh release verify v0.0.30 --repo anomalyco/blood`. To check a local archive against that attestation, use `gh release verify-asset v0.0.30 ARCHIVE --repo anomalyco/blood`. The first Electron launch or package build downloads the runtime.
+Use Git, Node.js 22.12 or newer, npm, Clang 18, a linker, standard C build
+tools, curl, tar, gzip, GNU coreutils and awk. Launching Studio needs a
+graphical session, Electron system libraries and Chromium sandbox support.
+Android builds additionally need the tools in [Studio setup](setup.md).
+The first Electron launch or package build can download the runtime.
+
+From the repository root, run these commands in order.
 
 ```sh
 npm ci
+sh packaging/toolchain.sh
 npm run build:native
+npm run check:native
 npm start
 ```
+
+The verifier prints the directory of the official
+[Anomaly Blood v0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
+It downloads the host archive on first use, checks its SHA-256 digest and
+checks the compiler and complete extracted tree against the pins in
+[`packaging/toolchain.sh`](../packaging/toolchain.sh). Each native build
+verifies the toolchain again and records worker hashes in `build/toolchain.txt`.
+The Linux build uses `--opt=z` and a generic CPU target. Use the same build
+settings when [comparing measurements](../perf/README.md#v040).
+
+For local compiler setup, set **one** of these before running the commands.
+
+- `ANOMALY_BLOOD_ROOT` points to an unmodified extracted release directory
+  containing the executable and its supporting files.
+- `ANOMALY_BLOOD_ARCHIVE` points to a matching release tarball, used to
+  populate the default compiler directory when absent.
+
+Keep caches and build output outside the release tree. If verification
+fails, check the host architecture and restore an intact official release.
+Run `sh packaging/toolchain.sh release` to compare the pinned tag and
+checksums with upstream. The [CI workflow](../.github/workflows/blood.yml)
+also checks the upstream release signature. See the [Mac build guide](../packaging/macos/README.md)
+for cross-compilation and Apple Silicon host requirements.
 
 A launch without arguments opens the welcome screen. To begin with an existing project, use `npm start -- "/absolute/path/to/Android project"`. The packaged application also accepts a positional path or `--project /path`. Open another folder from the project menu. Closing with unsaved edits offers **Keep Editing** and **Discard Changes**.
 
@@ -34,4 +65,4 @@ npm run package:linux
 
 The first command checks router transport, cancellation and package contents. The second opens a real Electron window with scripted dialog responses and a test executable. It checks the native bridge, isolation, blocked requests, another window's IPC and session cleanup. It can also run without Xvfb on a graphical desktop.
 
-The portable package command runs the native build, creates `dist/bloodroid-studio-linux-x64/` and compresses it with GNU tar and xz. Keep the executable beside its libraries and resources. The directory includes Electron with English locales, the editor, project templates, licenses and the executables from `packaging/native.list`. Portable builds rely on local Android tools and a working Chromium sandbox. Use the Debian installer for automatic system dependencies and sandbox helper permissions.
+The portable package command runs the native build, creates `dist/bloodroid-studio-linux-x64/` and compresses it with GNU tar and xz. Keep the executable beside its libraries and resources. The directory includes Electron with English locales, the editor, project templates, licenses and the executables from `packaging/native.list`. Portable Linux builds require x86-64, glibc 2.36 or newer, local Android tools for APK builds and working user namespaces for the Chromium sandbox. Use the Debian installer for automatic system dependencies and sandbox helper permissions.

@@ -1,5 +1,64 @@
 # Native performance
 
+## v0.4.0
+
+### Reproduce the analysis worker benchmark
+
+Use the [Linux source build instructions](../docs/electron.md). From the root
+of the same checkout, build the analysis worker and run the bundled fixture.
+
+```sh
+sh packaging/toolchain.sh
+sh build.sh analysis
+sha256sum build/analysis
+RUNS=31 node perf/bench.cjs build/analysis
+```
+
+The [harness](bench.cjs) creates temporary files. Each request starts a fresh
+process and includes pipe I/O and exit. After three warmups per workload it
+reports 31 samples in milliseconds, their median and nearest-rank p95. The
+first index clears both session and persisted index state. The cached index
+reuses it. The harness checks each workload and requires byte-identical
+responses across rounds. Keep the JSON, worker digest and
+`build/toolchain.txt` together when comparing runs.
+
+### Reproduce the Java starter measurements
+
+Use Linux x86-64, Node 22.12+, GNU time, JDK 17 and the Android tools.
+For the Ubuntu 24.04 starter, use the API 23 platform, Debian build tools
+(including `dx`), `aapt`, `apksigner` and `zipalign`. Start in the repository
+root with [the native workers built](../docs/electron.md). Use a disposable
+home so no personal signing keys or caches enter the test.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  export HOME="$scratch" JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+  export ANDROID_HOME=/usr/lib/android-sdk
+  export PATH="$JAVA_HOME/bin:$ANDROID_HOME/build-tools/debian:$PATH"
+  export BS_APP="$PWD"
+  printf '{"root":"%s/Orbit","name":"Orbit","package":"com.example.orbit","language":"java"}\n' "$scratch" |
+    build/builder create
+  RUNS=11 node perf/model.cjs "$scratch/Orbit"
+  RUNS=3 node perf/builds.cjs build/builder "$scratch/Orbit"
+)
+```
+
+[The reader benchmark](model.cjs) times a full read with a fresh data
+directory and then a cached summary request in each round. It checks the
+cache flags and reports median wall times and the highest first-read RSS.
+OS caches remain warm. The two requests return different amounts of data.
+
+[The APK benchmark](builds.cjs) checks the Orbit source hash, copies the
+project and builds it three times per trial. The first step removes
+`app/build` but retains the worker data directory across trials. The second
+changes “Focus timer” to “Focus clock” and requires a DEX cache hit. The
+last requires an APK cache hit. Outside the timer, the script checks the
+signature, alignment, package ID and text in all nine APKs. Signing key
+creation can affect the first trial.
+
 ## Orbit on Linux
 
 The 0.2.0 Linux package opened the Java editor in **252 ms warm** and used **252 MiB idle PSS**. The three warm starts took 507, 252 and 246 ms. All three are included. Compared with 0.1.0, warm startup and idle memory improved, while cold startup, installed size and the resource index regressed. Idle CPU rose by 0.167 percentage points of one core, about 20 ms extra CPU time over 12 seconds.

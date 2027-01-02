@@ -26,18 +26,25 @@ must never be added to a package: their license forbids redistribution.
 
 ## Build and test
 
-You need Linux x86-64 with Git, Node.js 22.12 or newer, npm, Clang and LLVM 18.
-The build fetches the pinned Blood toolchain on first run.
+Use the [Linux source build guide](docs/electron.md) for host dependencies
+and compiler verification. From the repository root, run the following with
+Node.js 22.12+ and npm.
 
 ```sh
 npm ci
+sh packaging/toolchain.sh
 npm run build:native
-npm start
+npm run check:native
 npm test
+npm run test:desktop
 ```
 
-[tests/README.md](tests/README.md) lists what each suite covers and the
-optional tools that turn skipped tests on.
+The build uses only [Anomaly Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
+For a local copy, set `ANOMALY_BLOOD_ROOT` to the unmodified unpacked release
+directory containing `blood`. Keep generated files outside that directory.
+Rebuild after changing workers. The [test guide](tests/README.md) explains
+which suites need a display, Android tools or opt-in downloads. Include the
+skip counts and any untested platforms in your pull request.
 
 ## Pull requests
 
@@ -49,15 +56,17 @@ optional tools that turn skipped tests on.
   change that makes Studio heavier or slower needs a very good reason.
 - Helper processes start on demand, have a memory limit and exit when they
   are done. Nothing may keep running or use CPU while Studio is idle.
-- Update the documentation in `docs/` when behavior changes. The README is
-  translated into 21 languages: if you change it, change
-  `docs/readme/*.md` in the same way or say which languages still need it.
+- Update the documentation in `docs/` when behavior changes. Keep the
+  [21 READMEs](docs/languages.md) in sync. Check their rendered links,
+  images, code blocks and tables. Use [GitHub Releases](https://github.com/mohakchakraborty2004/bloodroid-studio/releases)
+  for downloads until a specific asset is public. Preserve historical
+  measurements with their original release and test conditions.
 - Write commit messages as `type(scope): summary`, for example
   `fix(build): keep the helper out of the compilers' memory`.
 
 ## Code style
 
-Follow the code around your change. Native workers are written in Blood and
+Follow the code around your change. Native workers are written in Anomaly Blood and
 live in `native/`. The interface is plain JavaScript and CSS in `web/`, with
 no framework and no bundled third-party libraries. Comments explain why, not
 what.

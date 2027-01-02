@@ -1,5 +1,38 @@
 # Bloodroid Studio verification
 
+## 0.4.0
+
+See the [support matrix](support.md), [test prerequisites](../tests/README.md)
+and [reproducible measurements](../perf/README.md#v040). The package sizes,
+checksums and test counts below apply only to the releases named.
+
+### Linux package checks
+
+[Package CI at `308564b`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53236243647)
+tested development packages on x86-64. The Debian package passed fresh
+installation and upgrade from 0.3.2 on Ubuntu 24.04, Debian 12 and Debian
+13. Studio reopened a sample project and read its saved Logcat filter
+after the upgrade. Fedora 43 covered a fresh RPM installation. Debian 12
+also exercised the portable tar archive. The checks opened the editor,
+saved an edit and verified the signed, aligned APK and changed DEX.
+The Debian and Fedora tests used isolated distribution roots with a
+virtual display.
+
+### macOS package checks
+
+The macOS 15.8.3 jobs at `308564b` tested development packages on
+[Apple Silicon](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53236243647/job/164861678860)
+and [Intel](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53236243647/job/164861678844).
+Both passed strict code signature checks, preserved a sample project and
+saved Logcat filter during a simulated 0.3.2 upgrade, and completed three
+fresh launches, editor saves, signed APK builds and clean exits. The
+checks verified APK alignment and the edited DEX. The Intel runner logged
+GPU initialization errors. macOS 13 was untested.
+
+**Gatekeeper rejected both ad hoc bundles** with assessments enabled
+(`spctl` exit 3). The app lacks Apple notarization. CI launch tests do
+not establish that macOS will open an app downloaded in a browser.
+
 ## 0.3.2
 
 The packaged source is [842b175](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/842b1751dd5667eb93a59111c715a7027095c11d), which is main at f285298 with the version set. Everything below was run on 2027-01-01 on one shared Ubuntu 24.04 VM (four AMD EPYC 9V74 vCPUs, 31.3 GiB RAM).

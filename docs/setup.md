@@ -8,7 +8,8 @@ and estimated download before continuing.
 ## Choose a build path
 
 - **Java & XML** builds simple Android apps directly. The Ubuntu 24.04 x86_64
-  Debian package includes dependencies for this path. On macOS, Studio looks
+  package recommends the Android platform and DEX tools for the starter.
+  On Debian, check for missing components after [installation](installer.md). On macOS, Studio looks
   for an installed JDK and Android SDK, including Android Studio and standard
   Java installations. If needed, Studio downloads Temurin JDK 17 for Apple
   Silicon or Intel, Android API 35 and Build Tools 34.0.0.
@@ -18,21 +19,22 @@ and estimated download before continuing.
   2 GiB of memory is free, Setup then prepares the compiler for faster builds,
   which takes about 11 s and 105 MB of disk. See
   [Kotlin and Java compilation](kotlin-builds.md#memory).
-- **Gradle compatibility** is optional. Choose it for projects that require
-  Gradle. Studio downloads Gradle 8.9 (136 MB) and fills any gaps in the
-  compatible JDK and SDK. Build Tools 34.0.0 is the
-  [default for Android Gradle Plugin 8.7.3](https://developer.android.com/build/releases/agp-8-7-0-release-notes).
-  Projects may use their own Gradle wrapper and download plugins or dependencies
-  during a trusted build. Studio does not select an old system Gradle.
-
+- **Annotation processing** adds KSP and kapt tools for the installed Kotlin
+  compiler. The [module graph](module-builds.md) supports selected processor
+  configurations. A module with `kapt` dependencies requires a separate build.
+- For a project with Gradle scripts, check the [project reader](project-model.md)
+  and [build limits](support.md#when-a-project-needs-gradle). Installing
+  Gradle separately does not add native support for custom plugins or tasks.
+  Setup no longer downloads Gradle. The router preserves your own
+  `GRADLE_USER_HOME` setting.
 - **Native code** is optional. It installs the NDK and the CMake version that
   the open project asks for, or the defaults of its Android plugin, and
   nothing else. An NDK is a download of about 700 MB and takes 3 GB of disk
   space. See [Native code](native-builds.md).
 
 **Android Platform Tools** provides ADB for device access. Studio can detect
-ADB separately from the build SDK. If you already have it, Java, Kotlin and
-Gradle setup leave it in place. If you only need a USB connection, Platform
+ADB separately from the build SDK. If you already have it, Java and Kotlin
+setup leave it in place. If you only need a USB connection, Platform
 Tools is a separate download of about 10 MB on Linux or 17 MB on macOS.
 The optional Android 9 virtual device is available on Linux.
 
@@ -47,7 +49,7 @@ Only proceed if you agree. Each review applies to one component and expires
 after 15 minutes. A failed or changed review requires a fresh confirmation.
 
 Studio verifies SHA-256 checksums before installing packages from Google,
-Maven Central, GitHub and the [Gradle distribution service](https://gradle.org/release-checksums/).
+Maven Central and GitHub.
 Direct SDK setup extracts the selected packages without downloading or launching
 the Android command-line tools. It never answers license prompts or adds
 license records to another SDK.

@@ -48,8 +48,8 @@ can leave scratch until the next check or session cleanup.
 
 ## Focused tests
 
-Use an existing pinned Blood checkout and installed tools. From the repo root,
-run the following commands.
+Use the [verified Anomaly Blood v0.0.30 release](electron.md) and installed
+Java tools. Run the following commands from the repository root.
 
 ```sh
 sh build.sh diagnostics

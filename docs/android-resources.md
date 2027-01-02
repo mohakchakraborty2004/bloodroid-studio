@@ -61,7 +61,8 @@ A model with a single manifest and no placeholders links without the merger.
 ## Resource model
 
 `builder resources` reads `{"trust":true,"model":{...},"out":"/abs/dir"}`.
-The Gradle build-file reader produces the model. Paths are absolute.
+The [module graph](module-builds.md) prepares the resource inputs from
+the [project model](project-model.md). Paths are absolute.
 
 | Field | Meaning |
 | --- | --- |

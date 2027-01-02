@@ -11,16 +11,20 @@ project. Creation works offline. Use the setup panel to install any missing
 tools. Kotlin compilation requires the Kotlin tools. Review the SDK license
 before installing Android SDK components.
 
-Only build projects you trust. Compiler plugins, processors and supported
-generators can execute project code. A direct build with declared Maven dependencies may
-contact Google Maven and Maven Central. After a successful build, Studio can deploy the signed
-APK from `app/build/outputs/apk/debug/app-debug.apk`.
+Only build projects you trust. Compiler plugins, processors, generators,
+CMake and tests can run code with your permissions. Dependency resolution can contact Google Maven
+and Maven Central. The signed debug APK for the starter is
+`app/build/outputs/apk/debug/app-debug.apk`.
 
 ## How Studio chooses a build
 
+For projects configured with [`bloodforge.toml`](bloodforge.md), the native
+configuration is the only source of build settings. Studio reports invalid
+declarations without invoking a Gradle wrapper. Keep existing Gradle projects
+as they are unless you choose to convert a separate copy.
+
 For the generated project, Studio uses a native Blood worker and the Android
-tools directly, even when managed Gradle is installed. The generated scripts
-specify Android Gradle Plugin 8.7.3, compile and target SDK 35, minimum SDK 23
+tools directly. The generated scripts specify Android Gradle Plugin 8.7.3, compile and target SDK 35, minimum SDK 23
 and, for Kotlin, plugin 2.1.21. The direct build uses the platform JAR supplied
 by Studio. Ubuntu's packaged Android 23 platform supports the bundled timer.
 Newer Android APIs require an appropriate platform.
@@ -36,30 +40,23 @@ this exact line.
 dependencies { implementation fileTree(dir: 'libs', include: ['*.jar']) }
 ```
 
-Studio ignores project wrappers and managed Gradle launchers. It builds
-a custom project through the module graph, including a single app. The
-graph also handles Android libraries declared in a template dependency
-block. If Studio cannot describe the requested build, the log identifies
-the unsupported feature and the build returns no artifact.
+For custom scripts and projects with library modules, Studio reads the
+[project model](project-model.md) without starting Gradle. When the
+[module graph](module-builds.md) covers the requested build, it compiles
+the modules directly, even if a wrapper exists. This includes a custom
+single-module app and a generated app with a Maven AAR dependency.
+Choose **Build variant** for flavors or release APKs and **Build App
+Bundle** for an AAB. See
+[variants and signing](release-builds.md), [C and C++](native-builds.md)
+and [tests and Android Lint](tests.md).
 
-Other variants of a project, release APKs and App Bundles are built by the
-module graph as well, with the project's own version of R8 and its signing
-key. See [Build variants, release APKs and App Bundles](release-builds.md).
+### When native support ends
 
-Studio reads the Gradle build files of every project without running Gradle
-and shows the result in the status bar. See [Project model](project-model.md).
-The direct build takes the namespace and the Kotlin plugin from that model.
-
-An app with library modules builds without Gradle when the model describes
-all of it, even when the project has a wrapper. Each module compiles on its
-own, in parallel within the cores and memory of the machine, and only again
-when its sources or the ABI of a module below it change. See [Module
-builds](module-builds.md). When the project uses something that build does
-not cover, Studio stops and reports the reason.
-
-C and C++ code is part of the same build: see [Native code](native-builds.md).
-Unit tests, device tests and Android Lint run from the **Tests** panel: see
-[Tests and Android Lint](tests.md).
+If the builder cannot represent a custom task or plugin, it reports the
+reason and stops. It never launches the project's wrapper or a managed
+Gradle executable. Review the [support matrix](support.md#when-a-project-needs-gradle)
+and run any required Gradle tasks separately. Do not deploy an older
+artifact left on disk after a failed build.
 
 ## Direct compilation and reuse
 

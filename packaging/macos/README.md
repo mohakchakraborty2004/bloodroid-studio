@@ -1,6 +1,6 @@
 # Bloodroid Studio for macOS
 
-Choose **arm64** for Apple Silicon or **x64** for Intel. The preview targets macOS 13 or newer. Extract the matching archive and drag **Bloodroid Studio.app** to Applications. The application is signed ad hoc without an Apple Developer ID or notarization. Gatekeeper may block it. Only open a build you trust.
+Choose **arm64** for Apple Silicon or **x64** for Intel. The build targets macOS 13. Runtime compatibility on macOS 13 remains unverified. Check [release verification](../../docs/verification.md) for tested versions. Extract the matching archive and drag **Bloodroid Studio.app** to Applications. The application is signed ad hoc without an Apple Developer ID or notarization. Gatekeeper [rejected both architectures](../../docs/verification.md#macos-package-checks) in macOS 15.8.3 CI. Browser downloads may be blocked. Keep macOS protections enabled.
 
 Use Studio setup to install Android tools. Managed data lives in `~/Library/Application Support/bloodroid-studio`. Connect a phone using the [USB setup instructions](../../docs/devices.md#connect-a-phone-over-usb). The disposable Android-x86 guest requires Linux.
 
@@ -14,7 +14,7 @@ Place the [Electron 45.8.3](https://github.com/electron/electron/releases/tag/v4
 npm run package:mac -- all /path/to/cache dist
 ```
 
-Replace `all` with `arm64` or `x64` to build one architecture. The build emits LLVM IR for each target and links for macOS 13. Each bundle includes 15 native workers, UI assets, project templates and license notices. The packager trims Electron locales to English, updates the app and helper names, and signs the assembled bundle. It writes `Bloodroid-Studio-<version>-<arch>.tar.xz` to the output directory.
+Replace `all` with `arm64` or `x64` to build one architecture. The build emits LLVM IR for each target and links for macOS 13. Each bundle includes the desktop workers from [the manifest](../native.list), UI assets, project templates and license notices. The Linux-only `image`, `provision` and `runner` executables are omitted. The packager trims Electron locales to English, updates the app and helper names, and signs the assembled bundle. It writes `Bloodroid-Studio-<version>-<arch>.tar.xz` to the output directory.
 
 ## Native build and deployment target
 

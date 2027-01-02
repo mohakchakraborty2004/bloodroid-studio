@@ -10,24 +10,56 @@ Bloodroid Studio adalah IDE desktop untuk pengembangan aplikasi Android. Antarmu
 
 Tanpa Android SDK sekalipun, Anda dapat menyunting berkas Java, Kotlin, dan XML, menelusuri perubahan yang belum disimpan, memeriksa hasil diagnostik, dan melihat pratinjau tata letak secara luring.
 
-## Unduhan
+## Bloodroid Studio v0.4.0
 
-| Platform | Unduhan | Cara memasang |
-| --- | --- | --- |
-| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Buka paket di [App Center][install]. Ubuntu akan memasang alat yang diperlukan untuk melakukan build proyek contoh Java secara luring.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
-| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Ekstrak arsip, lalu seret **Bloodroid Studio.app** ke folder Applications. |
-| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Ekstrak arsip, lalu seret **Bloodroid Studio.app** ke folder Applications. |
-| Windows · x64 · Portabel · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Ekstrak seluruh isi arsip ke folder lokal dengan jalur pendek yang hanya berisi karakter ASCII, misalnya `C:\Bloodroid`. Jalur proyek juga harus menggunakan karakter ASCII saja. Jalankan `Bloodroid Studio.exe`. |
+[Unduhan · GitHub Releases][releases] · [Instalasi dan pembaruan][install] · [Platform yang didukung][matrix] · [Tolok ukur][measured]
 
-[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Kode sumber (0.3.2 tar.gz)][source]
-
-Perbarui secara manual melalui [GitHub Releases][releases]. Versi 0.3.2 untuk Ubuntu dan macOS mendukung penggunaan ulang tahap build terverifikasi, pencerminan layar perangkat, deployment yang lebih baik, navigasi kode, pratinjau Compose, dan commit Git lokal. Terminal Bash hanya tersedia di Linux. Windows tetap di versi 0.2.0 sampai build-nya mendukung mesin proyek besar yang baru.
-
-**Versi pratinjau.** [Aplikasi macOS][mac] menggunakan tanda tangan ad hoc dan belum melalui proses notarisasi Apple. Gatekeeper mungkin memblokirnya. Versi Windows tidak ditandatangani dan baru diuji di Wine. Buka hanya versi yang Anda percayai.
+Pilih paket yang telah dirilis untuk sistem Anda dan periksa nilai SHA-256. Ketersediaan paket berbeda untuk tiap versi.
 
 ![Penyuntingan tata letak XML Orbit dengan pratinjau langsung di sebelah kanan][workspace]
 
-## Build lebih cepat · [Bloodroid Studio 0.3.2][release-032]
+## Proyek yang didukung
+
+Studio membaca langsung skrip Gradle dan plugin konvensi yang didukung. Studio dapat membangun aplikasi multimodul meski proyek memiliki wrapper. Jika build berhenti karena plugin yang tidak didukung atau tugas khusus, jalankan tugas Gradle yang diperlukan di luar Studio.
+
+Untuk proyek tanpa skrip Gradle, letakkan [`bloodforge.toml`][config] di direktori utama proyek.
+
+[Panduan build][build] · [Maven][deps] · [Varian (APK / AAB)][variants] · [C/C++][ndk] · [Pengujian dan lint][checks]
+
+## Jalankan aplikasi pertama Anda
+
+1. Pilih **New project** untuk membuat aplikasi pengatur waktu dengan Java atau Kotlin di folder kosong. Untuk bekerja di folder yang sudah ada, pilih **Open project**.
+2. Buka **Manage tools** atau **Studio setup**. Pilih **Java & XML** atau **Kotlin & XML**, lalu periksa alat yang belum terpasang dan baca persyaratan SDK. ADB digunakan untuk menghubungkan perangkat. Proses build juga memerlukan [JDK dan Android SDK][setup].
+3. Sunting `app/src/main/res/layout/activity_main.xml`. [Pratinjau][preview] hanya menunjukkan perkiraan tampilan di Android. Periksa hasilnya di perangkat.
+4. Pilih **Build**. Percayai hanya proyek yang sudah Anda tinjau. Skrip build dapat menjalankan perintah dengan hak akses Anda. APK debug yang telah ditandatangani tersedia di `app/build/outputs/apk/debug/`.
+5. Aktifkan debugging USB dan izinkan koneksi dari komputer tepercaya, atau jalankan perangkat virtual. Pilih perangkat tujuan, lalu pilih **Run**. Gunakan **Logcat** untuk melihat log atau **Debug** untuk menetapkan titik henti di kode Java.
+
+[Pintasan editor][editor] · [Penyiapan USB][usb] · [Perangkat dan debugging][devices]
+
+## Menjalankan build dan pengujian Studio
+
+Di Linux x86-64, pasang Git, Node.js 22.12+, npm, Clang dan LLVM versi 18, GNU coreutils, awk, linker, serta alat build standar. Gunakan lingkungan desktop grafis yang dilengkapi pustaka Electron dan mendukung sandbox Chromium. Proses build akan mengambil [toolchain Anomaly Blood 0.0.30 dengan versi yang telah ditentukan][blood], kecuali jika `ANOMALY_BLOOD_ROOT` sudah mengarah ke salinan lokal versi tersebut.
+
+```sh
+npm ci
+sh packaging/toolchain.sh
+npm run build:native
+npm run check:native
+npm start
+```
+
+Setelah menutup Studio, jalankan pengujian dari direktori utama repositori.
+
+```sh
+npm test
+npm run test:desktop
+```
+
+[Prasyarat pengujian][tests] · [Arsitektur dan pengemasan aplikasi desktop][desktop] · [Router native][router]
+
+## Rilis sebelumnya
+
+### Build lebih cepat · [Bloodroid Studio 0.3.2][release-032]
 
 Aplikasi Kotlin dan Java dibangun lebih cepat di 0.3.2. Kotlin dikompilasi secara inkremental dalam pembantu build berumur pendek yang keluar saat build selesai, resource ditautkan dengan aapt2, file build Gradle dibaca secara native, dan aplikasi dengan beberapa modul dibangun tanpa Gradle.
 
@@ -65,7 +97,7 @@ Setelah memperbarui Studio, JDK, atau Kotlin, arsip kelas kompiler tersedia kemb
 
 Juga baru: panel Logcat langsung, debugger native untuk Kotlin dan Java, serta deployment yang memeriksa apa yang terpasang dan hanya memasang sekali.
 
-## Proyek besar · Bloodroid Studio 0.3.1
+### Proyek besar · Bloodroid Studio 0.3.1
 
 Proyek berukuran berapa pun kini dapat dibuka. Batas 10,000 file sudah dihapus. Studio menyimpan indeks ke disk, hanya membaca ulang file yang berubah, dan mengindeks di latar belakang selagi Anda terus mengedit.
 
@@ -81,7 +113,7 @@ Proyek berukuran berapa pun kini dapat dibuka. Batas 10,000 file sudah dihapus. 
 
 Diukur pada satu VM Linux empat inti. Proyek 100,000 file tersebut bersifat sintetis. Windows 0.2.0 tidak menyertakan mesin ini. [Metode dan hasil][perf]
 
-## Tolok ukur kinerja · Bloodroid Studio 0.2.0
+### Tolok ukur kinerja · Bloodroid Studio 0.2.0
 
 Kami menjalankan Bloodroid Studio 0.2.0 dan Android Studio Rabbit 3 (2026.2.3 Patch 1) secara bergantian di mesin virtual Ubuntu 24.04 x64 yang sama. Di setiap IDE, kami membuka Orbit, sebuah aplikasi Java kecil. Setiap nilai merupakan median dari tiga kali pengujian, kecuali ukuran setelah ekstraksi yang hanya diukur sekali.
 
@@ -100,49 +132,19 @@ Untuk pengujian cold start, kami menyetel ulang profil atau cache IDE dan memper
 
 [Metode dan hasil][perf] · [Data mentah (JSON)][data] · [Verifikasi dan batasan][verification]
 
-## Jalankan aplikasi pertama Anda
-
-1. Pilih **New project** untuk membuat aplikasi pengatur waktu dengan Java atau Kotlin di folder kosong. Untuk bekerja di folder yang sudah ada, pilih **Open project**.
-2. Buka **Manage tools** atau **Studio setup**. Pilih **Java & XML** atau **Kotlin & XML**, lalu periksa alat yang belum terpasang dan baca persyaratan SDK. ADB digunakan untuk menghubungkan perangkat. Proses build juga memerlukan [JDK dan Android SDK][setup].
-3. Sunting `app/src/main/res/layout/activity_main.xml`. [Pratinjau][preview] hanya menunjukkan perkiraan tampilan di Android. Periksa hasilnya di perangkat.
-4. Pilih **Build**. Percayai hanya proyek yang sudah Anda tinjau. Skrip build dapat menjalankan perintah dengan hak akses Anda. APK debug yang telah ditandatangani tersedia di `app/build/outputs/apk/debug/`.
-5. Aktifkan debugging USB dan izinkan koneksi dari komputer tepercaya, atau jalankan perangkat virtual. Pilih perangkat tujuan, lalu pilih **Run**. Gunakan **Logcat** untuk melihat log atau **Debug** untuk menetapkan titik henti di kode Java.
-
-[Pintasan editor][editor] · [Penyiapan USB][usb] · [Perangkat dan debugging][devices]
-
-## Proyek yang didukung
-
-- **Build langsung** menggunakan [alat build Blood][build] untuk proyek satu modul yang dibuat oleh Studio dan memakai skrip standar. Alat ini mendukung berkas JAR lokal yang berisi kelas serta [sebagian dependensi Maven Central][deps].
-- Studio mengutamakan **Gradle** jika proyek menyertakan Gradle Wrapper. Untuk build khusus tanpa wrapper, pasang **Gradle compatibility**. Studio menjalankan `:app:assembleDebug` dan mencari APK debug di lokasi standar. Modul lain, varian produk (flavor), atau berkas keluaran yang namanya diubah mungkin memerlukan alur kerja Gradle tersendiri.
-
-## Menjalankan build dan pengujian Studio
-
-Di Linux x86-64, pasang Git, Node.js 22.12+, npm, Clang dan LLVM versi 18, GNU coreutils, awk, linker, serta alat build standar. Gunakan lingkungan desktop grafis yang dilengkapi pustaka Electron dan mendukung sandbox Chromium. Proses build akan mengambil [toolchain Anomaly Blood 0.0.30 dengan versi yang telah ditentukan][blood], kecuali jika `ANOMALY_BLOOD_ROOT` sudah mengarah ke salinan lokal versi tersebut.
-
-```sh
-npm ci
-npm run build:native
-npm run check:native
-npm start
-```
-
-Setelah menutup Studio, jalankan pengujian dari direktori utama repositori.
-
-```sh
-npm test
-npm run test:desktop
-```
-
-[Prasyarat pengujian][tests] · [Arsitektur dan pengemasan aplikasi desktop][desktop] · [Router native][router]
-
 ## Lisensi
 
 Bloodroid Studio dilisensikan di bawah [Apache License 2.0][license]. Paket menyertakan [pemberitahuan pihak ketiga][notices]. Ingin membantu? Baca [panduan kontribusi][contributing].
 
 [en]: ../../README.md
 [languages]: ../languages.md
+[matrix]: ../support.md
+[measured]: ../../perf/README.md#v040
+[variants]: ../release-builds.md
+[ndk]: ../native-builds.md
+[checks]: ../tests.md
+[config]: ../bloodforge.md
 [install]: ../installer.md
-[mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
 [release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
@@ -160,14 +162,7 @@ Bloodroid Studio dilisensikan di bawah [Apache License 2.0][license]. Paket meny
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
-[windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
-[win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
 [coffee]: https://buymeacoffee.com/cmohak2004z
 [discord]: https://discord.gg/nXWTCq6Fkk
 [license]: ../../LICENSE

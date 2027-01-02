@@ -108,6 +108,9 @@ runs at a time. Closing the project or the window ends it.
 
 ## Measured
 
+These development measurements predate the v0.4.0 candidate. See
+[performance](../perf/README.md#v040) for the candidate measurements.
+
 AntennaPod's `:parser:feed` (34 tests) on 2 cores with 4 GB, 1 January 2027. Time and peak memory of the whole process tree. Studio ran three rounds and Gradle two, on a shared machine, so the ranges are wide.
 
 | | Studio | Gradle, no daemon | Gradle, warm daemon |

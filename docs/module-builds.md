@@ -1,8 +1,8 @@
 # Module builds: apps with library modules, without Gradle
 
-Studio builds an app that has library modules itself when the [project
-model](project-model.md) describes all of it. Gradle does not run. The build
-log starts with `Module graph of N modules from the project model`.
+Studio uses the [project model](project-model.md) to build supported
+single-app and multi-module projects directly. A project wrapper can stay
+in place. The build log identifies the module graph.
 
 Each module is one node of a graph. Sources, the generated `R` class and the
 compile classpath go in. Classes, an ABI signature and one DEX archive come
@@ -16,9 +16,7 @@ external libraries.
   dependencies. The app is `:app`, or the only application module.
 - Java and Kotlin sources in `src/main/java`, `src/main/kotlin` and the
   `debug` source set, resources, manifests and assets of every module.
-- Every build variant. Without a choice it is the debug variant with the
-  first flavor by name of each dimension, which is also Android Studio's
-  default. A library module follows the build type and flavors the app uses.
+- Build types and flavor combinations from the project model. A library module follows the build type and flavors the app uses.
   The source sets, dependencies, `resValue`s, `BuildConfig` fields,
   placeholders and suffixes of each are taken. Release variants and App
   Bundles are described in [Release builds](release-builds.md).
@@ -57,16 +55,23 @@ external libraries.
 
 The same graph compiles the [tests](tests.md) of a module.
 
-The builder stops on unsupported features and reports the reason, for
-example `:feature: kapt dependencies need Gradle`. The reasons are custom
-source sets of the variant that is built, data binding, kapt,
-Protobuf compiler plugins such as gRPC, packaging rules that merge files, file dependencies, a Java
-level above Studio's JDK, plugins the graph does not know, and a module the
-project model could not read. A generated single app keeps the direct build
-described in [Android debug builds](android-build.md). An app with its own
-scripts uses the graph even if it is the only module in the project.
-Setting `BS_FORGE_GRAPH=0` disables the custom debug graph. Studio never
-launches a project wrapper or an installed Gradle executable.
+### When the graph cannot build a module
+
+The graph handles AIDL with the SDK's `aidl` tool and supports
+[release desugaring](release-builds.md#java-library-desugaring-and-licences).
+The graph stops for custom source sets in the selected variant, data
+binding, RenderScript, ML model binding, Compose without the Kotlin Compose
+plugin, and Protobuf compiler plugins such as gRPC. It also rejects packaging
+rules that merge files, file dependencies, and unsupported processors or
+plugins. The [Kotlin compiler helper](kotlin-builds.md) accepts kapt inputs,
+but the module graph rejects `kapt` dependencies. Check for unread modules
+and for a Java language level newer than the configured JDK. Click the model
+summary to see the affected modules in the Build panel.
+
+The [build selection guide](android-build.md#how-studio-chooses-a-build)
+explains the generated starter path. The builder reports unsupported
+features without invoking Gradle. Setting `BS_FORGE_GRAPH=0` disables
+the custom debug graph.
 
 ## What runs again
 
@@ -184,6 +189,10 @@ Gradle build of the same sources.
 
 ## Measured
 
+The following development runs used the environments described for each
+project. For measurements on a specific v0.4.0 revision, see the
+[performance guide](../perf/README.md#v040).
+
 A shared 4-core VM, JDK 17, Kotlin 2.1.21, every run under `MemoryMax=4G`,
 the low-end runs also pinned to 2 cores. Medians of 3 rounds. Peak memory is
 the resident memory of the builder and everything it started, summed; pages
@@ -289,8 +298,7 @@ here and 2.4 s for Gradle's.
 
 ## Limits
 
-- Kotlin and Java compile with the command-line compilers here. The warm
-  compiler of the next stage replaces them.
+- Compiler reuse depends on the build path. See [helper lifetime](build-helper.md#lifetime).
 - A package that spans two modules and uses package-private members is
   covered by the ABI signature, but not common.
 - Every class of a Kotlin file with `inline` functions counts in full, so a
@@ -311,7 +319,7 @@ here and 2.4 s for Gradle's.
 - Debug builds skip the JaCoCo agent of `enableAndroidTestCoverage`.
 - The Room plugin's schema files are not written to the project.
 - `allWarningsAsErrors` is not applied: warnings never stop a build here.
-- The graph supports at most 400 modules.
+- The graph stops when the reachable module count exceeds 400.
 - Libraries are merged into the manifest in the order the resolver lists
   them, which is not always Gradle's order. The elements are the same.
 - A Kotlin Multiplatform library whose Android part is an empty "anchor"

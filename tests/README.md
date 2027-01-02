@@ -1,10 +1,31 @@
 # Studio regression checks
 
-Build the Blood workers from the repository root first. Run `npm test` for the Node suites, including the worker and benchmark checks. Read the skip reasons for prerequisites that are missing on this machine. The separate desktop run needs a graphical session.
+Follow the [source build guide](../docs/electron.md) first. With the
+verified Anomaly Blood v0.0.30 toolchain, `npm run build:native` builds the
+workers and `npm run check:native` runs compiler checks, native unit tests
+and guest fixtures. Run `npm test` for Node suites including the toolchain,
+worker and benchmark checks. Use `npm run test:desktop` in a graphical session.
+
+Check each skip reason before reporting coverage. Real APK tests need
+a JDK, Android SDK and signing tools. After reviewing the prerequisites in
+the test files, run the relevant suites from the repository root.
+
+```sh
+node --test tests/project-model.test.cjs tests/forge-graph.test.cjs
+BS_GRAPH_APK=1 node --test tests/forge-graph.test.cjs tests/native-build.test.cjs
+BS_RELEASE_APK=1 node --test tests/release.test.cjs
+```
+
+For graph APKs, configure JDK 17, `BS_ANDROID_JAR`, SDK build tools on
+`PATH`, `BS_KOTLIN_CP`, `BS_KOTLIN_STDLIB`, `BS_R8` and the manifest merger
+JARs. Check the prerequisites in [the graph suite](forge-graph.test.cjs)
+and [the release suite](release.test.cjs) before enabling network access.
+The native code tests also need the NDK and CMake. For Android app tests
+inside Studio, see the [Tests panel](../docs/tests.md).
 
 ## Coverage
 
-| Behavior carried forward from 0.1.2 | Main checks |
+| Behavior | Main checks |
 | --- | --- |
 | Editor navigation, undo, completion, clipboard, viewport, large documents | `editor.test.cjs` |
 | Android layout geometry, widgets, resources, invalid XML and inert markup | `preview.test.cjs`, `preview/` |
@@ -12,11 +33,13 @@ Build the Blood workers from the repository root first. Run `npm test` for the N
 | Workspace boundaries, revision conflicts, project changes and independent sessions | `workspace.test.cjs`, `workspace-ui.test.cjs`, `session-boundary.test.cjs`, `electron.test.cjs` |
 | Welcome, USB, guest controls, setup, cancellation, review and retry | `onboarding.test.cjs`, `native-setup.test.cjs`, `terms.test.cjs`, `sdk-paths.test.cjs`, `../native/tools.test.cjs` |
 | Java and Kotlin templates, explicit build trust, signing, caching, failures and dependency handling | `native-deploy.test.cjs`, `native-setup.test.cjs`, `deps.test.cjs`, `../native/builder.test.cjs` |
-| Gradle build files read without Gradle, import reasons, model cache and the one-time Gradle import | `project-model.test.cjs` |
+| Native reading of Gradle scripts, convention plugins, unread modules and model caching | `project-model.test.cjs` |
 | Dependency graphs: versions, platforms, exclusions, module metadata, catalogs, Android libraries, pre-dexing | `deps-graph.test.cjs`, `../native/deps_tests.blood` |
-| Module builds: fallback reasons, parallel nodes, ABI-based skipping, per-module DEX, memory bound | `forge-graph.test.cjs` |
+| Module builds: unsupported features, parallel nodes, ABI-based skipping, per-module DEX, memory bound | `forge-graph.test.cjs` |
+| Native project declarations, scoped inputs, configuration errors and documentation examples | `bloodforge.test.cjs`, `readme.test.cjs` |
+| Build variants, release signing, shrinking and bundles | `release.test.cjs` |
 | Native code: CMake, ndk-build, prefab modules, ABI filters, packaging, Ninja after an edit | `native-build.test.cjs` |
-| Unit tests, device tests and Android Lint: worker, fallback results, Tests panel | `tester.test.cjs`, `tests-panel.test.cjs` |
+| Unit tests, device tests and Android Lint: worker, unsupported test builds, Tests panel | `tester.test.cjs`, `tests-panel.test.cjs` |
 | Device selection, screen input, PID filtering, AVDs and cleanup | `native-device.test.cjs`, `native-deploy.test.cjs` |
 | Debugger: JDWP client on a live JVM, breakpoints, conditions, exceptions, stepping, variables, evaluation | `native-debugger.test.cjs` (set `BS_TEST_ANDROID_JAR` and `BS_TEST_R8` to include compiled expressions) |
 | Debug panel: gutter breakpoints, waiting instead of polling, lazy trees | `p3-debug.test.cjs` |

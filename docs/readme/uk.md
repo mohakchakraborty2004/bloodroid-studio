@@ -10,24 +10,56 @@ Bloodroid Studio — настільне середовище розробки з
 
 Навіть без інтернету й Android SDK можна редагувати код на Java, Kotlin і XML, шукати текст у незбережених змінах, переглядати діагностичні повідомлення й бачити, як виглядатиме макет.
 
-## Завантаження
+## Bloodroid Studio v0.4.0
 
-| Платформа | Завантаження | Установлення |
-| --- | --- | --- |
-| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Відкрийте пакунок в [App Center][install]. Ubuntu встановить інструменти, щоб ви могли збирати початковий проєкт на Java без інтернету.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
-| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Розпакуйте архів і перетягніть **Bloodroid Studio.app** до папки Applications. |
-| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Розпакуйте архів і перетягніть **Bloodroid Studio.app** до папки Applications. |
-| Windows · x64 · Портативна версія · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Розпакуйте весь архів у локальну папку з коротким шляхом із символів ASCII, наприклад `C:\Bloodroid`. У шляхах до проєктів теж використовуйте лише символи ASCII. Запустіть `Bloodroid Studio.exe`. |
+[Завантаження · GitHub Releases][releases] · [Встановлення й оновлення][install] · [Підтримувані платформи][matrix] · [Вимірювання продуктивності][measured]
 
-[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Вихідний код (0.3.2 tar.gz)][source]
-
-Оновлюйте вручну через [GitHub Releases][releases]. Версія 0.3.2 для Ubuntu й macOS підтримує повторне використання перевірених етапів збірки, трансляцію екрана пристрою, покращене розгортання, навігацію кодом, попередній перегляд Compose і локальні коміти Git. Термінал Bash доступний лише в Linux. Windows залишається на версії 0.2.0, доки її збірка не підтримуватиме новий рушій великих проєктів.
-
-**Попередні збірки.** [Застосунки для macOS][mac] мають підпис ad hoc без нотаризації Apple. Gatekeeper може заблокувати їх запуск. Збірку для Windows не підписано. Її перевіряли лише у Wine. Запускайте тільки ті збірки, яким довіряєте.
+Виберіть опублікований пакет для своєї системи й перевірте контрольну суму SHA-256. Набір пакетів залежить від версії.
 
 ![Редагування XML-макета Orbit й попередній перегляд змін у реальному часі на сусідній панелі][workspace]
 
-## Швидші збірки · [Bloodroid Studio 0.3.2][release-032]
+## Підтримувані проєкти
+
+Studio читає підтримувані скрипти Gradle й плагіни домовленостей безпосередньо. Вона може зібрати багатомодульний застосунок, навіть якщо проєкт містить обгортку Gradle. Якщо збірка зупинилася через непідтримуваний плагін або нестандартне завдання, запустіть потрібні завдання Gradle поза Studio.
+
+У проєкті без скриптів Gradle розмістіть файл [`bloodforge.toml`][config] у кореневому каталозі проєкту.
+
+[Посібник зі збирання][build] · [Maven][deps] · [Варіанти збирання (APK / AAB)][variants] · [C/C++][ndk] · [Тести й lint][checks]
+
+## Запуск першого застосунку
+
+1. Виберіть **New project**, щоб створити таймер на Java або Kotlin у порожній папці, або **Open project**, щоб працювати з наявною папкою проєкту.
+2. Відкрийте **Manage tools** або **Studio setup**. Виберіть **Java & XML** або **Kotlin & XML**, перегляньте перелік відсутніх інструментів й ознайомтеся з умовами використання SDK. Для підключення пристроїв використовується ADB. Для збирання також потрібні [JDK і Android SDK][setup].
+3. Відредагуйте `app/src/main/res/layout/activity_main.xml`. [Попередній перегляд][preview] лише приблизно відтворює вигляд інтерфейсу в Android. Перевірте результат на пристрої.
+4. Натисніть **Build**. Довіряйте лише тим проєктам, які ви перевірили. Сценарії збирання можуть виконувати команди з вашими правами. Підписаний APK для налагодження з’явиться в `app/build/outputs/apk/debug/`.
+5. Увімкніть налагодження через USB і дозвольте підключення з довіреного комп’ютера або запустіть віртуальний пристрій. Виберіть цільовий пристрій і натисніть **Run**. Для перегляду журналів відкрийте **Logcat**, а для роботи з точками зупину в коді Java — **Debug**.
+
+[Сполучення клавіш у редакторі][editor] · [Налаштування USB][usb] · [Пристрої та налагодження][devices]
+
+## Збирання й тестування Studio
+
+У Linux x86-64 установіть Git, Node.js 22.12+, npm, Clang і LLVM версії 18, GNU coreutils, awk, компонувальник і стандартні інструменти збирання. Потрібне графічне середовище з бібліотеками Electron і підтримкою пісочниці Chromium. Під час збирання завантажується [зафіксована версія інструментів Anomaly Blood 0.0.30][blood], якщо `ANOMALY_BLOOD_ROOT` не вказує на локальну копію цієї версії.
+
+```sh
+npm ci
+sh packaging/toolchain.sh
+npm run build:native
+npm run check:native
+npm start
+```
+
+Закрийте Studio й запустіть тести з кореневого каталогу репозиторію.
+
+```sh
+npm test
+npm run test:desktop
+```
+
+[Вимоги для запуску тестів][tests] · [Архітектура й пакування настільного застосунку][desktop] · [Нативний маршрутизатор][router]
+
+## Попередні версії
+
+### Швидші збірки · [Bloodroid Studio 0.3.2][release-032]
 
 У версії 0.3.2 застосунки на Kotlin і Java збираються швидше. Kotlin компілюється інкрементально в короткоживучому помічнику збірки, який завершує роботу разом зі збіркою, ресурси зв’язуються за допомогою aapt2, файли збірки Gradle читаються нативно, а застосунки з кількох модулів збираються без Gradle.
 
@@ -65,7 +97,7 @@ Bloodroid Studio — настільне середовище розробки з
 
 Також нове: панель Logcat у реальному часі, нативний налагоджувач для Kotlin і Java та розгортання, яке перевіряє, що встановлено, і встановлює лише один раз.
 
-## Великі проєкти · Bloodroid Studio 0.3.1
+### Великі проєкти · Bloodroid Studio 0.3.1
 
 Тепер відкриваються проєкти будь-якого розміру. Обмеження в 10,000 файлів знято. Studio зберігає індекс на диск, заново читає лише змінені файли й індексує у фоні, поки ви продовжуєте редагувати.
 
@@ -81,7 +113,7 @@ Bloodroid Studio — настільне середовище розробки з
 
 Виміряно на одній віртуальній машині Linux із чотирма ядрами. Проєкт зі 100,000 файлів синтетичний. У Windows 0.2.0 цього рушія немає. [Методика й результати][perf]
 
-## Швидкодія · Bloodroid Studio 0.2.0
+### Швидкодія · Bloodroid Studio 0.2.0
 
 Ми по черзі запускали Bloodroid Studio 0.2.0 та Android Studio Rabbit 3 (2026.2.3 Patch 1) на одній віртуальній машині з Ubuntu 24.04 x64. Для тесту взяли Orbit, невеликий застосунок на Java. У таблиці подано медіани трьох вимірювань. Розмір після розпакування вимірювали один раз.
 
@@ -100,49 +132,19 @@ Bloodroid Studio — настільне середовище розробки з
 
 [Методика й результати][perf] · [Первинні дані (JSON)][data] · [Перевірки й обмеження][verification]
 
-## Запуск першого застосунку
-
-1. Виберіть **New project**, щоб створити таймер на Java або Kotlin у порожній папці, або **Open project**, щоб працювати з наявною папкою проєкту.
-2. Відкрийте **Manage tools** або **Studio setup**. Виберіть **Java & XML** або **Kotlin & XML**, перегляньте перелік відсутніх інструментів й ознайомтеся з умовами використання SDK. Для підключення пристроїв використовується ADB. Для збирання також потрібні [JDK і Android SDK][setup].
-3. Відредагуйте `app/src/main/res/layout/activity_main.xml`. [Попередній перегляд][preview] лише приблизно відтворює вигляд інтерфейсу в Android. Перевірте результат на пристрої.
-4. Натисніть **Build**. Довіряйте лише тим проєктам, які ви перевірили. Сценарії збирання можуть виконувати команди з вашими правами. Підписаний APK для налагодження з’явиться в `app/build/outputs/apk/debug/`.
-5. Увімкніть налагодження через USB і дозвольте підключення з довіреного комп’ютера або запустіть віртуальний пристрій. Виберіть цільовий пристрій і натисніть **Run**. Для перегляду журналів відкрийте **Logcat**, а для роботи з точками зупину в коді Java — **Debug**.
-
-[Сполучення клавіш у редакторі][editor] · [Налаштування USB][usb] · [Пристрої та налагодження][devices]
-
-## Підтримувані проєкти
-
-- **Пряме збирання** за допомогою [збирача на Blood][build] доступне для створених у Studio одномодульних проєктів зі стандартними сценаріями. Збирач підтримує локальні JAR-файли з класами й [окремі залежності з Maven Central][deps].
-- **Gradle** має пріоритет, якщо в проєкті є Gradle Wrapper. Для нестандартного збирання без нього встановіть **Gradle compatibility**. Studio запускає `:app:assembleDebug` й очікує стандартний APK для налагодження. Для інших модулів, варіантів продукту (flavors) або перейменованих вихідних файлів може знадобитися окремий процес збирання в Gradle.
-
-## Збирання й тестування Studio
-
-У Linux x86-64 установіть Git, Node.js 22.12+, npm, Clang і LLVM версії 18, GNU coreutils, awk, компонувальник і стандартні інструменти збирання. Потрібне графічне середовище з бібліотеками Electron і підтримкою пісочниці Chromium. Під час збирання завантажується [зафіксована версія інструментів Anomaly Blood 0.0.30][blood], якщо `ANOMALY_BLOOD_ROOT` не вказує на локальну копію цієї версії.
-
-```sh
-npm ci
-npm run build:native
-npm run check:native
-npm start
-```
-
-Закрийте Studio й запустіть тести з кореневого каталогу репозиторію.
-
-```sh
-npm test
-npm run test:desktop
-```
-
-[Вимоги для запуску тестів][tests] · [Архітектура й пакування настільного застосунку][desktop] · [Нативний маршрутизатор][router]
-
 ## Ліцензія
 
 Bloodroid Studio поширюється за ліцензією [Apache License 2.0][license]. Пакети містять [повідомлення про сторонні компоненти][notices]. Хочете допомогти? Прочитайте [посібник для учасників][contributing].
 
 [en]: ../../README.md
 [languages]: ../languages.md
+[matrix]: ../support.md
+[measured]: ../../perf/README.md#v040
+[variants]: ../release-builds.md
+[ndk]: ../native-builds.md
+[checks]: ../tests.md
+[config]: ../bloodforge.md
 [install]: ../installer.md
-[mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
 [release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
@@ -160,14 +162,7 @@ Bloodroid Studio поширюється за ліцензією [Apache License 
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
-[windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
-[win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
 [coffee]: https://buymeacoffee.com/cmohak2004z
 [discord]: https://discord.gg/nXWTCq6Fkk
 [license]: ../../LICENSE

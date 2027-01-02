@@ -5,9 +5,10 @@ For projects without build scripts, see [native bloodforge.toml projects](bloodf
 Studio reads `settings.gradle(.kts)`, every `build.gradle(.kts)`, the version
 catalogs and the project's own build logic (`buildSrc`, `build-logic` and
 other included builds) itself and keeps one model per Gradle project. The
-reader is written in Blood. It never runs Gradle, starts no JVM and executes
-nothing of the project. There is no import step and no fallback: a project
-either is read, or is reported with the reason it cannot be built.
+reader uses Anomaly Blood. It does not start a JVM, invoke Gradle or import
+a model from Gradle. It can issue the read-only Git queries described
+below. Reading a module is separate from [building it](android-build.md).
+For unsupported build tasks, see [when to use Gradle separately](support.md#when-a-project-needs-gradle).
 
 | Status | Meaning |
 | --- | --- |
@@ -15,11 +16,9 @@ either is read, or is reported with the reason it cannot be built.
 | *:path* cannot be built: *reason* | That project uses something Bloodroid has no native build for. The others are read. |
 | *n* projects cannot be built. *:path*: *reason* | The same for several projects. Click the status for the list. |
 
-The tooltip and the Build panel list each project with its own reason, for
-example `app/build.gradle.kts line 3: plugin 'org.example.codegen' is not
-supported: Bloodroid has no native build for it`. A reason always names the
-file, the line and the plugin, block or expression. Nothing is skipped to
-produce some build.
+Check the tooltip and the Build panel for affected modules and reasons.
+For example, an unsupported plugin can be identified by script, line
+and plugin ID. Check every module required by the selected variant.
 
 ## What is read
 
@@ -100,19 +99,18 @@ cannot build yet.
 
 ## What is refused
 
-A project is `unread`, with file, line and cause, when it has:
+Examples of build logic that can make a project `unread` include
 
 - a plugin that is not in the tables above, or a convention plugin whose
   source is not in the project (a published binary plugin)
 - a Kotlin compiler plugin the project builds itself
-- tasks wired into the build (`preBuild.dependsOn(...)`, `doFirst`/`doLast`
-  on build tasks) or sources that a custom task generates
+- custom tasks whose inputs, execution or generated sources the reader
+  cannot describe
 - values that come from running a program other than `git`, from the
   network, or from code the reader cannot follow
 - a settings script that computes the project list from the file system
 
-A value that only a test run or Android Lint uses never makes a project
-`unread`. It is kept with its reason, and the test run goes to Gradle.
+For options specific to tests and lint, see [test execution and limits](tests.md).
 
 An unknown plugin at the root can change every project, so all of them are
 refused. A root project that builds nothing and only registers its own tasks
@@ -120,12 +118,11 @@ stays native.
 
 ## Memory
 
-The reader never frees memory. Builds with more than 24 projects are
-therefore evaluated four projects at a time in short-lived copies of the
-reader process (`fork`), which send back only the finished model, its reasons
-and the inputs they read. The parent keeps the parsed build logic and the
-results. A copy that stops costs one project a reason, not the whole read.
-Thunderbird's 152 projects peak at about 19 MiB.
+The model worker handles one request and exits. To measure the reader on your
+own project, use [the model benchmark](#checks) on Linux with GNU time
+installed. Its peak RSS covers a first read, excluding compilation and
+the editor. The [performance guide](../perf/README.md#v040) records the
+test inputs and conditions for candidate measurements.
 
 ## Cache
 

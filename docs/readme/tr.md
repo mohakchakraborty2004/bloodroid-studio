@@ -10,24 +10,56 @@ Bloodroid Studio, Android uygulamaları geliştirmek için kullanılan bir masa�
 
 İnternet bağlantısı veya Android SDK olmadan da Java, Kotlin ve XML kodunu düzenleyebilir, kaydedilmemiş değişikliklerde arama yapabilir, tanılama iletilerini inceleyebilir ve ekran düzenlerini önizleyebilirsiniz.
 
-## İndirmeler
+## Bloodroid Studio v0.4.0
 
-| Platform | İndirme | Kurulum |
-| --- | --- | --- |
-| Ubuntu 24.04 / Debian 12, 13 · amd64 · **0.3.2** | [`bloodroid-studio_0.3.2_amd64.deb`][ubuntu]<br>96.3 MiB | Paketi [App Center][install] ile açın. Ubuntu, örnek Java projesini çevrimdışı derlemek için gereken araçları kurar.<br>Debian: `sudo apt install ./bloodroid-studio_0.3.2_amd64.deb` |
-| macOS 13+ · Apple Silicon · **0.3.2** | [`Bloodroid-Studio-0.3.2-arm64.tar.xz`][mac-arm]<br>80.9 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
-| macOS 13+ · Intel · **0.3.2** | [`Bloodroid-Studio-0.3.2-x64.tar.xz`][mac-intel]<br>89.6 MiB | Arşivi açın ve **Bloodroid Studio.app** dosyasını Applications klasörüne sürükleyin. |
-| Windows · x64 · Taşınabilir · **0.2.0** | [`Bloodroid-Studio-0.2.0-windows-x64.7z`][windows]<br>97.7 MiB | Arşivin tamamını `C:\Bloodroid` gibi kısa ve yalnızca ASCII karakterlerinden oluşan bir yerel yola çıkarın. Proje yollarında da yalnızca ASCII karakterleri kullanın. `Bloodroid Studio.exe` dosyasını çalıştırın. |
+[İndirmeler · GitHub Releases][releases] · [Kurulum ve yükseltme][install] · [Desteklenen platformlar][matrix] · [Performans ölçümleri][measured]
 
-[SHA256SUMS · 0.3.2][checksums] · [SHA256SUMS · Windows 0.2.0][win-checksums] · [Kaynak kodu (0.3.2 tar.gz)][source]
-
-Güncellemeleri [GitHub Releases][releases] üzerinden elle yükleyin. Ubuntu ve macOS için 0.3.2 sürümü doğrulanmış derleme aşamalarını yeniden kullanma, cihaz ekranını yansıtma, gelişmiş dağıtım, kodda gezinme, Compose önizlemeleri ve yerel Git commit desteği sunar. Bash terminali yalnızca Linux’ta kullanılabilir. Windows derlemesi yeni büyük proje motorunu destekleyene kadar Windows 0.2.0 sürümünde kalacak.
-
-**Önizleme sürümleri.** [macOS uygulamaları][mac] ad hoc yöntemiyle imzalanmıştır ve Apple tarafından noter onayı verilmemiştir. Gatekeeper bu uygulamaların açılmasını engelleyebilir. Windows sürümü imzasızdır ve yalnızca Wine altında test edilmiştir. Yalnızca güvendiğiniz sürümleri çalıştırın.
+Sisteminiz için yayımlanmış bir paket seçip SHA-256 değerini doğrulayın. Sunulan paketler sürüme göre değişir.
 
 ![Orbit’in ekran düzenine ait XML kodu ve hemen yanında değişikliklerin canlı önizlemesi][workspace]
 
-## Daha hızlı derlemeler · [Bloodroid Studio 0.3.2][release-032]
+## Desteklenen projeler
+
+Studio, desteklenen Gradle betiklerini ve kural eklentilerini doğrudan okur. Projede Gradle Wrapper olsa bile birden fazla modülü olan uygulamaları derleyebilir. Derleme desteklenmeyen bir eklenti veya özel bir görev nedeniyle durursa gerekli Gradle görevlerini Studio dışında çalıştırın.
+
+Gradle betiği olmayan bir projede [`bloodforge.toml`][config] dosyasını projenin kök dizinine yerleştirin.
+
+[Derleme kılavuzu][build] · [Maven][deps] · [Derleme varyantları (APK / AAB)][variants] · [C/C++][ndk] · [Testler ve lint][checks]
+
+## İlk uygulamanızı çalıştırın
+
+1. Boş bir klasörde Java veya Kotlin ile bir zamanlayıcı uygulaması oluşturmak için **New project** seçeneğini kullanın. Mevcut bir klasörde çalışmak için **Open project** seçeneğini kullanın.
+2. **Manage tools** veya **Studio setup** bölümünü açın. **Java & XML** ya da **Kotlin & XML** seçeneğini belirleyip eksik araçları ve SDK kullanım koşullarını inceleyin. ADB, cihazlara bağlanmak için kullanılır. Derleme için ayrıca [JDK ve Android SDK][setup] gerekir.
+3. `app/src/main/res/layout/activity_main.xml` dosyasını düzenleyin. [Önizleme][preview], arayüzün Android’de nasıl görüneceği hakkında yaklaşık bir fikir verir. Sonucu bir cihazda kontrol edin.
+4. **Build** düğmesine tıklayın. Yalnızca incelediğiniz projelere güvenin. Derleme betikleri sizin yetkilerinizle komut çalıştırabilir. Hata ayıklama için imzalanmış APK dosyasını `app/build/outputs/apk/debug/` klasöründe bulabilirsiniz.
+5. USB üzerinden hata ayıklamayı etkinleştirip güvendiğiniz bir bilgisayara erişim izni verin veya bir sanal cihaz başlatın. Hedef cihazı seçip **Run** düğmesine tıklayın. Günlükleri görüntülemek için **Logcat**, Java kodunda kesme noktalarıyla çalışmak için **Debug** bölümünü kullanın.
+
+[Düzenleyici kısayolları][editor] · [USB kurulumu][usb] · [Cihazlar ve hata ayıklama][devices]
+
+## Studio’yu derleme ve test etme
+
+Linux x86-64 üzerinde Git, Node.js 22.12+, npm, Clang ve LLVM (sürüm 18), GNU coreutils, awk, bir bağlayıcı ve standart derleme araçlarını kurun. Electron kitaplıklarını içeren ve Chromium’un korumalı alanını destekleyen bir grafik masaüstü ortamı kullanın. Derleme sırasında [Anomaly Blood 0.0.30 araç zincirinin sabitlenmiş sürümü][blood] indirilir. `ANOMALY_BLOOD_ROOT` bu sürümün yerel kopyasını gösteriyorsa indirme adımı atlanır.
+
+```sh
+npm ci
+sh packaging/toolchain.sh
+npm run build:native
+npm run check:native
+npm start
+```
+
+Studio’yu kapattıktan sonra testleri deponun kök dizininden çalıştırın.
+
+```sh
+npm test
+npm run test:desktop
+```
+
+[Testler için ön koşullar][tests] · [Masaüstü uygulamasının mimarisi ve paketlenmesi][desktop] · [Yerel yönlendirici][router]
+
+## Önceki sürümler
+
+### Daha hızlı derlemeler · [Bloodroid Studio 0.3.2][release-032]
 
 Kotlin ve Java uygulamaları 0.3.2 sürümünde daha hızlı derlenir. Kotlin, derleme bitince kapanan kısa ömürlü bir derleme yardımcısında artımlı olarak derlenir, kaynaklar aapt2 ile bağlanır, Gradle derleme dosyaları yerel olarak okunur ve birden çok modüllü uygulamalar Gradle olmadan derlenir.
 
@@ -65,7 +97,7 @@ Studio, JDK veya Kotlin güncellendikten sonra derleyicinin sınıf arşivi, kur
 
 Diğer yenilikler: canlı Logcat paneli, Kotlin ve Java için yerel hata ayıklayıcı ve yüklü olanı denetleyip yalnızca bir kez yükleyen dağıtım.
 
-## Büyük projeler · Bloodroid Studio 0.3.1
+### Büyük projeler · Bloodroid Studio 0.3.1
 
 Artık her boyutta proje açılabiliyor. 10,000 dosya sınırı kaldırıldı. Studio dizini diske kaydeder, yalnızca değişen dosyaları yeniden okur ve siz düzenlemeye devam ederken arka planda dizin oluşturur.
 
@@ -81,7 +113,7 @@ Artık her boyutta proje açılabiliyor. 10,000 dosya sınırı kaldırıldı. S
 
 Dört çekirdekli tek bir Linux sanal makinesinde ölçüldü. 100,000 dosyalı proje yapaydır. Windows 0.2.0 bu motoru içermez. [Yöntem ve sonuçlar][perf]
 
-## Performans ölçümleri · Bloodroid Studio 0.2.0
+### Performans ölçümleri · Bloodroid Studio 0.2.0
 
 Küçük bir Java uygulaması olan Orbit’i aynı Ubuntu 24.04 x64 sanal makinesinde sırasıyla Bloodroid Studio 0.2.0 ve Android Studio Rabbit 3 (2026.2.3 Patch 1) ile açtık. İki IDE’yi ayrı ayrı çalıştırdık. Arşivden çıkarılan dosyaların boyutunu bir kez ölçtük. Diğer değerler üç ölçümün ortancasıdır.
 
@@ -100,49 +132,19 @@ Soğuk başlatmalarda IDE profilini sıfırladık veya IDE önbelleğini temizle
 
 [Yöntem ve sonuçlar][perf] · [Ham veriler (JSON)][data] · [Doğrulama ve sınırlamalar][verification]
 
-## İlk uygulamanızı çalıştırın
-
-1. Boş bir klasörde Java veya Kotlin ile bir zamanlayıcı uygulaması oluşturmak için **New project** seçeneğini kullanın. Mevcut bir klasörde çalışmak için **Open project** seçeneğini kullanın.
-2. **Manage tools** veya **Studio setup** bölümünü açın. **Java & XML** ya da **Kotlin & XML** seçeneğini belirleyip eksik araçları ve SDK kullanım koşullarını inceleyin. ADB, cihazlara bağlanmak için kullanılır. Derleme için ayrıca [JDK ve Android SDK][setup] gerekir.
-3. `app/src/main/res/layout/activity_main.xml` dosyasını düzenleyin. [Önizleme][preview], arayüzün Android’de nasıl görüneceği hakkında yaklaşık bir fikir verir. Sonucu bir cihazda kontrol edin.
-4. **Build** düğmesine tıklayın. Yalnızca incelediğiniz projelere güvenin. Derleme betikleri sizin yetkilerinizle komut çalıştırabilir. Hata ayıklama için imzalanmış APK dosyasını `app/build/outputs/apk/debug/` klasöründe bulabilirsiniz.
-5. USB üzerinden hata ayıklamayı etkinleştirip güvendiğiniz bir bilgisayara erişim izni verin veya bir sanal cihaz başlatın. Hedef cihazı seçip **Run** düğmesine tıklayın. Günlükleri görüntülemek için **Logcat**, Java kodunda kesme noktalarıyla çalışmak için **Debug** bölümünü kullanın.
-
-[Düzenleyici kısayolları][editor] · [USB kurulumu][usb] · [Cihazlar ve hata ayıklama][devices]
-
-## Desteklenen projeler
-
-- **Doğrudan derleme** için Studio’nun oluşturduğu, standart betiklere sahip tek modüllü projelerde [Blood ile yazılmış derleme aracı][build] kullanılır. Bu araç, sınıf içeren yerel JAR dosyalarını ve [Maven Central’daki belirli bağımlılıkları][deps] destekler.
-- **Gradle**, projede Gradle Wrapper varsa önceliklidir. Gradle Wrapper içermeyen özel derlemeler için **Gradle compatibility** bileşenini kurun. Studio, `:app:assembleDebug` görevini çalıştırır ve standart hata ayıklama APK’sını bekler. Farklı modüller, ürün çeşitleri (flavors) veya yeniden adlandırılmış çıktılar için ayrı bir Gradle iş akışı gerekebilir.
-
-## Studio’yu derleme ve test etme
-
-Linux x86-64 üzerinde Git, Node.js 22.12+, npm, Clang ve LLVM (sürüm 18), GNU coreutils, awk, bir bağlayıcı ve standart derleme araçlarını kurun. Electron kitaplıklarını içeren ve Chromium’un korumalı alanını destekleyen bir grafik masaüstü ortamı kullanın. Derleme sırasında [Anomaly Blood 0.0.30 araç zincirinin sabitlenmiş sürümü][blood] indirilir. `ANOMALY_BLOOD_ROOT` bu sürümün yerel kopyasını gösteriyorsa indirme adımı atlanır.
-
-```sh
-npm ci
-npm run build:native
-npm run check:native
-npm start
-```
-
-Studio’yu kapattıktan sonra testleri deponun kök dizininden çalıştırın.
-
-```sh
-npm test
-npm run test:desktop
-```
-
-[Testler için ön koşullar][tests] · [Masaüstü uygulamasının mimarisi ve paketlenmesi][desktop] · [Yerel yönlendirici][router]
-
 ## Lisans
 
 Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler [üçüncü taraf bildirimlerini][notices] içerir. Yardım etmek ister misiniz? [Katkı rehberini][contributing] okuyun.
 
 [en]: ../../README.md
 [languages]: ../languages.md
+[matrix]: ../support.md
+[measured]: ../../perf/README.md#v040
+[variants]: ../release-builds.md
+[ndk]: ../native-builds.md
+[checks]: ../tests.md
+[config]: ../bloodforge.md
 [install]: ../installer.md
-[mac]: ../../packaging/macos/README.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
 [release-032]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.3.2
@@ -160,14 +162,7 @@ Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood
-[ubuntu]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio_0.3.2_amd64.deb
-[mac-arm]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-arm64.tar.xz
-[mac-intel]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/Bloodroid-Studio-0.3.2-x64.tar.xz
-[windows]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/Bloodroid-Studio-0.2.0-windows-x64.7z
-[checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/SHA256SUMS
-[source]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/bloodroid-studio-0.3.2-source.tar.gz
 [releases]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases
-[win-checksums]: https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.2.0/SHA256SUMS
 [coffee]: https://buymeacoffee.com/cmohak2004z
 [discord]: https://discord.gg/nXWTCq6Fkk
 [license]: ../../LICENSE
