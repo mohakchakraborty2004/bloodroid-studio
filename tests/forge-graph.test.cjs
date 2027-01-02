@@ -471,7 +471,7 @@ object Hello {
 `)
   write('shared/src/androidMain/kotlin/com/example/shared/Place.kt', 'package com.example.shared\n\nactual fun place(): String = "on Android " + R.raw.flag_list\n')
   write('shared/src/commonMain/composeResources/values/strings.xml', '<resources>\n    <string name="hello">Hello %1$s</string>\n</resources>\n')
-  write('flags.txt', 'first\nsecond\n')
+  write('flags.txt', 'first\nfixture_before_edit\n')
   // Two tasks of the build logic, one for sources and one for resources. The
   // file also holds what only Gradle can run.
   write('build-logic/build.gradle.kts', `plugins { \`kotlin-dsl\` }
@@ -643,6 +643,8 @@ data class Packet(val message: String) : android.os.Parcelable
   const names = run('unzip', '-Z1', apk).split('\n')
   const dex = run('unzip', '-p', apk, 'classes*.dex')
   for (const made of ['Lcom/example/shared/PlaceKt;', 'Lcom/example/shared/flags/Flags;', 'Lcom/example/shared/res/Res;', 'Lcom/example/feature/IEcho$Stub;', 'costs $5']) assert.ok(dex.includes(made), made)
+  // Common names such as SECOND also occur in library DEX files.
+  assert.ok(dex.includes('FIXTURE_BEFORE_EDIT') && !dex.includes('FIXTURE_AFTER_EDIT'))
   assert.ok(dex.includes('Lcom/example/feature/Packet$Creator;'))
   assert.ok(dex.includes('Lkotlinx/parcelize/Parcelize;'))
   assert.ok(dex.includes('MARKED') && !dex.includes('MARK-ME'), 'the compiler plugin ran')
@@ -655,14 +657,14 @@ data class Packet(val message: String) : android.os.Parcelable
   assert.match(run('aapt2', 'dump', 'resources', apk), /raw\/flag_list/)
   // A changed input runs the tasks again, and a changed plugin compiles its users again.
   edit('shared/src/commonMain/composeResources/values/strings.xml', 'Hello %1$s', 'Welcome %1$s')
-  write('flags.txt', 'first\nthird\n')
+  write('flags.txt', 'first\nfixture_after_edit\n')
   edit('rules/src/main/kotlin/com/example/rules/Rules.kt', '"MARKED"', '"CHANGED"')
   const again = build()
   assert.equal(again.ok, true, again.log)
   assert.match(again.log, /Generated sources of :shared/)
   assert.equal(packedString(), 'Welcome %1$s')
   const after = run('unzip', '-p', apk, 'classes*.dex')
-  assert.ok(after.includes('THIRD') && !after.includes('SECOND'))
+  assert.ok(after.includes('FIXTURE_AFTER_EDIT') && !after.includes('FIXTURE_BEFORE_EDIT'))
   assert.ok(after.includes('CHANGED') && !after.includes('MARKED'))
   // A task that needs more of Gradle is refused by name, with what it uses.
   edit('build-logic/src/main/kotlin/logic/Tasks.kt', 'raw.mkdirs()', 'raw.mkdirs()\n        project.copy { from(list); into(raw) }')
