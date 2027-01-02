@@ -73,6 +73,13 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
 
 test('modules build once, in parallel, and only again when their inputs or an ABI below them change', real, t => {
   const {root, build, edit, env} = project(t)
+  // A project may be on a different disk from the build cache.
+  const other = process.env.BS_GRAPH_DATA_TMP
+  if (other) {
+    env.BS_DATA = fs.mkdtempSync(path.join(other, 'graph-cache-'))
+    t.after(() => fs.rmSync(env.BS_DATA, {recursive:true, force:true}))
+    assert.notEqual(fs.statSync(root).dev, fs.statSync(env.BS_DATA).dev)
+  }
   const apk = path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')
   const first = build()
   assert.equal(first.ok, true, first.log)
