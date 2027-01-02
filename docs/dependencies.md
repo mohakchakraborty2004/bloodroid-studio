@@ -1,6 +1,6 @@
 # Native dependency resolution
 
-`build/deps` resolves Maven dependencies without Gradle. It reads Google Maven and Maven Central, understands Gradle module metadata and POMs, selects versions the way Gradle does, and prepares what a build needs from each library: class JARs, unpacked Android libraries and, on request, one dex archive per library.
+`build/deps` resolves Maven dependencies without Gradle. It reads Google Maven and Maven Central, plus optional JitPack and Mozilla Maven, understands Gradle module metadata and POMs, selects versions the way Gradle does, and prepares what a build needs from each library: class JARs, unpacked Android libraries and, on request, one dex archive per library.
 
 It has three operations.
 
@@ -34,7 +34,7 @@ dependencies {
 
 ## What the resolver supports
 
-- **Repositories.** Two fixed HTTPS origins: `dl.google.com/dl/android/maven2/` and `repo.maven.apache.org/maven2/`. Groups that Google publishes (`androidx.*`, `com.android.*`, `com.google.android.*`, `com.google.firebase`, and similar) are asked at Google Maven first, everything else at Central first, and the other repository is the second attempt. Repository URLs in projects, POMs or module metadata are never used.
+- **Repositories.** The two default fixed HTTPS origins are `dl.google.com/dl/android/maven2/` and `repo.maven.apache.org/maven2/`. Google-published groups (`androidx.*`, `com.android.*`, `com.google.android.*`, `com.google.firebase`, and similar) start at Google Maven; other groups start at Central. JitPack (`https://jitpack.io/`) and Mozilla Maven (`https://maven.mozilla.org/maven2/`) are optional fixed origins when declared in the project's Gradle repository configuration. The resolver tries the default repositories first, then enabled optional origins. Arbitrary repository URLs from projects, POMs or module metadata are never used.
 - **Gradle module metadata first, POM fallback.** A `.module` file is preferred. Variants are chosen by Gradle's attributes for an Android consumer: usage (runtime or API), category, Kotlin platform type, JVM environment, build type, bundling and library elements. `available-at` redirects (Kotlin Multiplatform) and files stored under a sibling version (Guava's `-android` JAR) are followed. The SHA-256 that the metadata records for a file must match the downloaded file.
 - **POMs.** Parent chains, properties, `dependencyManagement`, imported BOMs, scopes, optional dependencies, exclusions and relocation. Profiles, plugins and repositories in a POM are ignored.
 - **Platforms.** `platform()` and `enforcedPlatform()` on BOM POMs and on Gradle-published platforms, including platforms that a library brings in itself.
@@ -90,6 +90,7 @@ The request describes the project instead of the resolver reading build scripts.
 | `consistentResolution` | Raise compile versions to runtime versions (default true) |
 | `force` | Versions that override every other request |
 | `offline` | No network for this request. `BS_DEPS_OFFLINE=1` does the same |
+| `jitpack`, `mozilla` | Enable the fixed optional origins; inferred from supported repository declarations in native project builds (default false) |
 | `metadataOnly` | Resolve the graph and stop before downloading JARs and AARs |
 | `unpack` | Unpack AARs (default true) |
 | `predex`, `minSdk` | Dex each library once for this minimum API level (default off, 24) |
@@ -130,9 +131,21 @@ The resolver runs only as part of a trusted build. It never evaluates Gradle, PO
 
 Each downloaded file is checked against the repository's SHA-256 sidecar, or the SHA-1 sidecar when there is no SHA-256. These come from the same HTTPS repository: they detect damaged downloads and do not authenticate the publisher independently. A file named by module metadata must also match the SHA-256 recorded there.
 
+For public JitPack dependencies such as `com.github.User:Repo:Tag`, declare
+`maven { url "https://jitpack.io" }` (Groovy) or
+`maven { url = uri("https://jitpack.io") }` (Kotlin) in the project's
+repository configuration. [JitPack can build artifacts when first requested](https://docs.jitpack.io/);
+downloads use the existing bounded curl timeout and retry policy. A failed
+build may later be rebuilt, so misses for enabled `com.github.*` coordinates
+are not persisted as permanent negatives (old negative markers are ignored).
+Retry an online build after the artifact becomes available. Missing optional
+`.module` metadata beside a pinned POM is still cached, keeping successful
+POM-backed warm and offline builds network-free. Private JitPack repositories and
+snapshots are not supported.
+
 | Directory under `$BS_DATA` | Contents |
 | --- | --- |
-| `maven-v2/<group path>/<name>/<version>/` | Metadata, JARs and AARs in repository layout. Each file has a `.sha256` pin written before publication and a `.origin` note. An `.absent` marker remembers that a repository does not have a file |
+| `maven-v2/<group path>/<name>/<version>/` | Metadata, JARs and AARs in repository layout. Each file has a `.sha256` pin written before publication and a `.origin` note. An `.absent*` marker remembers a miss for the selected repositories, except retriable JitPack misses |
 | `aar-v1/<sha256 of the AAR>/` | One unpacked Android library. Extraction happens in a temporary directory that is renamed into place, and an archive containing a link is refused |
 | `predex-v1/<D8>-<platform>-min<N>[-cp<classpath>]/` | One dex archive per library JAR, named by the JAR's SHA-256. Below API 24, desugaring depends on the other libraries, so the key then includes the classpath |
 
@@ -177,10 +190,11 @@ sh build.sh deps
 npm run check:native
 printf '{}\n' | BS_PROJECT="$PWD/example" BS_DATA="$HOME/.local/share/bloodroid-studio" build/deps resolve
 BS_PROJECT="$PWD/example" BS_DATA="$HOME/.local/share/bloodroid-studio" build/deps graph < request.json
-node --test tests/deps.test.cjs tests/deps-graph.test.cjs
+node --test tests/deps.test.cjs tests/deps-graph.test.cjs tests/deps-jitpack.test.cjs
+BS_DEPS_JITPACK_NETWORK=1 node --test tests/deps-graph.test.cjs
 BS_DEPS_NETWORK=1 BS_DEPS_D8=1 BS_DEPS_APK=1 node --test tests/deps.test.cjs tests/deps-graph.test.cjs
 ```
 
-The default tests resolve offline from fixture caches and need the JDK `jar` tool, `unzip` and `python3`. `BS_DEPS_NETWORK=1` downloads real artifacts from both repositories. `BS_DEPS_D8=1` needs `d8` on `PATH` (or `BS_R8`) and `BS_ANDROID_JAR`. `BS_DEPS_APK=1` additionally needs the compiled builder, Android platform and build tools.
+The default tests resolve offline from fixture caches and need the JDK `jar` tool, `unzip` and `python3`. `BS_DEPS_NETWORK=1` downloads real artifacts from both default repositories. `BS_DEPS_JITPACK_NETWORK=1` checks the public JitPack sample online, warm and offline. `BS_DEPS_D8=1` needs `d8` on `PATH` (or `BS_R8`) and `BS_ANDROID_JAR`. `BS_DEPS_APK=1` additionally needs the compiled builder, Android platform and build tools.
 
 To compare a resolution with Gradle's on a real project, dump Gradle's answer with `perf/deps-dump.init.gradle`, convert it with `perf/deps-request.cjs` and compare with `perf/deps-compare.cjs`. Each script documents its arguments.

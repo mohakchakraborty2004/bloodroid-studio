@@ -113,6 +113,16 @@ fn regular(path: str) -> Option<bool> needs { bs.sys.Host } {
     }
 }
 
+// JitPack can build an artifact on demand, or rebuild a failed publication.
+// A miss for an enabled GitHub coordinate must not poison future builds.
+// An absent optional module file beside a pinned POM is still cacheable.
+fn durable_absence(w: bs.deps_data.World, dir: u64, path: str) -> bool needs { bs.sys.Host } {
+    if !w.jitpack || !bs.deps_data.text(w, dir).starts_with("com/github/") { return true }
+    if !path.ends_with(".module") { return false }
+    let pom = "${path[..path.len() - 7]}.pom"
+    regular(pom) == .Some(true) && regular("$pom.sha256") == .Some(true)
+}
+
 @derive(Copy, Eq)
 pub enum Cached { Yes, No, Absent }
 
@@ -130,7 +140,9 @@ pub fn have(mut w: bs.deps_data.World, dir: u64, file: u64) -> Cached needs { bs
         bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): no pin for $path")
         return .No
     }
-    if bs.sys.exists("$path${absent(w.jitpack, w.mozilla)}") { .Absent } else { .No }
+    // Also disregard stale negative markers from versions that cached a
+    // JitPack miss permanently.
+    if bs.sys.exists("$path${absent(w.jitpack, w.mozilla)}") && durable_absence(w, dir, path) { .Absent } else { .No }
 }
 
 pub fn used(mut w: bs.deps_data.World, dir: u64, file: u64) { let _ = w.used.ensure((dir, file), ()) }
@@ -302,7 +314,10 @@ fn publish(mut w: bs.deps_data.World, q: u64, source: str, digest: str, repo: Re
 
 fn mark_absent(mut w: bs.deps_data.World, q: u64) needs { bs.sys.Host } {
     w.queue[q].done = true
-    let marker = local(w, w.queue[q].dir, w.queue[q].file, absent(w.jitpack, w.mozilla))
+    let item = w.queue[q]
+    let path = local(w, item.dir, item.file, "")
+    if !durable_absence(w, item.dir, path) { return }
+    let marker = "$path${absent(w.jitpack, w.mozilla)}"
     if bs.sys.mkdirs(bs.sys.parent(marker)) { let _ = bs.sys.write(marker, "") }
 }
 

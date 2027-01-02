@@ -273,7 +273,11 @@ fn summary(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, start: i64) {
     for i in 0..g.order.len() {
         if g.order[i] >= g.projects { libraries += 1 }
     }
-    w.log.push("Google Maven and Maven Central: $libraries libraries, ${w.downloads} files downloaded, ${w.hits} cached files read, ${bs.sys.now_ms() - start} ms\n")
+    let repositories = if w.jitpack && w.mozilla { "Google Maven, Maven Central, JitPack and Mozilla Maven" }
+        else if w.jitpack { "Google Maven, Maven Central and JitPack" }
+        else if w.mozilla { "Google Maven, Maven Central and Mozilla Maven" }
+        else { "Google Maven and Maven Central" }
+    w.log.push("$repositories: $libraries libraries, ${w.downloads} files downloaded, ${w.hits} cached files read, ${bs.sys.now_ms() - start} ms\n")
 }
 
 // The generated single-app project. Its direct builder compiles and dexes
