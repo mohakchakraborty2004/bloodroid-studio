@@ -276,15 +276,18 @@ pub fn check(req: str, all: std.json.Cursor, m: std.json.Cursor, dir: str, java:
         let why = if r.code == 137 { "Android Lint was killed, probably for lack of memory.\n" } else { "Android Lint stopped.\n" }
         return "$why${std.text.from_utf8_lossy(r.err)}${std.text.from_utf8_lossy(r.out)}"
     }
-    let dirs: Vec<str> = []
+    let deps: Vec<Library> = []
     if option(android, "checkDependencies", ",") == "true" && bs.test_json.field(plan, "modules") is .Some(found) {
         let list = found
         while bs.test_json.next(mut list) is .Some(dep) {
             let home = bs.test_json.text(dep, "dir")
-            if home.starts_with("$root/") { dirs.push("$home/") }
+            if !home.starts_with("$root/") { continue }
+            let path = bs.test_json.text(dep, "path")
+            let settings = if bs.test_json.find(all, "path", path) is .Some(found) { bs.test_json.field(found, "android") } else { Option<std.json.Cursor>.None }
+            deps.push(library(home, stage(work, path), settings))
         }
     }
-    let found_issues = issues(text, root, dir, stage(work, name), dirs)
+    let found_issues = issues(text, root, dir, stage(work, name), deps)
     let error = report_error(text, found_issues)
     if !error.is_empty() { return error }
     for found in found_issues {
@@ -316,14 +319,25 @@ fn report_error(text: str, found: [Issue]) -> str {
     ""
 }
 
-// Keep internal failures even without a location. Only checkDependencies
-// includes findings from project libraries in the resolved graph.
-fn dependency(file: str, dirs: [str]) -> bool {
-    for dir in dirs { if file.starts_with(dir) { return true } }
-    false
+// Sources are analyzed together, but a library can suppress an issue in
+// its own files without hiding the same issue in other modules.
+struct Library {
+    dir: str
+    manifest: str
+    disabled: str
+    only: str
 }
 
-fn issues(text: [u8], root: str, dir: str, staged_dir: str, dirs: [str]) -> Vec<Issue> {
+fn library(dir: str, staged_dir: str, android: Option<std.json.Cursor>) -> Library {
+    let disabled = option(android, "disable", ",")
+    let only = option(android, "checkOnly", ",")
+    Library {
+        dir: "$dir/", manifest: std.path.join(staged_dir, "AndroidManifest.xml"),
+        disabled: ",$disabled,", only: if only.is_empty() { "" } else { ",$only," },
+    }
+}
+
+fn issues(text: [u8], root: str, dir: str, staged_dir: str, deps: [Library]) -> Vec<Issue> {
     let out: Vec<Issue> = []
     let n = text.len()
     let under = "$root/"
@@ -349,7 +363,17 @@ fn issues(text: [u8], root: str, dir: str, staged_dir: str, dirs: [str]) -> Vec<
         }
         if file == std.path.join(staged_dir, "AndroidManifest.xml") { file = std.path.join(dir, "src/main/AndroidManifest.xml") }
         let id = bs.test_xml.attribute(tag, "id")
-        if id == "LintError" || file.starts_with(mine) || dependency(file, dirs) || (!file.starts_with("/") && !file.is_empty()) || file == dir {
+        let report = file.starts_with(mine) || (!file.starts_with("/") && !file.is_empty()) || file == dir
+        let prefix = if report { mine.len() } else { 0 }
+        for dep in deps {
+            if file == dep.manifest { file = "${dep.dir}src/main/AndroidManifest.xml" }
+            if file.starts_with(dep.dir) && dep.dir.len() > prefix {
+                let key = ",$id,"
+                report = !dep.disabled.contains(key) && (dep.only.is_empty() || dep.only.contains(key))
+                prefix = dep.dir.len()
+            }
+        }
+        if id == "LintError" || report {
             if file.starts_with(under) { file = file[under.len()..].clone() }
             out.push(Issue {
                 id: move id, severity: bs.test_xml.attribute(tag, "severity"),

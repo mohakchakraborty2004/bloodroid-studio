@@ -76,6 +76,7 @@ again. Lint never runs by itself.
 Studio reads `disable`, `enable`, `checkOnly`, `baseline`, `lintConfig` and
 `checkDependencies` from the `lint` block. With `checkDependencies` enabled,
 the results include source and resource findings from project dependencies.
+Each dependency keeps its own `disable` and `checkOnly` filters.
 An internal lint error or incomplete report leaves existing diagnostics in place.
 
 Differences from `gradlew lintDebug`:
