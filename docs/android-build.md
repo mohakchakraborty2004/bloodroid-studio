@@ -75,9 +75,10 @@ versionCode = 1
 versionName = "1.0"
 ```
 
-The [preview guide](https://github.com/mohakchakraborty2004/bloodroid-studio/blob/3b7fea31a33fab868ac48c8aaa776b44015cc879/docs/bloodforge.md)
+The [preview guide](https://github.com/mohakchakraborty2004/bloodroid-studio/blob/26c7b6fed24e02df53e9f6c45f51e5718a1f85af/docs/bloodforge.md)
 covers library modules, generated constants, string resources and JSON
-catalogs. Keep secrets out of generated APK resources and fields.
+catalogs. Use project-relative input paths with forward slashes and no
+colons. Keep secrets out of generated APK resources and fields.
 
 ## Direct compilation and reuse
 

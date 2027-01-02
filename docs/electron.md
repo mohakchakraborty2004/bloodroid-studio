@@ -41,7 +41,9 @@ fails, check the host architecture and restore an intact official release.
 Run `sh packaging/toolchain.sh release` to compare the pinned tag and
 checksums with upstream. The [CI workflow](../.github/workflows/blood.yml)
 also checks the upstream release signature. See the [Mac build guide](../packaging/macos/README.md)
-for cross-compilation and Apple Silicon host requirements.
+for cross-compilation and Apple Silicon host requirements. On Windows x64
+follow the [experimental Windows build and probe](../packaging/windows/README.md)
+with PowerShell 7, LLVM, the Windows SDK, JDK 17 and Android SDK.
 
 A launch without arguments opens the welcome screen. To begin with an existing project, use `npm start -- "/absolute/path/to/Android project"`. The packaged application also accepts a positional path or `--project /path`. Open another folder from the project menu. Closing with unsaved edits offers **Keep Editing** and **Discard Changes**.
 

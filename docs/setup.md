@@ -5,6 +5,11 @@ Studio checks the tools already on your computer. The check works offline.
 Choose **Set up** next to the feature you want. Review the missing components
 and estimated download before continuing.
 
+On [experimental Windows x64](installer.md#windows), select an existing
+JDK, Android SDK or standalone Platform Tools folder on a local drive.
+Setup cannot download those tools on Windows. Kotlin setup requires
+consent to download its pinned libraries.
+
 ## Choose a build path
 
 - **Java & XML** builds simple Android apps directly. The Ubuntu 24.04 x86_64

@@ -66,6 +66,17 @@ test('all 21 READMEs link to published releases and the v0.4.0 guides', () => {
   assert.match(read(path.join(root, 'perf/README.md')), /^## v0\.4\.0$/m)
 })
 
+test('translated project read medians match the four-CPU benchmark', () => {
+  const results = read(path.join(root, 'perf/README.md')).split('### Repeat a full read')[0]
+  const rows = [...results.matchAll(/^\| \[([^\]]+)\]\(https:\/\/github\.com\/[^)]+\) \| \d+ \| (\d+\.\d{3}) \|/gm)]
+  assert.equal(rows.length, 3)
+  for (const file of pages) {
+    const markdown = read(file)
+    assert.ok(markdown.includes('4 vCPU · n=9][measured]'), file)
+    for (const [, name, ms] of rows) assert.ok(markdown.includes(`${name} **${ms} ms**`), file)
+  }
+})
+
 test('archived downloads match the published previews for each platform', () => {
   const file = path.join(root, 'docs/installer.md')
   const release = 'https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v'

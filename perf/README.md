@@ -2,7 +2,131 @@
 
 ## v0.4.0
 
-### Reproduce the analysis worker benchmark
+### Full project reads on Linux
+
+The [`fd24374` integration build](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/fd243743283d5e4755468c7a7f56dbd138b48b33)
+read all modules in the three snapshots below. The table shows the median
+wall time and the median of the worker's peak resident memory over nine
+fresh processes after one warm-up per project. Each request returned the
+full model with `ok: true` and `cached: false`. These measurements cover
+reading project files only. They exclude Electron startup, dependency
+downloads, compilation and running the app.
+
+| Project and input revision | Modules | 4 vCPU, ms | Peak MiB | 2 vCPU, ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [AntennaPod](https://github.com/AntennaPod/AntennaPod/tree/6ab1c20ccdea02c196f4aa0b65af4cf9487e52f0) | 38 | 22.175 | 4.520 | 21.908 | 4.457 |
+| [Now in Android](https://github.com/android/nowinandroid/tree/2982e63cb691ad49cd009aab43dc206fee6699c2) | 36 | 23.623 | 3.824 | 23.293 | 3.824 |
+| [Thunderbird](https://github.com/thunderbird/thunderbird-android/tree/fb74f0127de26d34b8ce0ea5897ed500ec32c389) | 154 | 117.663 | 7.449 | 117.285 | 7.449 |
+
+Both profiles used the same Ubuntu 24.04 x86-64 VM with AMD EPYC 9V74
+vCPUs. The four-CPU scope had no additional memory cap. The constrained
+scope used CPUs 0 and 1, 4 GiB RAM and no swap. OS file caches stayed
+warm. The measured runs alternated order with a reference worker whose
+model output differed. Differences between the two profiles on this one
+host are too small to infer a hardware advantage.
+
+### Repeat a full read
+
+Use the [Linux build instructions](../docs/electron.md) at the revision
+above with Anomaly Blood v0.0.30. The tested `build/model` SHA-256 was
+`eda01fa96473cdeba2fd192489272115a9a9b7956dd8892ae49b3d0cfab4434f`.
+Record your own digest with `sha256sum build/model`. Use a fresh copy of
+each linked project without `gradlew`, `gradlew.bat` or the JAR and
+properties in `gradle/wrapper/`. Leave the build scripts intact.
+
+Save the following as `read-model.py` outside the checkout. Run it from
+the Studio repository root with Python 3 and GNU time. This repeats the
+candidate side of the experiment. The timer includes launching GNU time,
+worker startup, pipe I/O and exit. Setup and JSON validation are outside
+the timed region.
+
+```python
+import json, os, statistics, subprocess, sys, tempfile, time
+from pathlib import Path
+
+project = Path(sys.argv[1]).resolve(strict=True)
+app = Path.cwd()
+samples = []
+with tempfile.TemporaryDirectory() as base:
+    root = Path(base)
+    for name in ("home", "tmp", "tools/bin"):
+        (root / name).mkdir(parents=True)
+    for trial in range(10):
+        for kind in ("data", "session"):
+            (root / kind / str(trial)).mkdir(mode=0o700, parents=True)
+        env = dict(PATH="/usr/bin:/bin", LANG="en_US.UTF-8", HOME=root / "home",
+                   JAVA_HOME=root / "tools", TMPDIR=root / "tmp", BS_OS="linux",
+                   BS_ARCH="x64", BS_APP=app, BS_BIN=app / "build", BS_KEY="window",
+                   BS_PROJECT=project, BS_SESSION=root / "session" / str(trial),
+                   BS_DATA=root / "data" / str(trial))
+        cmd = ["/usr/bin/time", "-f", "%M", "-o", root / "rss",
+               app / "build/model", "read"]
+        start = time.perf_counter_ns()
+        run = subprocess.run(cmd, cwd=root, env=env, capture_output=True,
+                             input=b'{"full":true}', timeout=25, check=True)
+        ms = (time.perf_counter_ns() - start) / 1e6
+        model = json.loads(run.stdout)
+        assert model["ok"] and not model["cached"] and model["state"] == "native"
+        if trial:
+            samples.append((ms, int((root / "rss").read_text()) / 1024))
+print(len(model["modules"]), "modules", samples)
+print("Medians (ms, MiB)", *[statistics.median(col) for col in zip(*samples)])
+```
+
+On a systemd host with cgroup v2 and delegated CPU and memory controls,
+substitute your script and project paths and repeat for each snapshot.
+
+```sh
+python3 /path/to/read-model.py /path/to/AntennaPod
+systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -p AllowedCPUs=0,1 \
+  taskset -c 0,1 python3 /path/to/read-model.py /path/to/AntennaPod
+```
+
+### Opening AntennaPod in the desktop app
+
+In a separate headless Electron check at the same revision, the timer
+started before creating the systemd scope and stopped when the editor
+reported **Ready**. Each launch used a fresh copy of the AntennaPod
+snapshot, a clean home, profile and Studio data directory, JDK 21 and
+Android platform 36. No build ran. The harness attached through the
+Chromium debugging protocol and disabled the sandbox in its isolated
+test environment. Keep the sandbox enabled for normal use.
+
+| Linux scope | Open times, ms | Idle PSS, KiB |
+| --- | ---: | ---: |
+| 4 vCPU, 7 GiB | 731, 735 | 260,572 and 261,535 |
+| 2 vCPU, 4 GiB, no swap | 847, 867 | 259,823 and 259,404 |
+
+After 30 seconds at idle the harness summed `Pss` from
+`/proc/<pid>/smaps_rollup` for the scope's processes. This includes
+each process's proportional share of shared pages. The two samples per
+profile describe a development build with warm OS caches. They do not
+establish packaged startup performance or a minimum RAM requirement.
+
+### Short requests and regressions
+
+A separate Linux check timed one short request to each of the 19 workers
+on both profiles. It alternated the candidate and a saved reference,
+discarded one warm-up per worker and took 15 samples per side. Each run
+used empty session and data directories, a project containing only
+`Example.java` with `class Example {}`, no SDK or JDK and a disabled adb.
+The candidate's median wall time was higher for 16 of 19 workers and
+median peak RSS was higher for 18 of 19 on **each** profile. For example,
+`workspace info` with `{}` on four CPUs took 1.154 ms and 2,016 KiB,
+compared with 1.119 ms and 1,680 KiB for the reference.
+
+These probes include startup and some error paths. Several responses
+differed and the tester used a separate reference binary. The totals
+describe these samples only. They cannot predict a full build or an
+interactive session.
+
+### Other workloads
+
+The following repository harnesses use different fixtures and sampling
+rules from the project reads above.
+
+
+#### Analysis worker
 
 Use the [Linux source build instructions](../docs/electron.md). From the root
 of the same checkout, build the analysis worker and run the bundled fixture.
@@ -22,7 +146,7 @@ reuses it. The harness checks each workload and requires byte-identical
 responses across rounds. Keep the JSON, worker digest and
 `build/toolchain.txt` together when comparing runs.
 
-### Reproduce the Java starter measurements
+#### Java starter
 
 Use Linux x86-64, Node 22.12+, GNU time, JDK 17 and the Android tools.
 For the Ubuntu 24.04 starter, use the API 23 platform, Debian build tools

@@ -8,6 +8,11 @@ checksums and test counts below apply only to the releases named.
 
 ### Linux package checks
 
+At [`a4e4ff8`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53281103778),
+the Ubuntu, Debian 12 and 13 and Fedora 43 package jobs passed. The macOS
+and cross-build jobs in that run were cancelled. The results below
+identify earlier builds separately.
+
 [Package CI at `308564b`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53236243647)
 tested development packages on x86-64. The Debian package passed fresh
 installation and upgrade from 0.3.2 on Ubuntu 24.04, Debian 12 and Debian
@@ -40,13 +45,17 @@ still rejected both apps.
 
 ### Experimental Windows checks
 
-[Windows Server 2025 x64 CI at `c14a14f`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53240505724/job/164874429125)
-tested an experimental build with 11 workers. It started from an extracted
-archive, selected local SDK tools and built a signed Java APK from the IDE.
-It also exercised the Kotlin template, a Kotlin Android app with a local
-JVM library, diagnostics and the terminal. That two-module check used
-only a project dependency. Phone pairing and deployment remain unverified.
-There is no Windows v0.4.0 download.
+[Windows Server 2025 x64 at `53493a9`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53290997447/job/165035362689)
+tested 11 workers and an extracted experimental ZIP. The checks selected
+local SDK and JDK folders, saved an edit and verified signed Java and
+Kotlin APKs. They also covered a Kotlin app with a local JVM library,
+a cached rebuild, diagnostics and the ConPTY terminal. No physical phone
+was required. See the [Windows probe and limits](../packaging/windows/README.md).
+
+After one primer, three clean profiles took 448, 393 and 389 ms to
+reach the project title (median 393 ms). The ZIP occupied 166,335,250
+bytes and extracted to 382,002,003 bytes. These numbers describe that
+CI build only. A fresh profile can still use the OS file cache.
 
 ### Native test runs
 

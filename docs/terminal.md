@@ -13,7 +13,8 @@ closing the window or quitting Studio ends it. A program that deliberately
 detaches into another OS session can outlive the terminal.
 
 The console is a lightweight text transcript with bounded scrollback.
-It uses interactive Bash with TERM=dumb, no profile or rc files, no saved
+[Windows x64](../packaging/windows/README.md) uses `cmd.exe` through
+ConPTY. Linux and macOS use interactive Bash with TERM=dumb, no profile or rc files, no saved
 history and no automatic commands. Full-screen terminal emulation, clickable
 links, clipboard escape sequences, paste and drag-and-drop input are
 unsupported. Open a system terminal for those workflows.

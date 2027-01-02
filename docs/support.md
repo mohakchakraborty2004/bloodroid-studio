@@ -19,9 +19,15 @@ package formats and upgrade paths exercised.
 | Fedora 43 x86-64 | RPM | Install with DNF. Review JDK and Android tools in Setup. |
 | Portable Linux x86-64 | Tar archive | Check shared libraries and sandbox support. Prefer a system package if user namespaces are blocked. |
 | macOS Apple Silicon and Intel | Separate build targets | See the [macOS 15.8.3 results and Gatekeeper rejection](verification.md#macos-package-checks). macOS 13 is an unverified deployment target. [Compiling on Apple Silicon](../packaging/macos/README.md#native-build-and-deployment-target) requires macOS 15. |
-| Windows x64 | Experimental, no v0.4.0 download | The [Windows Server 2025 checks](verification.md#experimental-windows-checks) cover selected Java and Kotlin builds. See [older previews](installer.md#windows) for the separate 0.2.0 archive. |
+| Windows x64 | [Experimental unsigned ZIP](installer.md#windows) | The [Windows Server 2025 checks](verification.md#experimental-windows-checks) cover selected Java and Kotlin builds. Use local SDK and JDK folders. Check the [Windows limits](../packaging/windows/README.md#limits) before choosing a project. |
 
-The [terminal](terminal.md) launches `/bin/bash`. The [Android-x86 guest](../guest/RUN.md)
+On Windows, use local module dependencies. External Maven downloads
+for projects, Git integration, debugging, Logcat and screen streaming,
+the native tester and the warm build helper are unavailable. Phone
+pairing, USB deployment and emulators remain unverified there.
+
+The [terminal](terminal.md) launches Bash on Linux and macOS and
+`cmd.exe` through ConPTY on Windows. The [Android-x86 guest](../guest/RUN.md)
 requires Linux. For other device options, see [USB and wireless debugging](devices.md)
 and [Android virtual devices](avd.md).
 
@@ -41,7 +47,11 @@ and [Android virtual devices](avd.md).
 
 The [200-app tracker](../tests/corpus/TRACKER.md) separates project reads,
 offline builds and API 35 launches. Its [method and exclusions](../tests/corpus/README.md)
-describe a different revision and a selected set of small apps.
+cover a selected set of small apps at `6b97398`. Of 200 projects, 105
+read natively, 82 read partially and 13 were unread. Of 164 offline
+build attempts, seven produced signed APKs and four reached the foreground
+in the launch check. These counts cannot predict compatibility for other
+projects.
 
 ## When a project needs Gradle
 

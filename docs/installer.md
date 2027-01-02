@@ -11,6 +11,22 @@ the entire SHA-256 digest against the line for that filename. If the digest
 differs, stop and download both files again. Packaged apps include Electron
 and the native workers. Only [source builds](electron.md) need the compiler.
 
+### Identifying v0.4.0 files
+
+Use these names to identify the build outputs **if listed** under Assets.
+A build target does not guarantee publication. Check the source commit
+in `PROVENANCE.json` when supplied and verify the package with `SHA256SUMS`.
+
+| Target | Candidate filename |
+| --- | --- |
+| Ubuntu or Debian x86-64 | `bloodroid-studio_0.4.0_amd64.deb` |
+| Fedora x86-64 | `bloodroid-studio-0.4.0-1.x86_64.rpm` |
+| Portable Linux x86-64 | `bloodroid-studio-0.4.0-linux-x64.tar.xz` |
+| Apple Silicon, [Gatekeeper warning](#macos) | `Bloodroid-Studio-0.4.0-arm64.tar.xz` |
+| Intel Mac, [Gatekeeper warning](#macos) | `Bloodroid-Studio-0.4.0-x64.tar.xz` |
+| [Experimental Windows x64](#windows), unsigned | `bloodroid-studio-0.4.0-windows-x64.zip` |
+| [Source](electron.md) | `bloodroid-studio-0.4.0-source.tar.gz` |
+
 ## Linux
 
 The v0.4.0 Linux package target is x86-64 with glibc 2.36 or later.
@@ -87,8 +103,25 @@ deployment target and source build options.
 
 ## Windows
 
-Windows work for v0.4.0 is [experimental](support.md#desktop-platforms).
-There is no published Windows package for this version. For the
+Windows x64 is [experimental](../packaging/windows/README.md#limits).
+The ZIP is unsigned. If listed for your release, compare the following
+digest with the matching entry in `SHA256SUMS`.
+
+```powershell
+Get-FileHash .\bloodroid-studio-0.4.0-windows-x64.zip -Algorithm SHA256
+```
+
+Extract the whole ZIP to a new local directory. Start `Bloodroid Studio.exe`
+if Windows permits it. Keep system protections enabled. Use local drive
+paths for projects. In Setup, select an existing JDK 17 and Android SDK.
+[Windows verification](verification.md#experimental-windows-checks) used
+platform 35, Build Tools 37.0.0 and Platform Tools. Allow network access
+for Kotlin setup if needed. Try the Java starter before opening projects
+with libraries. External Maven dependencies are unavailable on Windows.
+
+### Earlier portable preview
+
+For the
 [0.2.0 portable preview](https://github.com/mohakchakraborty2004/bloodroid-studio/releases/tag/v0.2.0),
 compare the PowerShell result with its `SHA256SUMS` file.
 
