@@ -4,12 +4,13 @@
 set -euo pipefail
 arch=$1
 shift
-# Keep Intel on the verified 0.0.30 IR attributes. The additional size
-# attributes are covered by the Apple Silicon install and build checks.
+# Mach-O thread offsets are relative to the start of __thread_data. Align
+# the initialized counters like the 16-byte runtime block in __thread_bss
+# so Intel aligned vector loads stay aligned after the loader copies TLS.
 case "$arch" in
-    arm64) set -- -f packaging/macos/size.sed "$@" ;;
-    x64) ;;
+    arm64) ;;
+    x64) set -- -e '/^@__blood_.* = hidden thread_local(initialexec) global i64 -1, align 8$/s/align 8$/align 16/' "$@" ;;
     *) exit 2 ;;
 esac
-sed -f packaging/macos/macos13.sed "$@" |
+sed -f packaging/macos/macos13.sed -f packaging/macos/size.sed "$@" |
     awk -F '[(]' '/^declare i32 @__ulock_/ && seen[$1]++ { next } { print }'
