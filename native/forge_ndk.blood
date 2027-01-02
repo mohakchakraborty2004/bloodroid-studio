@@ -343,7 +343,10 @@ fn package(p: Plan, root: str, out: str, abi: str, mut seen: Vec<str>, mut notes
     }
     let runtime = stl_of(p)
     let home = bs.sys.join(root, "modules")
-    for part in bs.sys.list(home) {
+    // Directory order varies by filesystem. Keep generated package files stable.
+    let modules = bs.sys.list(home)
+    modules.sort()
+    for part in modules {
         let dir = bs.sys.join(home, part)
         if !bs.sys.is_dir(dir) { continue }
         let meta = bs.sys.read(bs.sys.join(dir, "module.json"), 262144)
@@ -820,10 +823,15 @@ pub fn from_list(mut f: Found, k: Packing, only: str, file: str, level: i32) nee
 }
 
 pub fn from_dir(mut f: Found, k: Packing, only: str, dir: str, level: i32) needs { bs.sys.Host } {
-    for abi in bs.sys.list(dir) {
+    // Preserve caller precedence, sorting only within this source directory.
+    let abis = bs.sys.list(dir)
+    abis.sort()
+    for abi in abis {
         let home = bs.sys.join(dir, abi)
         if !bs.sys.is_dir(home) { continue }
-        for name in bs.sys.list(home) {
+        let names = bs.sys.list(home)
+        names.sort()
+        for name in names {
             if name.ends_with(".so") || name == "wrap.sh" || name == "gdbserver" { add(mut f, k, only, abi, bs.sys.join(home, name), level) }
         }
     }
