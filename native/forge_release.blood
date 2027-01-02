@@ -358,12 +358,13 @@ pub fn Plan.key(p: Plan, debug_store: str) -> Option<bs.forge_sign.Key>
         alias: bs.sys.env("BS_SIGNING_KEY_ALIAS"),
         key_pass: bs.sys.env("BS_SIGNING_KEY_PASSWORD"),
     }
-    if bs.forge_sign.given(p.root, home, local, set) is .Some(k) { return .Some(bs.forge_sign.checked(move k)?) }
+    let min_sdk = bs.forge_r8.number(p.min)
+    if bs.forge_sign.given(p.root, home, local, set) is .Some(k) { return .Some(bs.forge_sign.checked(move k, min_sdk)?) }
     let found = bs.forge_sign.configured(p.signing_options()?, bs.forge_sign.Variant {
         home, dir: p.dirs[0].clone(), build_type: p.types[0].clone(), flavors: p.flavors[0].clone(), debug_store: debug_store.clone(),
     })?
     let .Some(k) = move found else { return .None }
-    .Some(bs.forge_sign.checked(move k)?)
+    .Some(bs.forge_sign.checked(move k, min_sdk)?)
 }
 
 /// The signing options of the app, from the model worker.

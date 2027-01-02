@@ -136,7 +136,10 @@ pub fn configured(options: str, v: Variant) -> Option<Key> fails { Refused } {
 
 /// A key that can be handed to the signer: complete, on one line each, and
 /// with a store that exists.
-pub fn checked(move k: Key) -> Key needs { std.sys.Fs } fails { Refused } {
+pub fn checked(move k: Key, min_sdk: u64) -> Key needs { std.sys.Fs } fails { Refused } {
+    // The signer writes a JAR signature by default even when every
+    // supported device can verify v2. Keep explicit choices and v1-only keys.
+    if min_sdk >= 24 && k.v1.is_empty() && k.v2 != "false" { k.v1 = "false" }
     if k.key_pass.is_empty() { k.key_pass = k.pass.clone() }
     if k.store.is_empty() || k.pass.is_empty() || k.alias.is_empty() {
         fail Refused { message: "The signing configuration needs a store file, a store password and a key alias." }

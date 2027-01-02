@@ -205,7 +205,10 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   assert.match(missing.log, /signing configuration needs a store file, a store password and a key alias/)
   const injected = build('paidDirectRelease', {}, ci)
   assert.equal(injected.ok, true, injected.log)
-  assert.match(signature(injected.apk), /CN=Bloodroid Test Only/)
+  assert.match(run('apksigner', 'verify', '-v', '--print-certs', injected.apk), /CN=Bloodroid Test Only/)
+  // apksigner reports the schemes it verified. Check the archive too,
+  // since v1 entries can be present even when verification only used v2.
+  assert.doesNotMatch(run('unzip', '-Z1', injected.apk), /^META-INF\/[^/\n]+\.SF$/mi)
   edit('kit/src/dense/java/com/example/kit/Density.java', '"dense"', '"denser"')
   const wrong = build('paidDirectRelease', {}, {...ci, BS_SIGNING_STORE_PASSWORD:'not-the-password'})
   assert.equal(wrong.ok, false)
@@ -216,6 +219,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const fourth = build('paidDirectRelease')
   assert.equal(fourth.ok, true, fourth.log)
   assert.ok(fs.statSync(fourth.apk + '.idsig').size > 0)
+  assert.match(run('unzip', '-Z1', fourth.apk), /^META-INF\/[^/\n]+\.SF$/mi)
 
   const map = out('mapping/paidDirectRelease/mapping.txt')
   fs.unlinkSync(map)
