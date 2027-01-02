@@ -2814,8 +2814,21 @@ pub fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) 
     if bs.sys.is_file(file) { inputs.push(file.clone()); dex.push(code) }
 }
 
+fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
+    let at = output.clone()
+    while at.len() > root.len() {
+        if bs.sys.is_link(at) { return true }
+        at = bs.sys.parent(at).to_owned()
+    }
+    false
+}
+
 fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.Host } {
-    let work = bs.apk.temp(g.dir)
+    // The app and Studio's cache can be on different volumes. Sign beside
+    // the output so the final rename can replace an older APK atomically.
+    let parent = bs.sys.parent(output)
+    if output_linked(output, g.root) || !bs.sys.mkdirs(parent) { return bs.apk.fail("Cannot stage debug build") }
+    let work = bs.apk.temp(parent)
     if work.is_empty() { return bs.apk.fail("Cannot stage debug build") }
     let start = bs.sys.now_ms()
     let inputs: Vec<str> = []
@@ -2853,7 +2866,7 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
     bs.apk.timing(mut log, "Verify", verify)
     if !bs.json.boolval(result, "ok") { bs.apk.cleanup(work); return result }
     let digest = bs.json.get(result, "sha256")
-    if !bs.sys.mkdirs(bs.sys.parent(output)) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
+    if output_linked(output, g.root) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
     bs.apk.cleanup(work)
     let head = "{\"inputs\":${bs.json.quote(all)},\"apk\":${bs.json.quote(digest)},\"package\":"
     let record = "$head${bs.json.quote(bs.json.get(result, "package"))},\"activity\":${bs.json.quote(bs.json.get(result, "activity"))}}"
@@ -2864,15 +2877,6 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
 fn app_output(g: Graph) -> str {
     let dir = g.dirs[0]
     bs.sys.join(dir, "build/outputs/apk/debug/${bs.sys.slice(dir, bs.sys.parent(dir).len() + 1, dir.len())}-debug.apk")
-}
-
-fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
-    let at = output.clone()
-    while at.len() > root.len() {
-        if bs.sys.is_link(at) { return true }
-        at = bs.sys.parent(at).to_owned()
-    }
-    false
 }
 
 fn state_dir(root: str) -> str needs { bs.sys.Host } {
@@ -2889,15 +2893,6 @@ fn state_dir(root: str) -> str needs { bs.sys.Host } {
     if known.is_empty() { bs.sys.write(owner, root) }
     else if known != root { return "" }
     dir
-}
-
-fn linked(path: str, root: str) -> bool needs { bs.sys.Host } {
-    let dir = path.clone()
-    while dir.len() > root.len() {
-        if bs.sys.is_link(dir) { return true }
-        dir = bs.sys.parent(dir).to_owned()
-    }
-    false
 }
 
 fn last_part(path: str) -> str {
@@ -2926,7 +2921,7 @@ pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi
         target = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, true))
         plain = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, false))
         task = "${val(mods[app], "path")}${if bundle { ":bundle" } else { ":assemble" }}${bs.forge_variant.first_case(bs.forge_variant.name(pick.build_type, pick.flavors), true)}"
-        if linked(target, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
+        if output_linked(target, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
     }
     let made = variant_build(root, target, plain, named, variant, bundle, abi, rec, mods)
     Outcome { result: made.result, reason: made.reason, task: task, target: target.clone(), plain: plain.clone() }
@@ -2966,7 +2961,7 @@ fn variant_build(root: str, signed: str, plain: str, named: str, variant: str, b
     if !unsupported.is_empty() { return done("", unsupported) }
     g.only = abi.clone()
     if output.is_empty() { output = app_output(g) }
-    if linked(output, root) { return done(bs.apk.fail("Refusing symlink in APK output path"), "") }
+    if output_linked(output, root) { return done(bs.apk.fail("Refusing symlink in APK output path"), "") }
     let android = bs.json.field(g.models[0], "android")
     let unclear = clear_options(g)
     if !unclear.is_empty() { return done("", unclear) }
