@@ -39,7 +39,7 @@ ends with the run:
   `unitTests.includeAndroidResources`.
 - test dependencies before those of the app, in Gradle's order.
 - resource folders the build file adds to a test source set. Added folders
-  of test code still need Gradle.
+  of test code are unsupported.
 
 If the project uses JUnit 5 without the platform launcher, Studio adds the
 launcher of the same version, as Gradle does.
@@ -52,13 +52,15 @@ build file. Results are read while the tests run. Only the test APK is
 removed and installed again when its signature does not fit. The app is never
 uninstalled, because that deletes its data: the panel says so and stops.
 
-### Modules that need Gradle
+### Unsupported test builds
 
-A module that Studio cannot compile itself, for example one with kapt or with
-symbol processors for its tests (`kspTest`), runs the same selection through the Gradle build of the project. The
-panel starts with the reason, and the results look the same. Gradle runs
-without a daemon, so none of it stays in memory after the run. This is much
-slower.
+Studio never starts Gradle or the project wrapper for unit or device tests.
+If the native builder cannot compile the selected module, the panel shows
+the reason and stops before running tests or installing APKs. Examples
+include test-specific Kotlin annotation processors such as `kspTest`,
+test fixtures, custom test source folders and minified device test variants.
+Ordinary module-level KSP and Kotlin Compose plugins are separate from
+test-specific processors.
 
 ## Android Lint
 

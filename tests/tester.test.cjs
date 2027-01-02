@@ -1,5 +1,5 @@
 // The test worker without an Android SDK: what it finds in the sources, what
-// it refuses, and how it reports local, Gradle and device runs. A stub stands
+// it refuses, and how it reports local and device runs. A stub stands
 // in for the builder, gradlew and adb. Needs only the workers and a JDK.
 const assert = require('node:assert/strict')
 const {spawnSync} = require('node:child_process')
@@ -104,53 +104,30 @@ test('a run needs trust, a module and, on a device, a serial', t => {
   assert.deepEqual(call('testState', {from:0}), {events:[], next:0, active:false, more:false})
 })
 
-test('a module Studio cannot compile runs through its own Gradle build without a daemon', async t => {
-  const {run, root, home} = setup(t, {
-    builder:'echo \'{"ok":false,"reason":"Compose needs Gradle"}\'\n',
-    gradlew:`printf '%s\\n' "$@" > "$HOME/args"
-mkdir -p app/build/test-results/testDebugUnitTest
-cat > app/build/test-results/testDebugUnitTest/TEST-fx.SumTest.xml <<'X'
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="fx.SumTest" tests="3"><properties/>
-  <testcase name="adds" classname="fx.SumTest" time="0.012"/>
-  <testcase name="fails &lt;now&gt;" classname="fx.SumTest" time="1.5"><failure message="expected &quot;a&quot;" type="E">E: expected
-	at fx.SumTest.fails(SumTest.java:6)</failure></testcase>
-  <testcase name="later" classname="fx.SumTest" time="0"><skipped/></testcase>
-</testsuite>
-X
-exit 1
-`})
-  const events = await run({set:'test', classes:['fx.Other'], methods:['fx.SumTest#adds']})
-  assert.match(events.map(e => e.text || '').join('\n'), /Using Gradle for this module: Compose needs Gradle/)
-  assert.deepEqual(events.filter(e => e.t === 'end').map(e => [e.class, e.name, e.status, Number(e.ms)]),
-    [['fx.SumTest', 'adds', 'passed', 12], ['fx.SumTest', 'fails <now>', 'failed', 1500], ['fx.SumTest', 'later', 'skipped', 0]])
-  assert.match(events.find(e => e.status === 'failed').trace, /SumTest\.java:6/)
-  const args = fs.readFileSync(path.join(home, 'args'), 'utf8').split('\n')
-  assert.ok(args.includes('--no-daemon'))
-  assert.ok(args.includes(':app:testDebugUnitTest'))
-  assert.deepEqual(args.flatMap((a, i) => a === '--tests' ? [args[i + 1]] : []).sort(), ['fx.Other', 'fx.SumTest.adds'])
-  assert.ok(args.includes('--rerun'))
-  assert.ok(fs.existsSync(root))
+for (const set of ['test', 'androidTest']) {
+  test(set + ' reports the unsupported feature without launching Gradle or adb', async t => {
+    const forbidden = 'touch "$HOME/unexpected"; exit 1\n'
+    const s = setup(t, {
+      builder:`echo '{"ok":false,"reason":"Unsupported test annotation processor"}'`,
+      gradlew:forbidden, gradle:forbidden, adb:forbidden
+    })
+    s.env.BS_GRADLE = path.join(s.env.BS_BIN, 'gradle')
+    s.env.PATH = s.env.BS_BIN + path.delimiter + s.env.PATH
+    for (const wrapper of [true, false]) {
+      if (!wrapper) fs.unlinkSync(path.join(s.root, 'gradlew'))
+      const events = await s.run({set, serial:'emulator-5554'})
+      assert.match(events.find(e => e.t === 'error').text, /:app.*Unsupported test annotation processor/)
+      assert.ok(!events.some(e => e.t === 'end'))
+      assert.equal(fs.existsSync(path.join(s.home, 'unexpected')), false)
+      assert.equal(s.call('testState', {from:0}).active, false)
+    }
+  })
+}
 
-  // Tasks take --rerun since Gradle 7.6.
-  fs.mkdirSync(path.join(root, 'gradle/wrapper'), {recursive:true})
-  fs.writeFileSync(path.join(root, 'gradle/wrapper/gradle-wrapper.properties'), 'distributionUrl=https\\://services.gradle.org/distributions/gradle-7.5.1-bin.zip\n')
-  await run({set:'test', classes:[], methods:['fx.SumTest#adds']})
-  const old = fs.readFileSync(path.join(home, 'args'), 'utf8').split('\n')
-  assert.ok(!old.includes('--rerun'))
-  assert.ok(old.indexOf(':app:cleanTestDebugUnitTest') < old.indexOf(':app:testDebugUnitTest') && old.includes(':app:cleanTestDebugUnitTest'))
-})
-
-test('device tests built by Gradle keep the runner and its arguments', async t => {
-  const s = setup(t, {builder:'echo \'{"ok":false,"reason":"Compose needs Gradle"}\'\n', gradlew:'exit 0\n',
-    adb:device(status('fx.ScreenTest', 'opens', 1) + status('fx.ScreenTest', 'opens', 0) + 'INSTRUMENTATION_CODE: -1')})
-  s.write(path.join(s.root, 'app/build.gradle'), files['app/build.gradle'].replace('minSdk 24', "minSdk 24\n testInstrumentationRunnerArguments size: 'small'"))
-  for (const [dir, id] of [['debug', 'fx.app'], ['androidTest/debug', 'fx.app.test']]) {
-    s.write(path.join(s.root, 'app/build/outputs/apk', dir, 'output-metadata.json'), JSON.stringify({applicationId:id, elements:[{outputFile:'x.apk'}]}))
-  }
-  const events = await s.run({set:'androidTest', serial:'emulator-5554'})
-  assert.deepEqual(events.filter(e => e.t === 'end').map(e => e.status), ['passed'], JSON.stringify(events))
-  assert.match(fs.readFileSync(path.join(s.home, 'adb'), 'utf8'), /am instrument -w -r -e 'size' 'small' fx\.app\.test\/androidx\.test\.runner\.AndroidJUnitRunner\n/)
+test('compiler errors preserve the original diagnostics', async t => {
+  const s = setup(t, {builder:`echo '{"ok":false,"log":"A.kt:2: compiled with an incompatible version of Kotlin"}'`})
+  const events = await s.run({set:'test'})
+  assert.equal(events.find(e => e.t === 'error').text, 'A.kt:2: compiled with an incompatible version of Kotlin')
 })
 
 test('a test class path without JUnit says so, and the JVM leaves nothing behind', async t => {

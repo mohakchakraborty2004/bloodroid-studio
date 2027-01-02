@@ -64,20 +64,12 @@ fn tests(input: str, req: std.json.Cursor) needs { bs.sys.Host } {
     if !bs.test_json.flag(plan, "ok") {
         let reason = bs.test_json.text(plan, "reason")
         let log = bs.test_json.text(plan, "log")
-        // The project's own Kotlin reads what Studio's older compiler cannot.
-        if reason.is_empty() && log.contains("compiled with an incompatible version of Kotlin") { reason = "its libraries need a newer Kotlin than Studio's" }
         if reason.is_empty() {
-            bs.test_events.trouble(log)
-            return
+            bs.test_events.trouble(if log.is_empty() { "The build worker returned no test plan" } else { log })
+        } else {
+            let module = bs.test_json.text(req, "module")
+            bs.test_events.trouble("Cannot build tests for $module. $reason")
         }
-        let read = bs.test_model.read()
-        let model = std.json.Cursor.new(std.bytes.trim_ascii(read))
-        let found = if bs.test_json.field(model, "modules") is .Some(all) { bs.test_json.find(all, "path", bs.test_json.text(req, "module")) } else { Option<std.json.Cursor>.None }
-        let .Some(m) = found else {
-            bs.test_events.trouble(reason)
-            return
-        }
-        let _ = bs.test_gradle.run(req, m, reason)
         return
     }
     bs.test_events.note(bs.test_json.text(plan, "log"))
