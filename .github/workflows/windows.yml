@@ -1,0 +1,50 @@
+name: Windows feasibility
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'electron/**'
+      - 'packaging/windows/**'
+      - 'tests/electron*.cjs'
+      - 'tests/router-fixture.cjs'
+      - 'tests/windows.test.cjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node --test tests/electron.test.cjs tests/windows.test.cjs
+      - name: Start Electron with the test router and measure the shell only
+        run: |
+          $env:TEST_NODE_EXE = (Get-Command node.exe).Source
+          npm run test:desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = (Get-ChildItem node_modules/electron/dist -File -Recurse | Measure-Object Length -Sum).Sum
+          Write-Host "Unpacked Electron runtime bytes: $bytes"
+  native-probe:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify official compiler and probe migrated router and builder (experimental)
+        run: |
+          if (Test-Path -LiteralPath native/package.blood) {
+            ./packaging/windows/probe.ps1
+          } else {
+            Write-Warning 'Native probe skipped until the pinned sources are available.'
+          }
