@@ -413,7 +413,7 @@ pub fn Plan.code(p: Plan, work: str, report: str, shrink: bool, site: Site, help
     let file = bs.sys.join(work, "shrink.args")
     if !bs.sys.write(file, lines) { fail Failed { message: "Cannot stage the release step" } }
     if helper.is_empty() { fail Failed { message: "Cannot prepare R8. The release step needs a JDK." } }
-    let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free, p.bundle && p.minify)
+    let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free, p.minify, p.bundle)
     loop {
         let a = bs.forge_r8.java(mb, "$helper:${p.r8}", "ForgeShrink")
         a.push(file.clone())

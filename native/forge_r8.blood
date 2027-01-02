@@ -42,12 +42,15 @@ pub const AUTO_LIMIT: u64 = 1120
 /// about 20 times the class files of a small app, less for a large one. The
 /// run is repeated with more only if that was not enough. `asked` is what the
 /// user set, `free` the memory the computer has available.
-pub fn heap(bytes: u64, asked: u64, free: u64, shrink_bundle: bool) -> u64 {
+pub fn heap(bytes: u64, asked: u64, free: u64, minify: bool, bundle: bool) -> u64 {
     if asked >= 256 { return asked }
     let want = 384 + bytes / 1048576 * 17
     // A large bundle can spend most of its first run collecting garbage
     // just below 1000 MiB. Give it room up front without raising APK peaks.
-    let top: u64 = if shrink_bundle { 1088 } else { 1000 }
+    // With over 96 MiB of runtime libraries the live R8 graph alone can
+    // exceed 1 GiB. Skip the attempt that cannot hold it.
+    let top: u64 = if minify && bytes >= 96 * 1048576 { AUTO_LIMIT }
+        else if minify && bundle { 1088 } else { 1000 }
     let available = if free < 768 { 512 } else { free - 256 }
     std.num.clamp(want, 512, std.num.min(top, available))
 }
