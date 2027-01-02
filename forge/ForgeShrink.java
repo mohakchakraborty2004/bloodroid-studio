@@ -63,6 +63,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
@@ -388,6 +389,53 @@ public final class ForgeShrink {
         }
     }
 
+    // Keep Gradle and plugin code off the class path. Only this optional
+    // helper needs ASM, which the release tools already use for profiles.
+    private static UnaryOperator<byte[]> firebase;
+
+    @SuppressWarnings("unchecked")
+    private static void enableFirebase() throws Exception {
+        String client = "com/google/firebase/perf/network/FirebasePerfOkHttpClient.class";
+        for (String input : all("program")) {
+            Path path = Path.of(input);
+            boolean found;
+            if (Files.isDirectory(path)) found = Files.isRegularFile(path.resolve(client));
+            else try (ZipFile zip = new ZipFile(input)) { found = zip.getEntry(client) != null; }
+            if (found) {
+                firebase = (UnaryOperator<byte[]>) Class.forName("ForgeFirebase").getConstructor().newInstance();
+                return;
+            }
+        }
+        throw new IllegalStateException("Firebase Performance instrumentation needs the firebase-perf SDK on the runtime classpath.");
+    }
+
+    // Transform only as R8/D8 reads each class. Never rewrite cached JARs,
+    // compiled modules or the inputs used for ABI and resource analysis.
+    private static ProgramResource instrument(ProgramResource original) {
+        return new ProgramResource() {
+            @Override public Kind getKind() { return original.getKind(); }
+            @Override public Origin getOrigin() { return original.getOrigin(); }
+            @Override public Set<String> getClassDescriptors() { return original.getClassDescriptors(); }
+            @Override public byte[] getBytes() throws ResourceException { return firebase.apply(original.getBytes()); }
+            @Override public InputStream getByteStream() throws ResourceException { return new ByteArrayInputStream(getBytes()); }
+        };
+    }
+
+    private static ProgramResourceProvider archive(Path path) {
+        var source = ArchiveProgramResourceProvider.fromArchive(path, ArchiveProgramResourceProvider::includeClassFileEntries);
+        if (firebase == null) return source;
+        return new ProgramResourceProvider() {
+            @Override public Collection<ProgramResource> getProgramResources() throws ResourceException {
+                return source.getProgramResources().stream().map(ForgeShrink::instrument).toList();
+            }
+            @Override public void finished(DiagnosticsHandler handler) throws IOException { source.finished(handler); }
+        };
+    }
+
+    private static ProgramResourceProvider instrument(Path file) {
+        return () -> List.of(instrument(ProgramResource.fromFile(ProgramResource.Kind.CF, file)));
+    }
+
     // Running out of heap has its own exit code, and the builder tries again
     // with more.
     private static RuntimeException failure(Notes notes, CompilationFailedException e) {
@@ -424,7 +472,7 @@ public final class ForgeShrink {
         for (String input : all("program")) {
             Path path = Path.of(input);
             if (Files.isDirectory(path)) inputs.addAll(classes(path));
-            else builder.addProgramResourceProvider(ArchiveProgramResourceProvider.fromArchive(path, ArchiveProgramResourceProvider::includeClassFileEntries));
+            else builder.addProgramResourceProvider(archive(path));
         }
         builder.addProgramResourceProvider(new Data(all("data")));
         // Options the plugin sets since 9.0. Older versions of R8 lack the methods.
@@ -698,8 +746,9 @@ public final class ForgeShrink {
             }
             for (Path file : inputs) {
                 byte[] less = readable && generated(file) ? without(Files.readAllBytes(file), used, strings) : null;
-                if (less == null) builder.addProgramFiles(file);
-                else builder.addClassProgramData(less, new PathOrigin(file));
+                if (less != null) builder.addClassProgramData(less, new PathOrigin(file));
+                else if (firebase != null) builder.addProgramResourceProvider(instrument(file));
+                else builder.addProgramFiles(file);
             }
         }
 
@@ -842,8 +891,9 @@ public final class ForgeShrink {
         for (String jar : all("cp")) builder.addClasspathFiles(Path.of(jar));
         for (String input : all("program")) {
             Path path = Path.of(input);
-            if (Files.isDirectory(path)) builder.addProgramFiles(classes(path));
-            else builder.addProgramResourceProvider(ArchiveProgramResourceProvider.fromArchive(path, ArchiveProgramResourceProvider::includeClassFileEntries));
+            if (!Files.isDirectory(path)) builder.addProgramResourceProvider(archive(path));
+            else if (firebase == null) builder.addProgramFiles(classes(path));
+            else for (Path file : classes(path)) builder.addProgramResourceProvider(instrument(file));
         }
         for (String file : all("desugar")) builder.addDesugaredLibraryConfiguration(Files.readString(Path.of(file)));
         ExecutorService pool = pool();
@@ -887,6 +937,7 @@ public final class ForgeShrink {
         args = Files.readAllLines(Path.of(argv[0]));
         watch();
         try {
+            if (on("firebasePerf")) enableFirebase();
             if (or("mode", "r8").equals("d8")) dex(); else shrink();
         } catch (IllegalStateException e) {
             System.err.println(e.getMessage());

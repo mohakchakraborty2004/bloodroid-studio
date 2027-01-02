@@ -153,3 +153,20 @@ test "the bundle helper gets the splits, the key and only archives that exist" {
         assert lines == "work=/w\nout=/w/signed.aab\nres=/w/t.ap_\ndex=/w/dex.zip\nroot=/w/jres.zip\nassets=/w/a.zip\nnocompress=.bin\nnosplit=LANGUAGE\n"
     }
 }
+
+test "Firebase Performance project, build type and flavor settings override the default in order" {
+    let android = bs.forge_variant.Android.parse("""
+    {"options":[
+        {"scope":"flavor:paid","name":"FirebasePerformance.instrumentationEnabled","op":"+","value":"false"},
+        {"scope":"buildType:release","name":"FirebasePerformance.instrumentationEnabled","op":"+","value":"true"},
+        {"scope":"buildType:qa","name":"FirebasePerformance.instrumentationEnabled","op":"?","value":"unknown"}]}
+    """)
+    assert firebase_enabled(android, "debug", "free", "")?
+    assert !firebase_enabled(android, "debug", "paid", "")?
+    assert firebase_enabled(android, "release", "paid", "")?
+    assert !firebase_enabled(android, "release", "paid", "firebasePerformanceInstrumentationEnabled = FALSE")?
+    assert firebase_enabled(android, "debug", "paid", "firebasePerformanceInstrumentationEnabled=true")?
+    assert !firebase_enabled(android, "release", "paid", "firebasePerformanceInstrumentationEnabled=true\nfirebasePerformanceInstrumentationEnabled: false")?
+    let error = try { let _ = firebase_enabled(android, "qa", "", "")?; "" } catch { Failed { message } => message }
+    assert error.contains("unknown")
+}

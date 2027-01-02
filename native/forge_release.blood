@@ -10,6 +10,7 @@ pub struct Plan {
     /// Whether the build type is not debuggable.
     pub release: bool = false
     pub minify: bool = false
+    pub firebase_perf: bool = false
     /// Milliseconds the graph took before it handed over.
     pub elapsed: u64 = 0
     pub root: str = ""
@@ -111,6 +112,39 @@ pub fn Plan.app_id(p: Plan) -> str {
 /// person who builds.
 pub struct Failed {
     pub message: str
+}
+
+/// Firebase Performance 2.x gives the project flag precedence over the
+/// build type, then the selected flavors. With no setting it is on.
+pub fn firebase_enabled(android: bs.forge_variant.Android, kind: str, flavors: str, properties: str) -> bool fails { Failed } {
+    let key = "firebasePerformanceInstrumentationEnabled"
+    // Java properties take the last assignment. An empty or unreadable
+    // override must not silently turn collection hooks on.
+    let flag = ""
+    let given = false
+    for raw in properties.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with(key) { continue }
+        let rest = line[key.len()..]
+        if !rest.is_empty() && !rest.starts_with("=") && !rest.starts_with(":") && !rest.starts_with(" ") && !rest.starts_with("\t") { continue }
+        let value = rest.trim()
+        if value.starts_with("=") || value.starts_with(":") { value = value[1..].trim() }
+        given = true
+        flag = value.clone()
+    }
+    if !given {
+        let options = android.option(kind, flavors, "FirebasePerformance.instrumentationEnabled")
+        if options.is_empty() { return true }
+        let last = options[options.len() - 1]
+        if last.op == "?" { fail Failed { message: "Cannot read FirebasePerformance.instrumentationEnabled: ${last.value}" } }
+        flag = last.value.clone()
+        key = "FirebasePerformance.instrumentationEnabled"
+    }
+    match std.text.ascii_lower_str(flag) {
+        "true" => true,
+        "false" => false,
+        _ => fail Failed { message: "$key must be true or false." },
+    }
 }
 
 /// What the release stage knows of the computer it runs on.
@@ -240,6 +274,7 @@ pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -
     add(mut lines, "work", work)
     add(mut lines, "report", report)
     add(mut lines, "min", p.min)
+    if p.firebase_perf { add(mut lines, "firebasePerf", "1") }
     add(mut lines, "agp", p.agp())
     add(mut lines, "lib", site.platform)
     // Libraries refer to parts of Android that an app has to ask for, such as
@@ -336,6 +371,10 @@ pub fn Plan.identity(p: Plan, key: Option<bs.forge_sign.Key>, site: Site) -> str
     }
     out.push("${p.r8}${p.plugin}${p.bundletool}\n${p.tool("desugar=")}\n")
     let source = bs.sys.join(bs.sys.env("BS_APP"), "forge")
+    if p.firebase_perf {
+        out.push("firebasePerf=1\n")
+        out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeFirebase.java")))
+    }
     out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeShrink.java")))
     out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeBundle.java")))
     // Rule files are inputs like sources.
@@ -413,9 +452,16 @@ pub fn Plan.code(p: Plan, work: str, report: str, shrink: bool, site: Site, help
     let file = bs.sys.join(work, "shrink.args")
     if !bs.sys.write(file, lines) { fail Failed { message: "Cannot stage the release step" } }
     if helper.is_empty() { fail Failed { message: "Cannot prepare R8. The release step needs a JDK." } }
+    let cp = "$helper:${p.r8}"
+    if p.firebase_perf {
+        if !bs.sys.is_file(p.asm) { fail Failed { message: "Firebase Performance needs the ASM library from the release tools." } }
+        let perf = bs.forge_tools.classes("ForgeFirebase", p.asm)
+        if perf.is_empty() { fail Failed { message: "Cannot prepare Firebase Performance instrumentation." } }
+        cp.push(":$perf:${p.asm}")
+    }
     let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free, p.minify, p.bundle)
     loop {
-        let a = bs.forge_r8.java(mb, "$helper:${p.r8}", "ForgeShrink")
+        let a = bs.forge_r8.java(mb, cp, "ForgeShrink")
         a.push(file.clone())
         let child = bs.sys.run_tail(a, work, "", 3600000, 32000)
         if child.code == 0 {

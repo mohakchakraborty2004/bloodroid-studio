@@ -1121,7 +1121,7 @@ fn option_name(given: str) -> str {
 // Settings of a variant that do not change what is read today but decide what
 // a release build does.
 fn is_option(n: str) -> bool {
-    word(" proguardFiles consumerProguardFiles manifestPlaceholders resourceConfigurations missingDimensionStrategy vectorDrawables isDefault matchingFallbacks ndk crunchPngs pseudoLocalesEnabled optimization ", n)
+    word(" proguardFiles consumerProguardFiles manifestPlaceholders resourceConfigurations missingDimensionStrategy vectorDrawables isDefault matchingFallbacks ndk crunchPngs pseudoLocalesEnabled optimization FirebasePerformance ", n)
 }
 
 fn option(mut m: Mod, scope: str, name: str, op: str, key: str, value: str) {
@@ -4915,6 +4915,14 @@ fn statement(sc: bs.gradle_syntax.Script, st: u64, scope: i32, name: str, mut m:
         return
     }
     let h = head(sc, st)
+    // The typed Kotlin extension and the Groovy FirebasePerformance block
+    // both belong to the current build type or flavor.
+    if (scope == 4 || scope == 6) && (h == "configure" || h == "extensions.configure") &&
+       body(sc, st) != 0 && tail(type_name(sc, arg(sc, st, 0))) == "FirebasePerfExtension" {
+        let where = if scope == 4 { "buildType:" } else { "flavor:" }
+        run(sc, body(sc, st), 65, cat(where, name, "|FirebasePerformance"), mut m, mut e)
+        return
+    }
     if task_rooted(sc, st, m) { tasks(sc, st, mut m, mut e); return }
     if general(sc, st, h, scope, name, mut m, mut e) { return }
     let before = m.reasons.len()

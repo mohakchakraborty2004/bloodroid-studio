@@ -44,6 +44,7 @@ pub struct Graph {
     // R8 over the whole app instead of D8 over each module.
     pub release: bool
     pub minify: bool
+    pub firebase_perf: bool = false
     // Keep field references visible to R8's optimized resource shrinker.
     pub trace_r: bool = false
     // Whether the linked resources are protocol buffers, for R8 and bundles.
@@ -315,6 +316,7 @@ fn plugin_ok(id: str) -> bool {
     id == "com.android.application" || id == "com.android.library" ||
     id == "org.jetbrains.kotlin.android" || id == "kotlin-android" ||
     id == "org.jetbrains.kotlin.jvm" || id == "kotlin" ||
+    id == "com.google.firebase.firebase-perf" ||
     id == "com.google.android.gms.oss-licenses-plugin" || id == "java-library" || id == "java"
 }
 
@@ -1699,6 +1701,19 @@ fn variant_build(root: str, signed: str, plain: str, variant: str, bundle: bool,
     let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
     let log = ""
     log.push("Module graph of ${digits(g.paths.len())} modules from the project model.\n")
+    let plugins = strings(bs.json.field(g.models[0], "plugins"))
+    if has(plugins, "com.google.firebase.firebase-perf") {
+        let properties = bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576)
+        let enabled = bs.forge_release.firebase_enabled(bs.forge_variant.Android.parse(android), g.types[0], g.flavors[0], properties) catch {
+            bs.forge_release.Failed { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+        g.firebase_perf = at_end && enabled
+        if g.firebase_perf {
+            log.push("Firebase Performance: instrumenting okhttp3.Call execute and enqueue. URLConnection, Apache HTTP and @AddTrace are unsupported.\n")
+        } else if enabled {
+            log.push("Not in this build: Firebase Performance instrumentation needs a whole-app build.\n")
+        }
+    }
     if at_end { log.push("Variant ${g.variant}${if bundle { " as an App Bundle.\n" } else { ".\n" }}") }
     if g.release {
         log.push("Not run: lintVital, the lint checks Gradle adds to a release.\n")
@@ -2270,7 +2285,7 @@ fn plan(g: Graph, kit: bs.forge_tools.Kit, bundle: bool) -> bs.forge_release.Pla
     let zip = bs.sys.join(g.dir, "jni/jni.zip")
     if bs.sys.is_file(zip) { libs.push(zip) }
     bs.forge_release.Plan {
-        bundle, release: g.release, minify: g.minify, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
+        bundle, release: g.release, minify: g.minify, firebase_perf: g.firebase_perf, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
         r8: kit.r8.clone(), plugin: kit.plugin.clone(), kotlin: kit.kotlin.clone(), asm: kit.asm.clone(), bundletool: kit.bundletool.clone(),
         kjars: if g.desugar.is_empty() { "" } else { "desugar=${g.desugar}\n" },
         kinds, paths: g.paths.clone(), dirs: g.dirs.clone(), names: g.names.clone(), types: g.types.clone(),

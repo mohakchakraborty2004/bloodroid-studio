@@ -1026,3 +1026,43 @@ test('real Gradle writes the model the reader produces', { skip: process.env.BS_
   assert.equal(run.status, 0, run.stdout + run.stderr)
   assert.equal(JSON.parse(run.stdout.trim().split('\n').pop()).different, 0)
 })
+
+test('Firebase Performance options stay with the selected build type or flavor', t => {
+  const {write, call, module} = fixture(t)
+  write('settings.gradle', settings([':app', ':other']))
+  write('app/build.gradle', `plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'com.google.firebase.firebase-perf' version '2.0.2'
+  }
+  android {
+    namespace 'example.app'
+    compileSdk 35
+    buildTypes { release { FirebasePerformance { instrumentationEnabled false } } }
+  }`)
+  write('other/build.gradle.kts', `import com.google.firebase.perf.plugin.FirebasePerfExtension
+  plugins {
+    id("com.android.application") version "8.7.3"
+    id("com.google.firebase.firebase-perf") version "2.0.2"
+  }
+  android {
+    namespace = "example.other"
+    compileSdk = 35
+    flavorDimensions += "mode"
+    productFlavors { create("demo") {
+      dimension = "mode"
+      configure<FirebasePerfExtension> { setInstrumentationEnabled(false) }
+    } }
+    buildTypes { getByName("release") {
+      extensions.configure<FirebasePerfExtension> { instrumentationEnabled = true }
+    } }
+  }`)
+  const result = call()
+  const options = name => {
+    const m = module(result, name)
+    assert.equal(m.status, 'native', JSON.stringify(m.reasons))
+    return m.android.options.filter(o => o.name === 'FirebasePerformance.instrumentationEnabled' && o.op === '+')
+      .map(o => [o.scope, o.value])
+  }
+  assert.deepEqual(options(':app'), [['buildType:release', 'false']])
+  assert.deepEqual(options(':other'), [['flavor:demo', 'false'], ['buildType:release', 'true']])
+})

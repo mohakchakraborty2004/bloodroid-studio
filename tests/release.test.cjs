@@ -299,6 +299,57 @@ test('a release uses L8 for Java time and packages licences of its runtime libra
   assert.equal(cached.sha256, result.sha256)
 })
 
+test('Firebase Performance wraps OkHttp once only for enabled app variants', real, t => {
+  const {root, env, build, edit} = project(t)
+  // A local SDK stand-in has the same descriptors and delegates straight
+  // back to Call. Rewriting that delegation would cause infinite recursion.
+  const write = (name, text) => {
+    const file = path.join(root, 'app/src/main/java', name + '.java')
+    fs.mkdirSync(path.dirname(file), {recursive:true})
+    fs.writeFileSync(file, text)
+  }
+  write('okhttp3/Response', 'package okhttp3; public class Response {}')
+  write('okhttp3/Callback', 'package okhttp3; public interface Callback {}')
+  write('okhttp3/Call', `package okhttp3; public interface Call {
+    Response execute(); void enqueue(Callback cb); void enqueue(String unrelated);
+  }`)
+  write('com/google/firebase/perf/network/FirebasePerfOkHttpClient', `package com.google.firebase.perf.network;
+    import okhttp3.*;
+    public class FirebasePerfOkHttpClient {
+      public static Response execute(Call c) { return c.execute(); }
+      public static void enqueue(Call c, Callback cb) { c.enqueue(cb); }
+    }`)
+  write('example/Client', `package example; import okhttp3.*;
+    public class Client {
+      public Response run(Call c, Callback cb) {
+        c.enqueue(cb);
+        c.enqueue("other");
+        return c.execute();
+      }
+    }`)
+  const dex = enabled => {
+    const release = build('paidPlayStaging')
+    assert.ok(release.ok, release.log)
+    // Keep the disassembly of unrelated AndroidX classes out of memory.
+    const filter = 'dexdump -d "$1" | grep -E "invoke-.*(FirebasePerfOkHttpClient|Lokhttp3/Call;)"'
+    const calls = execFileSync('sh', ['-c', filter, 'sh', release.apk], {env, encoding:'utf8'}).split('\n')
+    for (const method of ['execute', 'enqueue']) {
+      assert.equal(calls.filter(line => line.includes('FirebasePerfOkHttpClient;.' + method + ':')).length, enabled ? 1 : 0)
+      assert.equal(calls.filter(line => line.includes('Lokhttp3/Call;.' + method + ':') && !line.includes('Ljava/lang/String;')).length, enabled ? 1 : 2)
+    }
+    assert.equal(calls.filter(line => line.includes('Lokhttp3/Call;.enqueue:(Ljava/lang/String;)V')).length, 1)
+  }
+  dex(false) // SDK present without the plugin.
+  edit('app/build.gradle', "id 'com.android.application'", "id 'com.android.application'\n    id 'com.google.firebase.firebase-perf' version '2.0.2'")
+  dex(true)
+  edit('app/build.gradle', 'staging {', 'staging {\n            FirebasePerformance { instrumentationEnabled false }')
+  dex(false)
+  fs.appendFileSync(path.join(root, 'gradle.properties'), 'firebasePerformanceInstrumentationEnabled=true\n')
+  dex(true)
+  edit('gradle.properties', 'InstrumentationEnabled=true', 'InstrumentationEnabled=false')
+  dex(false)
+})
+
 test('unused resource constants stay out of R8 and the app is the same', real, t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-constants-'))
   t.after(() => fs.rmSync(home, {recursive:true, force:true}))
