@@ -19,7 +19,7 @@ package formats and upgrade paths exercised.
 | Fedora 43 x86-64 | RPM | Install with DNF. Review JDK and Android tools in Setup. |
 | Portable Linux x86-64 | Tar archive | Check shared libraries and sandbox support. Prefer a system package if user namespaces are blocked. |
 | macOS Apple Silicon and Intel | Separate build targets | See the [macOS 15.8.3 results and Gatekeeper rejection](verification.md#macos-package-checks). macOS 13 is an unverified deployment target. [Compiling on Apple Silicon](../packaging/macos/README.md#native-build-and-deployment-target) requires macOS 15. |
-| Windows x64 | Experimental, no v0.4.0 download | A [Windows Server 2025 CI run](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53234609989/job/164855488037) built Java and Kotlin APKs on a development branch. Phone pairing and deployment remain unverified. See [older previews](installer.md#windows) for the separate 0.2.0 archive. |
+| Windows x64 | Experimental, no v0.4.0 download | The [Windows Server 2025 checks](verification.md#experimental-windows-checks) cover selected Java and Kotlin builds. See [older previews](installer.md#windows) for the separate 0.2.0 archive. |
 
 The [terminal](terminal.md) launches `/bin/bash`. The [Android-x86 guest](../guest/RUN.md)
 requires Linux. For other device options, see [USB and wireless debugging](devices.md)
@@ -36,7 +36,7 @@ and [Android virtual devices](avd.md).
 | Build an app with libraries | [Module graph](module-builds.md) for supported Android and JVM modules, AARs, view binding, AIDL, Java processors and KSP | Minimum SDK 21. Check the graph limits for custom source sets, kapt, data binding and file dependencies. |
 | Choose a variant or produce a bundle | [Build variant and Build App Bundle](release-builds.md) with flavors, R8 and signing | An unsigned release APK needs signing. A bundle cannot be installed directly. Check splits and dynamic features separately. |
 | Compile C or C++ | [NDK, CMake, ndk-build and prefab](native-builds.md) | Install the requested tools in Setup. Device runs can select one ABI. |
-| Run checks | [Tests and Android Lint](tests.md) for a module | Debug variant only. Lint omits build scripts and test sources. Device tests need an authorized target. |
+| Run checks | [Tests and Android Lint](tests.md) for a module | Debug variant only. See the [tested modules](verification.md#native-test-runs). Lint omits build scripts and test sources. Device tests need an authorized target. |
 | Run or debug | [Deployment](deploy.md), [Logcat](logcat.md) and [Java and Kotlin debugger](debugger.md) | Check the selected device and use a debuggable APK for breakpoints. |
 
 ## When a project needs Gradle

@@ -33,6 +33,32 @@ GPU initialization errors. macOS 13 was untested.
 (`spctl` exit 3). The app lacks Apple notarization. CI launch tests do
 not establish that macOS will open an app downloaded in a browser.
 
+A [later macOS check at `ef55151`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53239205482)
+also exercised debugger timeouts and early wakeups in a separate test
+program, and tested the packaged debugger against a live JVM. Gatekeeper
+still rejected both apps.
+
+### Experimental Windows checks
+
+[Windows Server 2025 x64 CI at `c14a14f`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53240505724/job/164874429125)
+tested an experimental build with 11 workers. It started from an extracted
+archive, selected local SDK tools and built a signed Java APK from the IDE.
+It also exercised the Kotlin template, a Kotlin Android app with a local
+JVM library, diagnostics and the terminal. That two-module check used
+only a project dependency. Phone pairing and deployment remain unverified.
+There is no Windows v0.4.0 download.
+
+### Native test runs
+
+With two CPU cores and a 4 GiB memory limit, the
+[`2dd4786` integration build](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/2dd47862c15ab9a060c561b1a1bc07e66183355f)
+matched all 110 individual outcomes in the Gradle XML reports. All 69
+AntennaPod and 41 Now in Android tests passed. Lint matched all three
+findings by location in Now in Android’s `:core:data` and found none in
+AntennaPod’s `:net:common`. Linux process traces (`execve` and `execveat`)
+showed no Gradle or wrapper launches during those seven module test runs
+and two lint runs. See the [module list and reference checks](tests.md#checks).
+
 ## 0.3.2
 
 The packaged source is [842b175](https://github.com/mohakchakraborty2004/bloodroid-studio/tree/842b1751dd5667eb93a59111c715a7027095c11d), which is main at f285298 with the version set. Everything below was run on 2027-01-01 on one shared Ubuntu 24.04 VM (four AMD EPYC 9V74 vCPUs, 31.3 GiB RAM).
