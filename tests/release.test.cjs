@@ -85,7 +85,7 @@ test('variants come from build types, flavor dimensions and filters, and Gradle 
 
   // What the graph cannot build reaches Gradle as the task of that variant.
   edit('kit/build.gradle', "compileSdk 36", "compileSdk 36\n    buildFeatures { dataBinding true }")
-  assert.match(build('paidPlayRelease').log, /:kit: data binding and AIDL need Gradle[^]*wrapper --console=plain :app:assemblePaidPlayRelease/)
+  assert.match(build('paidPlayRelease').log, /:kit: data binding, RenderScript and ML model binding need Gradle[^]*wrapper --console=plain :app:assemblePaidPlayRelease/)
   assert.match(build('paidPlayRelease', {bundle:true}).log, /wrapper --console=plain :app:bundlePaidPlayRelease/)
 })
 
