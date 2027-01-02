@@ -7,8 +7,25 @@ const os = require('node:os')
 const path = require('node:path')
 const { routerFixture } = require('./router-fixture.cjs')
 
+// On Windows Chromium keeps the profile locked through the quit event.
+// Have the parent own and remove it after Electron has exited.
+if (!process.versions.electron) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-profile-'))
+  try {
+    const result = require('node:child_process').spawnSync(require('electron'), [__filename], {
+      stdio: 'inherit', timeout: 60000,
+      env: { ...process.env, TEST_NODE_EXE: process.execPath, TEST_ELECTRON_PROFILE: profile }
+    })
+    if (result.error) throw result.error
+    process.exitCode = result.status ?? 1
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+  }
+  return
+}
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-desktop-'))
-app.setPath('userData', root)
+app.setPath('userData', process.env.TEST_ELECTRON_PROFILE || root)
 app.getAppPath = () => root
 fs.mkdirSync(path.join(root, 'web'))
 fs.writeFileSync(path.join(root, 'web/index.html'),
@@ -85,7 +102,7 @@ app.once('browser-window-created', async (_event, win) => {
             info, denied, selected, canceled, blocked, popup]
   })()`)
   assert.deepEqual(result, ['app://studio/index.html', 'undefined', 'undefined',
-    ['chooseDirectory', 'mirrorRead', 'mirrorStart', 'mirrorStop', 'platform', 'request',
+    ['chooseDirectory', 'logcatSend', 'logcatStart', 'logcatStop', 'mirrorRead', 'mirrorStart', 'mirrorStop', 'platform', 'request',
       'terminalRead', 'terminalResize', 'terminalStart', 'terminalStop', 'terminalWrite'], {argv:['info'],request:{greeting:'Hello 🧋'}},
     true, '/tmp/Second project', null, true, true])
   await new Promise(resolve => setTimeout(resolve, 100))

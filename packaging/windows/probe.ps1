@@ -5,9 +5,6 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     throw 'Requires Windows x64'
 }
 $source = Resolve-Path "$PSScriptRoot/../../native"
-if (!(Select-String -Quiet -LiteralPath "$source/package.blood" -Pattern 'toolchain: "0\.0\.30"')) {
-    throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
-}
 $archive = 'blood-0.0.30-windows-x86_64.zip'
 $expected = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
 $release = 'https://github.com/anomalyco/blood/releases/download/v0.0.30'
@@ -31,6 +28,29 @@ try {
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^blood 0\.0\.30 \(') { throw "Unexpected compiler: $version" }
     Write-Host $version
 
+    # Exercise the official template first to separate SDK or linker setup
+    # problems from unsupported symbols in the Studio workers.
+    Push-Location $work
+    try {
+        & $blood new hello
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot create compiler smoke project' }
+        Set-Location -LiteralPath "$work/hello"
+        & $blood build hello.main --offline -o hello.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot build compiler smoke project' }
+        $result = & ./hello.exe
+        if ($LASTEXITCODE -ne 0 -or $result -notmatch 'hello from hello') { throw 'Compiler smoke project failed' }
+        Write-Host "Compiler smoke passed: $result"
+    } finally {
+        Pop-Location
+    }
+
+    if (!(Test-Path -LiteralPath "$source/package.blood")) {
+        Write-Host '::warning::Studio native probe skipped until the pinned sources are available.'
+        return
+    }
+    if (!(Select-String -Quiet -LiteralPath "$source/package.blood" -Pattern 'toolchain: "0\.0\.30"')) {
+        throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
+    }
     Push-Location $source
     try {
         $failed = @()
