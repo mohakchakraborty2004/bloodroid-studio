@@ -393,6 +393,7 @@ test('optimized shrinking keeps the app resource IDs used by live code in APK an
     assert.doesNotMatch(table, /string\/unused_text[^\n]*\n\s+\(\) "never shown"/)
     fs.writeFileSync(path.join(home, 'classes.dex'), run('unzip', '-p', result.apk, bundle ? 'base/dex/classes.dex' : 'classes.dex'))
     const code = run('dexdump', '-d', 'classes.dex').toString()
-    assert.match(code, new RegExp('const v[0-9]+, [^\\n]*' + live[1]))
+    const reference = new RegExp('const v[0-9]+, [^\\n]*#' + live[1].slice(2) + '\\b')
+    assert.ok(reference.test(code), 'missing DEX constant for ' + live[1] + ' in ' + result.apk)
   }
 })
