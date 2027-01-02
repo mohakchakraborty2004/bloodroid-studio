@@ -1,0 +1,72 @@
+namespace bs.forge_r8
+
+test "only plain plugin releases choose an R8" {
+    assert release_version("8.7.3") && release_version("9.0.0-rc01")
+    assert !release_version("8.7") && !release_version("+") && !release_version("v8.7.3") && !release_version("8.7.3 ")
+    assert major("9.3.2") == 9 && major("10.0") == 10 && major("x") == 0
+    assert number("1050") == 1050 && number("12a") == 0 && number("") == 0
+}
+
+test "the heap follows the size of the code within what is free" {
+    // A small app, the largest, and a computer with little memory.
+    assert heap(3 * 1048576, 0, 8000, true, false) == 512
+    assert heap(30 * 1048576, 0, 8000, true, false) == 894
+    assert heap(90 * 1048576, 0, 8000, true, false) == 1000
+    assert heap(90 * 1048576, 0, 1300, true, false) == 1000
+    assert heap(90 * 1048576, 0, 1200, true, false) == 944
+    assert heap(90 * 1048576, 0, 600, true, false) == 512
+    assert heap(90 * 1048576, 1500, 600, true, false) == 1500
+    assert heap(90 * 1048576, 100, 8000, true, false) == 1000
+}
+
+test "large bundles get headroom without changing small builds or explicit heaps" {
+    assert heap(3 * 1048576, 0, 8000, true, true) == 512
+    assert heap(30 * 1048576, 0, 8000, true, true) == 894
+    assert heap(50 * 1048576, 0, 8000, true, true) == 1088
+    assert heap(50 * 1048576, 0, 1300, true, true) == 1044
+    assert heap(50 * 1048576, 0, 128, true, true) == 512
+    assert heap(50 * 1048576, 1500, 8000, true, true) == 1500
+}
+
+test "very large minified builds avoid a failed first pass within available memory" {
+    let bytes: u64 = 96 * 1048576
+    assert heap(bytes, 0, 8000, true, false) == AUTO_LIMIT
+    assert heap(bytes, 0, 8000, true, true) == AUTO_LIMIT
+    assert heap(bytes, 0, 1300, true, false) == 1044
+    assert heap(bytes, 0, 8000, false, true) == 1000
+    assert heap(bytes, 900, 8000, true, true) == 900
+}
+
+test "automatic heap retries stop within the Studio budget" {
+    assert more(894, 8000) is .Some(1117)
+    assert more(1000, 8000) is .Some(1120)
+    assert more(1088, 1376) is .Some(1120)
+    assert more(1088, 1375) is .None
+    assert more(1120, 8000) is .None
+    assert more(1200, 8000) is .None
+}
+
+test "the JVM of a release tool stays small beside its heap" {
+    let a = java(1200, "/r8.jar", "ForgeShrink")
+    assert a[3] == "-Xmx1200m" && a[6] == "-XX:MaxNewSize=96m" && a[12] == "/r8.jar" && a[13] == "ForgeShrink" && a.len() == 14
+    assert java(1088, "x", "y")[6] == "-XX:MaxNewSize=96m"
+    assert java(AUTO_LIMIT, "x", "y")[6] == "-XX:MaxNewSize=32m"
+    assert java(512, "x", "y")[6] == "-XX:MaxNewSize=85m"
+}
+
+test "outputs are where Gradle writes them" {
+    assert output("app", "release", "", false, true) == "build/outputs/apk/release/app-release.apk"
+    assert output("app", "release", "", false, false) == "build/outputs/apk/release/app-release-unsigned.apk"
+    assert output("app", "release", "paid play", false, true) == "build/outputs/apk/paidPlay/release/app-paid-play-release.apk"
+    assert output("app", "release", "paid play", true, true) == "build/outputs/bundle/paidPlayRelease/app-paid-play-release.aab"
+    assert output("app", "staging", "", true, false) == "build/outputs/bundle/staging/app-staging.aab"
+}
+
+test "aapt2 writes keep rules unless R8 reads the resources itself" {
+    assert aapt_rules(false, false, "8.7.3", "") == ""
+    assert aapt_rules(true, false, "9.0.1", "") == "--no-proguard-location-reference --proguard-minimal-keep-rules"
+    assert aapt_rules(true, true, "9.0.1", "") == ""
+    assert aapt_rules(true, true, "9.0.1", "android.r8.optimizedResourceShrinking=false\nandroid.useMinimalKeepRules=false") == "--no-proguard-location-reference"
+    assert aapt_rules(true, true, "8.7.3", "android.useConditionalKeepRules=true") == "--no-proguard-location-reference --proguard-conditional-keep-rules --proguard-minimal-keep-rules"
+    assert traced(true, "8.7.3", "android.r8.optimizedResourceShrinking=true")
+}

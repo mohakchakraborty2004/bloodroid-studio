@@ -80,9 +80,6 @@ struct Android {
     tools: str = ""
     adb: str = ""
     emulator: str = ""
-    platform35: str = ""
-    tools34: str = ""
-    gradle_sdk: str = ""
 }
 
 fn on_path(name: str) -> bool needs { bs.sys.Host } { !empty(bs.sys.which(name)) }
@@ -106,13 +103,6 @@ fn android() -> Android needs { bs.sys.Host } {
         if !absolute(root) || !bs.sys.is_dir(root) { continue }
         find(mut a.adb, bs.sys.join(root, "platform-tools/adb"))
         find(mut a.emulator, bs.sys.join(root, "emulator/emulator"))
-        let platform = bs.sys.join(root, "platforms/android-35")
-        let build = bs.sys.join(root, "build-tools/34.0.0")
-        let has_platform = agp_platform(platform)
-        let has_tools = agp_tools(build)
-        if has_platform && has_tools && empty(a.gradle_sdk) { a.gradle_sdk = root.clone() }
-        if has_platform && empty(a.platform35) { a.platform35 = platform }
-        if has_tools && empty(a.tools34) { a.tools34 = build }
         let platforms = bs.sys.join(root, "platforms")
         for name in bs.sys.list(platforms) {
             let version = decimal(name, 8)
@@ -247,37 +237,17 @@ fn kotlin_classpath() -> str needs { bs.sys.Host } {
     cp
 }
 
-fn gradle_package() -> Package {
-    Package {
-        url: "https://services.gradle.org/distributions/gradle-8.9-bin.zip", name: "Gradle 8.9", limit: 136114148,
-        digest: "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab",
-    }
-}
-
-fn gradle_dist() -> str needs { bs.sys.Host } {
-    if !bs.sys.is_file(data("gradle-8.9/.verified-${gradle_package().digest}")) || !bs.sys.is_file(data("gradle-8.9/lib/gradle-launcher-8.9.jar")) { return "" }
-    bs.sys.which(data("gradle-8.9/bin/gradle"))
-}
-
-fn gradle_path(a: Android, java: str) -> str needs { bs.sys.Host } {
-    if empty(java) || empty(a.gradle_sdk) || (!bs.sys.is_file(data("gradle-home/.gradle-8.9-ready")) && !bs.sys.is_file(data("gradle-home/.agp-8.7.3-ready"))) { return "" }
-    gradle_dist()
-}
-
 // Names and values: what the router gives every build worker.
 fn variables(a: Android, java: str, cp: str) -> Vec<(str, str)> needs { bs.sys.Host } {
-    let gradle = gradle_path(a, java)
-    let sdk: view str = if empty(gradle) { a.sdk } else { a.gradle_sdk }
     let list: Vec<(str, str)> = [
-        ("JAVA_HOME", "$java"), ("ANDROID_HOME", "$sdk"), ("ANDROID_SDK_ROOT", "$sdk"), ("BS_ANDROID_JAR", a.jar.clone()),
-        ("BS_ADB", a.adb.clone()), ("BS_EMULATOR", a.emulator.clone()), ("BS_GRADLE", gradle.clone()),
+        ("JAVA_HOME", "$java"), ("ANDROID_HOME", a.sdk.clone()), ("ANDROID_SDK_ROOT", a.sdk.clone()), ("BS_ANDROID_JAR", a.jar.clone()),
+        ("BS_ADB", a.adb.clone()), ("BS_EMULATOR", a.emulator.clone()),
     ]
     if !empty(cp) { list.append_move([("BS_KOTLIN_CP", "$cp"), ("BS_KOTLIN_STDLIB", installed(KOTLIN_JARS[STDLIB])), ("BS_R8", installed(KOTLIN_JARS[R8]))]) }
     let path = a.tools.clone()
     if !empty(java) { append(mut path, ":", bs.sys.join(java, "bin")) }
-    for program in [a.adb.clone(), a.emulator.clone(), gradle.clone()] { if !empty(program) { append(mut path, ":", bs.sys.parent(program)) } }
+    for program in [a.adb.clone(), a.emulator.clone()] { if !empty(program) { append(mut path, ":", bs.sys.parent(program)) } }
     append(mut path, ":", bs.sys.env("PATH"))
-    if !empty(gradle) { list.push(("GRADLE_USER_HOME", data("gradle-home"))) }
     list.push(("PATH", path))
     list
 }
@@ -290,24 +260,20 @@ fn environment(a: Android, java: str, cp: str) -> str needs { bs.sys.Host } {
     "{$result}"
 }
 
-// What a component still needs besides the parts it can reuse. Gradle needs
-// exactly Platform 35 and Build Tools 34, the built-in builder any version.
-struct Missing { platform: bool, tools: bool, kotlin: bool, incremental: bool, processors: bool, gradle: bool }
+struct Missing { platform: bool, tools: bool, kotlin: bool, incremental: bool, processors: bool }
 
 fn missing(component: str, a: Android, cp: str) -> Missing needs { bs.sys.Host } {
-    let gradle = component == "gradle"
     let kotlin = component == "kotlin" || component == "processors"
     Missing {
-        platform: empty(if gradle { a.platform35 } else { a.jar }), tools: empty(if gradle { a.tools34 } else { a.tools }),
+        platform: empty(a.jar), tools: empty(a.tools),
         kotlin: kotlin && empty(cp), incremental: kotlin && !empty(cp) && !kotlin_incremental(),
-        processors: component == "processors" && !processors_ready(), gradle: gradle && empty(gradle_dist()),
+        processors: component == "processors" && !processors_ready(),
     }
 }
 
 fn requires_terms(component: str, a: Android) -> bool {
     match component {
-        "adb" => true
-        "gradle" => empty(a.platform35) || empty(a.tools34)
+        "adb" | "native" => true
         "java" | "kotlin" | "processors" => empty(a.jar) || empty(a.tools)
         _ => false
     }
@@ -321,7 +287,6 @@ fn plan(m: Missing, java: str) -> str {
     if m.kotlin { append(mut items, ", ", "Kotlin 2.1.21 and D8 8.7.18") }
     if m.incremental { append(mut items, ", ", "Kotlin incremental build tools and compiler plugins") }
     if m.processors { append(mut items, ", ", "KSP 2.0.2 and kapt") }
-    if m.gradle { append(mut items, ", ", "Gradle 8.9") }
     items
 }
 
@@ -333,7 +298,6 @@ fn estimate(m: Missing, java: str) -> i32 needs { std.sys.Env } {
     if m.kotlin { mb += 84 }
     if m.incremental { mb += 3 }
     if m.processors { mb += 66 }
-    if m.gradle { mb += 137 }
     mb
 }
 
@@ -354,9 +318,10 @@ fn guest_running() -> bool needs { bs.sys.Host } {
 
 fn status(a: Android, java: str, cp: str) -> str needs { bs.sys.Host } {
     let ready = !empty(java) && !empty(a.jar) && !empty(a.tools)
-    let gradle = gradle_path(a, java)
     let kotlin = if empty(cp) { "missing or damaged" } else if kotlin_incremental() { kotlin_dir() } else { "${kotlin_dir()} (install again for faster rebuilds)" }
-    let details = "JDK: ${or_else(java, "missing")}\nAndroid platform: ${or_else(a.jar, "missing")}\nBuild Tools: ${or_else(a.tools, "missing")}\nADB: ${or_else(a.adb, "missing")}\nKotlin: $kotlin\nGradle: ${or_else(gradle, "optional")}"
+    let requested = bs.ndk_setup.requested()
+    let absent = bs.ndk_setup.missing(requested)
+    let details = "JDK: ${or_else(java, "missing")}\nAndroid platform: ${or_else(a.jar, "missing")}\nBuild Tools: ${or_else(a.tools, "missing")}\nADB: ${or_else(a.adb, "missing")}\nKotlin: $kotlin\nNative code: ${bs.ndk_setup.plan(requested)}"
     let guest = false
     let guest_info = "Virtual device not installed."
     let runner = !mac() && on_path("qemu-system-x86_64") && on_path(binary("runner"))
@@ -367,12 +332,14 @@ fn status(a: Android, java: str, cp: str) -> str needs { bs.sys.Host } {
     }
     let m = missing("processors", a, cp)
     let out = "{\"java\":$ready,\"kotlin\":${ready && !empty(cp)},\"processors\":${ready && !empty(cp) && processors_ready()}"
+    out.push(",\"native\":${absent.is_empty()},\"nativeNeedsSDK\":${!absent.is_empty()}")
+    out.push(",\"nativePlan\":${bs.json.quote(bs.ndk_setup.plan(absent))},\"nativeMB\":${bs.ndk_setup.mb(absent)}")
     out.push(",\"processorsPlan\":${bs.json.quote(plan(m, java))},\"processorsNeedsSDK\":${requires_terms("processors", a)},\"processorsMB\":${estimate(m, java)}")
-    out.push(",\"adb\":${!empty(a.adb)},\"gradle\":${!empty(gradle)},\"guest\":$guest,\"runnerAvailable\":$runner")
+    out.push(",\"adb\":${!empty(a.adb)},\"guest\":$guest,\"runnerAvailable\":$runner")
     out.push(",\"guestDetails\":${bs.json.quote(guest_info)},\"details\":${bs.json.quote(details)}")
-    for name in ["java", "kotlin", "gradle"] { out.push(",\"${name}Plan\":${bs.json.quote(plan(missing(name, a, cp), java))}") }
-    for name in ["java", "kotlin", "gradle"] { out.push(",\"${name}NeedsSDK\":${requires_terms(name, a)}") }
-    for name in ["java", "kotlin", "gradle"] { out.push(",\"${name}MB\":${estimate(missing(name, a, cp), java)}") }
+    for name in ["java", "kotlin"] { out.push(",\"${name}Plan\":${bs.json.quote(plan(missing(name, a, cp), java))}") }
+    for name in ["java", "kotlin"] { out.push(",\"${name}NeedsSDK\":${requires_terms(name, a)}") }
+    for name in ["java", "kotlin"] { out.push(",\"${name}MB\":${estimate(missing(name, a, cp), java)}") }
     out.push("}")
     out
 }
@@ -541,43 +508,66 @@ fn install_processors() -> bool needs { bs.sys.Host } {
     managed_parent(ksp_dir()) && managed_parent(kotlin_dir()) && install_jars(PROCESSOR_JARS)
 }
 
-// Gradle needs a single SDK root. Link split existing components into our
-// own root without updating, moving, or recording consent in an external SDK.
-fn reuse(path: str, target: str) -> bool needs { Host } {
-    if path == target { return true }
-    report("Reusing $path")
-    let link = stage("existing")
-    let linked = try { std.os.symlink(path, link)?; true } catch { std.os.Errno { .. } => false }
-    linked && publish(link, target)
-}
-
-fn install_android(a: Android, gradle: bool) -> bool needs { Host } {
-    if gradle && !empty(a.gradle_sdk) { return true }
+fn install_android(a: Android) -> bool needs { Host } {
     let platform = data("android-sdk/platforms/android-35")
     let build = data("android-sdk/build-tools/34.0.0")
-    if gradle && !empty(a.platform35) {
-        if !reuse(a.platform35, platform) { return false }
-    } else if gradle || empty(a.jar) {
+    if empty(a.jar) {
         let fresh = stage("android-35")
         if !extract(platform_package()) || !agp_platform(fresh) || !publish(fresh, platform) { return false }
     }
-    if gradle && !empty(a.tools34) { return reuse(a.tools34, build) }
-    if !gradle && !empty(a.tools) { return true }
+    if !empty(a.tools) { return true }
     let fresh = stage("android-14")
     extract(build_package()) && agp_tools(fresh) && publish(fresh, build)
 }
 
-fn install_gradle(java: str) -> bool needs { Host } {
-    let pkg = gradle_package()
-    let fresh = empty(gradle_dist())
-    let dir = if fresh { stage("gradle-8.9") } else { data("gradle-8.9") }
-    if fresh && !extract(pkg) { return false }
-    let cache = data("gradle-home")
-    if !managed_parent(cache) || !bs.sys.setenv("GRADLE_USER_HOME", cache) || !bs.sys.setenv("JAVA_HOME", java) { return false }
-    let launcher: Vec<str> = [bs.sys.join(java, "bin/java"), "-classpath", "$dir/lib/gradle-launcher-8.9.jar", "org.gradle.launcher.GradleMain", "--version"]
-    if !run_step(launcher, 60000) || !executable(dir, "bin/gradle") { return false }
-    if fresh && (!bs.sys.create("$dir/.verified-${pkg.digest}", "") || !publish(dir, data("gradle-8.9"))) { return false }
-    bs.sys.atomic(data("gradle-home/.gradle-8.9-ready"), "8.9")
+// Google publishes SHA-1 in its SDK index. For known archives also check
+// the independently recorded SHA-256 before extracting anything.
+fn matches(path: str, archive: bs.ndk_setup.Archive) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = if bs.sys.mac() { ["/usr/bin/shasum", "-a", "1"] } else { ["/usr/bin/sha1sum"] }
+    args.push(path.clone())
+    let r = bs.sys.run(args, "", "", 180000, 8192)
+    let pin = bs.ndk_setup.pin(archive.file)
+    r.code == 0 && r.out.starts_with("${archive.sha1} ") && (pin.is_empty() || verified(path, pin))
+}
+
+fn install_native() -> bool needs { Host } {
+    let list = bs.ndk_setup.missing(bs.ndk_setup.requested())
+    if list.is_empty() { return true }
+    let index = bs.terms.index()
+    if index.is_empty() { report("Google's package index could not be verified. Check the connection and retry."); return false }
+    for pkg in list {
+        let tool = if pkg.ndk { "ndk" } else { "cmake" }
+        let version = if pkg.ndk { pkg.version.clone() } else { bs.ndk_tools.least_cmake(pkg.version) }
+        if !bs.ndk_tools.version_ok(version) { report("Invalid $tool version"); return false }
+        let .Some(a) = bs.ndk_setup.archive(index, "$tool;$version", bs.sys.mac()) else {
+            report("Google offers no stable package $tool;$version for this system. Change the version in the build file.")
+            return false
+        }
+        let output = stage("partial")
+        if bs.sys.exists(output) && !bs.sys.remove(output) { return false }
+        report("Downloading ${a.file}")
+        let args: Vec<str> = [
+            "/usr/bin/curl", "-q", "--proto", "=https", "--fail", "--silent", "--show-error",
+            "--retry", "3", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "120",
+            "--max-filesize", a.size.clone(), "--output", output.clone(), "https://dl.google.com/android/repository/${a.file}"
+        ]
+        if !run_step(args, 14400000) { return false }
+        if !matches(output, a) { report("Checksum mismatch. Discarded ${a.file}"); return false }
+        report("Verified. Extracting ${a.file}")
+        let dir = stage("$tool-$version")
+        if !bs.sys.mkdirs(dir) || !run_step(["/usr/bin/unzip", "-q", "-o", output.clone(), "-d", dir.clone()], 1800000) || !bs.sys.remove(output) { return false }
+        let source = dir.clone()
+        if pkg.ndk {
+            let inside = bs.sys.list(dir)
+            if inside.len() != 1 { report("Unexpected NDK archive."); return false }
+            source = bs.sys.join(dir, inside[0])
+        }
+        let marker = if pkg.ndk { "build/cmake/android.toolchain.cmake" } else { "bin/cmake" }
+        if !bs.sys.is_file(bs.sys.join(source, marker)) { report("Incomplete archive ${a.file}"); return false }
+        let target = data("android-sdk/$tool/$version")
+        if !publish(source, target) { report("Cannot install into $target"); return false }
+    }
+    bs.ndk_setup.missing(list).is_empty()
 }
 
 fn provision_guest() -> bool needs { bs.sys.Host } {
@@ -593,7 +583,7 @@ fn provision_guest() -> bool needs { bs.sys.Host } {
 
 fn supported(key: str) -> bool needs { std.sys.Env } {
     match key {
-        "java" | "kotlin" | "processors" | "adb" | "gradle" => true
+        "java" | "kotlin" | "processors" | "adb" | "native" => true
         _ => key == "guest" && !mac()
     }
 }
@@ -606,13 +596,14 @@ fn install(key: str, reviewed: bool) -> bool needs { Host } {
         return false
     }
     if key == "adb" { return install_adb() }
+    if key == "native" { return install_native() }
     if empty(jdk()) && !install_jdk() { return false }
     let java = jdk()
     if empty(java) {
         report("JDK 17 could not be located after installation.")
         return false
     }
-    if !install_android(a, key == "gradle") { return false }
+    if !install_android(a) { return false }
     let ready = android()
     if empty(ready.jar) || empty(ready.tools) {
         report("Android platform or Build Tools are incomplete.")
@@ -621,7 +612,6 @@ fn install(key: str, reviewed: bool) -> bool needs { Host } {
     match key {
         "kotlin" => install_kotlin()
         "processors" => install_kotlin() && install_processors()
-        "gradle" => !empty(ready.gradle_sdk) && install_gradle(java)
         _ => true
     }
 }
@@ -653,7 +643,7 @@ fn worker() -> bool needs { Host } {
     if lock < 0 { report("Another window is setting up tools. Retry when it finishes.") } else {
         if prepare_stage() {
             ok = install(key, reviewed)
-            if ok && key != "guest" && key != "adb" { prepare_compiler() }
+            if ok && key != "guest" && key != "adb" && key != "native" { prepare_compiler() }
             clear_stage()
         } else { report("The private staging folder is unavailable.") }
         bs.sys.unlock(lock)
@@ -730,7 +720,7 @@ fn dispatch(op: str, req: str) -> str needs { Host } {
     if op == "progress" { return progress() }
     if op == "license" {
         if !bs.json.boolval(req, "network") { return bs.json.error("Confirm network access first.") }
-        return bs.terms.review(or_else(bs.json.get(req, "component"), "gradle"))
+        return bs.terms.review(bs.json.get(req, "component"))
     }
     if op == "install" || op == "cancel" || op == "close" {
         let lock = bs.sys.lock(session("tools.lock"), true, true)

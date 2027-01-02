@@ -1,0 +1,419 @@
+// Tasks of a project's own build logic that write sources or resources.
+//
+// Such a task is plain Kotlin: a class with a few inputs, an output folder and
+// one method. Studio takes that class and the declarations it uses out of the
+// build logic, compiles them against the small part of the Gradle task API
+// below and runs the method once, in a JVM that ends with it. Anything the
+// class uses beyond that API does not compile, and the build says so.
+namespace bs.forge_task
+
+struct Source { path: str, text: str, pkg: str, imports: Vec<str>, first: u64, last: u64 }
+struct Part { file: u64, name: str, from: u64, to: u64, start: u64, end: u64, used: bool }
+
+pub struct Slice {
+    pub error: str
+    // Kotlin files as path and text, without the API and the entry point.
+    pub names: Vec<str>, pub texts: Vec<str>
+    pub entry: str
+    // Whether the code uses libraries, and the serialization compiler plugin.
+    pub external: bool, pub serial: bool
+}
+
+fn find(s: str, at: u64, needle: str) -> u64 { bs.text.find(s, at, needle) }
+fn byte(s: str, i: u64) -> i32 { bs.gradle_syntax.byte(s, i) }
+
+fn has(list: [str], s: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == s { return true }
+    }
+    false
+}
+
+fn add(mut list: Vec<str>, s: str) { if !has(list, s) { list.push(s.clone()) } }
+
+fn token(s: str, t: bs.gradle_syntax.Tok) -> str { bs.text.sub(s, t.start, t.end) }
+
+fn is(s: str, toks: [bs.gradle_syntax.Tok], i: u64, want: str) -> bool {
+    i < toks.len() && toks[i].kind != 2 && toks[i].kind != 7 && token(s, toks[i]) == want
+}
+
+fn is_name(toks: [bs.gradle_syntax.Tok], i: u64) -> bool { i < toks.len() && toks[i].kind == 1 }
+
+// 1 for an opening bracket, -1 for a closing one.
+fn nests(s: str, t: bs.gradle_syntax.Tok) -> i32 {
+    if t.kind == 1 || t.kind == 2 || t.kind == 3 || t.kind == 5 || t.kind == 7 { return 0 }
+    let c = byte(s, t.start)
+    if c == 40 || c == 91 || c == 123 { return 1 }
+    if c == 41 || c == 93 || c == 125 { return -1 }
+    0
+}
+
+fn letter(c: i32) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+
+// The last part of a dotted name.
+fn tail(name: str) -> str {
+    let i = name.len()
+    while i > 0 && byte(name, i - 1) != 46 { i -= 1 }
+    bs.text.sub(name, i, name.len())
+}
+
+fn owner(name: str) -> str {
+    let t = tail(name).len()
+    if t >= name.len() { "" } else { bs.text.sub(name, 0, name.len() - t - 1) }
+}
+
+// The name a declaration introduces: `fun <T> List<T>.size2(` gives size2.
+fn named(s: str, toks: [bs.gradle_syntax.Tok], keyword: u64, to: u64) -> str {
+    let word = token(s, toks[keyword])
+    let i = keyword + 1
+    if word == "class" || word == "interface" || word == "object" || word == "typealias" {
+        return if is_name(toks, i) { token(s, toks[i]) } else { "" }
+    }
+    let angle: i32 = 0
+    let out = ""
+    while i < to {
+        if angle == 0 && (is(s, toks, i, "(") || is(s, toks, i, ":") || is(s, toks, i, "=") || is(s, toks, i, "by") || toks[i].kind == 5) { break }
+        if is(s, toks, i, "<") { angle += 1 }
+        if is(s, toks, i, ">") { angle -= 1 }
+        if angle == 0 && is_name(toks, i) { out = token(s, toks[i]) }
+        i += 1
+    }
+    out
+}
+
+fn declares(word: str) -> bool {
+    word == "class" || word == "interface" || word == "object" || word == "fun" ||
+    word == "val" || word == "var" || word == "typealias"
+}
+
+// Splits a file into its top-level declarations. In formatted Kotlin each one
+// starts in the first column, and what continues it starts with a bracket.
+fn divide(path: str, file: u64, mut toks: Vec<bs.gradle_syntax.Tok>, mut parts: Vec<Part>) -> Source needs { bs.sys.Host } {
+    let text = bs.sys.read(path, 2097152)
+    let out = Source { path: path.clone(), text: text.clone(), pkg: "", imports: [], first: parts.len(), last: 0 }
+    let base = toks.len()
+    bs.gradle_syntax.lex(text, mut toks)
+    let depth: i32 = 0
+    let i = base
+    let from = base
+    let name = ""
+    let header = true
+    let complete = true
+    while true {
+        let over = i >= toks.len()
+        let starts = !over && depth == 0 && (toks[i].start == 0 || byte(text, toks[i].start - 1) == 10) &&
+            toks[i].kind != 5 && (toks[i].kind == 1 || is(text, toks, i, "@"))
+        if over || (starts && complete) {
+            if !header && i > from && !name.is_empty() {
+                parts.push(Part { file: file, name: name, from: from, to: i, start: toks[from].start, end: if over { text.len() } else { toks[i].start }, used: false })
+            }
+            if over { break }
+            from = i
+            name = ""
+            header = false
+            complete = false
+            if is(text, toks, i, "package") || is(text, toks, i, "import") {
+                let stop = find(text, toks[i].start, "\n")
+                let line = bs.sys.slice(text, toks[i].end, stop)
+                let note = find(line, 0, "//")
+                let what = bs.text.trim(bs.sys.slice(line, 0, note))
+                if is(text, toks, i, "package") { out.pkg = what } else { out.imports.push(what) }
+                header = true
+                complete = true
+            }
+            if is(text, toks, i, "@") && is(text, toks, i + 1, "file") { header = true; complete = true }
+        }
+        if !complete && depth == 0 && toks[i].kind == 1 && declares(token(text, toks[i])) {
+            name = named(text, toks, i, toks.len())
+            complete = true
+        }
+        depth += nests(text, toks[i])
+        i += 1
+    }
+    out.last = parts.len()
+    out
+}
+
+// Every name a declaration mentions, also in the templates of its strings.
+fn words(s: str, toks: [bs.gradle_syntax.Tok], from: u64, to: u64, mut out: Vec<str>) {
+    for i in from..to {
+        if toks[i].kind == 1 { add(mut out, token(s, toks[i])) }
+        if toks[i].kind == 7 {
+            let k = toks[i].start
+            while k < toks[i].end {
+                if letter(byte(s, k)) {
+                    let at = k
+                    while k < toks[i].end && (letter(byte(s, k)) || (byte(s, k) >= 48 && byte(s, k) <= 57)) { k += 1 }
+                    add(mut out, bs.text.sub(s, at, k))
+                } else { k += 1 }
+            }
+        }
+    }
+}
+
+// What an import names, and how the file calls it.
+fn target(import: str) -> str { let at = find(import, 0, " as "); bs.text.trim(bs.sys.slice(import, 0, at)) }
+fn alias(import: str) -> str {
+    let at = find(import, 0, " as ")
+    if at < import.len() { bs.text.trim(bs.sys.slice(import, at + 4, import.len())) } else { tail(import) }
+}
+
+// Whether the code of `user` can mean the declaration `p` by its plain name.
+fn sees(user: Source, home: Source, name: str) -> bool {
+    if user.pkg == home.pkg { return true }
+    for i in 0..user.imports.len() {
+        let t = target(user.imports[i])
+        if owner(t) == home.pkg && (tail(t) == "*" || tail(t) == name) { return true }
+        // A member or companion imported from the declaration.
+        if owner(owner(t)) == home.pkg && tail(owner(t)) == name { return true }
+    }
+    false
+}
+
+fn blank(error: str) -> Slice {
+    Slice { error: error.clone(), names: [], texts: [], entry: "", external: false, serial: false }
+}
+
+// The folder that holds the packages of a source file of the build logic.
+pub fn source_root(file: str) -> str {
+    let at = find(file, 0, "/src/main/kotlin/")
+    if at < file.len() { return bs.text.sub(file, 0, at + 16) }
+    at = find(file, 0, "/src/main/java/")
+    if at < file.len() { return bs.text.sub(file, 0, at + 14) }
+    ""
+}
+
+// How the entry point reads the value of a property of this type.
+fn reader(kind: str) -> str {
+    if kind == "Property<String>" { return "text" }
+    if kind == "Property<Boolean>" { return "flag" }
+    if kind == "Property<Int>" { return "int" }
+    if kind == "Property<Long>" { return "long" }
+    if kind == "RegularFileProperty" { return "file" }
+    if kind == "DirectoryProperty" { return "directory" }
+    ""
+}
+
+// A class that fills in what Gradle would: the abstract properties and the
+// services the constructor asks for. Returns "\x01" and an error when it cannot.
+fn entry(s: str, toks: [bs.gradle_syntax.Tok], p: Part, pkg: str) -> str {
+    let body = ""
+    let given = ""
+    let action = ""
+    let depth: i32 = 0
+    let opened = false
+    for i in p.from..p.to {
+        let step = nests(s, toks[i])
+        if step > 0 && depth == 0 && is(s, toks, i, "{") { opened = true }
+        depth += step
+        if !opened && depth == 1 && is(s, toks, i, ":") {
+            let service = if is_name(toks, i + 1) { token(s, toks[i + 1]) } else { "" }
+            if service != "ProviderFactory" { return "\u{1}it asks Gradle for $service, which needs Gradle" }
+            given.push(if !given.is_empty() { ", " } else { "" })
+            given.push("org.gradle.api.provider.ProviderFactory()")
+        }
+        if opened && depth == 1 && is(s, toks, i, "abstract") && is(s, toks, i + 1, "val") && is_name(toks, i + 2) && is(s, toks, i + 3, ":") {
+            let name = token(s, toks[i + 2])
+            let k = i + 4
+            let kind = ""
+            while k < p.to && toks[k].kind != 5 && !is(s, toks, k, "}") { kind.push(token(s, toks[k])); k += 1 }
+            let how = reader(kind)
+            if how.is_empty() { return "\u{1}its property $name is a $kind, which needs Gradle" }
+            body.push("    override val $name: $kind = org.gradle.api.Given.")
+            body.push("${how}(${bs.json.quote(name)})\n")
+        }
+        if opened && depth == 1 && is(s, toks, i, "@") && is(s, toks, i + 1, "TaskAction") {
+            let k = i + 2
+            while k < p.to && !is(s, toks, k, "fun") { k += 1 }
+            if !action.is_empty() { return "\u{1}it has several task actions, which needs Gradle" }
+            if is_name(toks, k + 1) { action = token(s, toks[k + 1]) }
+        }
+    }
+    if action.is_empty() { return "\u{1}it has no task action" }
+    let out = ""
+    if !pkg.is_empty() { out.push("package $pkg\n\n") }
+    out.push("import org.gradle.api.file.*\nimport org.gradle.api.provider.*\n\n")
+    out.push("internal class BloodroidRun : ${p.name}($given) {\n")
+    out.push(body)
+    out.push("}\n\nfun main(args: Array<String>) {\n    org.gradle.api.Given.read(args)\n")
+    out.push("    BloodroidRun().${action}()\n}\n")
+    out
+}
+
+fn ours(import: str) -> bool {
+    import.starts_with("java.") || import.starts_with("javax.inject.") || import.starts_with("org.gradle.") ||
+    (import.starts_with("kotlin.") && !import.starts_with("kotlinx."))
+}
+
+// Takes the task class and everything it uses out of the build logic.
+pub fn slice(root: str, file: str, task: str) -> Slice needs { bs.sys.Host } {
+    let base = source_root(file)
+    if base.is_empty() { return blank("its source file is not in a src/main/kotlin folder") }
+    let paths: Vec<str> = []
+    if !bs.apk.gather(bs.sys.join(root, base), ".kt", mut paths, 0) { return blank("the build logic has an unsupported path") }
+    let files: Vec<Source> = []
+    let lists: Vec<Vec<bs.gradle_syntax.Tok>> = []
+    let parts: Vec<Part> = []
+    let first = parts.len()
+    let found = false
+    let i: u64 = 0
+    while i < paths.len() {
+        let toks: Vec<bs.gradle_syntax.Tok> = []
+        files.push(divide(paths[i], i, mut toks, mut parts))
+        lists.push(toks)
+        if paths[i] == bs.sys.join(root, file) {
+            let k = files[i].first
+            while k < files[i].last {
+                if parts[k].name == task { first = k; found = true }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    if !found { return blank("its class was not found in the build logic") }
+    let made = entry(files[parts[first].file].text, lists[parts[first].file], parts[first], files[parts[first].file].pkg)
+    if made.starts_with("\u{1}") { return blank(bs.text.sub(made, 1, made.len())) }
+    let queue: Vec<u64> = []
+    queue.push(first)
+    parts[first].used = true
+    i = 0
+    while i < queue.len() {
+        let at = parts[queue[i]].file
+        let seen: Vec<str> = []
+        words(files[at].text, lists[at], parts[queue[i]].from, parts[queue[i]].to, mut seen)
+        for k in 0..parts.len() {
+            if !parts[k].used && (has(seen, parts[k].name) || aliased(files[at], seen, parts[k].name)) &&
+               (parts[k].file == at || sees(files[at], files[parts[k].file], parts[k].name)) {
+                parts[k].used = true
+                queue.push(k)
+            }
+        }
+        i += 1
+    }
+    let out = blank("")
+    i = 0
+    while i < files.len() {
+        let text = ""
+        let seen: Vec<str> = []
+        let k = files[i].first
+        while k < files[i].last {
+            if parts[k].used {
+                text.push(bs.sys.slice(files[i].text, parts[k].start, parts[k].end))
+                text.push("\n")
+                words(files[i].text, lists[i], parts[k].from, parts[k].to, mut seen)
+            }
+            k += 1
+        }
+        if !text.is_empty() {
+            let head = ""
+            if !files[i].pkg.is_empty() { head.push("package ${files[i].pkg}\n") }
+            k = 0
+            while k < files[i].imports.len() {
+                let name = alias(files[i].imports[k])
+                let silent = has(seen, "by") && (name == "getValue" || name == "setValue")
+                if name == "*" || silent || has(seen, name) {
+                    let whole = target(files[i].imports[k])
+                    head.push("import ${files[i].imports[k]}\n")
+                    if !ours(whole) && !inside(files, whole) { out.external = true }
+                    if whole.starts_with("kotlinx.serialization.") { out.serial = true }
+                }
+                k += 1
+            }
+            out.names.push("$i-Source.kt")
+            out.texts.push("$head\n$text")
+        }
+        i += 1
+    }
+    let pkg = files[parts[first].file].pkg
+    out.entry = if !pkg.is_empty() { "${pkg}.BloodroidMainKt" } else { "BloodroidMainKt" }
+    out.names.push("BloodroidMain.kt")
+    out.texts.push(made)
+    out
+}
+
+fn aliased(f: Source, seen: [str], name: str) -> bool {
+    for i in 0..f.imports.len() {
+        if f.imports[i].contains(" as ") && tail(target(f.imports[i])) == name && has(seen, alias(f.imports[i])) { return true }
+    }
+    false
+}
+
+// Whether a package of the build logic itself declares the import.
+fn inside(files: [Source], import: str) -> bool {
+    for i in 0..files.len() {
+        if !files[i].pkg.is_empty() && import.starts_with("${files[i].pkg}.") { return true }
+    }
+    false
+}
+
+fn annotations() -> str {
+    "package org.gradle.api.tasks\n\nannotation class CacheableTask\nannotation class Input\nannotation class InputFile\nannotation class InputFiles\nannotation class InputDirectory\nannotation class OutputFile\nannotation class OutputDirectory\nannotation class Internal\nannotation class Optional\nannotation class Nested\nannotation class Console\nannotation class LocalState\nannotation class SkipWhenEmpty\nannotation class IgnoreEmptyDirectories\nannotation class TaskAction\nannotation class PathSensitive(val value: PathSensitivity)\nenum class PathSensitivity { ABSOLUTE, RELATIVE, NAME_ONLY, NONE }\n"
+}
+
+fn core() -> str {
+    "package org.gradle.api\n\nimport java.io.File\nimport org.gradle.api.file.DirectoryProperty\nimport org.gradle.api.file.Directory\nimport org.gradle.api.file.RegularFile\nimport org.gradle.api.file.RegularFileProperty\nimport org.gradle.api.provider.Property\n\nopen class GradleException(message: String? = null, cause: Throwable? = null) : RuntimeException(message, cause)\nopen class InvalidUserDataException(message: String? = null, cause: Throwable? = null) : GradleException(message, cause)\n\ninterface Task\n\nabstract class DefaultTask : Task {\n    var group: String? = null\n    var description: String? = null\n    val logger = org.gradle.api.logging.Logger()\n}\n\nobject Given {\n    private val values = HashMap<String, String>()\n    fun read(args: Array<String>) { for (i in args.indices step 2) values[args[i]] = args[i + 1] }\n    private fun <T : Any> put(to: Property<T>, name: String, value: T?) { to.label = name; if (value != null) to.set(value) }\n    fun text(name: String) = Property<String>().also { put(it, name, values[name]) }\n    fun flag(name: String) = Property<Boolean>().also { put(it, name, values[name]?.toBooleanStrict()) }\n    fun int(name: String) = Property<Int>().also { put(it, name, values[name]?.toInt()) }\n    fun long(name: String) = Property<Long>().also { put(it, name, values[name]?.toLong()) }\n    fun file(name: String) = RegularFileProperty().also { put(it, name, values[name]?.let { path -> RegularFile(File(path)) }) }\n    fun directory(name: String) = DirectoryProperty().also { put(it, name, values[name]?.let { path -> Directory(File(path)) }) }\n}\n"
+}
+
+fn providers() -> str {
+    "package org.gradle.api.provider\n\nimport java.io.File\nimport org.gradle.api.file.FileContents\nimport org.gradle.api.file.RegularFile\n\nopen class Provider<T : Any>(private val source: () -> T?) {\n    var label = \"\"\n    open val orNull: T? get() = source()\n    fun get(): T = orNull ?: throw IllegalStateException(\"The task property $$label has no value.\")\n    val isPresent: Boolean get() = orNull != null\n    fun getOrElse(other: T): T = orNull ?: other\n    fun <R : Any> map(change: (T) -> R?): Provider<R> = Provider { orNull?.let(change) }\n    fun <R : Any> flatMap(change: (T) -> Provider<R>): Provider<R> = Provider { orNull?.let(change)?.orNull }\n    fun orElse(other: T): Provider<T> = Provider { orNull ?: other }\n    fun orElse(other: Provider<T>): Provider<T> = Provider { orNull ?: other.orNull }\n}\n\nopen class Property<T : Any> : Provider<T>({ null }) {\n    private var own: Provider<T>? = null\n    private var usual: Provider<T>? = null\n    override val orNull: T? get() = (own ?: usual)?.orNull\n    fun set(value: T?) { own = value?.let { Provider { it } } }\n    fun set(value: Provider<T>) { own = value }\n    fun convention(value: T): Property<T> { usual = Provider { value }; return this }\n    fun convention(value: Provider<T>): Property<T> { usual = value; return this }\n}\n\nclass ProviderFactory {\n    fun <T : Any> provider(value: () -> T?): Provider<T> = Provider(value)\n    fun fileContents(file: RegularFile) = FileContents(Provider { file.asFile })\n    fun fileContents(file: Provider<RegularFile>) = FileContents(Provider<File> { file.orNull?.asFile })\n}\n"
+}
+
+fn locations() -> str {
+    "package org.gradle.api.file\n\nimport java.io.File\nimport org.gradle.api.provider.Property\nimport org.gradle.api.provider.Provider\n\ninterface FileSystemLocation { val asFile: File }\nclass RegularFile(override val asFile: File) : FileSystemLocation { override fun toString() = asFile.path }\nclass Directory(override val asFile: File) : FileSystemLocation {\n    fun file(path: String) = RegularFile(asFile.resolve(path))\n    fun dir(path: String) = Directory(asFile.resolve(path))\n    override fun toString() = asFile.path\n}\nopen class FileSystemLocationProperty<T : FileSystemLocation> : Property<T>() {\n    val asFile: Provider<File> get() = map { it.asFile }\n}\nclass RegularFileProperty : FileSystemLocationProperty<RegularFile>()\nclass DirectoryProperty : FileSystemLocationProperty<Directory>() {\n    fun file(path: String): Provider<RegularFile> = map { it.file(path) }\n    fun dir(path: String): Provider<Directory> = map { it.dir(path) }\n}\nclass FileContents(private val file: Provider<File>) {\n    val asText: Provider<String> get() = file.map { if (it.isFile) it.readText() else null }\n    val asBytes: Provider<ByteArray> get() = file.map { if (it.isFile) it.readBytes() else null }\n}\n"
+}
+
+fn logging() -> str {
+    "package org.gradle.api.logging\n\nclass Logger {\n    private fun say(text: String?) { System.err.println(text) }\n    fun debug(text: String?, vararg more: Any?) {}\n    fun info(text: String?, vararg more: Any?) {}\n    fun lifecycle(text: String?, vararg more: Any?) {}\n    fun quiet(text: String?, vararg more: Any?) {}\n    fun warn(text: String?, vararg more: Any?) = say(text)\n    fun error(text: String?, vararg more: Any?) = say(text)\n}\n"
+}
+
+// The first lines of a tool's output, which name the cause.
+fn brief(out: str) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < 8 && at < out.len() { at = find(out, at, "\n") + 1; n += 1 }
+    bs.sys.slice(out, 0, if at > out.len() { out.len() } else { at })
+}
+
+// Compiles the slice into `work`/classes. Returns "" or an error.
+pub fn build(s: Slice, work: str, kotlinc: str, libraries: str, plugin: str) -> str needs { bs.sys.Host } {
+    bs.apk.cleanup(work)
+    if !bs.sys.mkdirs(bs.sys.join(work, "src")) { return "cannot stage its sources" }
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    names.push("api/Tasks.kt"); texts.push(annotations())
+    names.push("api/Core.kt"); texts.push(core())
+    names.push("api/Providers.kt"); texts.push(providers())
+    names.push("api/Files.kt"); texts.push(locations())
+    names.push("api/Logging.kt"); texts.push(logging())
+    names.push("api/Inject.kt"); texts.push("package javax.inject\n\nannotation class Inject\n")
+    names.push("api/Work.kt"); texts.push("package org.gradle.work\n\nannotation class DisableCachingByDefault(val because: String = \"\")\n")
+    bs.apk.extend(mut names, s.names)
+    bs.apk.extend(mut texts, s.texts)
+    let a = bs.apk.java(kotlinc, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler")
+    bs.apk.extend(mut a, ["-no-stdlib", "-no-reflect", "-nowarn", "-jvm-target", "17", "-classpath", libraries.clone(), "-d", bs.sys.join(work, "classes")])
+    if !plugin.is_empty() { a.push("-Xplugin=$plugin") }
+    for i in 0..names.len() {
+        let to = bs.sys.join(bs.sys.join(work, "src"), names[i])
+        if !bs.sys.mkdirs(bs.sys.parent(to)) || !bs.sys.write(to, texts[i]) { return "cannot stage its sources" }
+        a.push(to)
+    }
+    let done = bs.sys.run(a, work, "", 600000, 1048576)
+    if done.code != 0 { return "it uses more of Gradle than Studio provides:\n${brief("${done.err}${done.out}")}" }
+    ""
+}
+
+// Runs the task. `values` holds its inputs by name.
+pub fn run(s: Slice, work: str, root: str, libraries: str, values: str, output: str, to: str) -> str needs { bs.sys.Host } {
+    bs.apk.cleanup(to)
+    if !bs.sys.mkdirs(to) { return "cannot create its output folder" }
+    let a = bs.apk.java("${bs.sys.join(work, "classes")}:$libraries", s.entry)
+    let names = bs.json.keys(values)
+    for i in 0..names.len() {
+        if names[i] != output { a.push(names[i].clone()); a.push(bs.json.unquote(bs.json.field(values, names[i]))) }
+    }
+    a.push(output.clone())
+    a.push(to.clone())
+    let done = bs.sys.run(a, root, "", 600000, 1048576)
+    if done.code != 0 { return "it failed:\n${brief("${done.err}${done.out}")}" }
+    ""
+}

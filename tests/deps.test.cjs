@@ -64,7 +64,7 @@ function fixture(t) {
 function fallback(result, reason) {
   assert.equal(result.ok, false)
   assert.deepEqual(result.jars, [])
-  assert.match(result.log, /Gradle/)
+  assert.match(result.log, /^Dependencies:/)
   if (reason) assert.match(result.log, reason)
 }
 
@@ -130,7 +130,7 @@ test('rebuilds a deterministic graph on each call and verifies every cached file
   fallback(call(), /unsafe/)
 })
 
-test('POM features resolve natively; Android libraries, invalid XML and mismatched identities require Gradle', t => {
+test('POM features resolve natively; Android libraries, invalid XML and mismatched identities stop the direct build', t => {
   const { declare, put, archive } = fixture(t)
   const contents = archive()
   const a = put('a~1.jar', contents)
@@ -164,13 +164,15 @@ test('POM features resolve natively; Android libraries, invalid XML and mismatch
   fallback(declare('implementation "test:a:1"'), /mismatch/)
   put('a~1.pom', pom('a', '', '2'))
   fallback(declare('implementation "test:a:1"'), /mismatch/)
-  // Module metadata wins over the POM beside it. An Android variant means Gradle.
+  // Module metadata wins over the POM beside it. Android variants need the module graph.
   put('a~1.pom', pom('a'))
   put('a~1.module', JSON.stringify({ formatVersion: '1.1', component: { group: 'test', module: 'a', version: '1' }, variants: [
     { name: 'releaseRuntimeElements', attributes: { 'org.gradle.category': 'library', 'org.gradle.usage': 'java-runtime' },
       dependencies: [{ group: 'test', module: 'b', version: { requires: '2' } }],
       files: [{ name: 'a-1.aar', url: 'a-1.aar', sha256: sha('x') }] }] }))
-  fallback(declare('implementation "test:a:1"'), /test:a:1 is an Android library \(AAR\)/)
+  const aar = declare('implementation "test:a:1"')
+  fallback(aar, /test:a:1 is an Android library \(AAR\)/)
+  assert.equal(aar.needsGraph, true)
 })
 
 test('a graph larger than the old 32-JAR limit resolves in one call', t => {
@@ -269,7 +271,7 @@ test('real Maven Central compile, run and offline integrity check', { skip: proc
   // Published with Gradle module metadata: it now resolves, and only the
   // multi-release JAR itself is beyond the direct builder.
   fallback(declare('implementation "org.jspecify:jspecify:1.0.0"'), /org.jspecify:jspecify:1.0.0 has unsupported JAR contents/)
-  // An Android library from Google Maven is recognised and left to Gradle.
+  // An Android library from Google Maven is identified for the module graph.
   fallback(declare('implementation "androidx.annotation:annotation-experimental:1.4.1"'), /Android library \(AAR\)/)
 })
 
@@ -313,5 +315,5 @@ test('trusted generated Android app builds online then offline with both depende
     fs.writeFileSync(script, generated + '\ndependencies { implementation("org.hamcrest:hamcrest-core:1.+") }\n')
     const unsupported = call('builder', 'build', { trust: true })
     assert.equal(unsupported.ok, false)
-    assert.match(unsupported.log, /Gradle/)
+    assert.match(unsupported.log, /pinned|version/)
   })

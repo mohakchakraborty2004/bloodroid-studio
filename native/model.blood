@@ -12,10 +12,12 @@ pub fn main() -> u8 {
             let file = if args.len() > 1 { args[1].clone() } else { "" }
             return say(bs.gradle_syntax.dump(bs.gradle_syntax.parse(bs.sys.read(file, 4194304), file)))
         }
+        // The plugin ids the reader knows, for the parity tool in perf/.
+        if op == "plugins" { return say(bs.gradle_model.known_plugins()) }
         let req = bs.json.read()
         if !bs.json.valid(req) { return say(bs.json.error("Invalid request")) }
         if op == "read" { return say(bs.model_store.read(req)) }
-        if op == "import" { return say(bs.model_store.import(req)) }
+        if op == "signing" { return say(bs.model_store.signing()) }
         say(bs.json.error("Unknown model operation"))
     }
 }

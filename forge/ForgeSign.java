@@ -2,6 +2,11 @@
 // Defaults match the apksigner command line and produce the same bytes.
 import com.android.apksig.ApkSigner;
 import com.android.apksig.ApkVerifier;
+import com.android.apksig.apk.ApkUtils;
+import com.android.apksig.internal.apk.ApkSigningBlockUtils;
+import com.android.apksig.internal.util.ChainedDataSource;
+import com.android.apksig.internal.util.Pair;
+import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSinks;
 import com.android.apksig.util.DataSources;
 import com.android.apksig.util.ReadableDataSink;
@@ -32,14 +37,24 @@ public final class ForgeSign implements ForgeHelper.Op {
         throw new IllegalArgumentException("Missing " + key);
     }
 
-    private static synchronized ApkSigner.SignerConfig signer(File store, String alias, String pass) throws Exception {
+    private static String or(List<String> args, String key, String fallback) { return ForgeHelper.or(args, key, fallback); }
+
+    private static synchronized ApkSigner.SignerConfig signer(File store, String alias, String pass, String keyPass) throws Exception {
         var info = Files.readAttributes(store.toPath(), java.nio.file.attribute.BasicFileAttributes.class);
-        String now = store + "\n" + alias + "\n" + info.fileKey() + "\n" + info.size() + "\n" + info.lastModifiedTime().toMillis();
+        String now = store + "\n" + alias + "\n" + info.fileKey() + "\n" + info.size() + "\n" + info.lastModifiedTime().toMillis()
+            + "\n" + pass + "\n" + keyPass;
         if (signer != null && now.equals(stamp)) return signer;
-        KeyStore keys = KeyStore.getInstance(store, pass.toCharArray());
-        PrivateKey key = (PrivateKey) keys.getKey(alias, pass.toCharArray());
+        if (!store.isFile()) throw new IllegalStateException("The keystore " + store + " does not exist");
+        KeyStore keys;
+        PrivateKey key;
+        try {
+            keys = KeyStore.getInstance(store, pass.toCharArray());
+            key = (PrivateKey) keys.getKey(alias, keyPass.toCharArray());
+        } catch (java.io.IOException | java.security.UnrecoverableKeyException e) {
+            throw new IllegalStateException("The keystore " + store + " cannot be opened. Check the store and key passwords.");
+        }
         Certificate[] chain = keys.getCertificateChain(alias);
-        if (key == null || chain == null) throw new IllegalArgumentException("No key " + alias + " in " + store);
+        if (key == null || chain == null) throw new IllegalStateException("No key " + alias + " in " + store);
         List<X509Certificate> certs = new ArrayList<>();
         for (Certificate cert : chain) certs.add((X509Certificate) cert);
         signer = new ApkSigner.SignerConfig.Builder(alias, key, certs).build();
@@ -47,33 +62,64 @@ public final class ForgeSign implements ForgeHelper.Op {
         return signer;
     }
 
-    private static void verify(File apk) throws Exception {
-        ApkVerifier.Result result = new ApkVerifier.Builder(apk).build().verify();
+    private static void verify(File apk, File v4) throws Exception {
+        ApkVerifier.Builder check = new ApkVerifier.Builder(apk);
+        if (v4 != null) check.setV4SignatureFile(v4);
+        ApkVerifier.Result result = check.build().verify();
+        if (v4 != null && result.isVerified() && !result.isVerifiedUsingV4Scheme()) throw new SecurityException("The v4 signature does not verify");
         if (result.isVerified()) return;
         StringBuilder text = new StringBuilder("DOES NOT VERIFY");
         for (ApkVerifier.IssueWithParams issue : result.getErrors()) text.append("\nERROR: ").append(issue);
         throw new SecurityException(text.toString());
     }
 
+    // Supply an unsigned ZIP with exactly one SDK block to apksig. The
+    // original ZIP stays on disk and the central directory moves only in
+    // this view. apksig writes and verifies all requested schemes, including
+    // v4, against the final bytes. Never import blocks from an existing APK.
+    private static DataSource withSdk(DataSource input, byte[] sdk) throws Exception {
+        var zip = ApkUtils.findZipSections(input);
+        long start = zip.getZipCentralDirectoryOffset();
+        long end = zip.getZipEndOfCentralDirectoryOffset();
+        byte[] block = ApkSigningBlockUtils.generateApkSigningBlock(List.of(Pair.of(sdk, 0x504b4453)));
+        var eocd = zip.getZipEndOfCentralDirectory();
+        ApkUtils.setZipEocdCentralDirectoryOffset(eocd, start + block.length);
+        return new ChainedDataSource(input.slice(0, start), DataSources.asDataSource(ByteBuffer.wrap(block)),
+            input.slice(start, end - start), DataSources.asDataSource(eocd));
+    }
+
     @Override
     public String run(List<String> args) throws Exception {
         if (args.get(0).equals("verify")) {
-            verify(new File(value(args, "apk")));
+            verify(new File(value(args, "apk")), null);
             return "";
         }
-        ApkSigner.SignerConfig config = signer(new File(value(args, "ks")), value(args, "alias"), value(args, "pass"));
+        ApkSigner.SignerConfig config = signer(new File(value(args, "ks")), value(args, "alias"), value(args, "pass"),
+            or(args, "keypass", value(args, "pass")));
         if (args.get(0).equals("warm")) {
             warm(config);
             return "";
         }
         File out = new File(value(args, "out"));
-        new ApkSigner.Builder(List.of(config))
+        ApkSigner.Builder apk = new ApkSigner.Builder(List.of(config))
             .setInputApk(new File(value(args, "in")))
             .setOutputApk(out)
-            .setOtherSignersSignaturesPreserved(false)
-            .build()
-            .sign();
-        verify(out);
+            .setOtherSignersSignaturesPreserved(false);
+        // Schemes a build names replace the defaults, which are those of apksigner.
+        String v1 = or(args, "v1", ""), v2 = or(args, "v2", ""), v3 = or(args, "v3", "");
+        if (!v1.isEmpty()) apk.setV1SigningEnabled(v1.equals("true"));
+        if (!v2.isEmpty()) apk.setV2SigningEnabled(v2.equals("true"));
+        if (!v3.isEmpty()) apk.setV3SigningEnabled(v3.equals("true"));
+        File idsig = or(args, "v4", "").equals("true") ? new File(out.getPath() + ".idsig") : null;
+        apk.setV4SigningEnabled(idsig != null);
+        if (idsig != null) apk.setV4SignatureOutputFile(idsig).setV4ErrorReportingEnabled(true);
+        String sdk = or(args, "sdk", "");
+        if (sdk.isEmpty()) apk.build().sign();
+        else try (var file = new java.io.RandomAccessFile(value(args, "in"), "r")) {
+            apk.setInputApk(withSdk(DataSources.asDataSource(file), Files.readAllBytes(java.nio.file.Path.of(sdk))))
+                .setOtherSignersSignaturesPreserved(true).build().sign();
+        }
+        verify(out, idsig);
         // The builder compares this with its own digest of the file it
         // publishes, so the verified bytes are the published bytes.
         MessageDigest digest = MessageDigest.getInstance("SHA-256");

@@ -125,10 +125,13 @@ test('Java compiles in a warm helper and desugaring follows an interface into it
   const source = 'app/src/main/java/com/example/orbit/'
   f.write(source + 'Named.java', 'package com.example.orbit; interface Named { default String name() { return "one"; } }')
   f.write(source + 'Thing.java', 'package com.example.orbit; class Thing implements Named { }')
+  f.write(source + 'Tally.java', 'package com.example.orbit; class Tally { static int sum(int[] values) { int runningTotal = 0; for (int value : values) runningTotal += value; return runningTotal; } }')
   const first = build()
   assert.equal(first.ok, true, first.log)
   assert.match(first.log, /\nJava · \d+ ms\nDEX, (\d+) of \1 classes/)
   assert.doesNotMatch(first.log, /Kotlin/)
+  // The debugger shows Java locals by the names the compiler records.
+  assert.ok(f.run('unzip', '-p', apk, 'classes.dex').includes('runningTotal'), 'Java local names are in the DEX')
 
   // Thing.class is the same bytes, but its DEX carries a bridge to the new default method.
   f.write(source + 'Named.java', 'package com.example.orbit; interface Named { default String name() { return "one"; } default String more() { return "two"; } }')

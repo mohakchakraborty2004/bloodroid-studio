@@ -1,6 +1,6 @@
 namespace bs.model_store
 
-// Cached project model and the one-time Gradle import.
+// Cached project model. Build files are only ever read; nothing of the project runs.
 @overflow(wrap)
 fn len(s: str) -> u64 { s.len() }
 fn cat(a: str, b: str, c: str) -> str { bs.json.cat(a, b, c) }
@@ -49,18 +49,20 @@ fn list(items: Vec<str>) -> str {
 }
 
 // The UI line and the per-project list, computed once per record.
+// A project is "native" when its build files were fully understood, otherwise
+// "unread" with the reason. There is no other way to obtain a model.
 fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str {
     let native: i32 = 0
-    let imported: i32 = 0
-    let pending: i32 = 0
+    let unread: i32 = 0
     let reason = ""
+    let first = ""
     let rows = ""
     let i: u64 = 0
     while i < paths.len() {
         if states[i] == "native" { native += 1 }
         else {
-            if states[i] == "imported" { imported += 1 } else { pending += 1 }
-            if len(reason) == 0 { reason = whys[i] }
+            unread += 1
+            if len(reason) == 0 { reason = whys[i]; first = paths[i] }
         }
         if i > 0 { rows.push(",") }
         rows.push(cat("{\"path\":", bs.json.quote(paths[i]), ",\"status\":"))
@@ -68,15 +70,15 @@ fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str 
         rows.push("}")
         i += 1
     }
-    let state = if pending > 0 { "needsImport" } else if imported > 0 { "imported" } else { "native" }
+    let state = if unread == 0 { "native" } else if native > 0 { "partial" } else { "unread" }
     let line = "Read natively"
-    if pending > 0 { line = bs.text.cat2("Needs one Gradle import because ", reason) }
-    else if imported > 0 { line = bs.text.cat2("Imported once via Gradle because ", reason) }
+    if unread == 1 { line = cat(first, " cannot be built: ", reason) }
+    else if unread > 1 { line = cat(bs.text.int(unread), " projects cannot be built. ", cat(first, ": ", reason)) }
     let out = ""
     out.push(cat("{\"state\":", bs.json.quote(state), ",\"summary\":"))
     out.push(cat(bs.json.quote(line), ",\"reason\":", bs.json.quote(reason)))
-    out.push(cat(",\"native\":", bs.text.int(native), ",\"imported\":"))
-    out.push(cat(bs.text.int(imported), ",\"needsImport\":", bs.text.int(pending)))
+    out.push(cat(",\"native\":", bs.text.int(native), ",\"unread\":"))
+    out.push(bs.text.int(unread))
     out.push(cat(",\"hash\":", bs.json.quote(hash), ",\"projects\":["))
     out.push(rows)
     out.push("]}")
@@ -85,7 +87,7 @@ fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str 
 
 fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str {
     let out = ""
-    out.push(cat("{\"version\":2,\"root\":", bs.json.quote(root), ",\"hash\":"))
+    out.push(cat("{\"version\":12,\"root\":", bs.json.quote(root), ",\"hash\":"))
     out.push(cat(bs.json.quote(hash), ",\"inputs\":", list(inputs)))
     out.push(cat(",\"summary\":", sum, ",\"modules\":"))
     out.push(modules)
@@ -94,7 +96,7 @@ fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str
 }
 
 fn fresh(root: str) -> str needs { bs.sys.Host } {
-    let p = bs.project_model.load(root)
+    let p = bs.project_model.load(root, false)
     let hash = bs.project_model.fingerprint(root, p.env.inputs)
     let paths: Vec<str> = []
     let states: Vec<str> = []
@@ -102,15 +104,14 @@ fn fresh(root: str) -> str needs { bs.sys.Host } {
     let modules = ""
     modules.push("[")
     let i: u64 = 0
-    while i < p.mods.len() {
-        let m = p.mods[i]
-        let reasons = bs.project_model.reasons(m, p.env)
-        paths.push(p.mods[i].path.clone())
-        states.push(if reasons.len() > 0 { "import" } else { "native" })
+    while i < p.rows.len() {
+        let reasons = bs.project_model.reasons(p.rows[i], p.env)
+        paths.push(p.rows[i].path.clone())
+        states.push(if reasons.len() > 0 { "unread" } else { "native" })
         whys.push(if reasons.len() > 0 { reasons[0].clone() } else { "" })
         if i > 0 { modules.push(",") }
         modules.push(cat("{\"status\":", bs.json.quote(states[i]), ",\"reasons\":"))
-        modules.push(cat(list(reasons), ",", bs.project_model.render(m, p.env)))
+        modules.push(cat(list(reasons), ",", p.rows[i].json))
         modules.push("}")
         i += 1
     }
@@ -126,7 +127,7 @@ fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
     if usable(data) {
         let old = bs.sys.read(file, 33554432)
-        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "2" {
+        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "12" {
             let inputs: Vec<str> = []
             strings(bs.json.field(old, "inputs"), mut inputs)
             let hash = bs.project_model.fingerprint(root, inputs)
@@ -137,17 +138,52 @@ fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
         }
     }
     let made = fresh(root)
-    if usable(data) && bs.sys.mkdirs(bs.sys.parent(file)) { bs.sys.atomic(file, made) }
+    if usable(data) && bs.sys.mkdirs(bs.sys.parent(file).to_owned()) { bs.sys.atomic(file, made) }
     made
 }
 
+// The variants of the app that is built, and the one built by default.
+fn variants(modules: str) -> str {
+    let app = ""
+    let at = bs.json.first(modules)
+    while at < len(modules) && at > 0 {
+        let end = bs.json.stop(modules, at)
+        if end <= at { break }
+        let row = bs.json.slice(modules, at, end)
+        if bs.json.field(row, "plugins").contains("\"com.android.application\"") &&
+           (app == "" || bs.json.get(row, "path") == ":app") { app = row.to_owned() }
+        at = bs.json.after(modules, end)
+    }
+    if app == "" { return "null" }
+    let model = bs.json.field(app, "android").to_owned()
+    let android = bs.forge_variant.Android.parse(model)
+    let first = android.choose("")
+    let list = android.all()
+    let out = ""
+    out.push(cat("{\"module\":", bs.json.quote(bs.json.get(app, "path")), ",\"default\":"))
+    out.push(cat(bs.json.quote(bs.forge_variant.name(first.build_type, first.flavors)), ",\"list\":[", ""))
+    let i: u64 = 0
+    while i < list.len() && i < 500 {
+        let kind = android.type_of(list[i].build_type)
+        if i > 0 { out.push(",") }
+        out.push(cat("{\"name\":", bs.json.quote(bs.forge_variant.name(list[i].build_type, list[i].flavors)), ",\"buildType\":"))
+        out.push(cat(bs.json.quote(list[i].build_type), ",\"flavors\":", bs.json.quote(list[i].flavors)))
+        out.push(if bs.json.boolval(kind, "debuggable") { ",\"debuggable\":true" } else { ",\"debuggable\":false" })
+        out.push(if bs.json.boolval(kind, "minifyEnabled") { ",\"minified\":true}" } else { ",\"minified\":false}" })
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
 @overflow(wrap)
-fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str {
+fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str needs { bs.sys.Host } {
     let sum = bs.json.field(rec, "summary")
     let out = ""
     out.push(cat("{\"ok\":true,\"cached\":", if cached { "true" } else { "false" }, ",\"ms\":"))
     out.push(bs.text.int((bs.sys.now_ms() - start).to_i32()))
     if len(log) > 0 { out.push(bs.text.cat2(",\"log\":", bs.json.quote(log))) }
+    out.push(bs.text.cat2(",\"variants\":", variants(bs.json.field(rec, "modules"))))
     if full { out.push(bs.text.cat2(",\"modules\":", bs.json.field(rec, "modules"))) }
     out.push(",")
     out.push(bs.text.sub(sum, 1, len(sum)))
@@ -169,142 +205,27 @@ pub fn read(req: str) -> str needs { bs.sys.Host } {
     respond(rec, cached.len() > 0, start, bs.json.boolval(req, "full"), "")
 }
 
-fn failure(log: str) -> str {
-    cat("{\"ok\":false,\"log\":", bs.json.quote(log), "}")
-}
-
-// Projects Gradle reports replace the ones the native reader could not read.
-fn merge(rec: str, exported: str, root: str) -> str {
-    let gpaths: Vec<str> = []
-    let gobjects: Vec<str> = []
-    let list_text = bs.json.field(exported, "modules")
-    let i = bs.json.first(list_text)
-    while i != 0 {
-        let end = bs.json.stop(list_text, i)
-        if end == 0 { break }
-        let object = bs.text.sub(list_text, i, end)
-        gpaths.push(bs.json.get(object, "path"))
-        gobjects.push(object)
-        i = bs.json.after(list_text, end)
-    }
-    let paths: Vec<str> = []
-    let states: Vec<str> = []
-    let whys: Vec<str> = []
-    let modules = ""
-    modules.push("[")
-    let seen: Vec<str> = []
-    let first_why = ""
-    let old = bs.json.field(rec, "modules")
-    i = bs.json.first(old)
-    while i != 0 {
-        let end = bs.json.stop(old, i)
-        if end == 0 { break }
-        let object = bs.text.sub(old, i, end)
-        let path = bs.json.get(object, "path")
-        let state = bs.json.get(object, "status")
-        let why = bs.json.unquote(bs.json.at(bs.json.field(object, "reasons"), 0))
-        let g = bs.gradle_model.index(gpaths, path)
-        if paths.len() > 0 { modules.push(",") }
-        if state != "native" && len(first_why) == 0 { first_why = why.clone() }
-        if state == "native" || g == gpaths.len() { modules.push(object) }
-        else {
-            state = "imported"
-            modules.push(cat("{\"status\":\"imported\",\"reasons\":", bs.json.field(object, "reasons"), ","))
-            modules.push(bs.text.sub(gobjects[g], 1, len(gobjects[g])))
-        }
-        // A project Gradle does not have cannot be imported again either.
-        if state == "import" { state = "imported" }
-        paths.push(path.clone())
-        states.push(state.clone())
-        whys.push(if state == "native" { "" } else { why })
-        seen.push(path.clone())
-        i = bs.json.after(old, end)
-    }
-    // Projects only Gradle knows about, such as computed includes.
-    let g: u64 = 0
-    while g < gpaths.len() {
-        if !bs.gradle_model.has(seen, gpaths[g]) {
-            let why = if len(first_why) > 0 { first_why.clone() } else { "the project is only known to Gradle" }
-            if paths.len() > 0 { modules.push(",") }
-            modules.push(cat("{\"status\":\"imported\",\"reasons\":[", bs.json.quote(why), "],"))
-            modules.push(bs.text.sub(gobjects[g], 1, len(gobjects[g])))
-            paths.push(gpaths[g].clone())
-            states.push("imported")
-            whys.push(why)
-        }
-        g += 1
-    }
-    modules.push("]")
-    let inputs: Vec<str> = []
-    strings(bs.json.field(rec, "inputs"), mut inputs)
-    let hash = bs.json.get(rec, "hash")
-    record(root, hash, inputs, summary(paths, states, whys, hash), modules)
-}
-
-fn command(root: str) -> Vec<str> needs { bs.sys.Host } {
-    let args: Vec<str> = []
-    let wrapper = bs.sys.join(root, "gradlew")
-    let launcher = bs.sys.env("BS_GRADLE")
-    if bs.sys.is_file(wrapper) {
-        if len(bs.sys.which(wrapper)) > 0 { args.push(wrapper) }
-        else { args.push("/bin/sh"); args.push(wrapper) }
-    } else if launcher.starts_with("/") && bs.sys.is_file(launcher) { args.push(launcher) }
-    args
-}
-
-// Run Gradle once. The init script writes the same model the reader produces.
-pub fn import(req: str) -> str needs { bs.sys.Host } {
-    let start = bs.sys.now_ms()
+// Signing settings of the app modules, read now with the environment and the
+// user's Gradle properties. The answer goes to the builder over a pipe. It is
+// never cached, logged or written to disk, because it can hold passwords.
+pub fn signing() -> str needs { bs.sys.Host } {
     let root = project_root()
     if len(root) == 0 { return bs.json.error("Open an Android project first") }
-    if !bs.json.boolval(req, "trust") { return bs.json.error("Importing with Gradle requires project trust") }
-    let data = bs.sys.env("BS_DATA")
-    if !usable(data) { return bs.json.error("Studio data directory is not available") }
-    let cached: Vec<bool> = []
-    let rec = current(root, mut cached)
-    let state = bs.json.get(bs.json.field(rec, "summary"), "state")
-    // Nothing to import, or already imported for these build files.
-    if state != "needsImport" && !bs.json.boolval(req, "compare") { return respond(rec, cached.len() > 0, start, false, "") }
-    let script = bs.sys.join(bs.sys.env("BS_APP"), "template/model.init.gradle")
-    if !bs.sys.is_file(script) { return failure("The Gradle import script is missing. Repair the installation.") }
-    let args = command(root)
-    if args.len() == 0 { return failure("This project needs one Gradle import. Provide gradlew or install Gradle in Studio.") }
-    let out = record_path(root, ".gradle.json")
-    let partial = bs.text.cat2(out, ".part")
-    if !bs.sys.mkdirs(bs.sys.parent(out)) { return failure("Cannot create the project model cache") }
-    bs.sys.remove(partial)
-    args.push("--init-script")
-    args.push(script)
-    args.push("--console=plain")
-    // One short run on a small heap: no daemon stays behind, whatever the project asks for.
-    args.push("--no-daemon")
-    args.push("-Dorg.gradle.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8")
-    args.push("-Dkotlin.daemon.jvm.options=-Xmx1g")
-    // The export reads every project from one place, which the configuration cache and isolated projects reject.
-    args.push("-Dorg.gradle.configuration-cache=false")
-    args.push("-Dorg.gradle.unsafe.configuration-cache=false")
-    args.push("-Dorg.gradle.unsafe.isolated-projects=false")
-    args.push(bs.text.cat2("-Dbloodroid.model.out=", partial))
-    args.push(bs.text.cat2("-Dbloodroid.model.plugins=", bs.gradle_model.known_plugins()))
-    args.push("help")
-    let result = bs.sys.run_tail(args, root, "", 1500000, 32000)
-    let log = cat(result.err, "\n", result.out)
-    if result.timed_out { return failure(bs.text.cat2("Gradle import timed out\n", log)) }
-    if result.code != 0 { return failure(cat("Gradle import exited with ", bs.text.int(result.code), bs.text.cat2("\n", log))) }
-    let exported = bs.sys.read(partial, 33554432)
-    if len(exported) == 0 || !bs.json.valid(exported) || !bs.json.field(exported, "modules").starts_with("[") {
-        return failure(bs.text.cat2("Gradle did not write a project model\n", log))
+    let p = bs.project_model.load(root, true)
+    let out = ""
+    out.push("{\"ok\":true,\"modules\":[")
+    let i: u64 = 0
+    let n: i32 = 0
+    while i < p.rows.len() {
+        let row = bs.text.cat2("{", bs.text.cat2(p.rows[i].json, "}"))
+        if bs.json.field(row, "plugins").contains("\"com.android.application\"") {
+            if n > 0 { out.push(",") }
+            n += 1
+            out.push(cat("{\"path\":", bs.json.quote(p.rows[i].path), ",\"options\":"))
+            out.push(bs.text.cat2(bs.json.field(bs.json.field(row, "android"), "options"), "}"))
+        }
+        i += 1
     }
-    // Build files may have changed while Gradle ran.
-    let inputs: Vec<str> = []
-    strings(bs.json.field(rec, "inputs"), mut inputs)
-    if bs.project_model.fingerprint(root, inputs) != bs.json.get(rec, "hash") {
-        bs.sys.remove(partial)
-        return failure("Build files changed during the Gradle import. Import again.")
-    }
-    if !bs.sys.rename(partial, out) { return failure("Cannot save the Gradle project model") }
-    if state != "needsImport" { return respond(rec, cached.len() > 0, start, false, "Compared with Gradle.") }
-    let merged = merge(rec, exported, root)
-    if !bs.sys.atomic(record_path(root, ".json"), merged) { return failure("Cannot save the project model") }
-    respond(merged, false, start, false, "Imported the project model from Gradle.")
+    out.push("]}")
+    out
 }

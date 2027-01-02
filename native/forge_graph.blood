@@ -13,6 +13,8 @@ pub struct Outcome {
     pub reason: str
 }
 
+fn done(result: str, reason: str) -> Outcome { Outcome { result: result.clone(), reason: reason.clone() } }
+
 pub struct Graph {
     pub root: str
     pub dir: str
@@ -27,8 +29,39 @@ pub struct Graph {
     pub kinds: Vec<i32>
     pub kotlin: Vec<bool>
     pub spaces: Vec<str>
+    // The variant built: the build type and flavors of each module, see
+    // native/forge_variant.blood. `variant` is the name of the app's.
+    pub flavors: Vec<str>
+    pub types: Vec<str>
+    pub variant: str
+    pub variant_excludes: Vec<str> = []
+    pub revision: str = ""
+    // A variant that cannot be debugged is built for release. `minify` runs
+    // R8 over the whole app instead of D8 over each module.
+    pub release: bool
+    pub minify: bool
+    pub firebase_perf: bool = false
+    // Keep field references visible to R8's optimized resource shrinker.
+    pub trace_r: bool = false
+    // Whether the linked resources are protocol buffers, for R8 and bundles.
+    pub proto: bool
     pub jvm: Vec<str>
     pub libs: Vec<str>
+    // The annotation processor path of a module, or "".
+    pub procs: Vec<str>
+    // The symbol processor path of a module (KSP), or "".
+    pub ksp: Vec<str>
+    // Whether the Hilt plugin is applied to a module.
+    pub hilt: Vec<bool>
+    // The Kotlin compiler plugins of a module by name, joined by spaces.
+    pub plugs: Vec<str>
+    // The Kotlin version the project asks for, the class path of that
+    // compiler, and one `name=jar` line per compiler plugin in use.
+    pub kver: str
+    pub kotlinc: str
+    pub kjars: str
+    // What the first node runs with, when Hilt builds the app's components from it.
+    pub own: Vec<str>
     pub kt: Vec<str>
     pub java: Vec<str>
     pub code: Vec<str>
@@ -40,18 +73,38 @@ pub struct Graph {
     // Compile edges: `from` compiles against `to`.
     pub from: Vec<u64>
     pub to: Vec<u64>
+    // Modules that are compiler plugins of other modules: `tool_from` compiles
+    // with `tool_to`. `side` marks what is built for the compiler only and is
+    // not in the app, and `kits` is the plugin class path outside the project.
+    pub tool_from: Vec<u64>
+    pub tool_to: Vec<u64>
+    pub side: Vec<bool>
+    pub kits: Vec<str>
     pub runtime: Vec<str>
     pub predex: Vec<str>
     pub res: str
     pub sums: str
+    // The only ABI to build, or "" for all. Then what the APK takes from native code.
+    pub only: str
+    pub native: Vec<str>
+    // Builds of tests: "", "unit" or "android", the node whose dependencies
+    // the result runs with, and where the app's own nodes are kept.
+    pub suite: str
+    pub top: u64
+    pub shared: str
+    pub homes: Vec<str>
+    // What the tested app already has, so that its test APK leaves it out.
+    pub given: Vec<str>
+    pub extra: Vec<str>
+    pub manifest: str
 }
 
 fn graph(root: str, dir: str) -> Graph {
     Graph { root: root.clone(), dir: dir.clone(), tools: "", plan: "", min: "", paths: [], dirs: [], names: [],
-        models: [], kinds: [], kotlin: [], spaces: [], jvm: [], libs: [],
+        models: [], kinds: [], kotlin: [], spaces: [], flavors: [], types: [], variant: "", release: false, minify: false, proto: false, jvm: [], libs: [], procs: [], ksp: [], hilt: [], plugs: [], kver: "", kotlinc: "", kjars: "", own: [],
         kt: [], java: [], code: [], state: [], pids: [], abi: [],
-        built: [], kept: [], from: [], to: [], runtime: [], predex: [],
-        res: "", sums: "" }
+        built: [], kept: [], from: [], to: [], tool_from: [], tool_to: [], side: [], kits: [], runtime: [], predex: [],
+        res: "", sums: "", only: "", native: [], suite: "", top: 0, shared: "", homes: [], given: [], extra: [], manifest: "" }
 }
 
 fn find(s: str, at: u64, needle: str) -> u64 { bs.scaffold.find(s, at, needle) }
@@ -106,7 +159,7 @@ fn joined(list: [str], by: str) -> str {
     text
 }
 
-fn has(list: [str], s: str) -> bool {
+pub fn has(list: [str], s: str) -> bool {
     for i in 0..list.len() {
         if list[i] == s { return true }
     }
@@ -115,7 +168,7 @@ fn has(list: [str], s: str) -> bool {
 
 fn put(path: str, text: str) -> bool needs { bs.sys.Host } { bs.sys.mkdirs(bs.sys.parent(path)) && bs.sys.atomic(path, text) }
 
-fn number(text: str) -> u64 {
+pub fn number(text: str) -> u64 {
     let b: [u8] = text
     let n: u64 = 0
     let i: u64 = 0
@@ -135,7 +188,72 @@ fn node(g: Graph, path: str) -> u64 {
     g.paths.len()
 }
 
-fn home(g: Graph, i: u64) -> str { bs.sys.join(bs.sys.join(g.dir, "mod"), g.names[i]) }
+pub fn home(g: Graph, i: u64) -> str {
+    if i < g.homes.len() && !g.homes[i].is_empty() { return g.homes[i].clone() }
+    bs.sys.join(bs.sys.join(g.dir, "mod"), g.names[i])
+}
+
+// The source sets of a module, lowest priority first, or those that hold its tests.
+// The source sets a module compiles, the most common one first.
+fn set_names(g: Graph, i: u64) -> Vec<str> {
+    let own = strings(bs.json.field(bs.json.field(g.models[i], "multiplatform"), "sourceSets"))
+    if own.len() > 0 { return own }
+    bs.forge_variant.sets(g.kinds[i] == 2, g.types[i], g.flavors[i])
+}
+
+fn multiplatform(g: Graph, i: u64) -> bool { bs.json.is_object(bs.json.field(g.models[i], "multiplatform")) }
+
+// `commonMainApi` of a multiplatform module is the `api` of the one target that
+// is built here. Test source sets become `test...`, and other targets drop out.
+fn target_conf(sets: [str], conf: str) -> str {
+    if conf == "kspAndroid" || conf == "kspJvm" { return "ksp" }
+    for i in 0..sets.len() {
+        let stem = bs.sys.slice(sets[i], 0, sets[i].len() - 4)
+        if conf.starts_with(sets[i]) { return bs.forge_variant.first_case(bs.text.sub(conf, sets[i].len(), conf.len()), false) }
+        if conf.starts_with("${stem}Test") { return "test${bs.sys.slice(conf, stem.len() + 4, conf.len())}" }
+    }
+    if conf.starts_with("androidHostTest") { return "test${bs.sys.slice(conf, 15, conf.len())}" }
+    if conf.starts_with("androidUnitTest") { return "test${bs.sys.slice(conf, 15, conf.len())}" }
+    conf.clone()
+}
+
+// A module as the rest of this file reads it: see target_conf.
+fn lowered(m: str) -> str {
+    let sets = strings(bs.json.field(bs.json.field(m, "multiplatform"), "sourceSets"))
+    if sets.len() == 0 { return m.clone() }
+    let label = "{\"configuration\":\""
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let next = find(m, at, label)
+        if next >= m.len() { break }
+        let from = next + label.len()
+        let to = find(m, from, "\"")
+        out.push(bs.sys.slice(m, at, from))
+        out.push(target_conf(sets, bs.text.sub(m, from, to)))
+        at = to
+    }
+    out.push(bs.sys.slice(m, at, m.len()))
+    out
+}
+
+fn lower(mods: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < mods.len() { out.push(lowered(mods[i])); i += 1 }
+    out
+}
+
+fn source_sets(g: Graph, i: u64) -> Vec<str> {
+    let prefix = if g.kinds[i] == 5 { "test" } else if i == 0 && g.suite == "android" { "androidTest" } else { "" }
+    let names = if prefix.is_empty() { set_names(g, i) } else { bs.forge_variant.sets((if g.kinds[i] == 5 { g.kinds[0] } else { g.kinds[i] }) == 2, g.types[i], g.flavors[i]) }
+    let src = bs.sys.join(g.dirs[i], "src")
+    let out: Vec<str> = []
+    for k in 0..names.len() {
+        out.push(bs.sys.join(src, if prefix.is_empty() { names[k].clone() } else if k == 0 { prefix.clone() } else { "$prefix${bs.forge_variant.first_case(names[k], true)}" }))
+    }
+    out
+}
 
 // --- Machine limits ---------------------------------------------------------
 
@@ -159,20 +277,30 @@ fn kernel(path: str) -> str needs { bs.sys.Host } {
     text
 }
 
-// Cores this process may use, which honours taskset and container limits.
-pub fn cores() -> u64 needs { bs.sys.Host } {
-    let forced = number(bs.sys.env("BS_FORGE_JOBS"))
-    if forced > 0 { return forced }
-    let mask = after(kernel("/proc/self/status"), "Cpus_allowed:")
+// A missing affinity mask gives no evidence about CPU capacity.
+fn affinity_cores(status: str) -> u64 {
+    let mask = after(status, "Cpus_allowed:")
     let b: [u8] = mask
     let count: u64 = 0
     for i in 0..b.len() {
         let c = b[i].to_u64()
-        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 0 }
+        if c == 44 { continue } // Linux separates 32-bit groups with commas.
+        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return 0 }
         count += (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + ((v >> 3) & 1)
     }
+    count
+}
+
+fn scheduling_cores(status: str, jobs: str) -> u64 {
+    let forced = number(jobs)
+    if forced > 0 { return forced }
+    let count = affinity_cores(status)
     if count == 0 { return 2 }
     count
+}
+
+pub fn cores() -> u64 needs { bs.sys.Host } {
+    scheduling_cores(kernel("/proc/self/status"), bs.sys.env("BS_FORGE_JOBS"))
 }
 
 // MiB the compile jobs of this build may use together: what is free now,
@@ -214,8 +342,10 @@ fn budget() -> u64 needs { bs.sys.Host } {
 }
 
 fn weight(g: Graph, i: u64) -> u64 {
-    if g.kinds[i] == 4 { return 640 }
+    if g.kinds[i] == 4 && !plain(g) { return 640 }
     if g.kinds[i] == 3 || !g.kotlin[i] || g.kt[i].is_empty() { return 384 }
+    // Symbol processing loads the Kotlin analysis next to the processors.
+    if !g.ksp[i].is_empty() { return 1280 }
     768
 }
 
@@ -239,7 +369,7 @@ fn kotlin_version() -> str needs { bs.sys.Host } {
 fn tools() -> str needs { bs.sys.Host } {
     let bin = bs.sys.env("BS_BIN")
     let out = ""
-    out.push("forge-graph 1\n")
+    out.push("forge-graph 2\n")
     out.push(bs.forge_helper.stat_id(bs.apk.platform()))
     out.push("\n")
     out.push(bs.forge_helper.stat_id(d8_jar()))
@@ -291,7 +421,47 @@ fn plugin_ok(id: str) -> bool {
     id == "com.android.application" || id == "com.android.library" ||
     id == "org.jetbrains.kotlin.android" || id == "kotlin-android" ||
     id == "org.jetbrains.kotlin.jvm" || id == "kotlin" ||
-    id == "java-library" || id == "java"
+    // Built for the one target an app uses: see lowered.
+    id == "com.android.kotlin.multiplatform.library" || id == "org.jetbrains.kotlin.multiplatform" ||
+    // Its resources are written by forge_compose; its other tasks are for the desktop.
+    id == "org.jetbrains.compose" ||
+    // Writes a Kotlin object with constants: see constants.
+    id == "com.github.gmazzo.buildconfig" ||
+    id == "java-library" || id == "java" || !compiler_plugin(id).is_empty() ||
+    // Symbol processing, and the plugins that only configure it.
+    id == "com.google.devtools.ksp" || id == "androidx.room" || id == "com.google.dagger.hilt.android" ||
+    // Sources written before the module compiles: see protos.
+    id == "com.google.protobuf" ||
+    // These add resources to the app: see plugin_res.
+    id == "com.google.gms.google-services" || id == "com.google.firebase.crashlytics" ||
+    id == "com.google.android.gms.oss-licenses-plugin" ||
+    // The release step instruments OkHttp calls before R8 or D8.
+    id == "com.google.firebase.firebase-perf" ||
+    id == "com.android.lint" || id == "androidx.baselineprofile"
+}
+
+// From version 9 the Android plugin compiles Kotlin itself, unless the
+// project turns that off or the module still applies the Kotlin plugin.
+fn built_in(root: str, m: str) -> bool needs { bs.sys.Host } {
+    let plugins = strings(bs.json.field(m, "plugins"))
+    number(val(m, "agpVersion")) >= 9 && val(m, "enableKotlin") != "false" && !has(plugins, "org.jetbrains.kotlin.android") && !has(plugins, "kotlin-android") &&
+        !bs.sys.read(bs.sys.join(root, "gradle.properties"), 1048576).contains("android.builtInKotlin=false")
+}
+
+fn built_in_kotlin(g: Graph, i: u64) -> bool needs { bs.sys.Host } { g.kinds[i] != 2 && built_in(g.root, g.models[i]) }
+
+// The Kotlin compiler plugin a Gradle plugin stands for.
+fn compiler_plugin(id: str) -> str {
+    if id == "org.jetbrains.kotlin.plugin.compose" { return "compose" }
+    if id == "org.jetbrains.kotlin.plugin.serialization" { return "serialization" }
+    if id == "org.jetbrains.kotlin.plugin.parcelize" || id == "kotlin-parcelize" { return "parcelize" }
+    ""
+}
+
+fn plugin_artifact(name: str) -> str {
+    if name == "compose" { return "kotlin-compose-compiler-plugin-embeddable" }
+    if name == "serialization" { return "kotlin-serialization-compiler-plugin-embeddable" }
+    "kotlin-parcelize-compiler"
 }
 
 fn test_conf(conf: str) -> bool { conf.contains("test") || conf.contains("Test") || conf.starts_with("lint") }
@@ -349,66 +519,137 @@ fn jdk() -> u64 needs { bs.sys.Host } {
 fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
     let path = val(m, "path")
     let who = "$path: "
+    if g.suite == "lint" { return enlist(mut g, m) }
     let status = val(m, "status")
-    if status != "native" && status != "imported" { return "${who}the project model is incomplete" }
+    if status != "native" {
+        let why = bs.json.unquote(bs.json.at(bs.json.field(m, "reasons"), 0))
+        return "$who${if !why.is_empty() { why } else { "the project model is incomplete" }}"
+    }
     let name = safe_name(path)
     if name.is_empty() { return "${who}unsupported project path" }
     let plugins = strings(bs.json.field(m, "plugins"))
     let kind: i32 = 2
     let kotlin = false
+    let plugs = ""
     let i: u64 = 0
     while i < plugins.len() {
         let id = plugins[i]
         if !plugin_ok(id) { return "${who}plugin $id needs Gradle" }
         if id == "com.android.application" { kind = 0 }
-        if id == "com.android.library" { kind = 1 }
+        if id == "com.android.library" || id == "com.android.kotlin.multiplatform.library" { kind = 1 }
         if id.contains("kotlin") { kotlin = true }
+        if !compiler_plugin(id).is_empty() { plugs = "$plugs${if !plugs.is_empty() { " " } else { "" }}${compiler_plugin(id)}" }
         i += 1
     }
+    if kind != 2 && built_in(g.root, m) { kotlin = true }
+    if g.kver.is_empty() { g.kver = val(m, "kotlinVersion") }
+    if !plugs.is_empty() && number(kotlin_wanted(g)) < 2 { return "${who}Kotlin compiler plugins before Kotlin 2.0 need Gradle" }
     if plugins.len() == 0 { return "${who}no supported plugin" }
     let dir = bs.sys.join(g.root, val(m, "dir"))
     let android = bs.json.field(m, "android")
     let space = ""
+    let flavors = ""
+    let build_type = ""
     if kind != 2 {
         space = val(android, "namespace")
         if !bs.scaffold.valid_id(space, false) { return "${who}no namespace in the build file" }
-        if items(bs.json.field(android, "productFlavors")).len() > 0 { return "${who}product flavors need Gradle" }
-        if items(bs.json.field(android, "sourceSets")).len() > 0 { return "${who}custom source sets need Gradle" }
+        let pick = bs.forge_variant.Android.parse(android).choose(g.variant)
+        if g.paths.len() == 0 {
+            if pick.build_type.is_empty() { return "${who}no variant ${g.variant}" }
+            g.variant = bs.forge_variant.name(pick.build_type, pick.flavors)
+            let of = bs.forge_variant.Android.parse(android).type_of(pick.build_type)
+            g.release = !bs.json.boolval(of, "debuggable")
+            g.minify = bs.json.boolval(of, "minifyEnabled")
+            for item in bs.forge_variant.Android.parse(android).options {
+                if item.scope != "variant:${g.variant}" || item.name != "packaging.resources.excludes" { continue }
+                if item.op != "+" || item.value.contains("\n") || item.value.contains("\r") || item.value.starts_with("-") {
+                    return "${who}cannot apply packaging.resources.excludes for ${g.variant}"
+                }
+                if !item.value.is_empty() { g.variant_excludes.push(item.value.clone()) }
+            }
+        } else {
+            pick = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android")).matching(g.types[0], g.flavors[0], bs.forge_variant.Android.parse(android))
+            if pick.flavors.starts_with("!") { return "$who${bs.sys.slice(pick.flavors, 1, pick.flavors.len())}" }
+        }
+        flavors = pick.flavors
+        build_type = pick.build_type
+        let custom = items(bs.json.field(android, "sourceSets"))
+        for c in 0..custom.len() {
+            // Test source sets and those of other variants are not part of this build.
+            if !test_conf(val(custom[c], "name")) && has(bs.forge_variant.sets(kind == 2, build_type, flavors), val(custom[c], "name")) { return "${who}custom source sets need Gradle" }
+        }
         let features = bs.json.field(android, "buildFeatures")
-        if bs.json.boolval(features, "compose") || bs.json.boolval(features, "viewBinding") || bs.json.boolval(features, "dataBinding") ||
-           bs.json.boolval(features, "aidl") || bs.json.boolval(features, "renderScript") || bs.json.boolval(features, "mlModelBinding") {
-            return "${who}Compose, view binding, data binding and AIDL need Gradle"
+        if bs.json.boolval(features, "compose") && !has(bs.forge_variant.words(plugs), "compose") {
+            return "${who}Compose without the Kotlin Compose plugin needs Gradle"
         }
-        if bs.json.boolval(bs.json.field(android, "compileOptions"), "coreLibraryDesugaringEnabled") {
-            return "${who}core library desugaring needs Gradle"
+        if bs.json.boolval(features, "dataBinding") ||
+           bs.json.boolval(features, "renderScript") || bs.json.boolval(features, "mlModelBinding") {
+            return "${who}data binding, RenderScript and ML model binding need Gradle"
         }
-        if bs.sys.exists(bs.sys.join(dir, "src/main/jniLibs")) || bs.sys.exists(bs.sys.join(dir, "src/main/aidl")) {
-            return "${who}native libraries and AIDL need Gradle"
+        // Only the app's packaging rules shape the APK. Excludes are applied; a
+        // file two libraries share is taken from the first, as pickFirst asks.
+        if kind == 0 && items(bs.json.field(android, "merges")).len() > 0 {
+            return "${who}packaging rules that merge files need Gradle"
+        }
+        }
+    if has(plugins, "com.google.protobuf") {
+        let pb = bs.json.field(m, "protobuf")
+        if bs.json.boolval(pb, "plugins") { return "${who}Protobuf compiler plugins such as gRPC need Gradle" }
+        if bs.json.boolval(pb, "localCompiler") || split(val(pb, "protoc"), ":").len() != 3 {
+            return "${who}Protobuf needs its compiler named as protoc { artifact = \"com.google.protobuf:protoc:<version>\" }"
         }
     }
     let deps = items(bs.json.field(m, "dependencies"))
     i = 0
     while i < deps.len() {
         let d = deps[i]
-        let conf = val(d, "configuration")
-        if !test_conf(conf) {
+        let named = val(d, "configuration")
+        let conf = if test_conf(named) { "" } else { bs.forge_variant.base(build_type, flavors, named) }
+        if !conf.is_empty() {
             let kind_of = val(d, "kind")
-            if processor_conf(conf) { return "$who$conf dependencies need Gradle" }
+            if processor_conf(conf) && conf != "annotationProcessor" && conf != "ksp" && conf != "coreLibraryDesugaring" { return "$who$named dependencies need Gradle" }
             if kind_of == "files" && items(bs.json.field(d, "files")).len() > 0 { return "${who}file dependencies need Gradle" }
             if !val(d, "classifier").is_empty() || !val(d, "ext").is_empty() || !val(d, "targetConfiguration").is_empty() ||
                bs.json.boolval(d, "testFixtures") { return "${who}classified dependencies need Gradle" }
         }
         i += 1
     }
-    g.paths.push(path)
-    g.dirs.push(dir)
-    g.names.push(name)
+    place(mut g, m, dir, name, kind, kotlin, space, flavors, build_type, plugs)
+    ""
+}
+
+// Lint only reads a module, so one that Studio cannot build is fine.
+fn enlist(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
+    let name = safe_name(val(m, "path"))
+    if name.is_empty() { return "${val(m, "path")}: unsupported project path" }
+    let plugins = bs.json.field(m, "plugins")
+    let kind: i32 = if is_app(m) { 0 } else if bs.json.is_object(bs.json.field(m, "android")) { 1 } else { 2 }
+    let android = bs.json.field(m, "android")
+    let pick = bs.forge_variant.Android.parse(if kind == 2 { "" } else { android.to_owned() }).choose("")
+    if kind != 2 && g.paths.len() > 0 && g.kinds[0] != 2 { pick = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android")).matching(g.types[0], g.flavors[0], bs.forge_variant.Android.parse(android)) }
+    if pick.flavors.starts_with("!") { pick = bs.forge_variant.Android.parse(android).choose("") }
+    let dir = bs.sys.join(g.root, val(m, "dir"))
+    let kotlin = plugins.contains("kotlin") || (kind != 2 && built_in(g.root, m))
+    place(mut g, m, dir, name, kind, kotlin, "", pick.flavors, pick.build_type, "")
+    ""
+}
+
+fn place(mut g: Graph, m: str, dir: str, name: str, kind: i32, kotlin: bool, space: str, flavors: str, build_type: str, plugs: str) {
+    g.paths.push(val(m, "path"))
+    g.dirs.push(dir.clone())
+    g.names.push(name.clone())
     g.models.push(m.clone())
     g.kinds.push(kind)
     g.kotlin.push(kotlin)
-    g.spaces.push(space)
+    g.spaces.push(space.clone())
+    g.flavors.push(flavors.clone())
+    g.types.push(build_type.clone())
     g.jvm.push(jvm_level(m))
     g.libs.push("")
+    g.procs.push("")
+    g.plugs.push(plugs.clone())
+    g.ksp.push("")
+    g.hilt.push(has(strings(bs.json.field(m, "plugins")), "com.google.dagger.hilt.android"))
     g.kt.push("")
     g.java.push("")
     g.code.push("")
@@ -417,30 +658,86 @@ fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
     g.abi.push("")
     g.built.push(false)
     g.kept.push(false)
-    ""
+    g.side.push(false)
+    g.kits.push("")
 }
 
-// The app and every module it reaches through project dependencies.
-fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
+// The application module: the one called `wanted`, otherwise the only one or
+// the one called :app.
+fn application(mods: [str], wanted: str) -> u64 {
     let app = mods.len()
     let apps: u64 = 0
     for i in 0..mods.len() {
-        if has(strings(bs.json.field(mods[i], "plugins")), "com.android.application") {
+        if has(strings(bs.json.field(mods[i], "plugins")), "com.android.application") && (wanted.is_empty() || wanted == val(mods[i], "path")) {
             if apps == 0 || val(mods[i], "path") == ":app" { app = i }
             apps += 1
         }
     }
-    if app == mods.len() { return "no Android application module" }
-    if apps > 1 && val(mods[app], "path") != ":app" { return "several application modules and none is :app" }
+    if apps > 1 && val(mods[app], "path") != ":app" { return mods.len() + 1 }
+    app
+}
+
+// The app and every module it reaches through project dependencies.
+fn collect(mut g: Graph, mods: [str], wanted: str) -> str needs { bs.sys.Host } {
+    let app = application(mods, wanted)
+    if app == mods.len() { return if !wanted.is_empty() { "$wanted is not an Android application module" } else { "no Android application module" } }
+    if app > mods.len() { return "several application modules and none is :app" }
+    let unclear = bs.forge_variant.unread(bs.forge_variant.Android.parse(bs.json.field(mods[app], "android")).overall("productFlavors"))
+    if !unclear.is_empty() { return unclear }
     let first = admit(mut g, mods[app])
     if !first.is_empty() { return first }
-    // admit can append transitive dependencies as we walk the graph.
+    let more = reach(mut g, mods)
+    if !more.is_empty() { return more }
+    let android = bs.json.field(g.models[0], "android")
+    g.min = bs.forge_variant.Android.parse(android).setting(g.flavors[0], "minSdk")
+    if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle" }
+    ""
+}
+
+// Adds every module the nodes of the graph depend on.
+// Adds the modules that are compiler plugins of the modules from `first` on.
+fn own_plugins(mut g: Graph, mods: [str], first: u64) -> str needs { bs.sys.Host } {
+    let count = g.paths.len()
+    for i in first..count {
+        let used = items(bs.json.field(g.models[if g.kinds[i] == 5 { 0 } else { i }], "compilerPlugins"))
+        for k in 0..used.len() {
+            let path = val(used[k], "project")
+            if path.is_empty() { return "${g.paths[i]}: the compiler plugin ${val(used[k], "module")} needs Gradle" }
+            if node(g, path) == g.paths.len() {
+                let j: u64 = 0
+                while j < mods.len() && val(mods[j], "path") != path { j += 1 }
+                if j == mods.len() { return "project $path is not in the settings" }
+                let error = admit(mut g, mods[j])
+                if !error.is_empty() { return error }
+                let last = g.side.len() - 1
+                g.side[last] = true
+                if g.kinds[last] != 2 { return "$path: a compiler plugin in an Android module needs Gradle" }
+            }
+            let plugin = node(g, path)
+            g.tool_from.push(i)
+            g.tool_to.push(plugin)
+        }
+    }
+    ""
+}
+
+fn reach(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
     let at: u64 = 0
-    while at < g.paths.len() {
+    let users: u64 = 0
+    loop {
+        // Everything of the app is known. Compiler plugins come after it, with
+        // what only they use.
+        if at == g.paths.len() {
+            if users == at { break }
+            let error = own_plugins(mut g, mods, users)
+            if !error.is_empty() { return error }
+            users = at
+            continue
+        }
         let deps = items(bs.json.field(g.models[at], "dependencies"))
         for k in 0..deps.len() {
             let d = deps[k]
-            if val(d, "kind") == "project" && !test_conf(val(d, "configuration")) {
+            if val(d, "kind") == "project" && !test_conf(val(d, "configuration")) && !bs.forge_variant.base(g.types[at], g.flavors[at], val(d, "configuration")).is_empty() {
                 let path = val(d, "path")
                 if node(g, path) == g.paths.len() {
                     let found = mods.len()
@@ -448,98 +745,295 @@ fn collect(mut g: Graph, mods: [str]) -> str needs { bs.sys.Host } {
                         if val(mods[j], "path") == path { found = j }
                     }
                     if found == mods.len() { return "project $path is not in the settings" }
-                    if has(strings(bs.json.field(mods[found], "plugins")), "com.android.application") {
-                        return "project $path is a second application"
-                    }
+                    let second = is_app(mods[found])
+                    // Device tests see the app they test like a library.
+                    if second && g.suite != "android" { return "project $path is a second application" }
                     let error = admit(mut g, mods[found])
                     if !error.is_empty() { return error }
+                    if second { g.kinds[g.kinds.len() - 1] = 1 }
+                    if g.side[at] { let last = g.side.len() - 1; g.side[last] = true }
                 }
             }
         }
         at += 1
     }
-    let android = bs.json.field(g.models[0], "android")
-    // Each node is one DEX file, and old runtimes load about a hundred.
-    if g.paths.len() > 90 { return "more than 90 modules need Gradle" }
+    // Each node is one DEX file. ART loads any number of them.
+    if g.paths.len() > 400 { return "more than 400 modules need Gradle" }
     let have = jdk()
-    for i in 0..g.paths.len() {
+    let i: u64 = 0
+    while i < g.paths.len() && g.suite != "lint" {
         if have > 0 && number(g.jvm[i]) > have { return "${g.paths[i]}: Java ${g.jvm[i]} needs a newer JDK than Studio runs" }
+        i += 1
     }
-    g.min = val(android, "minSdk")
-    if number(g.min) < 21 || number(g.min) > 99 { return ":app: a minimum SDK below 21 needs Gradle" }
     ""
 }
 
 // The request `deps graph` reads. Kotlin modules get the standard library of
 // the bundled compiler, as the Kotlin Gradle plugin adds it.
+// The dependencies of one module as the resolver reads them. With `processors`
+// these are its annotation processors, which resolve apart from the app's
+// classpath because they run in the compiler.
+fn wanted(g: Graph, i: u64, which: str, mut out: str) -> u64 needs { bs.sys.Host } {
+    let processors = !which.is_empty()
+    let stdlib = kotlin_wanted(g)
+    let deps = items(bs.json.field(g.models[i], "dependencies"))
+    let count: u64 = 0
+    if !processors && g.kotlin[i] && !stdlib.is_empty() {
+        out.push("{\"configuration\":\"api\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:$stdlib\"}")
+        count += 1
+        // Parcelize adds both a compiler plugin and annotations used by app sources.
+        if has(bs.forge_variant.words(g.plugs[i]), "parcelize") {
+            out.push(",{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-parcelize-runtime:$stdlib\"}")
+            count += 1
+        }
+    }
+    let k: u64 = 0
+    while k < deps.len() {
+        let d = deps[k]
+        let named = val(d, "configuration")
+        let conf = if test_conf(named) { "" } else { bs.forge_variant.base(g.types[i], g.flavors[i], named) }
+        let kind = val(d, "kind")
+        k += 1
+        let tool = conf == "annotationProcessor" || conf == "ksp" || conf == "coreLibraryDesugaring"
+        if conf.is_empty() || tool != processors || (processors && conf != which) || kind == "files" { continue }
+        if processors { conf = "implementation" }
+        if count > 0 { out.push(",") }
+        count += 1
+        out.push("{\"configuration\":${bs.json.quote(conf)}")
+        if kind == "project" {
+            out.push(",\"project\":${bs.json.quote(val(d, "path"))}")
+        } else {
+            let id = "${val(d, "group")}:${val(d, "name")}"
+            if !val(d, "version").is_empty() { id = "$id:${val(d, "version")}" }
+            out.push(",\"module\":${bs.json.quote(id)}")
+            let platform = val(d, "platform")
+            if platform == "platform" { out.push(",\"platform\":true") }
+            if platform == "enforcedPlatform" { out.push(",\"platform\":\"enforced\"") }
+            if bs.json.field(d, "transitive") == "false" { out.push(",\"transitive\":false") }
+            let excludes = strings(bs.json.field(d, "excludes"))
+            if excludes.len() > 0 {
+                out.push(",\"exclude\":[")
+                for e in 0..excludes.len() {
+                    let colon = find(excludes[e], 0, ":")
+                    if e > 0 { out.push(",") }
+                    out.push("{\"group\":${bs.json.quote(bs.sys.slice(excludes[e], 0, colon))}")
+                    if colon + 1 < excludes[e].len() {
+                        out.push(",\"module\":${bs.json.quote(bs.sys.slice(excludes[e], colon + 1, excludes[e].len()))}")
+                    }
+                    out.push("}")
+                }
+                out.push("]")
+            }
+        }
+        out.push("}")
+    }
+    count
+}
+
 fn request(g: Graph) -> str needs { bs.sys.Host } {
-    let stdlib = kotlin_version()
     let out = ""
-    let i: u64 = 0
-    while i < g.paths.len() {
+    for i in 0..g.paths.len() {
         if i > 0 { out.push(",") }
         out.push(bs.json.quote(g.paths[i]))
         out.push(":{\"dependencies\":[")
-        let deps = items(bs.json.field(g.models[i], "dependencies"))
-        let count: u64 = 0
-        if g.kotlin[i] && !stdlib.is_empty() {
-            out.push("{\"configuration\":\"api\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:$stdlib\"}")
-            count += 1
-        }
-        let k: u64 = 0
-        while k < deps.len() {
-            let d = deps[k]
-            let conf = val(d, "configuration")
-            let kind = val(d, "kind")
-            k += 1
-            if test_conf(conf) || kind == "files" { continue }
-            if count > 0 { out.push(",") }
-            count += 1
-            out.push("{\"configuration\":${bs.json.quote(conf)}")
-            if kind == "project" {
-                out.push(",\"project\":${bs.json.quote(val(d, "path"))}")
-            } else {
-                let id = "${val(d, "group")}:${val(d, "name")}"
-                if !val(d, "version").is_empty() { id = "$id:${val(d, "version")}" }
-                out.push(",\"module\":${bs.json.quote(id)}")
-                let platform = val(d, "platform")
-                if platform == "platform" { out.push(",\"platform\":true") }
-                if platform == "enforcedPlatform" { out.push(",\"platform\":\"enforced\"") }
-                if bs.json.field(d, "transitive") == "false" { out.push(",\"transitive\":false") }
-                let excludes = strings(bs.json.field(d, "excludes"))
-                if excludes.len() > 0 {
-                    out.push(",\"exclude\":[")
-                    for e in 0..excludes.len() {
-                        let colon = find(excludes[e], 0, ":")
-                        if e > 0 { out.push(",") }
-                        out.push("{\"group\":${bs.json.quote(bs.text.sub(excludes[e], 0, colon))}")
-                        if colon + 1 < excludes[e].len() {
-                            out.push(",\"module\":${bs.json.quote(bs.text.sub(excludes[e], colon + 1, excludes[e].len()))}")
-                        }
-                        out.push("}")
-                    }
-                    out.push("]")
-                }
-            }
-            out.push("}")
-        }
+        wanted(g, i, "", mut out)
         out.push("]}")
+    }
+    out
+}
+
+// Resolves libraries that run at build time, apart from the app's classpath.
+// Returns their jars, or "\x01" and the reason.
+fn tool_path(g: Graph, root: str, deps: str) -> str needs { bs.sys.Host } {
+    let req = ""
+    req.push("{\"schema\":1,\"root\":${bs.json.quote(root)},\"variant\":{\"buildType\":\"debug\",\"flavors\":[]},\"kotlin\":false,\"jvm\":true")
+    req.push(",\"modules\":{${bs.json.quote(root)}:{\"dependencies\":[$deps]}}}")
+    let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), "graph"]
+    let child = bs.sys.run(args, g.root, req, 1200000, 33554432)
+    if child.code != 0 || child.truncated || !bs.json.boolval(child.out, "ok") {
+        let why = val(child.out, "error")
+        return "\u{1}${if !why.is_empty() && why.len() < 4096 { why } else { "cannot resolve build tools" }}"
+    }
+    joined(strings(bs.json.field(child.out, "runtime")), ":")
+}
+
+// The processor path of a module: the resolved processors when one of them
+// declares a processor. A dependency that only carries annotations gives "".
+fn processors(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let deps = ""
+    if wanted(g, i, "annotationProcessor", mut deps) == 0 { return "" }
+    let path = tool_path(g, "${g.paths[i]}:processors", deps)
+    if path.starts_with("\u{1}") { return path }
+    let jars = split(path, ":")
+    let found = false
+    let k: u64 = 0
+    while !found && k < jars.len() {
+        let look: Vec<str> = ["/usr/bin/unzip", "-Z1", jars[k].clone(), "META-INF/services/javax.annotation.processing.Processor"]
+        found = bs.sys.run(look, g.root, "", 60000, 4096).code == 0
+        k += 1
+    }
+    if found { path } else { "" }
+}
+
+// The symbol processors of a module, which run in KSP before it compiles.
+fn symbol_processors(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let deps = ""
+    if wanted(g, i, "ksp", mut deps) == 0 { return "" }
+    tool_path(g, "${g.paths[i]}:ksp", deps)
+}
+
+// The Kotlin compiler of the project's version and the compiler plugins its
+// modules use, as `kotlinc=` and `name=` lines. Studio's own compiler is used
+// when the versions agree, and it needs no download.
+fn wanted_ksp(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let deps = ""
+    if wanted(g, i, "ksp", mut deps) == 0 { return "" }
+    deps
+}
+
+// True when the app rewrites newer Java library calls for older devices.
+fn licensed(g: Graph) -> bool {
+    g.release && has(strings(bs.json.field(g.models[0], "plugins")), "com.google.android.gms.oss-licenses-plugin")
+}
+
+fn desugars(g: Graph) -> bool {
+    bs.json.boolval(bs.json.field(bs.json.field(g.models[0], "android"), "compileOptions"), "coreLibraryDesugaringEnabled")
+}
+
+// The desugared Java library and its rules, as a `desugar=` line.
+fn desugar_tools(g: Graph) -> str needs { bs.sys.Host } {
+    if !desugars(g) { return "" }
+    for i in 0..g.paths.len() {
+        let deps = ""
+        if wanted(g, i, "coreLibraryDesugaring", mut deps) > 0 {
+            let path = tool_path(g, ":desugar", deps)
+            if path.starts_with("\u{1}") { return path }
+            return "desugar=$path\n"
+        }
+    }
+    "\u{1}core library desugaring is on, but no coreLibraryDesugaring dependency is declared"
+}
+
+fn kotlin_tools(g: Graph) -> str needs { bs.sys.Host } {
+    let version = kotlin_wanted(g)
+    let out = ""
+    if version != kotlin_version() {
+        let dep = "{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-compiler-embeddable:$version\"}"
+        let path = tool_path(g, ":kotlin-compiler", dep)
+        if path.starts_with("\u{1}") { return path }
+        out.push("kotlinc=$path\n")
+    }
+    let i: u64 = 0
+    while i < g.paths.len() && wanted_ksp(g, i).is_empty() { i += 1 }
+    if i < g.paths.len() {
+        let ksp = val(g.models[i], "kspVersion")
+        if ksp.is_empty() { return "\u{1}the version of KSP is not written in the build scripts" }
+        let dep = "{\"configuration\":\"implementation\",\"module\":\"com.google.devtools.ksp:symbol-processing-aa-embeddable:$ksp\"}"
+        let path = tool_path(g, ":ksp", dep)
+        if path.starts_with("\u{1}") { return path }
+        out.push("ksp=$path\n")
+    }
+    let seen: Vec<str> = []
+    i = 0
+    while i < g.plugs.len() {
+        let names = bs.forge_variant.words(g.plugs[i])
+        for k in 0..names.len() {
+            if !has(seen, names[k]) {
+                seen.push(names[k].clone())
+                let id = "org.jetbrains.kotlin:${plugin_artifact(names[k])}:$version"
+                let dep = "{\"configuration\":\"implementation\",\"module\":${bs.json.quote(id)},\"transitive\":false}"
+                let path = tool_path(g, ":kotlin-${names[k]}", dep)
+                if path.starts_with("\u{1}") { return path }
+                out.push("${names[k]}=$path\n")
+            }
+        }
         i += 1
     }
     out
 }
 
-fn answer(g: Graph, i: u64) -> str { bs.sys.join(bs.sys.join(g.dir, "deps"), "${g.names[i]}.json") }
+pub fn answer(g: Graph, i: u64) -> str { bs.sys.join(bs.sys.join(g.dir, "deps"), "${g.names[i]}.json") }
+
+// Whether DEX is made once for the whole app at the end, see
+// native/forge_release.blood, instead of for each module.
+fn whole(g: Graph) -> bool { g.release || g.minify }
+
+fn has_at(list: [u64], i: u64) -> bool {
+    for k in 0..list.len() {
+        if list[k] == i { return true }
+    }
+    false
+}
+
+// The libraries of a compiler plugin. The compiler brings its own classes and
+// the standard library.
+fn kit(jars: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..jars.len() {
+        if !jars[i].contains("/kotlin-compiler") && !jars[i].contains("/kotlin-stdlib") { out.push(jars[i].clone()) }
+    }
+    joined(out, "\n")
+}
+
+// The well-known repositories that the build files name, for the resolver.
+// It knows their addresses: nothing is downloaded from a URL of the project.
+fn repositories(g: Graph) -> str needs { bs.sys.Host } {
+    let files: Vec<str> = [
+        bs.sys.join(g.root, "settings.gradle.kts"), bs.sys.join(g.root, "settings.gradle"), bs.sys.join(g.root, "build.gradle.kts"),
+        bs.sys.join(g.root, "build.gradle")
+    ]
+    let i: u64 = 0
+    while i < g.dirs.len() {
+        files.push(bs.sys.join(g.dirs[i], "build.gradle.kts"))
+        files.push(bs.sys.join(g.dirs[i], "build.gradle"))
+        i += 1
+    }
+    let jitpack = false
+    let mozilla = false
+    i = 0
+    while i < files.len() {
+        let text = if bs.sys.is_file(files[i]) { bs.sys.read(files[i], 2097152) } else { "" }
+        i += 1
+        if !text.contains("jitpack.io") && !text.contains("maven.mozilla.org") { continue }
+        let toks: Vec<bs.gradle_syntax.Tok> = []
+        bs.gradle_syntax.lex(text, mut toks)
+        for t in 0..toks.len() {
+            if toks[t].kind == 2 {
+                let url = bs.sys.slice(text, toks[t].start, toks[t].end)
+                if url == "https://jitpack.io" || url == "https://jitpack.io/" || url == "https://www.jitpack.io" { jitpack = true }
+                if url == "https://maven.mozilla.org/maven2" || url == "https://maven.mozilla.org/maven2/" { mozilla = true }
+            }
+        }
+    }
+    "${if jitpack { ",\"jitpack\":true" } else { "" }}${if mozilla { ",\"mozilla\":true" } else { "" }}"
+}
+
+// Every module a compiler plugin is made of, itself first.
+fn plugin_nodes(g: Graph, plugin: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(plugin)
+    let i: u64 = 0
+    while i < out.len() {
+        for e in 0..g.from.len() {
+            if g.from[e] == out[i] && !has_at(out, g.to[e]) { out.push(g.to[e]) }
+        }
+        i += 1
+    }
+    out
+}
 
 // Classpaths for every module. The resolver runs when a build file, the
 // resolver or the Kotlin version changed and its answers are kept until then.
 fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
-    let key = "$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
+    let key = "plan-7\n$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
     let mark = bs.sys.join(g.dir, "plan.key")
     let fresh = bs.sys.read(mark, 65536) == key
+    // Lint asks for the class path of one module. Only an APK needs DEX files.
+    let count = if g.suite == "lint" { 1 } else { g.paths.len() }
+    let dexed = g.suite.is_empty() || g.suite == "android"
     let i: u64 = 0
-    while fresh && i < g.paths.len() {
+    while fresh && i < count {
         if !bs.sys.is_file(answer(g, i)) { fresh = false }
         i += 1
     }
@@ -556,12 +1050,36 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
         bs.sys.remove(mark)
         let modules = request(g)
         let kotlin = if has_kotlin(g) { "true" } else { "false" }
+        let others = repositories(g)
+        // The desugared Java library comes first: its rules decide how every
+        // library of the app is dexed.
+        let desugar = if dexed { desugar_tools(g) } else { "" }
+        if desugar.starts_with("\u{1}") { return bs.text.sub(desugar, 1, desugar.len()) }
+        let rules = ""
+        if !desugar.is_empty() {
+            let line: Vec<str> = [bs.scaffold.trim(desugar).to_owned()]
+            rules = desugar_rules(bs.sys.join(g.dir, "deps"), line)
+            if rules.starts_with("\u{1}") { return bs.text.sub(rules, 1, rules.len()) }
+        }
         i = 0
-        while i < g.paths.len() {
+        while i < count {
             let req = ""
-            req.push("{\"schema\":1,\"root\":${bs.json.quote(g.paths[i])},\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}")
+            req.push("{\"schema\":1,\"root\":${bs.json.quote(g.paths[i])}${if g.release { ",\"variant\":{\"buildType\":\"release\",\"flavors\":[]}" } else { ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}" }}")
             req.push(",\"kotlin\":$kotlin")
-            if i == 0 { req.push(",\"predex\":true,\"minSdk\":${g.min}") }
+            req.push(others)
+            if !dexed && g.kinds[0] == 2 { req.push(",\"jvm\":true") }
+            // The same resolver answer is reused by APKs and bundles.
+            if i == 0 && g.release {
+                let settings = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+                if bs.forge_release.include_report(settings, g.variant, false) || bs.forge_release.include_report(settings, g.variant, true) {
+                    req.push(",\"dependencyReport\":true")
+                }
+            }
+            if i == 0 && licensed(g) { req.push(",\"licenses\":true") }
+            if i == 0 && dexed && !whole(g) {
+                req.push(",\"predex\":true,\"minSdk\":${g.min}")
+                if !rules.is_empty() { req.push(",\"desugarRules\":${bs.json.quote(rules)}") }
+            }
             req.push(",\"modules\":{$modules}}")
             let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), "graph"]
             let child = bs.sys.run(args, g.root, req, 1200000, 33554432)
@@ -571,27 +1089,46 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
                 return "${g.paths[i]}: ${if !why.is_empty() && why.len() < 4096 { why } else { "unsupported dependencies" }}"
             }
             if !put(answer(g, i), child.out) { return "cannot save the dependency plan" }
+            let path = if g.suite == "lint" { "" } else { processors(g, i) }
+            if path.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(path, 1, path.len())}" }
+            if !put("${answer(g, i)}.processors", path) { return "cannot save the dependency plan" }
+            let symbols = if g.suite == "lint" { "" } else { symbol_processors(g, i) }
+            if symbols.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(symbols, 1, symbols.len())}" }
+            if !put("${answer(g, i)}.ksp", symbols) { return "cannot save the dependency plan" }
             i += 1
         }
+        let tools = if has_kotlin(g) && g.suite != "lint" { kotlin_tools(g) } else { "" }
+        if tools.starts_with("\u{1}") { return "Kotlin ${kotlin_wanted(g)}: ${bs.sys.slice(tools, 1, tools.len())}" }
+        if !put(bs.sys.join(g.dir, "deps/kotlin.tools"), "$tools$desugar") { return "cannot save the dependency plan" }
         if !put(mark, key) { return "cannot save the dependency plan" }
         bs.apk.timing(mut log, "Resolve dependencies of every module", start)
     }
     g.plan = key
+    g.kjars = bs.sys.read(bs.sys.join(g.dir, "deps/kotlin.tools"), 4194304)
+    g.kotlinc = after(g.kjars, "kotlinc=")
+    if g.kotlinc.is_empty() { g.kotlinc = bs.sys.env("BS_KOTLIN_CP") }
     i = 0
-    while i < g.paths.len() {
+    while i < count {
         let reply = bs.sys.read(answer(g, i), 33554432)
         if i == 0 {
             g.runtime = strings(bs.json.field(reply, "runtime"))
+            if hilt_app(g) { g.own = strings(bs.json.field(reply, "runtime")) }
             let dex = items(bs.json.field(reply, "dex"))
             for k in 0..dex.len() {
                 g.predex.push(val(dex[k], "dex"))
             }
         }
         g.libs[i] = joined(strings(bs.json.field(reply, "compile")), ":")
+        g.procs[i] = bs.sys.read("${answer(g, i)}.processors", 1048576)
+        g.ksp[i] = bs.sys.read("${answer(g, i)}.ksp", 1048576)
+        if has_at(g.tool_to, i) { g.kits[i] = kit(strings(bs.json.field(reply, "runtime"))) }
         let projects = items(bs.json.field(reply, "projects"))
         for k in 0..projects.len() {
             let path = val(projects[k], "path")
-            if bs.json.boolval(projects[k], "compile") && path != g.paths[i] {
+            // Hilt builds the components of the whole app in the app module, from
+            // what every module declares, so the app follows all it runs with.
+            let follows = bs.json.boolval(projects[k], "compile") || (i == 0 && hilt_app(g) && bs.json.boolval(projects[k], "runtime"))
+            if follows && path != g.paths[i] {
                 let target = node(g, path)
                 if target == g.paths.len() { return "project $path is outside the build" }
                 g.from.push(i)
@@ -603,6 +1140,14 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
     ""
 }
 
+fn hilt_app(g: Graph) -> bool { g.kinds[0] == 0 && g.hilt[0] }
+
+// Studio's own Kotlin compiler is used when the project names the same version.
+fn lacks_kotlin(g: Graph) -> bool needs { bs.sys.Host } {
+    has_kotlin(g) && kotlin_wanted(g) == kotlin_version() &&
+        (!bs.sys.is_file(bs.sys.env("BS_KOTLIN_STDLIB")) || bs.sys.env("BS_KOTLIN_CP").is_empty())
+}
+
 fn has_kotlin(g: Graph) -> bool {
     for i in 0..g.kotlin.len() {
         if g.kotlin[i] { return true }
@@ -611,6 +1156,19 @@ fn has_kotlin(g: Graph) -> bool {
 }
 
 // --- Inputs -----------------------------------------------------------------
+
+// The folders of files a module packages beside its classes, lowest priority
+// first. The Protobuf plugin adds the .proto files.
+fn java_resources(g: Graph, i: u64) -> Vec<str> needs { bs.sys.Host } {
+    let sets = set_names(g, i)
+    let out: Vec<str> = []
+    for s in 0..sets.len() {
+        let dir = bs.sys.join(bs.sys.join(bs.sys.join(g.dirs[i], "src"), sets[s]), "resources")
+        if bs.sys.is_dir(dir) { out.push(dir) }
+    }
+    if uses_proto(g, i) { bs.apk.extend(mut out, set_dirs(g, i, "proto")) }
+    out
+}
 
 // One checksum batch over the sources and resources of every module.
 fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
@@ -621,30 +1179,42 @@ fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
     while i < g.paths.len() {
         let dir = g.dirs[i]
         let found: Vec<str> = []
-        let ok = bs.apk.gather(bs.sys.join(dir, "src/main/java"), "", mut found, 0) &&
-            bs.apk.gather(bs.sys.join(dir, "src/main/kotlin"), "", mut found, 0) &&
-            (g.kinds[i] == 2 || (bs.apk.gather(bs.sys.join(dir, "src/debug/java"), "", mut found, 0) &&
-                bs.apk.gather(bs.sys.join(dir, "src/debug/kotlin"), "", mut found, 0)))
+        let sets = source_sets(g, i)
+        let ok = true
+        let s: u64 = 0
+        while ok && s < sets.len() {
+            ok = bs.apk.gather(bs.sys.join(sets[s], "java"), "", mut found, 0) && bs.apk.gather(bs.sys.join(sets[s], "kotlin"), "", mut found, 0)
+            s += 1
+        }
         if !ok { return "${g.paths[i]}: unsupported symlink or source path" }
         let kt: Vec<str> = []
         let java: Vec<str> = []
-        for k in 0..found.len() {
+        let k: u64 = 0
+        while k < found.len() {
             if found[k].ends_with(".kt") { kt.push(found[k].clone()); files.push(found[k].clone()) }
             if found[k].ends_with(".java") { java.push(found[k].clone()); files.push(found[k].clone()) }
+            k += 1
         }
         if kt.len() > 0 && !g.kotlin[i] { return "${g.paths[i]}: Kotlin sources without the Kotlin plugin" }
         g.kt[i] = joined(kt, "\n")
         g.java[i] = joined(java, "\n")
+        let roots = java_resources(g, i)
+        k = 0
+        while k < roots.len() {
+            if !bs.apk.gather(roots[k], "", mut files, 0) { return "${g.paths[i]}: unsupported symlink or resource path" }
+            k += 1
+        }
         code_end.push(files.len())
-        if g.kinds[i] != 2 {
-            let good = bs.apk.gather(bs.sys.join(dir, "src/main/res"), "", mut files, 0) &&
-                bs.apk.gather(bs.sys.join(dir, "src/debug/res"), "", mut files, 0) &&
-                bs.apk.gather(bs.sys.join(dir, "src/main/assets"), "", mut files, 0)
+        if g.kinds[i] < 2 {
+            let good = bs.apk.gather(bs.sys.join(dir, "src/main/shaders"), "", mut files, 0)
+            s = 0
+            while good && s < sets.len() {
+                good = bs.apk.gather(bs.sys.join(sets[s], "res"), "", mut files, 0) && bs.apk.gather(bs.sys.join(sets[s], "assets"), "", mut files, 0) &&
+                    (!multiplatform(g, i) || bs.apk.gather(bs.sys.join(sets[s], "composeResources"), "", mut files, 0))
+                if bs.sys.is_file(bs.sys.join(sets[s], "AndroidManifest.xml")) { files.push(bs.sys.join(sets[s], "AndroidManifest.xml")) }
+                s += 1
+            }
             if !good { return "${g.paths[i]}: unsupported symlink or resource path" }
-            let manifest = bs.sys.join(dir, "src/main/AndroidManifest.xml")
-            if bs.sys.is_file(manifest) { files.push(manifest) }
-            let overlay = bs.sys.join(dir, "src/debug/AndroidManifest.xml")
-            if bs.sys.is_file(overlay) { files.push(overlay) }
         }
         res_end.push(files.len())
         i += 1
@@ -663,8 +1233,204 @@ fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
         g.code[i] = joined(code, "\n")
         i += 1
     }
+    if g.minify {
+        let android = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+        let shrink = bs.json.boolval(android.type_of(g.types[0]), "shrinkResources")
+        g.trace_r = bs.forge_r8.traced(shrink, val(android.raw, "agp"), bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576))
+        if g.trace_r { res.push("R references") }
+    }
     g.res = joined(res, "\n")
     bs.mem.release(mut out)
+    ""
+}
+
+// --- Native code --------------------------------------------------------------
+
+fn variant_flavors(g: Graph, i: u64) -> Vec<str> { bs.forge_variant.words(g.flavors[i]) }
+
+fn packing(g: Graph) -> bs.forge_ndk.Packing {
+    bs.forge_ndk.packing(bs.json.field(g.models[0], "android"), g.min, g.types[0], variant_flavors(g, 0))
+}
+
+fn jobs() -> u64 needs { bs.sys.Host } {
+    let most = cores()
+    let fit = budget() / 384
+    if fit < 1 { return 1 }
+    if fit < most { fit } else { most }
+}
+
+// The NDK of a module: the version it names, or its Android plugin's default.
+fn ndk_version(g: Graph, i: u64) -> str {
+    let android = bs.json.field(g.models[i], "android")
+    let named = bs.forge_ndk.named_ndk(bs.json.field(android, "settings"), g.types[i], variant_flavors(g, i))
+    if !named.is_empty() { named } else { bs.ndk_tools.default_ndk(val(android, "agp")) }
+}
+
+fn add_abis(mut out: Vec<str>, names: [str], k: bs.forge_ndk.Packing) {
+    for i in 0..names.len() {
+        if !has(out, names[i]) && (k.filters.len() == 0 || has(k.filters, names[i])) { out.push(names[i].clone()) }
+    }
+}
+
+// Turns what a run asks for into the one ABI to build: the first of the
+// device's that the whole APK would offer, which is the one Android would use.
+// The device is only asked when the app has native code. "" builds them all.
+fn pick_abi(mut g: Graph, k: bs.forge_ndk.Packing) needs { bs.sys.Host } {
+    if g.only.is_empty() { return }
+    let asked = g.only.clone()
+    g.only = ""
+    let offered: Vec<str> = []
+    let i: u64 = 0
+    while i < g.paths.len() {
+        if g.kinds[i] < 2 && !given_node(g, i) {
+            let android = bs.json.field(g.models[i], "android")
+            if bs.forge_ndk.uses(bs.json.field(android, "settings")) {
+                let plan = bs.forge_ndk.plan(g.paths[i], g.dirs[i], "", android, g.min, g.types[i], variant_flavors(g, i))
+                add_abis(mut offered, bs.forge_ndk.offers(plan), k)
+            }
+            let sets = source_sets(g, i)
+            let s: u64 = 0
+            while s < sets.len() { add_abis(mut offered, bs.sys.list(bs.sys.join(sets[s], "jniLibs")), k); s += 1 }
+        }
+        i += 1
+    }
+    let parts = items(bs.json.field(bs.sys.read(answer(g, 0), 33554432), "components"))
+    i = 0
+    while i < parts.len() {
+        let dir = val(bs.json.field(parts[i], "aar"), "jni")
+        if !dir.is_empty() && bs.json.boolval(parts[i], "runtime") { add_abis(mut offered, bs.sys.list(dir), k) }
+        i += 1
+    }
+    if offered.len() == 0 { return }
+    let list = asked.clone()
+    if asked.starts_with("@") {
+        let a: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "device"), "abi"]
+        let r = bs.sys.run(a, "", "{\"serial\":${bs.json.quote(bs.sys.slice(asked, 1, asked.len()))}}", 15000, 65536)
+        list = val(r.out, "abis")
+    }
+    let wanted = split(list, ",")
+    i = 0
+    while i < wanted.len() {
+        if has(offered, wanted[i]) { g.only = wanted[i].clone(); return }
+        i += 1
+    }
+}
+
+// Compiles the native code of each module, producers of prefab packages
+// first, and finds every library the APK takes. This runs before the Kotlin
+// and Java compilers, so their memory never adds up. `state` receives what
+// the APK key needs to know.
+fn native(mut g: Graph, mut state: str, mut log: str) -> str needs { bs.sys.Host } {
+    let pack = packing(g)
+    pick_abi(mut g, pack)
+    // The test APK of this app runs in its process, so it takes the same one.
+    let chosen = bs.sys.join(g.dir, "native.abi")
+    if bs.sys.read(chosen, 64) != g.only { bs.sys.write(chosen, g.only) }
+    let done: Vec<bool> = []
+    let i: u64 = 0
+    while i < g.paths.len() { done.push(false); i += 1 }
+    let left = g.paths.len()
+    while left > 0 {
+        let before = left
+        i = 0
+        while i < g.paths.len() {
+            let wait = done[i]
+            let e: u64 = 0
+            while e < g.from.len() {
+                if g.from[e] == i && !done[g.to[e]] { wait = true }
+                e += 1
+            }
+            if !wait {
+                let android = bs.json.field(g.models[i], "android")
+                if g.kinds[i] < 2 && !given_node(g, i) && bs.forge_ndk.uses(bs.json.field(android, "settings")) {
+                    let own = bs.sys.join(home(g, i), "native")
+                    let min = val(android, "minSdk")
+                    let plan = bs.forge_ndk.plan(g.paths[i], g.dirs[i], own, android, if !min.is_empty() { min } else { g.min }, g.types[i], variant_flavors(g, i))
+                    if plan.prefab {
+                        let parts = items(bs.json.field(bs.sys.read(answer(g, i), 33554432), "components"))
+                        for k in 0..parts.len() {
+                            let dir = val(bs.json.field(parts[k], "aar"), "dir")
+                            if !dir.is_empty() && bs.json.boolval(parts[k], "compile") && bs.sys.is_dir(bs.sys.join(dir, "prefab")) { plan.aars.push(dir) }
+                        }
+                        e = 0
+                        while e < g.from.len() {
+                            if g.from[e] == i {
+                                let other = bs.sys.join(home(g, g.to[e]), "native")
+                                if bs.sys.is_file(bs.sys.join(other, "package/prefab.json")) { plan.modules.push(other) }
+                            }
+                            e += 1
+                        }
+                    }
+                    let error = bs.forge_ndk.build(plan, g.only, jobs(), mut log)
+                    if !error.is_empty() { return error }
+                }
+                done[i] = true
+                left -= 1
+            }
+            i += 1
+        }
+        if left == before { return "Modules depend on each other" }
+    }
+    let found = bs.forge_ndk.found()
+    i = 0
+    while i < g.paths.len() {
+        let level = if i == 0 { 0 } else { 1 }
+        if g.kinds[i] < 2 && !given_node(g, i) {
+            if bs.forge_ndk.uses(bs.json.field(bs.json.field(g.models[i], "android"), "settings")) {
+                bs.forge_ndk.from_list(mut found, pack, g.only, bs.sys.join(home(g, i), "native/libs.list"), level)
+            }
+            let sets = source_sets(g, i)
+            let s = sets.len()
+            while s > 0 { s -= 1; bs.forge_ndk.from_dir(mut found, pack, g.only, bs.sys.join(sets[s], "jniLibs"), level) }
+        }
+        if g.kinds[i] < 2 && given_node(g, i) {
+            bs.forge_ndk.for_tests(mut found, bs.json.field(g.models[i], "android"), g.types[i], variant_flavors(g, i), g.only, bs.sys.join(home(g, i), "native/libs.list"))
+        }
+        i += 1
+    }
+    let parts = items(bs.json.field(bs.sys.read(answer(g, 0), 33554432), "components"))
+    i = 0
+    while i < parts.len() {
+        let dir = val(bs.json.field(parts[i], "aar"), "jni")
+        if !dir.is_empty() && bs.json.boolval(parts[i], "runtime") && !has(g.given, val(bs.json.field(parts[i], "aar"), "dir")) { bs.forge_ndk.from_dir(mut found, pack, g.only, dir, 2) }
+        i += 1
+    }
+    if !found.error.is_empty() { return found.error }
+    state.push(bs.forge_ndk.identity(found, pack))
+    let zips: Vec<str> = []
+    let error = bs.forge_ndk.archive(found, pack, ndk_version(g, 0), bs.sys.join(g.dir, "jni"), mut zips, mut log)
+    g.native = zips
+    error
+}
+
+fn shader_dir(g: Graph, i: u64) -> str { bs.sys.join(home(g, i), "shaders/assets") }
+
+// GLSL sources become SPIR-V assets, as the Android plugin does with the NDK's glslc.
+fn shaders(g: Graph) -> str needs { bs.sys.Host } {
+    let i: u64 = 0
+    while i < g.paths.len() {
+        let from = bs.sys.join(g.dirs[i], "src/main/shaders")
+        bs.apk.cleanup(bs.sys.parent(shader_dir(g, i)).to_owned())
+        if g.kinds[i] < 2 && bs.sys.is_dir(from) {
+            let files: Vec<str> = []
+            if !bs.apk.gather(from, "", mut files, 0) { return "Unsupported file under $from" }
+            let wanted = ndk_version(g, i)
+            let glslc = bs.forge_ndk.glslc(wanted)
+            let k: u64 = 0
+            while k < files.len() {
+                let f = files[k]
+                k += 1
+                if !f.ends_with(".vert") && !f.ends_with(".frag") && !f.ends_with(".comp") && !f.ends_with(".geom") && !f.ends_with(".tesc") && !f.ends_with(".tese") { continue }
+                if glslc.is_empty() { return "${g.paths[i]}: shaders need NDK ${wanted}. Open Setup and install Native code (NDK and CMake)" }
+                let to = "${bs.sys.join(shader_dir(g, i), "shaders")}${bs.sys.slice(f, from.len(), f.len())}.spv"
+                if !bs.sys.mkdirs(bs.sys.parent(to)) { return "Cannot stage shaders" }
+                let a: Vec<str> = [glslc.clone(), "-c", f.clone(), "-o", to]
+                let error = run(a, g.dir, 120000)
+                if !error.is_empty() { return error }
+            }
+        }
+        i += 1
+    }
     ""
 }
 
@@ -680,55 +1446,295 @@ fn quoted_list(mut out: str, list: [str]) {
 }
 
 fn module_set(g: Graph, i: u64, mut out: str) needs { bs.sys.Host } {
-    let dir = g.dirs[i]
     let android = bs.json.field(g.models[i], "android")
     out.push("{\"name\":${bs.json.quote(g.paths[i])}${if i == 0 { ",\"kind\":\"app\"" } else { ",\"kind\":\"module\"" }}")
     out.push(",\"namespace\":${bs.json.quote(g.spaces[i])},\"res\":")
     let res: Vec<str> = []
-    if bs.sys.is_dir(bs.sys.join(dir, "src/main/res")) { res.push(bs.sys.join(dir, "src/main/res")) }
-    if bs.sys.is_dir(bs.sys.join(dir, "src/debug/res")) { res.push(bs.sys.join(dir, "src/debug/res")) }
+    let sets = source_sets(g, i)
+    let overlays: Vec<str> = []
+    let s: u64 = 0
+    while s < sets.len() {
+        if bs.sys.is_dir(bs.sys.join(sets[s], "res")) { res.push(bs.sys.join(sets[s], "res")) }
+        s += 1
+    }
+    s = 0
+    while bs.sys.is_dir(made_res(g, i, s)) { res.push(made_res(g, i, s)); s += 1 }
+    // The manifest merger takes the highest priority overlay first. A
+    // multiplatform module has one manifest, next to its Android sources.
+    s = if multiplatform(g, i) { 0 } else { sets.len() }
+    while s > 1 {
+        s -= 1
+        let overlay = bs.sys.join(sets[s], "AndroidManifest.xml")
+        if bs.sys.is_file(overlay) { overlays.push(overlay) }
+    }
+    if i == 0 && bs.sys.is_dir(bs.sys.join(g.dir, "plugres")) { res.push(bs.sys.join(g.dir, "plugres")) }
     quoted_list(mut out, res)
-    let manifest = bs.sys.join(dir, "src/main/AndroidManifest.xml")
+    let manifest = bs.sys.join(sets[if multiplatform(g, i) { sets.len() - 1 } else { 0 }], "AndroidManifest.xml")
+    if i == 0 && !g.manifest.is_empty() {
+        // A test APK has a generated manifest. The project's own goes on top.
+        if bs.sys.is_file(manifest) { overlays.push(manifest.clone()) }
+        manifest = g.manifest.clone()
+    }
     if bs.sys.is_file(manifest) { out.push(",\"manifest\":${bs.json.quote(manifest)}") }
-    let overlay = bs.sys.join(dir, "src/debug/AndroidManifest.xml")
-    if bs.sys.is_file(overlay) { out.push(",\"manifestOverlays\":[${bs.json.quote(overlay)}]") }
+    if overlays.len() > 0 {
+        out.push(",\"manifestOverlays\":")
+        quoted_list(mut out, overlays)
+    }
     if i > 0 && !val(android, "minSdk").is_empty() { out.push(",\"minSdk\":${val(android, "minSdk")}") }
-    let values = bs.json.field(android, "resValues")
+    if i > 0 && transitive_r(g) { out.push(",\"uses\":${uses(g, i)}") }
+    let values = bs.forge_variant.scoped(bs.json.field(android, "resValues"), g.types[i], g.flavors[i])
     if items(values).len() > 0 { out.push(",\"resValues\":$values") }
     if bs.json.boolval(bs.json.field(android, "buildFeatures"), "buildConfig") {
-        let fields = bs.json.field(android, "buildConfigFields")
-        out.push(",\"buildConfig\":{\"buildType\":\"debug\",\"flavor\":\"\",\"fields\":${if !fields.is_empty() { fields.to_owned() } else { "[]" }}}")
+        let flavor = bs.forge_variant.combined(g.flavors[i])
+        out.push(",\"buildConfig\":{\"buildType\":${bs.json.quote(g.types[i])},\"flavor\":${bs.json.quote(flavor)},\"fields\":")
+        out.push("${bs.forge_variant.scoped(bs.json.field(android, "buildConfigFields"), g.types[i], g.flavors[i])}}")
     }
     out.push("}")
 }
 
-fn debug_type(android: str) -> str {
-    let types = items(bs.json.field(android, "buildTypes"))
-    for i in 0..types.len() {
-        if val(types[i], "name") == "debug" { return types[i].clone() }
+fn transitive_r(g: Graph) -> bool needs { bs.sys.Host } {
+    bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false")
     }
-    "{}"
+
+// What the transitive R class of a library module holds besides its own
+// resources: the libraries on its compile classpath, and everything in the R
+// classes of the modules there.
+fn uses(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let seen: Vec<u64> = []
+    let names: Vec<str> = []
+    seen.push(i)
+    let at: u64 = 0
+    while at < seen.len() {
+        let one = seen[at]
+        at += 1
+        if one != i { names.push(g.paths[one].clone()) }
+        let parts = items(bs.json.field(bs.sys.read(answer(g, one), 33554432), "components"))
+        let k: u64 = 0
+        while k < parts.len() {
+            if bs.json.boolval(parts[k], "compile") && val(parts[k], "kind") == "aar" {
+                let id = val(parts[k], "id")
+                let name = bs.sys.slice(id, 0, find(id, find(id, 0, ":") + 1, ":")).to_owned()
+                if !has(names, name) { names.push(name) }
+            }
+            k += 1
+        }
+        k = 0
+        while k < g.from.len() {
+            if g.from[k] == one {
+                let known = false
+                let s: u64 = 0
+                while s < seen.len() { if seen[s] == g.to[k] { known = true }; s += 1 }
+                if !known { seen.push(g.to[k]) }
+            }
+            k += 1
+        }
+    }
+    let out = ""
+    quoted_list(mut out, names)
+    out
+}
+
+// The application ID of the variant: the one a flavor or the default config
+// sets, otherwise the namespace, and the suffixes.
+pub fn app_id(g: Graph) -> str {
+    let android = bs.json.field(g.models[0], "android")
+    let settings = bs.forge_variant.Android.parse(android)
+    let id = settings.setting(g.flavors[0], "applicationId")
+    if id.is_empty() { id = g.spaces[0].clone() }
+    "$id${settings.suffix(g.types[0], g.flavors[0], "applicationIdSuffix")}"
+}
+
+// Options that shape the resources and cannot be read stop the build.
+fn clear_options(g: Graph) -> str {
+    let names = split("manifestPlaceholders resourceConfigurations proguardFiles signingConfig", " ")
+    let settings = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+    for n in 0..names.len() {
+        let list = settings.option(g.types[0], g.flavors[0], names[n])
+        let bad = bs.forge_variant.unread(list)
+        if !bad.is_empty() && (n < 2 || (n == 2 && g.minify) || (n == 3 && g.release)) { return "${names[n]} cannot be read: $bad" }
+    }
+    unsupported(g)
+}
+
+// Options that change what is packaged and that nothing here carries out.
+// They go to Gradle by name. Leaving them out would look like a good build.
+fn unsupported(g: Graph) -> str {
+    let android = bs.json.field(g.models[0], "android")
+    let settings = bs.forge_variant.Android.parse(android)
+    let all = items(bs.json.field(android, "options"))
+    let i: u64 = 0
+    while i < all.len() {
+        let name = val(all[i], "name")
+        let value = val(all[i], "value")
+        let scope = val(all[i], "scope")
+        i += 1
+        if value.is_empty() || value == "false" { continue }
+        if name.starts_with("splits.") && (name.ends_with(".enable") || name.ends_with(".isEnable")) { return ":app: splits, which make several APKs, need Gradle" }
+        if name == "dynamicFeatures" { return ":app: dynamic feature modules need Gradle" }
+        if name == "assetPacks" { return ":app: asset packs need Gradle" }
+        if name == "androidResources.generateLocaleConfig" { return ":app: generateLocaleConfig needs Gradle" }
+        if g.minify && name.starts_with("optimization") && (scope == "defaultConfig" || scope == "buildType:${g.types[0]}") {
+            return ":app: the optimization block needs Gradle"
+        }
+    }
+    let locales = settings.option(g.types[0], g.flavors[0], "pseudoLocalesEnabled")
+    if locales.len() > 0 && locales[locales.len() - 1].value != "false" { return ":app: pseudo locales need Gradle" }
+    let abis = settings.option(g.types[0], g.flavors[0], "ndk.abiFilters")
+    let bad = bs.forge_variant.unread(abis)
+    if !bad.is_empty() { return "ndk.abiFilters cannot be read: $bad" }
+    ""
+}
+
+// Placeholders of the app, and of modules for the names the app leaves open.
+fn placeholders(g: Graph) -> str {
+    let names: Vec<str> = []
+    let out = ""
+    out.push("{")
+    for i in 0..g.paths.len() {
+        if g.kinds[i] < 2 {
+            let list = bs.forge_variant.Android.parse(bs.json.field(g.models[i], "android")).option(g.types[i], g.flavors[i], "manifestPlaceholders")
+            for k in 0..list.len() {
+                let name = list[k].key.clone()
+                if !name.is_empty() && !has(names, name) {
+                    if names.len() > 0 { out.push(",") }
+                    names.push(name.clone())
+                    out.push("${bs.json.quote(name)}:${bs.json.quote(list[k].value)}")
+                }
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+fn values(list: Vec<bs.forge_variant.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() { out.push(list[i].value.clone()); i += 1 }
+    out
+}
+
+fn xml_text(s: str) -> str {
+    bs.text.replace(bs.text.replace(bs.text.replace(s, "&", "&amp;"), "<", "&lt;"), "'", "\\'")
+}
+
+fn string_res(mut out: str, name: str, value: str) {
+    if value.is_empty() { return }
+    out.push("    <string name=\"$name\" translatable=\"false\">")
+    out.push("${xml_text(value)}</string>\n")
+}
+
+// Where google-services.json is read from: the variant's source sets first,
+// then the module folder, as the Google Services plugin looks for it.
+fn services_file(g: Graph) -> str needs { bs.sys.Host } {
+    let sets = bs.forge_variant.sets(false, g.types[0], g.flavors[0])
+    let s = sets.len()
+    while s > 1 {
+        s -= 1
+        let file = bs.sys.join(bs.sys.join(bs.sys.join(g.dirs[0], "src"), sets[s]), "google-services.json")
+        if bs.sys.is_file(file) { return file }
+    }
+    bs.sys.join(g.dirs[0], "google-services.json")
+}
+
+// The resources the app's plugins add, as one text: a line "file <path>"
+// then the file. Google Services turns google-services.json into strings,
+// Crashlytics adds the IDs its library reads at start, and the licence
+// plugin gives a debug build its placeholder list. An error starts with "!".
+fn plugin_res(g: Graph) -> str needs { bs.sys.Host } {
+    let plugins = strings(bs.json.field(g.models[0], "plugins"))
+    let out = ""
+    if has(plugins, "com.google.gms.google-services") {
+        let file = services_file(g)
+        let text = bs.sys.read(file, 4194304)
+        if text.is_empty() { return "!File google-services.json is missing. The Google Services plugin needs it in the app folder." }
+        let clients = items(bs.json.field(text, "client"))
+        let id = app_id(g)
+        let client = ""
+        let c: u64 = 0
+        while c < clients.len() {
+            if val(bs.json.field(bs.json.field(clients[c], "client_info"), "android_client_info"), "package_name") == id { client = clients[c]; break }
+            c += 1
+        }
+        if client.is_empty() { return "!File google-services.json has no client for the package ${id}." }
+        let project = bs.json.field(text, "project_info")
+        let key = val(bs.json.at(bs.json.field(client, "api_key"), 0), "current_key")
+        let web = ""
+        let grants = items(bs.json.field(client, "oauth_client"))
+        c = 0
+        while c < grants.len() {
+            if val(grants[c], "client_type") == "3" { web = val(grants[c], "client_id"); break }
+            c += 1
+        }
+        out.push("file values/google-services.xml\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n")
+        string_res(mut out, "default_web_client_id", web)
+        string_res(mut out, "firebase_database_url", val(project, "firebase_url"))
+        string_res(mut out, "gcm_defaultSenderId", val(project, "project_number"))
+        string_res(mut out, "google_api_key", key)
+        string_res(mut out, "google_app_id", val(bs.json.field(client, "client_info"), "mobilesdk_app_id"))
+        string_res(mut out, "google_crash_reporting_api_key", key)
+        string_res(mut out, "google_storage_bucket", val(project, "storage_bucket"))
+        string_res(mut out, "project_id", val(project, "project_id"))
+        out.push("</resources>\n")
+    }
+    if has(plugins, "com.google.firebase.crashlytics") {
+        // A build that is not shrunk has no mapping file, so its ID is zeros.
+        out.push("file values/crashlytics.xml\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources xmlns:tools=\"http://schemas.android.com/tools\">\n")
+        out.push("<string name=\"com.google.firebase.crashlytics.mapping_file_id\" tools:ignore=\"UnusedResources,TypographyDashes\" translatable=\"false\">00000000000000000000000000000000</string>\n")
+        out.push("<string name=\"com.google.firebase.crashlytics.version_control_info\">\"\"</string>\n</resources>\n")
+    }
+    if !g.release && has(plugins, "com.google.android.gms.oss-licenses-plugin") {
+        out.push("file raw/third_party_license_metadata\n0:125 Debug License Info\n")
+        out.push("file raw/third_party_licenses\nLicenses are only provided in build variants (e.g. release) where the Android Gradle Plugin generates an app dependency list.\n")
+    }
+    out
+}
+
+fn write_plugin_res(g: Graph, text: str) -> bool needs { bs.sys.Host } {
+    let dir = bs.sys.join(g.dir, "plugres")
+    bs.apk.cleanup(dir)
+    let parts = split(text, "file ")
+    for i in 0..parts.len() {
+        let line = find(parts[i], 0, "\n")
+        if line < parts[i].len() && !put(bs.sys.join(dir, bs.sys.slice(parts[i], 0, line)), bs.sys.slice(parts[i], line + 1, parts[i].len())) { return false }
+    }
+    true
 }
 
 // The model native/forge_res.blood links: libraries lowest, then modules, then the app.
 fn resource_model(g: Graph, reply: str, mut assets: Vec<str>) -> str needs { bs.sys.Host } {
     let android = bs.json.field(g.models[0], "android")
-    let debug = debug_type(android)
-    let id = val(android, "applicationId")
-    if id.is_empty() { id = g.spaces[0].clone() }
-    id = "$id${val(debug, "applicationIdSuffix")}"
+    let flavors = g.flavors[0]
+    let kind = g.types[0]
     let out = ""
     out.push("{\"namespace\":${bs.json.quote(g.spaces[0])},\"applicationId\":")
-    out.push("${bs.json.quote(id)},\"minSdk\":${g.min}")
-    let target = val(android, "targetSdk")
+    out.push("${bs.json.quote(app_id(g))},\"minSdk\":${g.min}")
+    let target = bs.forge_variant.Android.parse(android).setting(flavors, "targetSdk")
     out.push(",\"targetSdk\":${if !target.is_empty() { target } else { g.min }}")
-    if !val(android, "versionCode").is_empty() { out.push(",\"versionCode\":${val(android, "versionCode")}") }
-    out.push(",\"versionName\":${bs.json.quote("${val(android, "versionName")}${val(debug, "versionNameSuffix")}")}")
-    out.push(",\"debuggable\":true,\"platform\":${bs.json.quote(bs.apk.platform())}")
-    if bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576).contains("android.nonTransitiveRClass=false") {
-        out.push(",\"transitiveR\":true")
+    let code = bs.forge_variant.Android.parse(android).setting(flavors, "versionCode")
+    if !code.is_empty() { out.push(",\"versionCode\":$code") }
+    out.push(",\"versionName\":${bs.json.quote("${bs.forge_variant.Android.parse(android).setting(flavors, "versionName")}${bs.forge_variant.Android.parse(android).suffix(kind, flavors, "versionNameSuffix")}")}")
+    out.push("${if g.release { ",\"debuggable\":false,\"platform\":" } else { ",\"debuggable\":true,\"platform\":" }}${bs.json.quote(bs.apk.platform())}")
+    let rules = aapt_rules(g)
+    if !rules.is_empty() { out.push(",\"rules\":${bs.json.quote(rules)}") }
+    if g.proto { out.push(",\"proto\":true") }
+    if g.release {
+        let crunch = bs.forge_variant.Android.parse(android).option(kind, flavors, "crunchPngs")
+        if crunch.len() == 0 || crunch[crunch.len() - 1].value != "false" { out.push(",\"crunch\":true") }
     }
-    if number(g.min) >= 23 { out.push(",\"extractNativeLibs\":false") }
+    let holders = placeholders(g)
+    if holders.len() > 2 { out.push(",\"placeholders\":$holders") }
+    let configs = values(bs.forge_variant.Android.parse(android).option(kind, flavors, "resourceConfigurations"))
+    let locales = values(bs.forge_variant.Android.parse(android).overall("androidResources.localeFilters"))
+    bs.apk.extend(mut configs, locales)
+    if configs.len() > 0 { out.push(",\"resConfigs\":"); quoted_list(mut out, configs) }
+    let stored = values(bs.forge_variant.Android.parse(android).overall("androidResources.noCompress"))
+    if stored.len() > 0 { out.push(",\"noCompress\":"); quoted_list(mut out, stored) }
+    let extra = values(bs.forge_variant.Android.parse(android).overall("androidResources.additionalParameters"))
+    if extra.len() > 0 { out.push(",\"linkOptions\":"); quoted_list(mut out, extra) }
+    if transitive_r(g) { out.push(",\"transitiveR\":true") }
+    let pack = packing(g)
+    out.push(if pack.legacy { ",\"extractNativeLibs\":true" } else { ",\"extractNativeLibs\":false" })
     out.push(",\"sets\":[")
     let parts = items(bs.json.field(reply, "components"))
     let count: u64 = 0
@@ -736,7 +1742,7 @@ fn resource_model(g: Graph, reply: str, mut assets: Vec<str>) -> str needs { bs.
     while i > 0 {
         i -= 1
         let aar = bs.json.field(parts[i], "aar")
-        if val(parts[i], "kind") != "aar" || !bs.json.is_object(aar) { continue }
+        if val(parts[i], "kind") != "aar" || !bs.json.is_object(aar) || has(g.given, val(aar, "dir")) { continue }
         if !val(aar, "assets").is_empty() { assets.push(val(aar, "assets")) }
         let manifest = val(aar, "manifest")
         let res = val(aar, "res")
@@ -753,12 +1759,18 @@ fn resource_model(g: Graph, reply: str, mut assets: Vec<str>) -> str needs { bs.
     i = g.paths.len()
     while i > 0 {
         i -= 1
-        if g.kinds[i] == 2 { continue }
+        if g.kinds[i] > 1 || given_node(g, i) { continue }
         if count > 0 { out.push(",") }
         count += 1
         module_set(g, i, mut out)
-        let dir = bs.sys.join(g.dirs[i], "src/main/assets")
-        if bs.sys.is_dir(dir) { assets.push(dir) }
+        let sets = source_sets(g, i)
+        // Lowest priority first, like everything in this list.
+        for s in 0..sets.len() {
+            let dir = bs.sys.join(sets[s], "assets")
+            if bs.sys.is_dir(dir) { assets.push(dir) }
+        }
+        if res_class(g, i) && bs.sys.is_dir(bs.sys.join(compose_out(g, i), "assets")) { assets.push(bs.sys.join(compose_out(g, i), "assets")) }
+        if bs.sys.is_dir(shader_dir(g, i)) { assets.push(shader_dir(g, i)) }
     }
     out.push("]}")
     out
@@ -795,9 +1807,20 @@ fn zip_tree(dir: str, prefix: str, zip: str) -> str needs { bs.sys.Host } {
         let add: Vec<str> = [bs.apk.tool("aapt"), "add", zip.clone()]
         let first = i
         let size: u64 = 0
+        let wrapped: Vec<str> = []
         while i < files.len() && i - first < 1000 && size < 200000 {
-            if !files[i].ends_with(".class") && !files[i].ends_with(".kotlin_module") {
-                add.push(bs.text.sub(files[i], skip, files[i].len()))
+            let name = bs.text.sub(files[i], skip, files[i].len())
+            // Shrinker rules are for the build, not for the APK.
+            if !files[i].ends_with(".class") && !files[i].ends_with(".kotlin_module") && !name.starts_with("META-INF/proguard/") {
+                // aapt unpacks a .gz file and drops the ending. Wrapped once
+                // more, the entry it writes is the file itself, name and bytes.
+                if name.ends_with(".gz") {
+                    let wrap: Vec<str> = ["/usr/bin/gzip", "-n", "-k", "-f", files[i].clone()]
+                    if !run(wrap, dir, 120000).is_empty() { return "Cannot package $name" }
+                    name = "${name}.gz"
+                    wrapped.push("${files[i]}.gz")
+                }
+                add.push(name)
                 size += files[i].len()
             }
             i += 1
@@ -806,16 +1829,65 @@ fn zip_tree(dir: str, prefix: str, zip: str) -> str needs { bs.sys.Host } {
             let error = run(add, dir, 120000)
             if !error.is_empty() { return error }
         }
+        while wrapped.len() > 0 {
+            bs.sys.remove(wrapped[wrapped.len() - 1])
+            let _ = wrapped.try_pop()
+        }
     }
     ""
 }
+
+fn res_dirs(g: Graph, i: u64) -> Vec<str> needs { bs.sys.Host } {
+    let res: Vec<str> = []
+    let sets = source_sets(g, i)
+    for s in 0..sets.len() {
+        let dir = bs.sys.join(sets[s], "res")
+        if bs.sys.is_dir(dir) { res.push(dir) }
+    }
+    res
+}
+
+fn binds(g: Graph, i: u64) -> bool {
+    g.kinds[i] < 2 && bs.json.boolval(bs.json.field(bs.json.field(g.models[i], "android"), "buildFeatures"), "viewBinding")
+}
+
+// View binding classes of every module that turns them on.
+fn bindings(g: Graph) -> str needs { bs.sys.Host } {
+    let known: Vec<str> = []
+    let spaces: Vec<str> = []
+    let i: u64 = 0
+    while i < g.paths.len() {
+        if binds(g, i) {
+            let names = bs.forge_binding.layouts(res_dirs(g, i))
+            for k in 0..names.len() {
+                known.push(names[k].clone())
+                spaces.push(g.spaces[i].clone())
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < g.paths.len() {
+        if binds(g, i) {
+            let failed = bs.forge_binding.write(g.spaces[i], res_dirs(g, i), generated(g, i, "databinding"), known, spaces)
+            if !failed.is_empty() { return "${g.paths[i]}: $failed" }
+        }
+        i += 1
+    }
+    ""
+}
+
+// A node the tested app already holds. Its home then belongs to that build.
+fn given_node(g: Graph, i: u64) -> bool { g.suite == "android" && i < g.homes.len() && !g.homes[i].is_empty() }
 
 fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let out = bs.sys.join(g.dir, "res")
     let mark = bs.sys.join(g.dir, "res.key")
     let tool = bs.forge_helper.stat_id(bs.forge_res.aapt2())
-    let key = "${g.plan}\n${g.tools}$tool\n${joined(g.models, "\n")}\n${g.res}\n"
+    let added = plugin_res(g)
+    if added.starts_with("!") { return bs.text.sub(added, 1, added.len()) }
+    let key = "${g.plan}\nr4 ${aapt_rules(g)}\n${g.tools}$tool\n${joined(g.models, "\n")}\n${g.res}${if g.proto { "\nproto\n" } else { "\n" }}${g.manifest}${bs.sys.read(g.manifest, 65536)}$added"
     if bs.sys.read(mark, 67108864) == key && bs.sys.is_file(bs.sys.join(out, "resources.ap_")) {
         g.sums = bs.sys.read(bs.sys.join(g.dir, "gen.sums"), 33554432)
         log.push("Resources unchanged. Kept the linked resources and R classes.\n")
@@ -826,19 +1898,32 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     bs.apk.cleanup(bs.sys.join(g.dir, "rstub"))
     bs.apk.cleanup(bs.sys.join(g.dir, "rfinal"))
     bs.apk.cleanup(bs.sys.join(g.dir, "assets"))
+    if !write_plugin_res(g, added) { return "Cannot write the plugin resources" }
     let assets: Vec<str> = []
-    let model = resource_model(g, bs.sys.read(answer(g, 0), 33554432), mut assets)
+    if licensed(g) {
+        bs.forge_license.write(bs.sys.read(answer(g, 0), 33554432), bs.sys.join(g.dir, "plugres/raw")) catch {
+            bs.forge_license.Failed { message } => return message
+        }
+    }
+    let shaded = shaders(g)
+    if !shaded.is_empty() { return shaded }
+    let model = resource_model(g, bs.sys.read(answer(g, g.top), 33554432), mut assets)
     let error = bs.forge_res.model(model, out, mut log)
     if !error.is_empty() { return error }
     let source = bs.sys.join(out, "gen")
+    let failed = bindings(g)
+    if !failed.is_empty() { return failed }
     let made: Vec<str> = []
     if !bs.apk.gather(source, ".java", mut made, 0) { return "Invalid generated files" }
-    let own = "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/"
+    // Normally the app compiles its own R.java. When R8 traces resources,
+    // stage the app alongside libraries so neither javac nor Kotlin inlines
+    // IDs before R8 can associate their uses with the linked table.
+    let own = if g.trace_r { "" } else { "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/" }
     let hashed: Vec<str> = []
     let i: u64 = 0
     while i < made.len() {
-        let rel = bs.text.sub(made[i], source.len() + 1, made[i].len())
-        if made[i].ends_with("/R.java") && made[i] != "${own}R.java" {
+        let rel = bs.sys.slice(made[i], source.len() + 1, made[i].len())
+        if made[i].ends_with("/R.java") && (g.kinds[0] != 0 || made[i] != "${own}R.java") {
             let text = bs.sys.read(made[i], 67108864)
             let plain = bs.sys.join(bs.sys.join(g.dir, "rstub"), rel)
             let fixed = bs.sys.join(bs.sys.join(g.dir, "rfinal"), rel)
@@ -875,6 +1960,423 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
 
 // --- Keys and jobs -----------------------------------------------------------
 
+// --- Protobuf and Java resources ----------------------------------------------
+
+// Folders of one kind in the variant's source sets, such as `proto`.
+fn set_dirs(g: Graph, i: u64, name: str) -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    let sets = set_names(g, i)
+    for s in 0..sets.len() {
+        let dir = bs.sys.join(bs.sys.join(bs.sys.join(g.dirs[i], "src"), sets[s]), name)
+        if bs.sys.is_dir(dir) { out.push(dir) }
+    }
+    out
+}
+
+fn uses_proto(g: Graph, i: u64) -> bool { has(strings(bs.json.field(g.models[i], "plugins")), "com.google.protobuf") }
+
+fn fetched(url: str, file: str, limit: str) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = ["/usr/bin/curl", "-q", "-fsSL", "--proto", "=https", "--max-time", "600", "--max-filesize", limit.clone(), "-o", file.clone(), url.clone()]
+    let res = bs.sys.run(args, "", "", 610000, 65536)
+    res.code == 0 && !res.timed_out
+}
+
+// The Protobuf compiler of the version the project names, downloaded once
+// from Maven Central and checked against the checksum published next to it.
+// An error starts with "\x01".
+fn protoc(artifact: str) -> str needs { bs.sys.Host } {
+    let parts = split(artifact, ":")
+    let machine: Vec<str> = ["/usr/bin/uname", "-m"]
+    let cpu = bs.scaffold.trim(bs.sys.run(machine, "", "", 10000, 256).out)
+    let arch = if cpu == "arm64" || cpu == "aarch64" { "aarch_64" } else { "x86_64" }
+    let name = "${parts[1]}-${parts[2]}${if bs.sys.mac() { "-osx-" } else { "-linux-" }}${arch}.exe"
+    let dir = bs.sys.join(bs.sys.env("BS_DATA"), "build-tools")
+    let file = bs.sys.join(dir, name)
+    if bs.sys.is_file(file) { return file }
+    if !bs.sys.mkdirs(dir) { return "\u{1}cannot create the folder for build tools" }
+    let url = "https://repo.maven.apache.org/maven2/${bs.text.replace(parts[0], ".", "/")}/${parts[1]}/${parts[2]}/$name"
+    let part = "${file}.part"
+    if !fetched(url, part, "268435456") || !fetched("${url}.sha1", "${part}.sha1", "4096") {
+        return "\u{1}cannot download the Protobuf compiler $artifact from Maven Central"
+    }
+    let sum: Vec<str> = [if bs.sys.mac() { "/usr/bin/shasum" } else { "/usr/bin/sha1sum" }, part.clone()]
+    let got = bs.sys.run(sum, "", "", 60000, 4096).out
+    let want = bs.text.trim(bs.sys.read("${part}.sha1", 4096))
+    bs.sys.remove("${part}.sha1")
+    if want.len() < 40 || !got.starts_with(bs.sys.slice(want, 0, 40)) {
+        bs.sys.remove(part)
+        return "\u{1}the downloaded Protobuf compiler $artifact does not match its checksum"
+    }
+    if !bs.sys.chmod(part, 448) || !bs.sys.rename(part, file) { return "\u{1}cannot save the Protobuf compiler" }
+    file
+}
+
+fn proto_out(g: Graph, i: u64) -> str { bs.sys.join(home(g, i), "proto") }
+
+// Writes the Java and Kotlin sources of a module's .proto files, as the
+// Protobuf plugin does before the module compiles. Imports are also looked
+// up in the module's libraries. Returns the input key, or an error after "\x01".
+fn protos(g: Graph, i: u64, mut log: str) -> str needs { bs.sys.Host } {
+    let dirs = set_dirs(g, i, "proto")
+    let files: Vec<str> = []
+    let d: u64 = 0
+    while d < dirs.len() {
+        if !bs.apk.gather(dirs[d], ".proto", mut files, 0) { return "\u{1}invalid .proto file path" }
+        d += 1
+    }
+    let pb = bs.json.field(g.models[i], "protobuf")
+    let text = ""
+    text.push("proto-1 $pb\n")
+    text.push("${g.libs[i]}\n")
+    d = 0
+    while d < files.len() {
+        text.push("${bs.forge_helper.stat_id(files[d])}\n")
+        d += 1
+    }
+    let key = bs.artifact_digest.hash(text)
+    let out = proto_out(g, i)
+    let mark = "${out}.key"
+    if bs.sys.read(mark, 4096) == key { return key }
+    let start = bs.sys.now_ms()
+    bs.sys.remove(mark)
+    bs.apk.cleanup(out)
+    if files.len() == 0 { return if put(mark, key) { key } else { "\u{1}cannot save the Protobuf state" } }
+    let exe = protoc(val(pb, "protoc"))
+    if exe.starts_with("\u{1}") { return exe }
+    let include = "$out-include"
+    bs.apk.cleanup(include)
+    let jars = split(g.libs[i], ":")
+    d = 0
+    while d < jars.len() {
+        let unzip: Vec<str> = ["/usr/bin/unzip", "-q", "-n", jars[d].clone(), "*.proto", "-d", include.clone()]
+        if jars[d].ends_with(".jar") { bs.sys.run(unzip, g.root, "", 60000, 4096) }
+        d += 1
+    }
+    let a: Vec<str> = [exe]
+    d = 0
+    while d < dirs.len() {
+        a.push("-I${dirs[d]}")
+        d += 1
+    }
+    if bs.sys.is_dir(include) { a.push("-I$include") }
+    // A plain Java or Kotlin module writes Java unless the build removes it.
+    let langs = strings(bs.json.field(pb, "languages"))
+    let java = g.kinds[i] == 2
+    d = 0
+    while d < langs.len() {
+        if langs[d].starts_with("java:") || langs[d] == "-java" { java = false }
+        d += 1
+    }
+    if java { langs.push("java:") }
+    let count: u64 = 0
+    d = 0
+    while d < langs.len() {
+        let colon = find(langs[d], 0, ":")
+        if !langs[d].starts_with("-") && colon < langs[d].len() {
+            let name = bs.sys.slice(langs[d], 0, colon)
+            let options = bs.sys.slice(langs[d], colon + 1, langs[d].len())
+            let to = bs.sys.join(out, name)
+            if !bs.sys.mkdirs(to) { return "\u{1}cannot create the Protobuf output folder" }
+            a.push("--${name}_out=${if !options.is_empty() { "$options:" } else { "" }}$to")
+            count += 1
+        }
+        d += 1
+    }
+    if count == 0 { return if put(mark, key) { key } else { "\u{1}cannot save the Protobuf state" } }
+    bs.apk.extend(mut a, files)
+    let res = bs.sys.run(a, g.dirs[i], "", 600000, 1048576)
+    if res.code != 0 { return "\u{1}the Protobuf compiler failed:\n${res.out}" }
+    if !put(mark, key) { return "\u{1}cannot save the Protobuf state" }
+    bs.apk.timing(mut log, "Protobuf sources of ${g.paths[i]}", start)
+    key
+}
+
+// Adds what the snapshot of sources does not see to each module's inputs:
+// the Compose stability files, and the Protobuf sources, which are written here.
+// --- Compose Multiplatform resources -----------------------------------------
+
+fn compose_out(g: Graph, i: u64) -> str { bs.sys.join(home(g, i), "compose") }
+
+// Whether the Compose plugin writes a `Res` class for a module: when it is asked
+// to, and by itself when the module uses the library that reads the resources.
+fn res_class(g: Graph, i: u64) -> bool {
+    let rule = bs.json.field(bs.json.field(g.models[i], "multiplatform"), "resources")
+    if !bs.json.is_object(rule) || val(rule, "generate") == "never" { return false }
+    if val(rule, "generate") == "always" { return true }
+    let deps = items(bs.json.field(g.models[i], "dependencies"))
+    for k in 0..deps.len() {
+        if val(deps[k], "name") == "components-resources" && !test_conf(val(deps[k], "configuration")) { return true }
+    }
+    false
+}
+
+// Writes the resource classes of a module. Returns the key of what it wrote.
+fn compose_resources(g: Graph, i: u64, mut log: str) -> str needs { bs.sys.Host } {
+    let rule = bs.json.field(bs.json.field(g.models[i], "multiplatform"), "resources")
+    let dirs = source_sets(g, i)
+    let files: Vec<str> = []
+    let d: u64 = 0
+    while d < dirs.len() {
+        if !bs.apk.gather(bs.sys.join(dirs[d], "composeResources"), "", mut files, 0) { return "\u{1}unsupported symlink or resource path" }
+        d += 1
+    }
+    let text = ""
+    text.push("compose-1 $rule\n")
+    d = 0
+    while d < files.len() { text.push("${bs.forge_helper.stat_id(files[d])}\n"); d += 1 }
+    let key = bs.artifact_digest.hash(text)
+    let out = compose_out(g, i)
+    let mark = "${out}.key"
+    if bs.sys.read(mark, 4096) == key { return key }
+    let start = bs.sys.now_ms()
+    bs.sys.remove(mark)
+    bs.apk.cleanup(out)
+    let error = bs.forge_compose.write(set_names(g, i), dirs, out, val(rule, "package"), val(rule, "class"), bs.json.boolval(rule, "public"))
+    if !error.is_empty() { return "\u{1}Compose resources: $error" }
+    if !put(mark, key) { return "\u{1}cannot save the Compose resource state" }
+    if files.len() > 0 { bs.apk.timing(mut log, "Compose resources of ${g.paths[i]}", start) }
+    key
+}
+
+// Kotlin files written for a source set of a multiplatform module.
+fn written(g: Graph, i: u64, set: str) -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    if multiplatform(g, i) && res_class(g, i) { bs.apk.gather(bs.sys.join(bs.sys.join(compose_out(g, i), "kotlin"), set), ".kt", mut out, 0) }
+    bs.apk.gather(bs.sys.join(bs.sys.join(made_out(g, i), "kotlin"), set), ".kt", mut out, 0)
+    out
+}
+
+// --- AIDL -------------------------------------------------------------------
+
+fn aidl_out(g: Graph, i: u64) -> str { bs.sys.join(home(g, i), "aidl") }
+
+// Off unless the module asks for it. Before version 8 the Android plugin had
+// it on everywhere.
+fn uses_aidl(g: Graph, i: u64) -> bool needs { bs.sys.Host } {
+    if g.kinds[i] > 1 { return false }
+    let android = bs.json.field(g.models[i], "android")
+    let asked = bs.json.field(bs.json.field(android, "buildFeatures"), "aidl")
+    asked == "true" || (asked != "false" && number(val(android, "agp")) > 0 && number(val(android, "agp")) < 8 && set_dirs(g, i, "aidl").len() > 0)
+}
+
+// Writes the Java interfaces of a module's .aidl files. Imports come from the
+// platform, the module, the projects it compiles with and its libraries.
+// Returns the input key, "" without AIDL, or an error after "\x01".
+fn interfaces(g: Graph, i: u64, mut log: str) -> str needs { bs.sys.Host } {
+    if !uses_aidl(g, i) { return "" }
+    let own = set_dirs(g, i, "aidl")
+    let files: Vec<str> = []
+    let d: u64 = 0
+    while d < own.len() {
+        if !bs.apk.gather(own[d], ".aidl", mut files, 0) { return "\u{1}invalid .aidl file path" }
+        d += 1
+    }
+    let imports: Vec<str> = []
+    bs.apk.extend(mut imports, own)
+    let nodes = plugin_nodes(g, i)
+    d = 1
+    while d < nodes.len() {
+        if g.kinds[nodes[d]] < 2 { bs.apk.extend(mut imports, set_dirs(g, nodes[d], "aidl")) }
+        d += 1
+    }
+    let state = ""
+    d = 0
+    while d < imports.len() { state.push(state_of(imports[d])); d += 1 }
+    let parts = items(bs.json.field(bs.sys.read(answer(g, i), 33554432), "components"))
+    d = 0
+    while files.len() > 0 && d < parts.len() {
+        let dir = val(bs.json.field(parts[d], "aar"), "dir")
+        if !dir.is_empty() && bs.sys.is_dir(bs.sys.join(dir, "aidl")) { imports.push(bs.sys.join(dir, "aidl")) }
+        d += 1
+    }
+    let exe = bs.apk.tool("aidl")
+    let key = "aidl ${bs.artifact_digest.hash("aidl-1 ${bs.forge_helper.stat_id(exe)}\n${bs.apk.platform()}\n${joined(imports, "\n")}$state")}\n"
+    let out = aidl_out(g, i)
+    let mark = "${out}.key"
+    if bs.sys.read(mark, 4096) == key { return key }
+    let start = bs.sys.now_ms()
+    bs.sys.remove(mark)
+    bs.apk.cleanup(out)
+    if files.len() > 0 {
+        if exe.is_empty() { return "\u{1}AIDL needs the aidl program of the Android SDK build tools" }
+        if !bs.sys.mkdirs(out) { return "\u{1}cannot create the AIDL output folder" }
+        d = 0
+        while d < files.len() {
+            let a: Vec<str> = [exe.clone(), "-p${bs.sys.join(bs.sys.parent(bs.apk.platform()), "framework.aidl")}", "-o$out"]
+            let k: u64 = 0
+            while k < imports.len() { a.push("-I${imports[k]}"); k += 1 }
+            a.push(files[d].clone())
+            let done = bs.sys.run(a, g.dirs[i], "", 60000, 1048576)
+            if done.code != 0 { return "\u{1}the AIDL compiler failed:\n${done.err}${done.out}" }
+            d += 1
+        }
+        bs.apk.timing(mut log, "AIDL interfaces of ${g.paths[i]}", start)
+    }
+    if !put(mark, key) { return "\u{1}cannot save the AIDL state" }
+    key
+}
+
+// --- Sources and resources that the build itself writes ---------------------
+
+fn made_out(g: Graph, i: u64) -> str { bs.sys.join(home(g, i), "made") }
+fn made_res(g: Graph, i: u64, n: u64) -> str { bs.sys.join(bs.sys.join(made_out(g, i), "res"), digits(n)) }
+
+// A Kotlin literal.
+fn literal(kind: str, value: str) -> str {
+    if kind == "String" { return bs.text.replace(bs.json.quote(value), "$$", "\\$$") }
+    if kind == "Long" { return "${value}L" }
+    if kind == "Float" { return "${value}f" }
+    value.clone()
+}
+
+// The object with constants that the com.github.gmazzo.buildconfig plugin
+// writes into the first source set.
+fn constants(g: Graph, i: u64, rule: str) -> str needs { bs.sys.Host } {
+    if !g.kotlin[i] { return "constants of com.github.gmazzo.buildconfig in a module without Kotlin need Gradle" }
+    let pkg = val(rule, "package")
+    if pkg.is_empty() { return "com.github.gmazzo.buildconfig without packageName needs Gradle" }
+    let name = if !val(rule, "class").is_empty() { val(rule, "class") } else { "BuildConfig" }
+    let fields = items(bs.json.field(rule, "fields"))
+    let out = ""
+    out.push("package $pkg\n\ninternal object $name {\n")
+    for k in 0..fields.len() {
+        let kind = val(fields[k], "type")
+        if !has(bs.forge_variant.words("String Boolean Int Long Float Double"), kind) { return "a build constant of type $kind needs Gradle" }
+        out.push("    internal const val ${val(fields[k], "name")}: $kind = ${literal(kind, val(fields[k], "value"))}\n")
+    }
+    out.push("}\n")
+    let to = bs.sys.join(bs.sys.join(bs.sys.join(made_out(g, i), "kotlin"), set_names(g, i)[0]), bs.sys.join(bs.text.replace(pkg, ".", "/"), "${name}.kt"))
+    if put(to, out) { "" } else { "cannot write the build constants" }
+}
+
+// Identifies a file or everything in a folder.
+fn state_of(path: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.is_dir(path) { return bs.forge_helper.stat_id(path) }
+    let files: Vec<str> = []
+    bs.apk.gather(path, "", mut files, 0)
+    let out = ""
+    let i: u64 = 0
+    while i < files.len() { out.push("${bs.forge_helper.stat_id(files[i])}\n"); i += 1 }
+    out
+}
+
+// The libraries a task needs to compile and run, the Kotlin library first.
+fn task_path(g: Graph, rule: str, external: bool) -> str needs { bs.sys.Host } {
+    let deps = ""
+    deps.push("{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:${kotlin_wanted(g)}\"}")
+    let libs = strings(bs.json.field(rule, "libraries"))
+    let k: u64 = 0
+    while external && k < libs.len() {
+        deps.push(",{\"configuration\":\"implementation\",\"module\":${bs.json.quote(libs[k])}}")
+        k += 1
+    }
+    tool_path(g, ":build-logic", deps)
+}
+
+// Runs one task of the build logic: see forge_task. Returns "" or an error.
+fn run_task(g: Graph, i: u64, rule: str, n: u64, mut res: u64) -> str needs { bs.sys.Host } {
+    let who = "the task ${val(rule, "task")} of the build logic cannot run without Gradle: "
+    let into = split(val(rule, "into"), "|")
+    if into.len() != 2 { return "${who}its output has an unknown use" }
+    let sets = set_names(g, i)
+    let to = ""
+    if into[1] == "res" && g.kinds[i] < 2 { to = made_res(g, i, res); res += 1 }
+    if (into[1] == "kotlin" || into[1] == "java") && g.kotlin[i] {
+        let set = if into[0] == "variant" { sets[sets.len() - 1] } else { into[0] }
+        // A folder of its own: two tasks can write into one source set.
+        if has(sets, set) { to = bs.sys.join(bs.sys.join(bs.sys.join(made_out(g, i), "kotlin"), set), "task${digits(n)}") }
+    }
+    if to.is_empty() { return "${who}it writes into ${val(rule, "into")}" }
+    let part = bs.forge_task.slice(g.root, val(rule, "file"), val(rule, "task"))
+    if !part.error.is_empty() { return "$who${part.error}" }
+    let libraries = task_path(g, rule, part.external)
+    if libraries.starts_with("\u{1}") { return "$who${bs.sys.slice(libraries, 1, libraries.len())}" }
+    let plugin = ""
+    if part.serial {
+        plugin = after(g.kjars, "serialization=")
+        if plugin.is_empty() {
+            plugin = tool_path(g, ":kotlin-serialization", "{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:${kotlin_wanted(g)}\",\"transitive\":false}")
+            if plugin.starts_with("\u{1}") { return "$who${bs.sys.slice(plugin, 1, plugin.len())}" }
+        }
+    }
+    let work = "${made_out(g, i)}-work"
+    let error = bs.forge_task.build(part, work, g.kotlinc, libraries, plugin)
+    if error.is_empty() { error = bs.forge_task.run(part, work, g.root, libraries, bs.json.field(rule, "properties"), val(rule, "output"), to) }
+    bs.apk.cleanup(work)
+    if !error.is_empty() { "$who$error" } else { "" }
+}
+
+// Writes what the build logic generates for a module. Returns the input key,
+// "" when there is nothing, or an error after "\x01".
+fn makes(g: Graph, i: u64, mut log: str) -> str needs { bs.sys.Host } {
+    let rules = items(bs.json.field(g.models[i], "generated"))
+    let fixed = bs.json.field(g.models[i], "constants")
+    if g.kinds[i] == 5 || (rules.len() == 0 && !bs.json.is_object(fixed)) { return "" }
+    let text = ""
+    text.push("made-1 $fixed\n")
+    let k: u64 = 0
+    while k < rules.len() {
+        let file = val(rules[k], "file")
+        text.push("${rules[k]}\n${state_of(bs.sys.join(g.root, bs.forge_task.source_root(file)))}")
+        let props = bs.json.field(rules[k], "properties")
+        let names = bs.json.keys(props)
+        for p in 0..names.len() {
+            let value = val(props, names[p])
+            if value.starts_with("/") && names[p] != val(rules[k], "output") { text.push("${state_of(value)}\n") }
+        }
+        k += 1
+    }
+    if rules.len() > 0 { text.push(g.kotlinc) }
+    let key = "made ${bs.artifact_digest.hash(text)}\n"
+    let out = made_out(g, i)
+    let mark = "${out}.key"
+    if bs.sys.read(mark, 4096) == key { return key }
+    let start = bs.sys.now_ms()
+    bs.sys.remove(mark)
+    bs.apk.cleanup(out)
+    if bs.json.is_object(fixed) {
+        let error = constants(g, i, fixed)
+        if !error.is_empty() { return "\u{1}$error" }
+    }
+    let res: u64 = 0
+    k = 0
+    while k < rules.len() {
+        let error = run_task(g, i, rules[k], k, mut res)
+        if !error.is_empty() { bs.apk.cleanup(out); return "\u{1}$error" }
+        k += 1
+    }
+    if !put(mark, key) { return "\u{1}cannot save the state of generated sources" }
+    if rules.len() > 0 { bs.apk.timing(mut log, "Generated sources of ${g.paths[i]}", start) }
+    key
+}
+
+fn extras(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
+    for i in 0..g.paths.len() {
+        let text = ""
+        let d: u64 = 0
+        let stable = stability(g, i)
+        while d < stable.len() { text.push("${bs.forge_helper.stat_id(stable[d])}\n"); d += 1 }
+        if uses_proto(g, i) {
+            let key = protos(g, i, mut log)
+            if key.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(key, 1, key.len())}" }
+            text.push("proto $key\n")
+        }
+        if g.kinds[i] != 5 && res_class(g, i) {
+            let key = compose_resources(g, i, mut log)
+            if key.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(key, 1, key.len())}" }
+            text.push("compose $key\n")
+        }
+        let made = makes(g, i, mut log)
+        if made.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(made, 1, made.len())}" }
+        text.push(made)
+        let stubs = interfaces(g, i, mut log)
+        if stubs.starts_with("\u{1}") { return "${g.paths[i]}: ${bs.sys.slice(stubs, 1, stubs.len())}" }
+        text.push(stubs)
+        if !text.is_empty() { g.code[i] = "${g.code[i]}\nextra ${bs.artifact_digest.hash(text)}" }
+    }
+    ""
+}
+
 fn generated(g: Graph, i: u64, name: str) -> str {
     bs.sys.join(bs.sys.join(bs.sys.join(g.dir, "res/gen"), bs.text.replace(g.spaces[i], ".", "/")), name)
 }
@@ -893,11 +2395,25 @@ fn r_files(g: Graph) -> Vec<str> needs { bs.sys.Host } {
     out
 }
 
+// Local tests run on the JVM and need no DEX.
+fn plain(g: Graph) -> bool { g.suite == "unit" }
+
+// A release makes its DEX files once, for the whole app.
+fn classes_only(g: Graph) -> bool { plain(g) || whole(g) }
+
 // Everything that decides the output of a node.
-fn key(g: Graph, i: u64) -> str {
+fn key(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let classes = class_key(g, i)
+    if classes_only(g) || g.side[i] { return "classes only\n$classes" }
+    // Below API 24 D8 desugars against every library the app runs with.
+    let kind = g.kinds[i]
+    "${classes}min ${g.min}\ndesugar ${after(g.kjars, "desugar=")}\n${if kind < 3 && number(g.min) < 24 { "runtime ${joined(g.runtime, ":")}\n" } else { "" }}"
+}
+
+// Everything that decides the classes of a node.
+fn class_key(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     let out = ""
     out.push(g.tools)
-    out.push("min ${g.min}\n")
     let kind = g.kinds[i]
     if kind == 3 {
         lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
@@ -907,18 +2423,48 @@ fn key(g: Graph, i: u64) -> str {
         out.push(joined(g.runtime, "\n"))
         out.push("\n")
         out.push(joined(g.predex, "\n"))
+        out.push("\nexcludes ${bs.json.field(bs.json.field(g.models[0], "android"), "excludes")}")
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
     out.push("jvm ${g.jvm[i]}\n")
     out.push(g.code[i])
     out.push("\nlibraries ${g.libs[i]}\n")
-    // Below API 24 D8 desugars against every library the app runs with.
-    if number(g.min) < 24 { out.push("runtime ${joined(g.runtime, ":")}\n") }
-    if kind == 0 {
+    out.push("processors ${g.procs[i]}\n")
+    if g.kotlin[i] {
+        out.push("kotlin ${g.kotlinc}\n${plugin_jars(g, i)}\n")
+        out.push("${joined(kotlin_options(g, i), "\n")}\n${val(bs.json.field(g.models[i], "compilerOptions"), "moduleName")}")
+    }
+    for t in 0..g.tool_from.len() {
+        if g.tool_from[t] == i {
+            // What a plugin does decides the classes, not only what it declares.
+            let nodes = plugin_nodes(g, g.tool_to[t])
+            let n: u64 = 0
+            while n < nodes.len() { out.push("plugin ${bs.artifact_digest.hash(class_key(g, nodes[n]))}\n"); n += 1 }
+        }
+    }
+    if !g.ksp[i].is_empty() {
+        out.push("ksp ${after(g.kjars, "ksp=")}\n${g.ksp[i]}\n")
+        out.push("${joined(ksp_options(g, i), "\n")}\n")
+        if i == 0 { out.push("runtime ${joined(g.own, ":")}\n") }
+    }
+    if kind == 5 {
+        // Tests see every R class and the internal Kotlin names of their module.
         lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
-        lines_under(g, generated(g, i, "R.java"), mut out)
+        out.push(g.code[0])
+    }
+    push_lines(mut out, "given", g.extra)
+    if kind == 0 {
+        if g.trace_r {
+            lines_under(g, "${bs.sys.join(g.dir, "rstub")}/", mut out)
+        } else {
+            lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
+            lines_under(g, generated(g, i, "R.java"), mut out)
+        }
         lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
+        lines_under(g, generated(g, i, "databinding/"), mut out)
     } else if kind == 1 {
+        lines_under(g, generated(g, i, "databinding/"), mut out)
         lines_under(g, "${bs.sys.join(bs.sys.join(g.dir, "rstub"), bs.text.replace(g.spaces[i], ".", "/"))}/R.java", mut out)
         lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
     }
@@ -941,11 +2487,132 @@ fn push_lines(mut out: str, label: str, list: [str]) {
     }
 }
 
+// What the symbol processors of a module are told: the project's own
+// arguments, the Room schema folder and what the Hilt plugin passes.
+fn ksp_options(g: Graph, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    bs.apk.extend(mut out, strings(bs.json.field(g.models[i], "kspArgs")))
+    let schemas = val(g.models[i], "roomSchemaDirectory")
+    if !schemas.is_empty() {
+        bs.apk.extend(mut out, ["room.internal.schemaInput=$schemas", "room.internal.schemaOutput=ksp/schemas"])
+    }
+    if g.hilt[i] {
+        bs.apk.extend(mut out, [
+            "dagger.fastInit=enabled", "dagger.hilt.android.internal.disableAndroidSuperclassValidation=true",
+            "dagger.hilt.android.internal.projectType=${if g.kinds[i] == 0 { "APP" } else { "LIBRARY" }}"
+        ])
+    }
+    out
+}
+
+// The jars of the compiler plugins of a module, one per line.
+// What the build script tells the Kotlin compiler and the Compose plugin.
+fn kotlin_options(g: Graph, i: u64) -> Vec<str> needs { bs.sys.Host } {
+    let m = g.models[i]
+    let out: Vec<str> = []
+    let more = bs.json.field(m, "compilerOptions")
+    if !val(more, "languageVersion").is_empty() { out.push("-language-version"); out.push(val(more, "languageVersion")) }
+    if !val(more, "apiVersion").is_empty() { out.push("-api-version"); out.push(val(more, "apiVersion")) }
+    if val(more, "progressiveMode") == "true" { out.push("-progressive") }
+    if val(more, "javaParameters") == "true" { out.push("-java-parameters") }
+    let opt = strings(bs.json.field(m, "optIn"))
+    let k: u64 = 0
+    while k < opt.len() { out.push("-opt-in=${opt[k]}"); k += 1 }
+    bs.apk.extend(mut out, strings(bs.json.field(m, "compilerArgs")))
+    if multiplatform(g, i) && g.kinds[i] != 5 { fragments(g, i, mut out) }
+    if has(bs.forge_variant.words(g.plugs[i]), "compose") {
+        let id = "plugin:androidx.compose.compiler.plugins.kotlin:"
+        let compose = bs.json.field(m, "composeCompiler")
+        // What the Kotlin Gradle plugin asks for unless the build says otherwise.
+        let info = val(compose, "sourceInformation")
+        bs.apk.extend(mut out, ["-P", "${id}sourceInformation=${if !info.is_empty() { info } else { "true" }}"])
+        let names: Vec<str> = ["generateFunctionKeyMetaClasses", "traceMarkersEnabled"]
+        k = 0
+        while k < names.len() {
+            if !val(compose, names[k]).is_empty() { out.push("-P"); out.push("$id${names[k]}=${val(compose, names[k])}") }
+            k += 1
+        }
+        let files = stability(g, i)
+        k = 0
+        while k < files.len() { out.push("-P"); out.push("${id}stabilityConfigurationPath=${files[k]}"); k += 1 }
+        let flags = strings(bs.json.field(m, "composeFlags"))
+        k = 0
+        while k < flags.len() { out.push("-P"); out.push("${id}featureFlag=${flags[k]}"); k += 1 }
+    }
+    out
+}
+
+// Tells the compiler which source set each file is in, so that `expect` in a
+// common set meets its `actual` in the set of the target.
+fn fragments(g: Graph, i: u64, mut out: Vec<str>) needs { bs.sys.Host } {
+    let names = set_names(g, i)
+    let dirs = source_sets(g, i)
+    let files = split(g.kt[i], "\n")
+    bs.apk.extend(mut out, ["-Xmulti-platform", "-Xfragments=${joined(names, ",")}"])
+    let k: u64 = 1
+    while k < names.len() {
+        out.push("-Xfragment-refines=${names[k]}:${names[k - 1]}")
+        k += 1
+    }
+    k = 0
+    while k < files.len() {
+        let d: u64 = 0
+        while d + 1 < dirs.len() && !files[k].starts_with("${dirs[d]}/") { d += 1 }
+        if !files[k].is_empty() { out.push("-Xfragment-sources=${names[d]}:${files[k]}") }
+        k += 1
+    }
+    k = 0
+    while k < names.len() {
+        let made = written(g, i, names[k])
+        let m: u64 = 0
+        while m < made.len() { out.push("-Xfragment-sources=${names[k]}:${made[m]}"); m += 1 }
+        k += 1
+    }
+}
+
+// The Compose stability files of a module. Gradle passes over one that is missing.
+fn stability(g: Graph, i: u64) -> Vec<str> needs { bs.sys.Host } {
+    let files = strings(bs.json.field(g.models[i], "composeStability"))
+    let out: Vec<str> = []
+    for k in 0..files.len() {
+        let file = if files[k].starts_with("/") { files[k].clone() } else { bs.sys.join(g.dirs[i], files[k]) }
+        if bs.sys.is_file(file) { out.push(file) }
+    }
+    out
+}
+
+fn plugin_jars(g: Graph, i: u64) -> str needs { bs.sys.Host } {
+    let names = bs.forge_variant.words(g.plugs[i])
+    let out = ""
+    let k: u64 = 0
+    while k < names.len() {
+        out.push("${after(g.kjars, "${names[k]}=")}\n")
+        k += 1
+    }
+    k = 0
+    while k < g.tool_from.len() {
+        if g.tool_from[k] == i {
+            let nodes = plugin_nodes(g, g.tool_to[k])
+            for n in 0..nodes.len() {
+                let classes = bs.sys.join(home(g, nodes[n]), "classes")
+                if bs.sys.is_dir(classes) { out.push("$classes\n") }
+                let files = java_resources(g, nodes[n])
+                if files.len() > 0 { out.push("${joined(files, "\n")}\n") }
+            }
+            if !(g.kits[g.tool_to[k]]).is_empty() { out.push("${g.kits[g.tool_to[k]]}\n") }
+        }
+        k += 1
+    }
+    out
+}
+
 fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     let kind = g.kinds[i]
     let out = ""
     out.push("kind=${digits(kind.to_u64())}\n")
     out.push("min=${g.min}\n")
+    if classes_only(g) || g.side[i] { out.push("nodex=1\n") }
+    else if !after(g.kjars, "desugar=").is_empty() { out.push("desugar=${after(g.kjars, "desugar=")}\n") }
     if kind == 3 {
         push_lines(mut out, "java", r_files(g))
         out.push("jvm=8\n")
@@ -954,26 +2621,84 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     if kind == 4 {
         push_lines(mut out, "jar", g.runtime)
         push_lines(mut out, "dex", g.predex)
+        // The app decides which library files stay out of the APK.
+        push_lines(mut out, "exclude", strings(bs.json.field(bs.json.field(g.models[0], "android"), "excludes")))
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
+    push_lines(mut out, "resources", java_resources(g, i))
     let path = g.paths[i]
     let last = path.len()
     while last > 0 && path.byte(last - 1) != 58 { last -= 1 }
-    let simple = bs.text.sub(path, last, path.len())
-    out.push("module=$simple${if kind == 2 { "\n" } else { "_debug\n" }}")
+    let simple = bs.sys.slice(path, last, path.len())
+    // The Kotlin plugin names an Android module after its variant. The Android
+    // plugin, which compiles Kotlin itself from version 9, uses the project name.
+    let named = val(bs.json.field(g.models[i], "compilerOptions"), "moduleName")
+    if !named.is_empty() && kind != 5 { out.push("module=$named\n") }
+    // From 2.4 on, the Kotlin plugin puts the group of the project in front.
+    let group = val(g.models[i], "group")
+    if !group.is_empty() && (kind == 2 || multiplatform(g, i)) && from_kotlin(g, 2, 4) { out.push("module=$group:$simple\n") }
+    out.push("module=$simple${if kind == 2 || kind == 5 || built_in_kotlin(g, i) { "\n" } else { "_${bs.forge_variant.name(g.types[i], g.flavors[i])}\n" }}")
+    if kind == 5 { out.push("friend=${bs.sys.join(home(g, 0), "classes")}\n") }
+    if i == 0 && g.suite == "android" { push_lines(mut out, "friend", g.extra) }
     out.push("jvm=${g.jvm[i]}\n")
     push_lines(mut out, "kt", split(g.kt[i], "\n"))
     push_lines(mut out, "java", split(g.java[i], "\n"))
-    if kind == 0 {
+    if kind == 0 && !g.trace_r {
         if bs.sys.is_file(generated(g, i, "R.java")) { out.push("java=${generated(g, i, "R.java")}\n") }
         if bs.sys.is_dir(bs.sys.join(g.dir, "rfinal")) { out.push("root=${bs.sys.join(g.dir, "rfinal")}\n") }
     }
-    if kind == 1 && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
+    if (kind == 1 || (kind == 0 && g.trace_r)) && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
     if kind != 2 && bs.sys.is_file(generated(g, i, "BuildConfig.java")) {
         out.push("java=${generated(g, i, "BuildConfig.java")}\n")
     }
+    if kind != 2 {
+        let bound: Vec<str> = []
+        bs.apk.gather(generated(g, i, "databinding"), ".java", mut bound, 0)
+        push_lines(mut out, "java", bound)
+    }
+    if uses_aidl(g, i) {
+        let stubs: Vec<str> = []
+        bs.apk.gather(aidl_out(g, i), ".java", mut stubs, 0)
+        push_lines(mut out, "java", stubs)
+    }
+    if uses_proto(g, i) {
+        let made: Vec<str> = []
+        bs.apk.gather(proto_out(g, i), ".java", mut made, 0)
+        push_lines(mut out, "java", made)
+        let written: Vec<str> = []
+        bs.apk.gather(proto_out(g, i), ".kt", mut written, 0)
+        push_lines(mut out, "kt", written)
+    }
+    if kind != 5 {
+        let names = set_names(g, i)
+        let s: u64 = 0
+        while s < names.len() { push_lines(mut out, "kt", written(g, i, names[s])); s += 1 }
+    }
+    push_lines(mut out, "proc", split(g.procs[i], ":"))
+    if !g.ksp[i].is_empty() {
+        out.push("ksp=${after(g.kjars, "ksp=")}\n")
+        out.push("kotlin-version=${kotlin_wanted(g)}\n")
+        out.push("base=${g.dirs[i]}\n")
+        push_lines(mut out, "kspproc", split(g.ksp[i], ":"))
+        push_lines(mut out, "kspopt", ksp_options(g, i))
+        let sets = source_sets(g, i)
+        for s in 0..sets.len() {
+            if bs.sys.is_dir(bs.sys.join(sets[s], "java")) { out.push("srcdir=${bs.sys.join(sets[s], "java")}\n") }
+            if bs.sys.is_dir(bs.sys.join(sets[s], "kotlin")) { out.push("srcdir=${bs.sys.join(sets[s], "kotlin")}\n") }
+        }
+        // The Hilt components of the app are made from every library it runs with.
+        if i == 0 { push_lines(mut out, "kspcp", g.own) }
+    }
+    if g.hilt[i] { out.push("hilt=1\n") }
+    if g.kotlin[i] {
+        out.push("kotlinc=${g.kotlinc}\n")
+        push_lines(mut out, "kplugin", split(plugin_jars(g, i), "\n"))
+        push_lines(mut out, "kopt", kotlin_options(g, i))
+    }
     push_lines(mut out, "cp", split(g.libs[i], ":"))
     push_lines(mut out, "dexcp", g.runtime)
+    if i == 0 { push_lines(mut out, "cp", g.extra); push_lines(mut out, "dexcp", g.extra) }
     for e in 0..g.from.len() {
         if g.from[e] == i {
             let classes = bs.sys.join(home(g, g.to[e]), "classes")
@@ -995,9 +2720,29 @@ fn label(g: Graph, i: u64) -> str {
 }
 
 fn ready(g: Graph, i: u64) -> bool {
-    for e in 0..g.from.len() {
+    let e: u64 = 0
+    while e < g.from.len() {
         if g.from[e] == i && g.state[g.to[e]] != 2 { return false }
+        e += 1
     }
+    e = 0
+    while e < g.tool_from.len() {
+        if g.tool_from[e] == i && g.state[g.tool_to[e]] != 2 { return false }
+        e += 1
+    }
+    true
+}
+
+// Whether a node needs no work. A test build also takes the classes of the
+// last app build when they are the same.
+fn fresh(mut g: Graph, i: u64, wanted: str) -> bool needs { bs.sys.Host } {
+    if given_node(g, i) { return true }
+    let dir = home(g, i)
+    if bs.sys.read(bs.sys.join(dir, "key"), 268435456) == wanted && bs.sys.is_file(bs.sys.join(dir, "abi")) { return true }
+    if !plain(g) || g.kinds[i] > 2 || g.shared.is_empty() { return false }
+    let other = bs.sys.join(bs.sys.join(g.shared, "mod"), g.names[i])
+    if !bs.sys.is_dir(bs.sys.join(other, "classes")) || bs.sys.read(bs.sys.join(other, "ckey"), 268435456) != class_key(g, i) { return false }
+    g.homes[i] = other
     true
 }
 
@@ -1035,21 +2780,23 @@ fn schedule(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
             if looking && g.state[i] == 0 && failure.is_empty() && ready(g, i) {
                 let dir = home(g, i)
                 let wanted = key(g, i)
-                let skip = (g.kinds[i] == 3 && r_files(g).len() == 0) || (g.kinds[i] == 4 && g.runtime.len() == 0)
+                let skip = (g.kinds[i] == 3 && r_files(g).len() == 0) || (g.kinds[i] == 4 && (g.runtime.len() == 0 || plain(g)))
                 if skip {
                     bs.sys.remove(bs.sys.join(dir, "key"))
                     bs.sys.remove(bs.sys.join(dir, "dex.zip"))
                     bs.sys.remove(bs.sys.join(dir, "jres.zip"))
                 }
-                if skip || (bs.sys.read(bs.sys.join(dir, "key"), 268435456) == wanted && bs.sys.is_file(bs.sys.join(dir, "abi"))) {
+                if skip || fresh(mut g, i, wanted) {
                     g.state[i] = 2
+                    dir = home(g, i)
                     g.abi[i] = bs.sys.read(bs.sys.join(dir, "abi"), 4096)
                     if changed_below(g, i) { g.kept[i] = true; kept += 1 }
                     finished += 1
                     moved = true
                 } else if running == 0 || (running < limit && used + weight(g, i) <= room) {
                     bs.sys.remove(bs.sys.join(dir, "result"))
-                    if !bs.sys.mkdirs(dir) || !bs.sys.write(bs.sys.join(dir, "key.new"), wanted) || !bs.sys.write(bs.sys.join(dir, "job"), job(g, i)) {
+                    if !bs.sys.mkdirs(dir) || !bs.sys.write(bs.sys.join(dir, "key.new"), wanted) ||
+                       (!plain(g) && g.kinds[i] < 3 && !bs.sys.write(bs.sys.join(dir, "ckey.new"), class_key(g, i))) || !bs.sys.write(bs.sys.join(dir, "job"), job(g, i)) {
                         failure = "Cannot stage ${label(g, i)}"
                         break
                     }
@@ -1072,13 +2819,13 @@ fn schedule(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
                 used -= weight(g, i)
                 if !result.starts_with("ok\n") {
                     g.state[i] = 3
-                    let detail = if result.starts_with("error\n") { bs.text.sub(result, 6, result.len()) } else { bs.sys.tail(bs.sys.join(dir, "log"), 16384) }
+                    let detail = if result.starts_with("error\n") { bs.sys.slice(result, 6, result.len()).to_owned() } else { bs.sys.tail(bs.sys.join(dir, "log"), 16384) }
                     if failure.is_empty() { failure = "${label(g, i)} failed.\n$detail" }
                     moved = true
                     i += 1
                     continue
                 }
-                log.push("${label(g, i)} · ${bs.text.sub(result, 3, result.len())}")
+                log.push("${label(g, i)} · ${bs.sys.slice(result, 3, result.len())}")
                 g.state[i] = 2
                 g.built[i] = true
                 g.abi[i] = bs.sys.read(bs.sys.join(dir, "abi"), 4096)
@@ -1106,12 +2853,25 @@ fn schedule(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
 
 // --- Packaging ---------------------------------------------------------------
 
-fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) needs { bs.sys.Host } {
+pub fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) needs { bs.sys.Host } {
     if bs.sys.is_file(file) { inputs.push(file.clone()); dex.push(code) }
 }
 
+pub fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
+    let at = output.clone()
+    while at.len() > root.len() {
+        if bs.sys.is_link(at) { return true }
+        at = bs.sys.parent(at).to_owned()
+    }
+    false
+}
+
 fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.Host } {
-    let work = bs.apk.temp(g.dir)
+    // The app and Studio's cache can be on different volumes. Sign beside
+    // the output so the final rename can replace an older APK atomically.
+    let parent = bs.sys.parent(output)
+    if output_linked(output, g.root) || !bs.sys.mkdirs(parent) { return bs.apk.fail("Cannot stage debug build") }
+    let work = bs.apk.temp(parent)
     if work.is_empty() { return bs.apk.fail("Cannot stage debug build") }
     let start = bs.sys.now_ms()
     let inputs: Vec<str> = []
@@ -1119,11 +2879,13 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
     add_zip(mut inputs, mut dex, bs.sys.join(g.dir, "res/resources.ap_"), false)
     let i: u64 = 0
     while i < g.paths.len() {
+        if given_node(g, i) || g.side[i] { i += 1; continue }
         add_zip(mut inputs, mut dex, bs.sys.join(home(g, i), "dex.zip"), true)
         i += 1
     }
     i = 0
     while i < g.paths.len() {
+        if given_node(g, i) || g.side[i] { i += 1; continue }
         add_zip(mut inputs, mut dex, bs.sys.join(home(g, i), "jres.zip"), false)
         i += 1
     }
@@ -1133,6 +2895,8 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
         add_zip(mut inputs, mut dex, assets[i], false)
         i += 1
     }
+    i = 0
+    while i < g.native.len() { add_zip(mut inputs, mut dex, g.native[i], false); i += 1 }
     let joined = bs.forge_zip.merge(inputs, dex, bs.sys.join(work, "aligned.apk"))
     if !joined.is_empty() { bs.apk.cleanup(work); return bs.apk.fail(joined) }
     bs.apk.timing(mut log, "Package and align", start)
@@ -1145,12 +2909,17 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
     bs.apk.timing(mut log, "Verify", verify)
     if !bs.json.boolval(result, "ok") { bs.apk.cleanup(work); return result }
     let digest = bs.json.get(result, "sha256")
-    if !bs.sys.mkdirs(bs.sys.parent(output)) || !bs.sys.publish(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
+    if output_linked(output, g.root) || !bs.sys.publish(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
     bs.apk.cleanup(work)
     let head = "{\"inputs\":${bs.json.quote(all)},\"apk\":${bs.json.quote(digest)},\"package\":"
     let record = "$head${bs.json.quote(bs.json.get(result, "package"))},\"activity\":${bs.json.quote(bs.json.get(result, "activity"))}}"
     put(bs.sys.join(g.dir, "record"), record)
     result
+}
+
+fn app_output(g: Graph) -> str {
+    let dir = g.dirs[0]
+    bs.sys.join(dir, "build/outputs/apk/debug/${bs.sys.slice(dir, bs.sys.parent(dir).len() + 1, dir.len())}-debug.apk")
 }
 
 fn state_dir(root: str) -> str needs { bs.sys.Host } {
@@ -1169,57 +2938,179 @@ fn state_dir(root: str) -> str needs { bs.sys.Host } {
     dir
 }
 
+fn last_part(path: str) -> str {
+    let last = path.len()
+    while last > 0 && path.byte(last - 1) != 58 { last -= 1 }
+    bs.sys.slice(path, last, path.len())
+}
+
 // Builds the project when its model describes an app the graph supports.
-// `reason` says why not, and the caller then uses Gradle.
-pub fn build(root: str, output: str) -> Outcome needs { bs.sys.Host } {
-    let start = bs.sys.now_ms()
+// `reason` describes any unsupported project feature. Without a variant
+// this is the default debug APK. `app` names the app in a project with
+// several. Without `output` it goes where the Android plugin puts it.
+pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi: str) -> Outcome needs { bs.sys.Host } {
     let rec = bs.model_store.read("{\"full\":true}")
+    let mods = lower(items(bs.json.field(rec, "modules")))
+    let target = output.clone()
+    let plain = output.clone()
+    let app = application(mods, named)
+    if (!variant.is_empty() || bundle) && app < mods.len() {
+        let android = bs.json.field(mods[app], "android")
+        let pick = bs.forge_variant.Android.parse(android).choose(variant)
+        if pick.build_type.is_empty() { return done(bs.apk.fail("There is no variant $variant in this project."), "") }
+        let home = bs.sys.join(root, val(mods[app], "dir"))
+        let name = last_part(val(mods[app], "path"))
+        target = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, true))
+        plain = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, false))
+        let mapping = bs.sys.join(home, "build/outputs/mapping/${bs.forge_variant.name(pick.build_type, pick.flavors)}/mapping.txt")
+        if output_linked(plain, root) || output_linked(mapping, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
+        if output_linked(target, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
+    }
+    variant_build(root, target, plain, named, variant, bundle, abi, rec, mods)
+}
+
+// A signed APK may travel with an external v4 signature. A minified build
+// also promises a mapping for crash reports, even on a cache hit.
+fn auxiliary_outputs(g: Graph, bundle: bool, output: str, signer: Option<bs.forge_sign.Key>, record: str) -> bool needs { bs.sys.Host } {
+    if g.minify && !bs.sys.is_file(bs.sys.join(g.dirs[0], "build/outputs/mapping/${g.variant}/mapping.txt")) { return false }
+    if bundle { return true }
+    if signer is .Some(key) && key.v4 == "true" {
+        let digest = bs.json.get(record, "signature")
+        return digest.len() == 64 && bs.artifact_digest.content("$output.idsig") == digest
+    }
+    true
+}
+
+fn variant_build(root: str, signed: str, plain: str, named: str, variant: str, bundle: bool, abi: str, rec: str, mods: [str]) -> Outcome needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
     let state = val(rec, "state")
-    if state != "native" && state != "imported" {
+    let output = signed.clone()
+    // Projects that could not be read only stop the build when the app needs them.
+    if state != "native" && state != "partial" {
         let why = val(rec, "summary")
-        return Outcome { result: "", reason: if !why.is_empty() { why } else { "The project model is unavailable." } }
+        return done("", if !why.is_empty() { why } else { "The project model is unavailable." })
     }
-    let dir = state_dir(root)
-    if dir.is_empty() { return Outcome { result: "", reason: "No build state directory." } }
-    let g = graph(root, dir)
-    let mods = items(bs.json.field(rec, "modules"))
-    let unsupported = collect(mut g, mods)
-    if !unsupported.is_empty() { return Outcome { result: "", reason: unsupported } }
-    // A single app with its own scripts keeps its wrapper, as documented.
-    if g.paths.len() < 2 { return Outcome { result: "", reason: "" } }
+    let base = state_dir(root)
+    if !base.is_empty() && !named.is_empty() {
+        if safe_name(named).is_empty() { return done("", "unsupported project path") }
+        base = bs.sys.join(bs.sys.join(base, "app"), safe_name(named))
+        if bs.sys.is_link(base) || !bs.sys.mkdirs(base) { base = "" }
+    }
+    if base.is_empty() { return done("", "No build state directory.") }
+    let g = graph(root, base)
+    g.variant = variant.clone()
+    let unsupported = collect(mut g, mods, named)
+    if !unsupported.is_empty() { return done("", unsupported) }
+    g.only = abi.clone()
+    if output.is_empty() { output = app_output(g) }
+    if output_linked(output, root) { return done(bs.apk.fail("Refusing symlink in APK output path"), "") }
+    let android = bs.json.field(g.models[0], "android")
+    let unclear = clear_options(g)
+    if !unclear.is_empty() { return done("", unclear) }
+    let first = bs.forge_variant.Android.parse(android).choose("")
+    if g.variant != bs.forge_variant.name(first.build_type, first.flavors) { g.dir = bs.sys.join(bs.sys.join(base, "variants"), g.variant) }
+    if bs.sys.is_link(g.dir) || !bs.sys.mkdirs(g.dir) { return done("", "No build state directory.") }
+    // A test APK leaves out the modules its app has now, not ones it once had.
+    let members = bs.sys.join(g.dir, "members")
+    if bs.sys.read(members, 1048576) != joined(g.names, "\n") { bs.sys.write(members, joined(g.names, "\n")) }
+    g.proto = whole(g) || bundle
     if d8_jar().is_empty() || !bs.sys.is_file(d8_jar()) || bs.apk.tool("aapt").is_empty() || bs.forge_res.aapt2().is_empty() || !bs.sys.is_file(bs.apk.platform()) {
-        return Outcome { result: "", reason: "Install the Android SDK, build tools and D8 in Studio." }
+        return done("", "Install the Android SDK, build tools and D8 in Studio.")
     }
-    if has_kotlin(g) && (!bs.sys.is_file(bs.sys.env("BS_KOTLIN_STDLIB")) || bs.sys.env("BS_KOTLIN_CP").is_empty()) {
-        return Outcome { result: "", reason: "Install Kotlin tools in Studio." }
+    if lacks_kotlin(g) {
+        return done("", "Install Kotlin tools in Studio.")
     }
+    make(mut g, output, if !plain.is_empty() { plain } else { output }, bundle, val(rec, "hash"), start)
+}
+
+// Builds and packages a graph whose nodes are known.
+fn make(mut g: Graph, signed: str, plain: str, bundle: bool, hash: str, start: i64) -> Outcome needs { bs.sys.Host } {
+    let dir = g.dir
+    let output = signed.clone()
+    let android = bs.json.field(g.models[0], "android")
+    let at_end = whole(g) || bundle
     let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
     let log = ""
-    log.push("Module graph of ${digits(g.paths.len())} modules from the project model.\n")
-    let failed = resolve(mut g, val(rec, "hash"), mut log)
-    if !failed.is_empty() { bs.sys.unlock(lock); return Outcome { result: "", reason: failed } }
+    log.push("Module graph of ${digits(g.paths.len())} ${if g.paths.len() == 1 { "module" } else { "modules" }} from the project model.\n")
+    let plugins = strings(bs.json.field(g.models[0], "plugins"))
+    if has(plugins, "com.google.firebase.firebase-perf") {
+        let properties = bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576)
+        let enabled = bs.forge_release.firebase_enabled(bs.forge_variant.Android.parse(android), g.types[0], g.flavors[0], properties) catch {
+            bs.forge_release.Failed { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+        g.firebase_perf = at_end && enabled
+        if g.firebase_perf {
+            log.push("Firebase Performance: instrumenting okhttp3.Call execute and enqueue. URLConnection, Apache HTTP and @AddTrace are unsupported.\n")
+        } else if enabled {
+            log.push("Not in this build: Firebase Performance instrumentation needs a whole-app build.\n")
+        }
+    }
+    if g.minify && has(plugins, "com.google.firebase.crashlytics") {
+        log.push("Not uploaded: the mapping file, which Crashlytics needs to read the stack traces of this build.\n")
+    }
+    if at_end { log.push("Variant ${g.variant}${if bundle { " as an App Bundle.\n" } else { ".\n" }}") }
+    if g.release {
+        log.push("Not run: lintVital, the lint checks Gradle adds to a release.\n")
+        let symbols = bs.forge_variant.Android.parse(android).option(g.types[0], g.flavors[0], "ndk.debugSymbolLevel")
+        if bundle && symbols.len() > 0 { log.push("Not added: native debug symbols (ndk.debugSymbolLevel).\n") }
+    }
+    if at_end {
+        let options = bs.forge_variant.Android.parse(android)
+        g.revision = bs.forge_release.revision(options, g.root, g.release)
+    }
+    let failed = resolve(mut g, hash, mut log)
+    if !failed.is_empty() { bs.sys.unlock(lock); return done("", failed) }
+    let no_merger = bs.forge_tools.merger()
+    if !no_merger.is_empty() { log.push("Cannot get the manifest merger: $no_merger\n") }
+    drop_given(mut g)
     let key_error = bs.apk.ensure_key()
-    if !key_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail(key_error), reason: "" } }
+    if !key_error.is_empty() { bs.sys.unlock(lock); return done(bs.apk.fail(key_error), "") }
+    // The key and the tools come first. A missing one should not cost a build.
+    let kit = bs.forge_tools.Kit {}
+    let signer: Option<bs.forge_sign.Key> = .None
+    if at_end {
+        signer = plan(g, kit, bundle).key(bs.apk.key_path()) catch {
+            bs.forge_sign.Refused { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+        if signer is .None { output = plain.clone() }
+        kit = bs.forge_tools.kit(val(android, "agp"), g.minify, bundle, d8_jar()) catch {
+            bs.forge_release.Failed { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+    }
     g.tools = tools()
+    let native_state = ""
+    let unbuilt = native(mut g, mut native_state, mut log)
+    if !unbuilt.is_empty() { bs.sys.unlock(lock); return done(bs.apk.fail("$log$unbuilt"), "") }
     let broken = snapshot(mut g)
-    if !broken.is_empty() { bs.sys.unlock(lock); return Outcome { result: "", reason: broken } }
+    if !broken.is_empty() { bs.sys.unlock(lock); return done("", broken) }
+    let extra_error = extras(mut g, mut log)
+    if !extra_error.is_empty() { bs.sys.unlock(lock); return done(bs.apk.fail("$log$extra_error"), "") }
     let text = ""
     text.push(g.plan)
     text.push(g.tools)
     text.push(bs.forge_helper.stat_id(bs.apk.key_path()))
+    if at_end {
+        let site = bs.forge_release.Site { platform: bs.apk.platform(), cores: cores(), free: bs.forge_helper.available_mb(), heap: 0 }
+        let identity = plan(g, kit, bundle).identity(signer, site) catch {
+            bs.forge_release.Failed { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+        text.push(identity)
+    }
     text.push(joined(g.code, "\n"))
     text.push(g.res)
+    text.push(native_state)
+    text.push(given_state(g))
     let all = bs.artifact_digest.hash(text)
-    let record = bs.sys.read(bs.sys.join(dir, "record"), 65536)
+    let record = bs.sys.read(bs.sys.join(dir, if bundle { "record.aab" } else { "record" }), 65536)
     bs.apk.timing(mut log, "Check inputs and APK", start)
     if all.len() == 64 && all == bs.json.get(record, "inputs") && bs.json.get(record, "apk").len() == 64 &&
-       bs.artifact_digest.content(output) == bs.json.get(record, "apk") {
+       bs.artifact_digest.content(output) == bs.json.get(record, "apk") && auxiliary_outputs(g, bundle, output, signer, record) {
         bs.sys.unlock(lock)
-        return Outcome { result: bs.apk.success("APK cache hit. Verified signed APK unchanged.", output,
-            bs.json.get(record, "package"), bs.json.get(record, "activity"), bs.json.get(record, "apk")), reason: "" }
+        return done(bs.apk.success(if bundle { "App Bundle cache hit. The bundle is unchanged." } else { "APK cache hit. Verified APK unchanged." }, output,
+            bs.json.get(record, "package"), bs.json.get(record, "activity"), bs.json.get(record, "apk")), "")
     }
     let res_error = resources(mut g, mut log)
-    if !res_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail("$log$res_error"), reason: "" } }
+    if !res_error.is_empty() { bs.sys.unlock(lock); return done(bs.apk.fail("$log$res_error"), "") }
     // Two more nodes: the R classes of modules and libraries, and the libraries themselves.
     let extra: i32 = 3
     while extra <= 4 {
@@ -1230,8 +3121,14 @@ pub fn build(root: str, output: str) -> Outcome needs { bs.sys.Host } {
         g.kinds.push(extra)
         g.kotlin.push(false)
         g.spaces.push("")
+        g.flavors.push("")
+        g.types.push("")
         g.jvm.push("8")
         g.libs.push("")
+        g.procs.push("")
+        g.plugs.push("")
+        g.ksp.push("")
+        g.hilt.push(false)
         g.kt.push("")
         g.java.push("")
         g.code.push("")
@@ -1240,20 +3137,597 @@ pub fn build(root: str, output: str) -> Outcome needs { bs.sys.Host } {
         g.abi.push("")
         g.built.push(false)
         g.kept.push(false)
+        g.side.push(false)
+        g.kits.push("")
         extra += 1
     }
     let compile_error = schedule(mut g, mut log)
-    if !compile_error.is_empty() { bs.sys.unlock(lock); return Outcome { result: bs.apk.fail("$log$compile_error"), reason: "" } }
+    if !compile_error.is_empty() { bs.sys.unlock(lock); return done(bs.apk.fail("$log$compile_error"), "") }
     // The compilers are done. The helper boots while the APK is put together.
     // Its classes are compiled after the first build has signed, never here.
+    // R8 needs the memory to itself, so a release starts it to sign, not before.
+    if at_end {
+        bs.forge_pack.rest()
+        let p = plan(g, kit, bundle)
+        p.log = log.clone()
+        p.inputs = all.clone()
+        p.output = output.clone()
+        p.elapsed = (bs.sys.now_ms() - start).to_u64()
+        let file = bs.sys.join(dir, "stage")
+        let held = bs.sys.atomic(file, std.json.encode(p))
+        bs.sys.unlock(lock)
+        if !held { return done(bs.apk.fail("Cannot stage the release build"), "") }
+        return done("{\"ok\":true,\"stage\":${bs.json.quote(file)}}", "")
+    }
     if bs.forge_helper.compiled(bs.forge_helper.id()) { bs.forge_helper.start() }
     let result = package(g, output, all, mut log)
     bs.sys.unlock(lock)
     bs.apk.timing(mut log, "BloodForge total", start)
     let full = "$log${bs.json.get(result, "log")}"
-    if !bs.json.boolval(result, "ok") { return Outcome { result: bs.apk.fail(full), reason: "" } }
-    Outcome { result: bs.apk.success(full, output, bs.json.get(result, "package"), bs.json.get(result, "activity"), bs.json.get(result, "sha256")), reason: "" }
+    if !bs.json.boolval(result, "ok") { return done(bs.apk.fail(full), "") }
+    done(bs.apk.success(full, output, bs.json.get(result, "package"), bs.json.get(result, "activity"), bs.json.get(result, "sha256")), "")
 }
+
+// --- Tests -------------------------------------------------------------------
+
+// What the tested app runs with stays out of its test APK.
+fn drop_given(mut g: Graph) {
+    if g.given.len() == 0 { return }
+    let all = g.runtime
+    let dex = g.predex
+    let jars: Vec<str> = []
+    let ready: Vec<str> = []
+    for i in 0..all.len() {
+        if !has(g.given, all[i]) {
+            jars.push(all[i].clone())
+            if dex.len() == all.len() { ready.push(dex[i].clone()) }
+        }
+    }
+    g.runtime = jars
+    g.predex = ready
+}
+
+fn given_state(g: Graph) -> str needs { bs.sys.Host } {
+    let out = ""
+    out.push(bs.sys.read(g.manifest, 65536))
+    for i in 0..g.homes.len() {
+        if given_node(g, i) { out.push(bs.sys.read(bs.sys.join(g.homes[i], "abi"), 4096)) }
+    }
+    push_lines(mut out, "given", g.extra)
+    out
+}
+
+// `testImplementation`, `testFreeApi` and the like as the plain name, or ""
+// when the tests of this variant do not have it. Main dependencies stay
+// visible to tests, except compile-only ones and processors.
+fn test_role(conf: str, prefix: str, build_type: str, flavors: str) -> str {
+    if conf.starts_with(prefix) {
+        let role = bs.forge_variant.base(build_type, flavors, bs.forge_variant.first_case(bs.text.sub(conf, prefix.len(), conf.len()), false))
+        return if role == "coreLibraryDesugaring" { "" } else { role }
+    }
+    if test_conf(conf) { return "" }
+    let role = bs.forge_variant.base(build_type, flavors, conf)
+    if role == "implementation" || role == "api" || role == "runtimeOnly" { role } else { "" }
+}
+
+// The dependencies of the tests of module `m`, as those of a module of its own.
+fn test_deps(m: str, prefix: str, build_type: str, flavors: str) -> str {
+    let out = ""
+    out.push("[{\"configuration\":\"implementation\",\"kind\":\"project\",\"path\":${bs.json.quote(val(m, "path"))}}")
+    let deps = items(bs.json.field(m, "dependencies"))
+    // Two libraries can hold the same class, such as the Conscrypt of an app
+    // and that of Robolectric. As in Gradle, what the tests ask for comes first.
+    for round in 0..2 {
+        for i in 0..deps.len() {
+            let conf = val(deps[i], "configuration")
+            let role = if conf.starts_with(prefix) == (round == 0) { test_role(conf, prefix, build_type, flavors) } else { "" }
+            if !role.is_empty() {
+                let named = "\"configuration\":${bs.json.quote(conf)}"
+                out.push(",")
+                out.push(bs.text.replace(deps[i], named, "\"configuration\":${bs.json.quote(role)}"))
+            }
+        }
+    }
+    out.push(test_framework(deps, prefix, build_type, flavors, val(m, "kotlinVersion")))
+    out.push("]")
+    out
+}
+
+// The Kotlin plugin completes `kotlin-test` with its variant for the test
+// framework, which also brings the framework: JUnit 4 unless the tests name
+// Jupiter or TestNG. "" when there is nothing to add.
+fn test_framework(deps: [str], prefix: str, build_type: str, flavors: str, kotlin: str) -> str {
+    let version = ""
+    let found = false
+    let adapter = "kotlin-test-junit"
+    for dep in deps {
+        let conf = val(dep, "configuration")
+        if !conf.starts_with(prefix) || test_role(conf, prefix, build_type, flavors).is_empty() { continue }
+        let group = val(dep, "group")
+        let name = val(dep, "name")
+        if group == "org.jetbrains.kotlin" {
+            if name == "kotlin-test-junit" || name == "kotlin-test-junit5" || name == "kotlin-test-testng" { return "" }
+            if name == "kotlin-test" { found = true; version = val(dep, "version") }
+        }
+        if group == "org.junit.jupiter" { adapter = "kotlin-test-junit5" }
+        if group == "org.testng" { adapter = "kotlin-test-testng" }
+    }
+    if version.is_empty() { version = kotlin.clone() }
+    if !found || version.is_empty() { return "" }
+    ",{\"configuration\":\"implementation\",\"kind\":\"module\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"$adapter\",\"version\":${bs.json.quote(version)}}"
+}
+
+// Why Studio cannot compile the tests of a module itself, or "".
+fn odd_tests(m: str, prefix: str, deps: str) -> str {
+    let unread = setting(m, "tests.unread")
+    if !unread.is_empty() { return "${val(m, "path")}: $unread" }
+    if deps.contains("\"configuration\":\"kapt\"") || deps.contains("\"configuration\":\"ksp\"") { return "${val(m, "path")}: Kotlin annotation processors of tests need Gradle" }
+    if deps.contains("\"testFixtures\":true") { return "${val(m, "path")}: test fixtures need Gradle" }
+    let custom = items(bs.json.field(bs.json.field(m, "android"), "sourceSets"))
+    for i in 0..custom.len() {
+        // Java resources of local tests only join the class path: see test_resources.
+        let plain = prefix == "test" && val(custom[i], "type") == "resources"
+        if val(custom[i], "name").starts_with(prefix) && !plain { return "${val(m, "path")}: custom source sets of tests need Gradle" }
+    }
+    ""
+}
+
+// The Kotlin compiler plugins of a module, as more entries of a list.
+// The Java resource folders of one source set of the local tests. The model
+// names them all when the build file changes them, and marks a folder outside
+// the module, which is relative to the project, with "//".
+fn test_resources(g: Graph, set: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let custom = items(bs.json.field(bs.json.field(g.models[0], "android"), "sourceSets"))
+    for i in 0..custom.len() {
+        if val(custom[i], "type") == "resources" && bs.sys.join(bs.sys.join(g.dirs[0], "src"), val(custom[i], "name")) == set {
+            let dirs = strings(bs.json.field(custom[i], "dirs"))
+            for k in 0..dirs.len() {
+                out.push(if dirs[k].starts_with("//") { bs.sys.join(g.root, bs.sys.slice(dirs[k], 2, dirs[k].len())) } else { bs.sys.join(g.dirs[0], dirs[k]) })
+            }
+            return out
+        }
+    }
+    out.push(bs.sys.join(set, "resources"))
+    out
+}
+
+fn compiler_plugins(m: str) -> str {
+    let ids = strings(bs.json.field(m, "plugins"))
+    let out = ""
+    for i in 0..ids.len() {
+        if !compiler_plugin(ids[i]).is_empty() { out.push(",${bs.json.quote(ids[i])}") }
+            }
+    out
+        }
+
+// What the Kotlin compiler is told for a module holds for its tests too.
+fn compiler_settings(m: str) -> str {
+    let names = split("kotlinVersion agpVersion compilerArgs optIn compilerOptions composeStability composeFlags composeCompiler", " ")
+    let out = ""
+    for i in 0..names.len() {
+        let value = bs.json.field(m, names[i])
+        if !value.is_empty() { out.push(",\"${names[i]}\":$value") }
+    }
+    out
+}
+
+fn find_module(mods: [str], path: str) -> str {
+    for i in 0..mods.len() {
+        if val(mods[i], "path") == path { return mods[i].clone() }
+    }
+    ""
+}
+
+fn is_app(m: str) -> bool { has(strings(bs.json.field(m, "plugins")), "com.android.application") }
+
+// The app that decides the minimum SDK, so that its compiled modules fit.
+fn min_of(mods: [str], m: str) -> str {
+    let own = val(bs.json.field(m, "android"), "minSdk")
+    if is_app(m) { return own }
+    let best = ""
+    for i in 0..mods.len() {
+        if is_app(mods[i]) && (best.is_empty() || val(mods[i], "path") == ":app") { best = val(bs.json.field(mods[i], "android"), "minSdk") }
+    }
+    if !best.is_empty() { best } else if !own.is_empty() { own } else { "24" }
+}
+
+fn array(list: [str]) -> str {
+    let out = ""
+    quoted_list(mut out, list)
+    out
+}
+
+fn refused(reason: str) -> str { "{\"ok\":false,\"reason\":${bs.json.quote(reason)}}" }
+fn broke(log: str, error: str) -> str { "{\"ok\":false,\"log\":${bs.json.quote("$log$error")}}" }
+
+fn setting(m: str, key: str) -> str {
+    let none: Vec<str> = []
+    bs.forge_ndk.one(bs.json.field(bs.json.field(m, "android"), "settings"), key, "debug", none)
+}
+
+struct Tested { mods: Vec<str>, hash: str, model: str, dir: str, error: str }
+
+fn tested(root: str, path: str) -> Tested needs { bs.sys.Host } {
+    let t = Tested { mods: [], hash: "", model: "", dir: "", error: "" }
+    let rec = bs.model_store.read("{\"full\":true}")
+    let state = val(rec, "state")
+    if state != "native" && state != "partial" { t.error = val(rec, "summary"); return t }
+    t.mods = lower(items(bs.json.field(rec, "modules")))
+    t.hash = val(rec, "hash")
+    t.model = find_module(t.mods, path)
+    if t.model.is_empty() { t.error = "The project has no module $path"; return t }
+    if safe_name(path).is_empty() { t.error = "unsupported project path"; return t }
+    t.dir = state_dir(root)
+    if t.dir.is_empty() { t.error = "No build state directory." }
+    t
+}
+
+// Compiles the local tests of a module and everything they run with. The
+// answer names the directories and libraries of the class path.
+pub fn unit(root: str, path: str) -> str needs { bs.sys.Host } { tests_of(root, path, false) }
+
+// The version in the name of junit-platform-engine-1.10.2.jar, or "".
+fn platform_engine(jars: [str]) -> str {
+    let word = "/junit-platform-engine-"
+    for i in 0..jars.len() {
+        let at = find(jars[i], 0, word)
+        if at < jars[i].len() && jars[i].ends_with(".jar") { return bs.sys.slice(jars[i], at + word.len(), jars[i].len() - 4).to_owned() }
+    }
+    ""
+}
+
+fn tests_of(root: str, path: str, again: bool) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let t = tested(root, path)
+    if !t.error.is_empty() { return refused(t.error) }
+    let dir = bs.sys.join(bs.sys.join(t.dir, "test"), safe_name(path))
+    if !bs.sys.mkdirs(dir) { return refused("No build state directory.") }
+    let g = graph(root, dir)
+    g.suite = "unit"
+    g.shared = if is_app(t.model) && path != ":app" { bs.sys.join(bs.sys.join(t.dir, "app"), safe_name(path)) } else { t.dir }
+    g.min = min_of(t.mods, t.model)
+    let first = admit(mut g, t.model)
+    if !first.is_empty() { return refused(first) }
+    if g.kinds[0] < 2 && !bs.sys.is_file(bs.sys.join(g.dirs[0], "src/main/AndroidManifest.xml")) {
+        // A library may have none, as its namespace is in the build file.
+        g.manifest = bs.sys.join(dir, "AndroidManifest.xml")
+        if !bs.sys.is_file(g.manifest) && !put(g.manifest, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n") { return refused("No build state directory.") }
+    }
+    // The tests are a module that depends on the one they test.
+    let here = "$path:unitTest"
+    let engine = bs.sys.join(dir, "engine")
+    let known = bs.sys.read(engine, 64)
+    let needs = test_deps(t.model, "test", g.types[0], g.flavors[0])
+    let odd = odd_tests(t.model, "test", needs)
+    if !odd.is_empty() { return refused(odd) }
+    if !known.is_empty() {
+        needs = "${bs.sys.slice(needs, 0, needs.len() - 1)},{\"configuration\":\"runtimeOnly\",\"kind\":\"module\",\"group\":\"org.junit.platform\",\"name\":\"junit-platform-launcher\",\"version\":${bs.json.quote(known)}}]"
+    }
+    let model = "{\"path\":${bs.json.quote(here)},\"dependencies\":$needs${compiler_settings(t.model)}}"
+    g.paths.push(here)
+    g.dirs.push(g.dirs[0].clone())
+    g.names.push("${g.names[0]}--unitTest")
+    g.models.push(model)
+    g.kinds.push(5)
+    g.kotlin.push(g.kotlin[0])
+    g.spaces.push("")
+    g.jvm.push(g.jvm[0].clone())
+    g.plugs.push(g.plugs[0].clone()); g.ksp.push(""); g.hilt.push(false)
+    g.flavors.push(g.flavors[0].clone()); g.types.push(g.types[0].clone()); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("")
+    g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.side.push(false); g.kits.push("")
+    let far = reach(mut g, t.mods)
+    if !far.is_empty() { return refused(far) }
+    let i: u64 = 0
+    let android = false
+    while i < g.paths.len() {
+        g.homes.push("")
+        if g.kinds[i] < 2 { android = true }
+        i += 1
+    }
+    if lacks_kotlin(g) { return refused("Install Kotlin tools in Studio.") }
+    if !bs.sys.is_file(bs.apk.platform()) || (android && bs.forge_res.aapt2().is_empty()) { return refused("Install the Android SDK and build tools in Studio.") }
+    let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
+    let log = ""
+    let failed = resolve(mut g, t.hash, mut log)
+    if !failed.is_empty() { bs.sys.unlock(lock); return refused(failed) }
+    g.top = 1
+    let reply = bs.sys.read(answer(g, 1), 33554432)
+    g.runtime = strings(bs.json.field(reply, "runtime"))
+    // Gradle adds the launcher that belongs to the engines of JUnit 5.
+    let now = platform_engine(g.runtime)
+    if now != known {
+        let saved = bs.sys.write(engine, now) && bs.sys.remove(bs.sys.join(dir, "plan.key"))
+        bs.sys.unlock(lock)
+        if !saved || again { return refused("Cannot settle the version of the JUnit platform") }
+        return tests_of(root, path, true)
+    }
+    g.tools = tools()
+    let broken = snapshot(mut g)
+    if !broken.is_empty() { bs.sys.unlock(lock); return refused(broken) }
+    let unmade = extras(mut g, mut log)
+    if !unmade.is_empty() { bs.sys.unlock(lock); return broke(log, unmade) }
+    if g.kinds[0] < 2 {
+        let error = resources(mut g, mut log)
+        if !error.is_empty() { bs.sys.unlock(lock); return broke(log, error) }
+    }
+    let count = g.paths.len()
+    if g.kinds[0] < 2 {
+        g.paths.push("R classes"); g.dirs.push(""); g.names.push(".r"); g.models.push(""); g.kinds.push(3); g.kotlin.push(false)
+        g.plugs.push(""); g.ksp.push(""); g.hilt.push(false)
+        g.spaces.push(""); g.jvm.push("8"); g.flavors.push(""); g.types.push(""); g.libs.push(""); g.procs.push(""); g.kt.push(""); g.java.push(""); g.code.push("")
+        g.state.push(0); g.pids.push(0); g.abi.push(""); g.built.push(false); g.kept.push(false); g.side.push(false); g.kits.push(""); g.homes.push("")
+        g.from.push(1)
+        g.to.push(count)
+    }
+    let error = schedule(mut g, mut log)
+    if !error.is_empty() { bs.sys.unlock(lock); return broke(log, error) }
+    // Class path order is Gradle's: tests, the module, its projects, libraries.
+    let cp: Vec<str> = [bs.sys.join(home(g, 1), "classes")]
+    let sets = source_sets(g, 1)
+    i = sets.len()
+    while i > 0 {
+        i -= 1
+        let dirs = test_resources(g, sets[i])
+        for k in 0..dirs.len() { add_dir(mut cp, dirs[k]) }
+    }
+    let projects = items(bs.json.field(reply, "projects"))
+    add_dir(mut cp, bs.sys.join(home(g, 0), "classes"))
+    add_dir(mut cp, bs.sys.join(g.dirs[0], "src/main/resources"))
+    i = 0
+    while i < projects.len() {
+        let at = node(g, val(projects[i], "path"))
+        if at > 1 && at < count && bs.json.boolval(projects[i], "runtime") {
+            add_dir(mut cp, bs.sys.join(home(g, at), "classes"))
+            add_dir(mut cp, bs.sys.join(g.dirs[at], "src/main/resources"))
+        }
+        i += 1
+    }
+    if g.kinds[0] < 2 { add_dir(mut cp, bs.sys.join(home(g, count), "classes")) }
+    let rich = setting(t.model, "unitTests.includeAndroidResources") == "true"
+    if g.kinds[0] < 2 && rich {
+        let made = robolectric(g)
+        if made.is_empty() { bs.sys.unlock(lock); return broke(log, "Cannot stage the resources of the tests") }
+        cp.push(made)
+    }
+    bs.apk.extend(mut cp, g.runtime)
+    bs.sys.unlock(lock)
+    bs.apk.timing(mut log, "Prepare tests", start)
+    let out = ""
+    out.push("{\"ok\":true,\"classes\":${bs.json.quote(cp[0])},\"classpath\":")
+    out.push(array(cp))
+    out.push(",\"cwd\":${bs.json.quote(g.dirs[0])},\"platform\":")
+    out.push(bs.json.quote(if g.kinds[0] < 2 { bs.apk.platform() } else { "" }))
+    out.push(",\"returnDefaultValues\":${if setting(t.model, "unitTests.returnDefaultValues") == "true" { "true" } else { "false" }}")
+    out.push(",\"log\":${bs.json.quote(log)}}")
+    out
+}
+
+fn add_dir(mut list: Vec<str>, dir: str) needs { bs.sys.Host } { if bs.sys.is_dir(dir) { list.push(dir.clone()) } }
+
+// The file Robolectric reads to find the resources, assets and manifest.
+fn robolectric(g: Graph) -> str needs { bs.sys.Host } {
+    let dir = bs.sys.join(g.dir, "config")
+    let merged = bs.sys.join(g.dir, "merged-assets")
+    bs.apk.cleanup(merged)
+    if !bs.sys.mkdirs(merged) { return "" }
+    let zips = split(bs.sys.read(bs.sys.join(g.dir, "assets.list"), 1048576), "\n")
+    // Binary resources read assets from the resource archive itself.
+    let table = bs.sys.join(g.dir, "tests.ap_")
+    bs.sys.remove(table)
+    let inputs: Vec<str> = []
+    let dex: Vec<bool> = []
+    add_zip(mut inputs, mut dex, bs.sys.join(g.dir, "res/resources.ap_"), false)
+    for i in 0..zips.len() {
+        if bs.sys.is_file(zips[i]) {
+            add_zip(mut inputs, mut dex, zips[i], false)
+            // The first archive has the highest priority.
+            let a: Vec<str> = ["/usr/bin/unzip", "-q", "-n", zips[i].clone(), "-d", merged.clone()]
+            if !run(a, g.dir, 120000).is_empty() { return "" }
+        }
+    }
+    if !bs.forge_zip.merge(inputs, dex, table).is_empty() { return "" }
+    let text = ""
+    text.push("android_merged_assets=${bs.sys.join(merged, "assets")}\n")
+    text.push("android_merged_manifest=${bs.sys.join(g.dir, "res/AndroidManifest.xml")}\n")
+    text.push("android_custom_package=${g.spaces[0]}\n")
+    text.push("android_resource_apk=$table\n")
+    if !put(bs.sys.join(dir, "com/android/tools/test_config.properties"), text) { return "" }
+    dir
+}
+
+// Builds the APK with the device tests of a module, and first the app it
+// tests. A library is tested inside its own test APK.
+pub fn device(root: str, path: str, abi: str) -> str needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let t = tested(root, path)
+    if !t.error.is_empty() { return refused(t.error) }
+    let android = bs.json.field(t.model, "android")
+    let space = val(android, "namespace")
+    if space.is_empty() { return refused("$path is not an Android module") }
+    let app = is_app(t.model)
+    let picked = bs.forge_variant.Android.parse(android).choose("")
+    if bs.json.boolval(bs.forge_variant.Android.parse(android).type_of(picked.build_type), "minifyEnabled") { return refused("device tests of a minified variant need Gradle") }
+    let target = ""
+    let tested_apk = ""
+    let log = ""
+    let g = graph(root, "")
+    if app {
+        let usual = path == ":app"
+        let built = build(root, "", if usual { "" } else { path }, "", false, abi)
+        if built.result.is_empty() { return refused(built.reason) }
+        if !bs.json.boolval(built.result, "ok") { return broke("", bs.json.get(built.result, "log")) }
+        tested_apk = bs.json.get(built.result, "apk")
+        target = bs.json.get(built.result, "package")
+        log = bs.json.get(built.result, "log")
+        // The nodes of that build, as the last one left them.
+        let own = if usual { t.dir } else { bs.sys.join(bs.sys.join(t.dir, "app"), safe_name(path)) }
+        g.shared = own.clone()
+        let reply = bs.sys.read(bs.sys.join(bs.sys.join(own, "deps"), "${safe_name(path)}.json"), 33554432)
+        g.given = strings(bs.json.field(reply, "runtime"))
+        let parts = items(bs.json.field(reply, "components"))
+        for i in 0..parts.len() {
+            let aar = val(bs.json.field(parts[i], "aar"), "dir")
+            if !aar.is_empty() { g.given.push(aar) }
+        }
+        add_dir(mut g.extra, bs.sys.join(own, "mod/.r/classes"))
+    }
+    let dir = bs.sys.join(bs.sys.join(t.dir, "device"), safe_name(path))
+    if !bs.sys.mkdirs(dir) { return refused("No build state directory.") }
+    g.dir = dir.clone()
+    g.suite = "android"
+    let same = if app { bs.sys.read(bs.sys.join(g.shared, "native.abi"), 64) } else { "" }
+    g.only = if !same.is_empty() { same } else { abi }
+    let named = setting(t.model, "testApplicationId")
+    let id = if !named.is_empty() { named } else { "${if app { target } else { space }}.test" }
+    if !app { target = id.clone() }
+    let own_space = setting(t.model, "testNamespace")
+    let test_space = if !own_space.is_empty() { own_space } else { "${space}.test" }
+    let wanted = setting(t.model, "testInstrumentationRunner")
+    let runner = if !wanted.is_empty() { wanted } else { "android.test.InstrumentationTestRunner" }
+    if !bs.scaffold.valid_id(id, false) || !bs.scaffold.valid_id(target, false) || !bs.scaffold.valid_id(runner, false) { return refused("the test application ID or runner is not valid") }
+    g.manifest = bs.sys.join(dir, "AndroidManifest.xml")
+    let xml = ""
+    xml.push("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n")
+    xml.push("    <instrumentation android:name=\"$runner\" android:handleProfiling=\"false\" android:functionalTest=\"false\"")
+    xml.push(" android:targetPackage=\"$target\" android:label=\"Tests for $target\" />\n")
+    xml.push("    <application android:debuggable=\"true\">\n        <uses-library android:name=\"android.test.runner\" />\n    </application>\n</manifest>\n")
+    if bs.sys.read(g.manifest, 65536) != xml && !put(g.manifest, xml) { return refused("Cannot write the test manifest") }
+    // The test APK is an app of its own whose sources are src/androidTest.
+    let deps = test_deps(t.model, "androidTest", picked.build_type, picked.flavors)
+    let odd = odd_tests(t.model, "androidTest", deps)
+    if !odd.is_empty() { return refused(odd) }
+    let min = bs.forge_variant.Android.parse(android).setting(picked.flavors, "minSdk")
+    let model = ""
+    model.push("{\"status\":\"native\",\"path\":${bs.json.quote("$path:androidTest")},\"dir\":")
+    model.push("${bs.json.quote(val(t.model, "dir"))},\"plugins\":[\"com.android.application\"${if bs.json.field(t.model, "plugins").contains("kotlin") { ",\"org.jetbrains.kotlin.android\"${compiler_plugins(t.model)}]" } else { "]" }}")
+    model.push(compiler_settings(t.model))
+    model.push(",\"java\":${or_null(bs.json.field(t.model, "java").to_owned())},\"kotlin\":${or_null(bs.json.field(t.model, "kotlin").to_owned())},\"jvmToolchain\":")
+    model.push(or_null(bs.json.field(t.model, "jvmToolchain").to_owned()))
+    model.push(",\"android\":{\"namespace\":${bs.json.quote(test_space)},\"applicationId\":${bs.json.quote(id)},\"minSdk\":")
+    model.push("${bs.json.quote(if !min.is_empty() { min } else { min_of(t.mods, t.model) })},\"targetSdk\":${or_null(bs.json.field(android, "targetSdk").to_owned())}")
+    let options = bs.json.field(android, "compileOptions").to_owned()
+    model.push(",\"compileOptions\":${if !options.is_empty() { options } else { "{}" }}")
+    let dims = bs.json.field(android, "flavorDimensions").to_owned()
+    let flavors = bs.json.field(android, "productFlavors")
+    // Only the variant under test, without its ID suffixes: `id` has them.
+    model.push(",\"buildTypes\":[{\"name\":${bs.json.quote(picked.build_type)},\"debuggable\":true}]")
+    let rows_of = items(flavors)
+    let chosen = bs.forge_variant.words(picked.flavors)
+    let kept = ""
+    let f: u64 = 0
+    while f < rows_of.len() {
+        if has(chosen, val(rows_of[f], "name")) {
+            if kept.len() > 0 { kept.push(",") }
+            kept.push("{\"name\":${bs.json.quote(val(rows_of[f], "name"))},\"dimension\":${bs.json.quote(val(rows_of[f], "dimension"))}}")
+        }
+        f += 1
+    }
+    if chosen.len() > 0 { model.push(",\"flavorDimensions\":${or_null(dims)},\"productFlavors\":[$kept]") }
+    let given = items(bs.json.field(android, "options"))
+    let options = ""
+    f = 0
+    while f < given.len() {
+        if !val(given[f], "name").ends_with("Suffix") {
+            if options.len() > 0 { options.push(",") }
+            options.push(given[f])
+        }
+        f += 1
+    }
+    model.push(",\"options\":[$options]")
+    // The NDK that strips the native libraries of the tests.
+    let place = setting(t.model, "ndkPath")
+    let ndk = if !place.is_empty() { place } else { setting(t.model, "ndkVersion") }
+    if !ndk.is_empty() { model.push(",\"settings\":[{\"scope\":\"\",\"key\":\"${if !place.is_empty() { "ndkPath" } else { "ndkVersion" }}\",\"value\":${bs.json.quote(ndk)}}]") }
+    if !val(android, "agp").is_empty() { model.push(",\"agp\":${bs.json.quote(val(android, "agp"))}") }
+    model.push("},\"dependencies\":")
+    model.push("$deps}")
+    let first = admit(mut g, model)
+    if !first.is_empty() { return refused(first) }
+    let far = reach(mut g, t.mods)
+    if !far.is_empty() { return refused(far) }
+    g.min = val(bs.json.field(g.models[0], "android"), "minSdk")
+    let members = split(bs.sys.read(bs.sys.join(g.shared, "members"), 1048576), "\n")
+    let i: u64 = 0
+    while i < g.paths.len() {
+        let shared = bs.sys.join(bs.sys.join(g.shared, "mod"), g.names[i])
+        let held = app && i > 0 && has(members, g.names[i]) && bs.sys.is_file(bs.sys.join(shared, "abi"))
+        g.homes.push(if held { shared.clone() } else { "" })
+        if held && bs.sys.is_dir(bs.sys.join(shared, "classes")) { g.extra.push(bs.sys.join(shared, "classes")) }
+        i += 1
+    }
+    let home_dir = g.dirs[0]
+    let name = bs.sys.slice(home_dir, bs.sys.parent(home_dir).len() + 1, home_dir.len())
+    let output = bs.sys.join(home_dir, "build/outputs/apk/androidTest/debug/$name-debug-androidTest.apk")
+    if output_linked(output, root) { return refused("Refusing symlink in APK output path") }
+    let built = make(mut g, output, output, false, t.hash, start)
+    if built.result.is_empty() { return refused(built.reason) }
+    if !bs.json.boolval(built.result, "ok") { return broke(log, bs.json.get(built.result, "log")) }
+    let out = ""
+    out.push("{\"ok\":true,\"apk\":${bs.json.quote(tested_apk)},\"testApk\":${bs.json.quote(output)},\"package\":")
+    out.push("${bs.json.quote(target)},\"testPackage\":${bs.json.quote(id)},\"runner\":${bs.json.quote(runner)}")
+    out.push(",\"arguments\":[")
+    let rows = items(bs.json.field(android, "settings"))
+    let count: u64 = 0
+    i = 0
+    while i < rows.len() {
+        let key = val(rows[i], "key")
+        if key.starts_with("testArgument.") {
+            if count > 0 { out.push(",") }
+            count += 1
+            out.push("{\"key\":${bs.json.quote(bs.sys.slice(key, 13, key.len()))},\"value\":${bs.json.quote(val(rows[i], "value"))}}")
+        }
+        i += 1
+    }
+    out.push("]")
+    out.push(",\"log\":${bs.json.quote("$log${bs.json.get(built.result, "log")}")}}")
+    out
+}
+
+// The compile class path, libraries and projects of a module for Android Lint.
+pub fn lint(root: str, path: str) -> str needs { bs.sys.Host } {
+    let t = tested(root, path)
+    if !t.error.is_empty() { return refused(t.error) }
+    let dir = bs.sys.join(bs.sys.join(t.dir, "lint"), safe_name(path))
+    if !bs.sys.mkdirs(dir) { return refused("No build state directory.") }
+    let g = graph(root, dir)
+    g.suite = "lint"
+    g.min = min_of(t.mods, t.model)
+    let first = admit(mut g, t.model)
+    if !first.is_empty() { return refused(first) }
+    let far = reach(mut g, t.mods)
+    if !far.is_empty() { return refused(far) }
+    let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
+    let log = ""
+    let failed = resolve(mut g, t.hash, mut log)
+    bs.sys.unlock(lock)
+    if !failed.is_empty() { return refused(failed) }
+    let parts = items(bs.json.field(bs.sys.read(answer(g, 0), 33554432), "components"))
+    let out = ""
+    out.push("{\"ok\":true,\"classpath\":${array(split(g.libs[0], ":"))},\"aars\":[")
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < parts.len() {
+        let home = val(bs.json.field(parts[i], "aar"), "dir")
+        if !home.is_empty() {
+            if count > 0 { out.push(",") }
+            count += 1
+            out.push("{\"file\":${bs.json.quote(val(parts[i], "file"))},\"dir\":${bs.json.quote(home)}}")
+        }
+        i += 1
+    }
+    out.push("],\"modules\":[")
+    i = 1
+    while i < g.paths.len() {
+        if i > 1 { out.push(",") }
+        out.push("{\"path\":${bs.json.quote(g.paths[i])},\"dir\":${bs.json.quote(g.dirs[i])},\"android\":${if g.kinds[i] < 2 { "true" } else { "false" }}}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+fn or_null(text: str) -> str { if !text.is_empty() { text.clone() } else { "null" } }
 
 // --- Worker: one node in its own process -------------------------------------
 
@@ -1406,14 +3880,128 @@ pub fn archive() -> str needs { bs.sys.Host } {
 
 // `java` for a tool, as `apk.java` starts it, with extra JVM flags.
 fn tool(cp: str, entry: str, flags: [str]) -> Vec<str> {
-    let a: Vec<str> = ["java", "-XX:TieredStopAtLevel=1", "-Xmx512m"]
+    let a: Vec<str> = ["java", "-XX:TieredStopAtLevel=1"]
+    // Large Compose modules can exhaust the 48 MiB C1 code cache while
+    // creating JVM adapters. Keep the extra space within the same budget.
+    if entry == "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler" {
+        a.push("-Xmx496m")
+        a.push("-XX:ReservedCodeCacheSize=64m")
+    } else { a.push("-Xmx512m") }
     bs.apk.extend(mut a, flags)
     bs.apk.extend(mut a, ["-cp", cp.clone(), entry.clone()])
     a
 }
 
+// Job limits and the scheduler's fallback do not describe the CPU affinity.
+fn tune_kotlin(mut flags: Vec<str>, status: str) {
+    let count = affinity_cores(status)
+    if count == 1 || count == 2 {
+        bs.apk.extend(mut flags, ["-Xms32m", "-XX:+UseSerialGC", "-XX:CompileThresholdScaling=0.5"])
+    }
+}
+
 // Kotlin reads the Java sources, then javac reads the Kotlin classes. Stage 5
 // replaces these two launches with the warm compiler.
+// Runs the symbol processors of a module. The Kotlin and Java sources they
+// write join the module's own; classes and resources go next to its classes.
+fn symbols(tmp: str, job: [str], roots: [str], classpath: str, mut kt: Vec<str>, mut java: Vec<str>) -> str needs { bs.sys.Host } {
+    let out = bs.sys.join(tmp, "ksp")
+    if !bs.sys.mkdirs(bs.sys.join(out, "caches")) || !bs.sys.mkdirs(bs.sys.join(out, "schemas")) { return "Cannot stage symbol processing" }
+    let jvm = one(job, "jvm")
+    let version = one(job, "kotlin-version")
+    let dot = find(version, find(version, 0, ".") + 1, ".")
+    let language = bs.sys.slice(version, 0, dot)
+    let dirs = all(job, "srcdir")
+    let javas: Vec<str> = []
+    bs.apk.extend(mut javas, dirs)
+    bs.apk.extend(mut javas, roots)
+    // Generated classes of this module that are no part of a root: BuildConfig, bindings.
+    let k: u64 = 0
+    while k < java.len() {
+        let inside = false
+        for d in 0..javas.len() {
+            if java[k].starts_with("${javas[d]}/") { inside = true }
+        }
+        if !inside { javas.push(java[k].clone()) }
+        k += 1
+    }
+    let libs = classpath.clone()
+    let wide = all(job, "kspcp")
+    if wide.len() > 0 { libs = "$libs:${joined(wide, ":")}" }
+    let home = bs.sys.real(bs.sys.which("java"))
+    let none: Vec<str> = []
+    let a = tool(one(job, "ksp"), "com.google.devtools.ksp.cmdline.KSPJvmMain", none)
+    a[2] = "-Xmx1024m"
+    a.push("-jvm-target=${if jvm == "8" { "1.8" } else { jvm }}")
+    a.push("-module-name=${one(job, "module")}")
+    a.push("-source-roots=${joined(dirs, ":")}")
+    a.push("-java-source-roots=${joined(javas, ":")}")
+    a.push("-libraries=$libs")
+    if home.ends_with("/bin/java") { a.push("-jdk-home=${bs.sys.slice(home, 0, home.len() - 9)}") }
+    bs.apk.extend(mut a, [
+        "-project-base-dir=${one(job, "base")}", "-output-base-dir=$out",
+        "-caches-dir=${bs.sys.join(out, "caches")}", "-class-output-dir=${bs.sys.join(out, "classes")}",
+        "-kotlin-output-dir=${bs.sys.join(out, "kotlin")}", "-java-output-dir=${bs.sys.join(out, "java")}",
+        "-resource-output-dir=${bs.sys.join(out, "resources")}", "-language-version=$language",
+        "-api-version=$language", "-incremental=false"
+    ])
+    let options = all(job, "kspopt")
+    if options.len() > 0 { a.push("-processor-options=${joined(options, ":")}") }
+    a.push(joined(all(job, "kspproc"), ":"))
+    let error = run(a, tmp, 900000)
+    if !error.is_empty() { return error }
+    if !bs.apk.gather(bs.sys.join(out, "kotlin"), ".kt", mut kt, 0) || !bs.apk.gather(bs.sys.join(out, "java"), ".java", mut java, 0) { return "Invalid generated sources" }
+    // Classes and resources the processors wrote are part of the module.
+    let parts: Vec<str> = ["classes", "resources"]
+    k = 0
+    while k < parts.len() {
+        let from = bs.sys.join(out, parts[k])
+        if bs.sys.list(from).len() > 0 {
+            let copy: Vec<str> = ["/bin/cp", "-R", "$from/.", bs.sys.join(tmp, "classes")]
+            if !run(copy, tmp, 120000).is_empty() { return "Cannot stage generated classes" }
+        }
+        k += 1
+    }
+    ""
+}
+
+// What the Hilt plugin does after compiling: every class with a generated
+// `Hilt_` base class becomes a subclass of it.
+fn hilt_parents(tmp: str) -> str needs { bs.sys.Host } {
+    let made: Vec<str> = []
+    let r: u64 = 0
+    while r < 2 {
+        let root = bs.sys.join(tmp, if r == 0 { "ksp/java" } else { "generated" })
+        r += 1
+        made.clear()
+        if !bs.apk.gather(root, ".java", mut made, 0) { return "Invalid generated sources" }
+        let k: u64 = 0
+        while k < made.len() {
+            let file = made[k]
+            k += 1
+            let slash = file.len()
+            while slash > 0 && file.byte(slash - 1) != 47 { slash -= 1 }
+            let name = bs.sys.slice(file, slash, file.len() - 5)
+            if !name.starts_with("Hilt_") { continue }
+            let text = bs.sys.read(file, 4194304)
+            if find(text, 0, "extends BroadcastReceiver") < text.len() { return "Hilt broadcast receivers need Gradle" }
+            let package = bs.sys.slice(file, root.len() + 1, slash)
+            // `Hilt_Outer_Inner` is the base of the nested class `Outer.Inner`.
+            let target = bs.text.sub(name, 5, name.len())
+            let class = bs.sys.join(bs.sys.join(tmp, "classes"), "$package${target}.class")
+            while !bs.sys.is_file(class) && find(target, 0, "_") < target.len() {
+                let at = find(target, 0, "_")
+                target = "${bs.sys.slice(target, 0, at)}$$${bs.sys.slice(target, at + 1, target.len())}"
+                class = bs.sys.join(bs.sys.join(tmp, "classes"), "$package${target}.class")
+            }
+            if !bs.sys.is_file(class) { return "No class for the Hilt base class $name" }
+            let error = bs.forge_class.reparent(class, "$package$name")
+            if !error.is_empty() { return error }
+        }
+    }
+    ""
+}
+
 fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     let kt = all(job, "kt")
     let java = all(job, "java")
@@ -1421,6 +4009,12 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     let classpath = joined(all(job, "cp"), ":")
     let jvm = one(job, "jvm")
     let platform = bs.apk.platform()
+    if all(job, "kspproc").len() > 0 {
+        let start = bs.sys.now_ms()
+        let error = symbols(tmp, job, roots, "$platform:$classpath", mut kt, mut java)
+        if !error.is_empty() { return error }
+        spent(mut log, "KSP", start)
+    }
     if kt.len() > 0 {
         let start = bs.sys.now_ms()
         let a = ""
@@ -1431,15 +4025,33 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         arg(mut a, if jvm == "8" { "1.8" } else { jvm })
         arg(mut a, "-module-name")
         arg(mut a, one(job, "module"))
+        let friends = all(job, "friend")
+        if friends.len() > 0 { arg(mut a, "-Xfriend-paths=${joined(friends, ",")}") }
         arg(mut a, "-classpath")
         arg(mut a, "$platform:$classpath")
         arg(mut a, "-d")
         arg(mut a, "classes")
+        let plugins = all(job, "kplugin")
+        for p in 0..plugins.len() {
+            arg(mut a, "-Xplugin=${plugins[p]}")
+        }
+        args(mut a, all(job, "kopt"))
         args(mut a, kt)
+        let split_up = after(joined(all(job, "kopt"), "\n"), "-Xfragments=")
+        if !split_up.is_empty() {
+            // A multiplatform module: every source belongs to a source set, and
+            // folders with Java sources have an option of their own.
+            let names = split(split_up, ",")
+            let j: u64 = 0
+            while j < java.len() { arg(mut a, "-Xfragment-sources=${names[names.len() - 1]}:${java[j]}"); j += 1 }
+            if roots.len() > 0 { arg(mut a, "-Xjava-source-roots=${joined(roots, ",")}") }
+        } else { args(mut a, roots) }
         args(mut a, java)
-        args(mut a, roots)
         if !bs.sys.write(bs.sys.join(tmp, "kotlin.args"), a) { return "Cannot stage Kotlin arguments" }
-        let kotlin = tool(bs.sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", share("kotlinc", bs.sys.env("BS_KOTLIN_CP"), ""))
+        let kotlinc = one(job, "kotlinc")
+        let flags = share("kotlinc", kotlinc, "")
+        tune_kotlin(mut flags, kernel("/proc/self/status"))
+        let kotlin = tool(kotlinc, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", flags)
         kotlin.push("@kotlin.args")
         let error = run(kotlin, tmp, 900000)
         if !error.is_empty() { return error }
@@ -1450,19 +4062,35 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let a = ""
         arg(mut a, "-encoding")
         arg(mut a, "UTF-8")
-        arg(mut a, "-proc:none")
+        // Names of local variables, for the debugger. Gradle's debug builds carry them too.
+        arg(mut a, "-g")
+        let procs = all(job, "proc")
+        if procs.len() == 0 { arg(mut a, "-proc:none") }
+        else {
+            if !bs.sys.mkdirs(bs.sys.join(tmp, "generated")) { return "Cannot stage generated sources" }
+            arg(mut a, "-processorpath")
+            arg(mut a, joined(procs, ":"))
+            arg(mut a, "-s")
+            arg(mut a, "generated")
+        }
         arg(mut a, "-Xlint:-options")
+        // The Android plugin compiles text concatenation this way, which shrinks
+        // better than the call sites D8 and R8 would have to expand.
+        if jvm != "8" { arg(mut a, "-XDstringConcat=inline") }
         arg(mut a, "-source")
         arg(mut a, jvm)
         arg(mut a, "-target")
         arg(mut a, jvm)
         arg(mut a, "-classpath")
+        // The Hilt components of the app name classes of every library it runs with.
+        let wide = all(job, "kspcp")
+        let seen = if wide.len() > 0 { "$classpath:${joined(wide, ":")}" } else { classpath }
         if jvm == "8" {
-            arg(mut a, "classes:$classpath")
+            arg(mut a, "classes:$seen")
             arg(mut a, "-bootclasspath")
-            arg(mut a, platform)
+            arg(mut a, bs.apk.boot())
         } else {
-            arg(mut a, "classes:$platform:$classpath")
+            arg(mut a, "classes:$platform:$seen")
         }
         if roots.len() > 0 {
             arg(mut a, "-sourcepath")
@@ -1479,6 +4107,10 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let error = run(javac, tmp, 900000)
         if !error.is_empty() { return error }
         spent(mut log, "Java", start)
+    }
+    if !one(job, "hilt").is_empty() {
+        let error = hilt_parents(tmp)
+        if !error.is_empty() { return error }
     }
     ""
 }
@@ -1525,14 +4157,96 @@ fn signature(tmp: str, classes: [str], kt: [str]) -> str needs { bs.sys.Host } {
     hash
 }
 
-fn d8(tmp: str, job: [str], inputs: [str], dir: str) -> str needs { bs.sys.Host } {
+// The rules D8 follows to send newer Java library calls to the desugared
+// library, unpacked from its configuration archive. "" when the app has none.
+fn desugar_rules(tmp: str, job: [str]) -> str needs { bs.sys.Host } {
+    let jars = split(one(job, "desugar"), ":")
+    if jars.len() == 0 { return "" }
+    let inside = "META-INF/desugar/d8/desugar.json"
+    let out = bs.sys.join(tmp, "desugar")
+    if bs.sys.is_file(bs.sys.join(out, inside)) { return bs.sys.join(out, inside) }
+    if !bs.sys.mkdirs(out) { return "\u{1}Cannot stage the rules of the desugared library" }
+    for i in 0..jars.len() {
+        let unzip: Vec<str> = ["/usr/bin/unzip", "-q", "-o", jars[i].clone(), inside.clone(), "-d", out.clone()]
+        if bs.sys.run(unzip, tmp, "", 60000, 4096).code == 0 && bs.sys.is_file(bs.sys.join(out, inside)) { return bs.sys.join(out, inside) }
+    }
+    "\u{1}The desugared library has no rules for D8"
+}
+
+// The desugared Java library itself as one more DEX file, as Gradle's L8
+// step makes it for a build that is not shrunk.
+fn desugared_library(tmp: str, job: [str]) -> str needs { bs.sys.Host } {
+    let jars = split(one(job, "desugar"), ":")
+    if jars.len() == 0 { return "" }
+    let rules = desugar_rules(tmp, job)
+    if rules.starts_with("\u{1}") { return bs.text.sub(rules, 1, rules.len()) }
+    let out = bs.sys.join(tmp, "l8")
+    if !bs.sys.mkdirs(out) { return "Cannot stage the desugared library" }
+    let a = tool(d8_jar(), "com.android.tools.r8.L8", share("d8", d8_jar(), ""))
+    bs.apk.extend(mut a, ["--lib", bs.apk.platform(), "--min-api", one(job, "min"), "--desugared-lib", rules, "--output", out.clone()])
+    bs.apk.extend(mut a, jars)
+    let failed = run(a, tmp, 900000)
+    if !failed.is_empty() { return failed }
+    let dir = bs.sys.join(tmp, "dex")
+    let n: i32 = 2
+    while bs.sys.is_file(bs.sys.join(dir, "classes${n}.dex")) { n += 1 }
+    if !bs.sys.is_file(bs.sys.join(dir, "classes.dex")) || !bs.sys.rename(bs.sys.join(out, "classes.dex"), bs.sys.join(dir, "classes${n}.dex")) {
+        return "Cannot add the desugared library"
+    }
+    ""
+}
+
+fn d8(tmp: str, job: [str], inputs: [str], dir: str) -> str needs { bs.sys.Host } { d8_to(tmp, job, inputs, dir, bs.sys.join(tmp, "dex")) }
+
+// Joins the DEX archives of the libraries a few megabytes at a time, so a
+// large app needs no more memory than a small one. Every run adds its files
+// to `tmp/dex` under the next free names.
+fn merge(tmp: str, job: [str], archives: [str]) -> str needs { bs.sys.Host } {
+    let count: Vec<str> = ["/usr/bin/wc", "-c"]
+    bs.apk.extend(mut count, archives)
+    let sizes = split(bs.sys.run(count, tmp, "", 60000, 4194304).out, "\n")
+    let next: i32 = 1
+    let i: u64 = 0
+    let round: i32 = 0
+    while i < archives.len() {
+        let group: Vec<str> = []
+        let total: u64 = 0
+        while i < archives.len() && (group.len() == 0 || total < 6291456) {
+            group.push(archives[i].clone())
+            total += if i < sizes.len() { number(bs.scaffold.trim(sizes[i])) } else { 6291456 }
+            i += 1
+        }
+        let out = bs.sys.join(tmp, "merge$round")
+        if !bs.sys.mkdirs(out) { return "Cannot stage the library DEX" }
+        let failed = d8_to(tmp, job, group, tmp, out)
+        if !failed.is_empty() { return failed }
+        let n: i32 = 1
+        loop {
+            let made = bs.sys.join(out, if n == 1 { "classes.dex" } else { "classes${n}.dex" })
+            if !bs.sys.is_file(made) { break }
+            let kept = bs.sys.join(bs.sys.join(tmp, "dex"), if next == 1 { "classes.dex" } else { "classes${next}.dex" })
+            if !bs.sys.rename(made, kept) { return "Cannot stage the library DEX" }
+            n += 1
+            next += 1
+        }
+        round += 1
+    }
+    ""
+}
+
+fn d8_to(tmp: str, job: [str], inputs: [str], dir: str, out: str) -> str needs { bs.sys.Host } {
     let a = tool(d8_jar(), "com.android.tools.r8.D8", share("d8", d8_jar(), ""))
     bs.apk.extend(mut a, ["--lib", bs.apk.platform(), "--min-api", one(job, "min")])
+    // Libraries arrive already rewritten; classes are rewritten here.
+    let merge = inputs.len() > 0 && inputs[0].ends_with(".zip")
+    let rules = if merge { "" } else { desugar_rules(tmp, job) }
+    if rules.starts_with("\u{1}") { return bs.text.sub(rules, 1, rules.len()) }
+    if !rules.is_empty() { a.push("--desugared-lib"); a.push(rules) }
     let cp = all(job, "dexcp")
     for i in 0..cp.len() {
         bs.apk.extend(mut a, ["--classpath", cp[i].clone()])
     }
-    bs.apk.extend(mut a, ["--output", bs.sys.join(tmp, "dex")])
+    bs.apk.extend(mut a, ["--output", out.clone()])
     bs.apk.extend(mut a, inputs)
     run(a, dir, 900000)
 }
@@ -1575,10 +4289,16 @@ fn absorb(from: str, rel: str, into: str) needs { bs.sys.Host } {
 fn libraries(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     let jars = all(job, "jar")
     let dexes = all(job, "dex")
+    let excluded = all(job, "exclude")
     let start = bs.sys.now_ms()
-    let error = d8(tmp, job, if dexes.len() == jars.len() { dexes } else { jars }, tmp)
+    let dexing = one(job, "nodex").is_empty()
+    let error = if !dexing { "" } else if dexes.len() == jars.len() { merge(tmp, job, dexes) } else { d8(tmp, job, jars, tmp) }
     if !error.is_empty() { return error }
-    spent(mut log, "Merge library DEX", start)
+    if dexing { spent(mut log, "Merge library DEX", start) }
+    let l8 = bs.sys.now_ms()
+    let failed = desugared_library(tmp, job)
+    if !failed.is_empty() { return failed }
+    if !one(job, "desugar").is_empty() { spent(mut log, "Desugared library", l8) }
     let files = bs.sys.now_ms()
     let tree = bs.sys.join(tmp, "jres")
     for i in 0..jars.len() {
@@ -1587,8 +4307,24 @@ fn libraries(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let unzip: Vec<str> = [
             "/usr/bin/unzip", "-q", "-n", jars[i].clone(), "-x", "*.class", "META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.DSA",
             "META-INF/*.RSA", "META-INF/*.EC", "META-INF/maven/*", "META-INF/proguard/*", "META-INF/com.android.tools/*",
-            "META-INF/versions/*", "*.kotlin_metadata", "META-INF/*.kotlin_module", "module-info.class", "-d", stage.clone()
+            "META-INF/versions/*", "*.kotlin_metadata", "META-INF/*.kotlin_module", "module-info.class"
         ]
+        // The other files Gradle leaves out by default, then the ones the app names.
+        bs.apk.extend(mut unzip, split("META-INF/LICENSE META-INF/LICENSE.txt META-INF/NOTICE META-INF/NOTICE.txt NOTICE NOTICE.txt LICENSE LICENSE.txt about.html */about.html package.html */package.html overview.html */overview.html", " "))
+        for x in 0..excluded.len() {
+            let rule = bs.text.replace(excluded[x], "**", "*")
+            let plain = if rule.starts_with("/") { bs.sys.slice(rule, 1, rule.len()).to_owned() } else { rule }
+            // `{a,b}` names one rule per choice.
+            let open = find(plain, 0, "{")
+            let close = find(plain, open, "}")
+            if close < plain.len() {
+                let choices = split(bs.sys.slice(plain, open + 1, close), ",")
+                for c in 0..choices.len() {
+                    unzip.push("${bs.sys.slice(plain, 0, open)}${choices[c]}${bs.sys.slice(plain, close + 1, plain.len())}")
+                }
+            } else { unzip.push(plain) }
+        }
+        bs.apk.extend(mut unzip, ["-d", stage.clone()])
         let result = bs.sys.run(unzip, tmp, "", 120000, 65536)
         if result.code != 0 && result.code != 1 && result.code != 11 { return "Cannot read ${jars[i]}" }
         absorb(stage, "", tree)
@@ -1618,11 +4354,21 @@ fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let found: Vec<str> = []
         if !bs.apk.gather(classes, ".class", mut found, 0) { return "Invalid class file path" }
         let names: Vec<str> = []
-        for i in 0..found.len() {
-            names.push(bs.text.sub(found[i], classes.len() + 1, found[i].len()))
+        let i: u64 = 0
+        while i < found.len() {
+            names.push(bs.sys.slice(found[i], classes.len() + 1, found[i].len()).to_owned())
+            i += 1
         }
         names.sort()
         let ordered = names
+        let packed = all(job, "resources")
+        i = 0
+        while i < packed.len() {
+            let copy: Vec<str> = ["/bin/cp", "-R", "${packed[i]}/.", classes.clone()]
+            let failed = run(copy, tmp, 120000)
+            if !failed.is_empty() { return failed }
+            i += 1
+        }
         if kind != "3" {
             let start = bs.sys.now_ms()
             abi = signature(tmp, ordered, all(job, "kt"))
@@ -1631,7 +4377,7 @@ fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
             let failed = zip_tree(classes, "", bs.sys.join(tmp, "jres.zip"))
             if !failed.is_empty() { return failed }
         }
-        if ordered.len() > 0 {
+        if ordered.len() > 0 && one(job, "nodex").is_empty() {
             let start = bs.sys.now_ms()
             let failed = d8(tmp, job, ordered, classes)
             if !failed.is_empty() { return failed }
@@ -1642,6 +4388,7 @@ fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     if !zipped.is_empty() { return zipped }
     bs.sys.remove(bs.sys.join(dir, "key"))
     bs.sys.remove(bs.sys.join(dir, "abi"))
+    bs.sys.remove(bs.sys.join(dir, "ckey"))
     bs.sys.remove(bs.sys.join(dir, "dex.zip"))
     bs.sys.remove(bs.sys.join(dir, "jres.zip"))
     bs.apk.cleanup(bs.sys.join(dir, "classes"))
@@ -1649,6 +4396,7 @@ fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     if bs.sys.is_file(bs.sys.join(tmp, "dex.zip")) && !bs.sys.rename(bs.sys.join(tmp, "dex.zip"), bs.sys.join(dir, "dex.zip")) { return "Cannot publish the DEX archive" }
     if bs.sys.is_file(bs.sys.join(tmp, "jres.zip")) && !bs.sys.rename(bs.sys.join(tmp, "jres.zip"), bs.sys.join(dir, "jres.zip")) { return "Cannot publish the Java resources" }
     bs.apk.cleanup(tmp)
+    if bs.sys.is_file(bs.sys.join(dir, "ckey.new")) { bs.sys.rename(bs.sys.join(dir, "ckey.new"), bs.sys.join(dir, "ckey")) }
     if !bs.sys.write(bs.sys.join(dir, "abi"), abi) || !bs.sys.rename(bs.sys.join(dir, "key.new"), bs.sys.join(dir, "key")) { return "Cannot save the node state" }
     ""
 }
@@ -1665,4 +4413,33 @@ pub fn work(dir: str) -> i32 needs { bs.sys.Host } {
     }
     bs.sys.write(bs.sys.join(dir, "result"), "ok\n$log\n")
     0
+}
+
+fn aapt_rules(g: Graph) -> str needs { bs.sys.Host } {
+    if !g.minify { return "" }
+    let android = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+    let shrink = bs.json.boolval(android.type_of(g.types[0]), "shrinkResources")
+    bs.forge_r8.aapt_rules(g.minify, shrink, val(android.raw, "agp"), bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576))
+}
+
+// Copy only what the final process needs. The signer reads secrets again over a pipe.
+fn plan(g: Graph, kit: bs.forge_tools.Kit, bundle: bool) -> bs.forge_release.Plan needs { bs.sys.Host } {
+    let kinds: Vec<str> = []
+    for kind in g.kinds { kinds.push("$kind") }
+    let libs = g.native.clone()
+    bs.forge_release.Plan {
+        bundle, revision: g.revision.clone(), release: g.release, minify: g.minify, firebase_perf: g.firebase_perf, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
+        r8: kit.r8.clone(), plugin: kit.plugin.clone(), kotlin: kit.kotlin.clone(), asm: kit.asm.clone(), bundletool: kit.bundletool.clone(),
+        kjars: g.kjars.clone(),
+        side: g.side.clone(), kinds, paths: g.paths.clone(), dirs: g.dirs.clone(), names: g.names.clone(), types: g.types.clone(),
+        flavors: g.flavors.clone(), spaces: g.spaces.clone(), runtime: g.runtime.clone(), native: libs, models: g.models.clone(),
+    }
+}
+
+fn kotlin_wanted(g: Graph) -> str needs { bs.sys.Host } { if !g.kver.is_empty() { g.kver } else { kotlin_version() } }
+fn from_kotlin(g: Graph, major: u64, minor: u64) -> bool needs { bs.sys.Host } {
+    let v = kotlin_wanted(g)
+    let dot = find(v, 0, ".")
+    let have = number(v)
+    have > major || (have == major && dot < v.len() && number(bs.sys.slice(v, dot + 1, v.len())) >= minor)
 }

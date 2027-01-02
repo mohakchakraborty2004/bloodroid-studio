@@ -1,0 +1,208 @@
+/// Tests and Android Lint of the open project, from `native/tester.blood`. `testList` reads
+/// the test sources. `testRun` starts one detached job, `testState` returns its events from an
+/// offset and `testStop` ends it with every child. A job compiles through the builder, runs in a
+/// JVM with a fixed heap or on a device, and leaves nothing behind. See docs/tests.md.
+namespace bs.tester
+
+priv const MAX_REQUEST: u64 = 16777216
+priv const HOUR_MS: i64 = 3600000
+// Whole event lines are returned at most this many bytes at a time.
+priv const ROOM: u64 = 1048576
+
+fn refuse(text: str) -> std.bytes.Bytes { bs.test_json.error(text) }
+
+fn fixed(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+// --- Discovery ---
+
+fn listing() -> std.bytes.Bytes needs { bs.sys.Host } {
+    let read = bs.test_model.read()
+    if read.is_empty() { return refuse("The project model is unavailable") }
+    let root = bs.sys.env("BS_PROJECT")
+    let out = std.bytes.Bytes.with_capacity(65536)
+    out.push_str("{\"ok\":true,\"modules\":[")
+    let count: u64 = 0
+    if bs.test_json.field(std.json.Cursor.new(std.bytes.trim_ascii(read)), "modules") is .Some(found) {
+        let mods = found
+        while bs.test_json.next(mut mods) is .Some(m) {
+            let android = bs.test_model.is_android(m)
+            if !android && !bs.test_model.plugin_like(m, "kotlin") && !bs.test_model.plugin_like(m, "java") { continue }
+            let dir = bs.test_model.dir(m)
+            if count > 0 { out.push_byte(',') }
+            count += 1
+            out.push_str("{\"path\":")
+            std.json.push_str(mut out, bs.test_json.text(m, "path"))
+            out.push_str(",\"android\":$android,\"test\":")
+            bs.test_scan.sources(root, dir, if android { "test" } else { "jvm" }, mut out)
+            out.push_str(",\"androidTest\":")
+            if android { bs.test_scan.sources(root, dir, "androidTest", mut out) } else { out.push_str("[]") }
+            out.push_byte('}')
+        }
+    }
+    out.push_str("]}")
+    out
+}
+
+// --- Jobs ---
+
+fn tests(input: str, req: std.json.Cursor) needs { bs.sys.Host } {
+    let device = bs.test_json.text(req, "set") == "androidTest"
+    let args: Vec<str> = []
+    args.push(std.path.join(bs.sys.env("BS_BIN"), "builder"))
+    args.push("tests")
+    bs.test_events.note(if device { "Building the app and its test APK" } else { "Building the tests" })
+    let r = bs.sys.run(args, bs.sys.env("BS_PROJECT"), input, HOUR_MS, 67108864)
+    if r.code != 0 || !bs.test_json.valid(r.out) {
+        bs.test_events.trouble_with("The build worker stopped.\n", r.err, "")
+        return
+    }
+    let plan = std.json.Cursor.new(std.bytes.trim_ascii(r.out))
+    if !bs.test_json.flag(plan, "ok") {
+        let reason = bs.test_json.text(plan, "reason")
+        let log = bs.test_json.text(plan, "log")
+        if reason.is_empty() {
+            bs.test_events.trouble(if log.is_empty() { "The build worker returned no test plan" } else { log })
+        } else {
+            let module = bs.test_json.text(req, "module")
+            bs.test_events.trouble("Cannot build tests for $module. $reason")
+        }
+        return
+    }
+    bs.test_events.note(bs.test_json.text(plan, "log"))
+    if device { bs.test_device.run(req, plan) } else { bs.test_local.run(req, plan) }
+}
+
+fn lint(input: str, req: std.json.Cursor) needs { bs.sys.Host } {
+    let read = bs.test_model.read()
+    let model = std.json.Cursor.new(std.bytes.trim_ascii(read))
+    let missing = "The project has no such module"
+    let .Some(all) = bs.test_json.field(model, "modules") else {
+        bs.test_events.trouble(missing)
+        return
+    }
+    let .Some(m) = bs.test_json.find(all, "path", bs.test_json.text(req, "module")) else {
+        bs.test_events.trouble(missing)
+        return
+    }
+    let error = bs.lint_run.check(input, all, m, bs.test_model.dir(m), bs.test_local.java())
+    if !error.is_empty() { bs.test_events.trouble(error) }
+}
+
+// The detached job: one run, whose request and permission `launch` left in the session.
+fn work() -> u8 needs { bs.sys.Host } {
+    let input = bs.sys.read(bs.test_events.session("tests.request"), 1048576)
+    if !bs.sys.remove(bs.test_events.session("tests.grant")) || !bs.test_json.valid(input) { return 1 }
+    let req = std.json.Cursor.new(std.bytes.trim_ascii(input))
+    if bs.test_json.text(req, "set") == "lint" { lint(input, req) } else { tests(input, req) }
+    if !bs.test_events.finished() { bs.test_events.mark("done") }
+    bs.test_events.mark("end-of-job")
+    0
+}
+
+// The process ID of the job that is running, or 0.
+fn active() -> i32 needs { bs.sys.Host } {
+    let pid = bs.test_xml.number(bs.sys.read(bs.test_events.session("tests.pid"), 24))
+    if pid > 1 && !bs.test_events.over() && bs.sys.alive(pid) { pid } else { 0 }
+}
+
+// Why a request cannot start a run, or "".
+fn refusal(req: std.json.Cursor) -> str {
+    if !bs.test_json.flag(req, "trust") { return "Confirm that you trust this project first" }
+    let set = bs.test_json.text(req, "set")
+    if set != "test" && set != "androidTest" && set != "lint" { return "Unknown kind of run" }
+    if !bs.test_json.text(req, "module").starts_with(":") { return "Select a module" }
+    if set == "androidTest" && !bs.test_device.serial_ok(bs.test_json.text(req, "serial")) { return "Select a device first" }
+    ""
+}
+
+fn launch(input: str, req: std.json.Cursor) -> std.bytes.Bytes needs { bs.sys.Host } {
+    let why = refusal(req)
+    if !why.is_empty() { return refuse(why) }
+    if active() > 1 { return refuse("Another run is still going. Stop it first.") }
+    let events = bs.test_events.session("tests.events")
+    let log = bs.test_events.session("tests.log")
+    for name in ["tests.events", "tests.pid", "tests.target", "tests.log"] { let _ = bs.sys.remove(bs.test_events.session(name)) }
+    if !bs.sys.atomic(bs.test_events.session("tests.request"), input) || !bs.sys.atomic(bs.test_events.session("tests.grant"), "1") || !bs.sys.write(events, "") {
+        return refuse("Cannot write the request")
+    }
+    let args: Vec<str> = []
+    args.push(std.path.join(bs.sys.env("BS_BIN"), "tester"))
+    args.push("work")
+    let pid = bs.sys.start(args, bs.sys.env("BS_PROJECT"), log)
+    if pid < 2 || !bs.sys.atomic(bs.test_events.session("tests.pid"), "$pid") {
+        if pid > 1 { let _ = bs.sys.stop(pid) }
+        return refuse("Could not start the run")
+    }
+    fixed("{\"ok\":true}")
+}
+
+// The whole lines of `text`, which starts at byte `start` of the events, as an answer.
+fn page(text: [u8], start: u64, size: u64, running: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128)
+    out.push_str("{\"events\":[")
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = text.find_byte(at, n, '\n')
+        if end >= n { break }
+        if at > 0 { out.push_byte(',') }
+        out.push_bytes(text[at..end])
+        at = end + 1
+    }
+    // A job that vanished without its last line was killed.
+    out.push_str("],\"next\":${start + at},\"active\":$running,\"more\":${start + at < size}}")
+    out
+}
+
+fn state(req: std.json.Cursor) -> std.bytes.Bytes needs { bs.sys.Host } {
+    let start = if bs.test_json.field(req, "from") is .Some(v) { bs.test_xml.number(v.raw() ?? "").to_u64() } else { 0 }
+    let running = active() > 1
+    try {
+        let fd = std.sys.Fs.open(bs.test_events.session("tests.events"), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.stat_fd(fd)?.len
+        let want = if size > start { std.num.min(size - start, ROOM) } else { 0 }
+        let text = std.bytes.Bytes.with_capacity(want)
+        while text.len() < want { if std.sys.Fs.read_at(fd, start + text.len(), want - text.len(), mut text)? == 0 { break } }
+        page(text, start, size, running)
+    } catch { std.sys.IoError { .. } => fixed("{\"active\":false,\"next\":0,\"more\":false,\"events\":[]}") }
+}
+
+fn stop() -> std.bytes.Bytes needs { bs.sys.Host } {
+    let pid = active()
+    if pid > 1 {
+        if !bs.sys.stop(pid) { return refuse("Could not stop the run") }
+        bs.test_device.stop()
+        bs.test_events.mark("stopped")
+        bs.test_events.mark("end-of-job")
+    }
+    fixed("{\"ok\":true}")
+}
+
+fn answer(op: str) -> std.bytes.Bytes needs { bs.sys.Host } {
+    let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(MAX_REQUEST) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() })
+    if !bs.test_json.valid(input) { return refuse("Invalid request") }
+    let req = std.json.Cursor.new(std.bytes.trim_ascii(input))
+    if !bs.sys.env("BS_SESSION").starts_with("/") || !bs.sys.env("BS_DATA").starts_with("/") { return refuse("Missing Studio session") }
+    if op == "testState" { return state(req) }
+    if op == "testStop" { return stop() }
+    if !bs.sys.env("BS_PROJECT").starts_with("/") { return refuse("Open a project first") }
+    if op == "testList" { return listing() }
+    if op == "testRun" { return launch(input, req) }
+    refuse("Unknown test operation")
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = std.os.args()
+        let op = if args.is_empty() { "" } else { args[0].clone() }
+        if op == "work" { return work() }
+        let out = answer(op)
+        out.push_byte('\n')
+        try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+}

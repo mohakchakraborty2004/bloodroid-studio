@@ -29,8 +29,9 @@ current model no longer uses are removed after a successful link.
 The link writes one resource table and `R.txt`. Each namespace then gets an
 `R` class holding only the symbols its own set declares, with the final IDs
 from the table. Set `transitiveR` for projects that keep
-`android.nonTransitiveRClass=false`. The app and every module then see all
-symbols. A library keeps the symbols listed in its own `R.txt`.
+`android.nonTransitiveRClass=false`. The app then sees all symbols, and a
+module its own and those of the sets it `uses`, or all without that list. A
+library keeps the symbols listed in its own `R.txt`.
 
 `resValues` become a generated `values/gradleResValues.xml` for their set.
 `buildConfig` produces `BuildConfig.java` in the set's namespace, with the
@@ -52,9 +53,10 @@ when a newer Studio replaces it. Its heap is capped at 96 MiB (`BS_FORGE_HEAP_MB
 
 The merger and its dependencies are nine JARs with pinned SHA-256 digests.
 Studio finds them in `BS_MERGER_DIR`, in `$BS_DATA/manifest-merger/31.7.3`
-or in the Gradle caches that an Android Gradle Plugin build fills. A model
-with a single manifest and no placeholders links without the merger. Any
-other model reports that merging needs the Gradle tools.
+or in the Gradle caches that an Android Gradle Plugin build fills. When they
+are nowhere, a build of the [module graph](module-builds.md) downloads them
+once from Google's Maven repository and Maven Central into that directory.
+A model with a single manifest and no placeholders links without the merger.
 
 ## Resource model
 
@@ -66,7 +68,7 @@ The Gradle build-file reader produces the model. Paths are absolute.
 | `namespace`, `applicationId` | App namespace for `R` and the installed ID |
 | `minSdk`, `targetSdk`, `versionCode`, `versionName`, `debuggable` | Manifest overrides |
 | `platform` | `android.jar` to link against. Defaults to `BS_ANDROID_JAR` |
-| `transitiveR` | Give the app and modules every symbol |
+| `transitiveR` | Give the app every symbol, and modules those of their dependencies (`uses` of the set) |
 | `placeholders` | Manifest placeholder values |
 | `resConfigs`, `noCompress`, `crunch` | Link configuration filters, stored extensions, PNG crunching |
 | `linkOptions` | Extra `aapt2 link` flags from a fixed allow-list |
@@ -110,11 +112,9 @@ node perf/forge/compare.cjs OUR_OUT GRADLE_OUT
 
 ## Limits
 
-- Studio does not download the manifest merger. Install Gradle in Studio
-  and build once with the Android Gradle Plugin, or set `BS_MERGER_DIR`.
+- The first merge on a new computer needs the network, or the merger's JARs
+  in `BS_MERGER_DIR`.
 - Paths with spaces are not supported in resource stores.
-- With `transitiveR`, a module's `R` holds every symbol of the app rather
-  than only those of its own dependencies.
 - Data binding, view binding and resource shrinking are not part of this
   step.
 - Manifest placeholders are read for the app only. A module that sets its

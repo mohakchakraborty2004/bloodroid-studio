@@ -122,7 +122,7 @@ The request describes the project instead of the resolver reading build scripts.
 
 ## Caches, integrity and offline operation
 
-The resolver runs only as part of a trusted build. It never evaluates Gradle, POM or module code. Downloads use the system curl with fixed HTTPS origins, no redirects and no curl configuration file. All metadata a pass needs is fetched by one curl process with parallel transfers, and the files and their checksums travel together.
+The resolver runs only as part of a trusted build. It never evaluates Gradle, POM or module code. Downloads use the system curl with fixed HTTPS origins and no curl configuration file. A redirect is followed only for a file whose checksum the repository itself published, as Maven Central does for the Kotlin compiler. All metadata a pass needs is fetched by one curl process with parallel transfers, and the files and their checksums travel together.
 
 Each downloaded file is checked against the repository's SHA-256 sidecar, or the SHA-1 sidecar when there is no SHA-256. These come from the same HTTPS repository: they detect damaged downloads and do not authenticate the publisher independently. A file named by module metadata must also match the SHA-256 recorded there.
 

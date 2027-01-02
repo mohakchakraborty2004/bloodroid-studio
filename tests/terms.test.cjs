@@ -83,12 +83,13 @@ test('Android agreement review and one-time consent in Blood', {
 
   await t.test('reject unknown component or missing session before fetching', async () => {
     assert.ok((await review('guest')).error)
+    assert.ok((await review('gradle')).error)
     assert.ok((await call('review', { component: 'java' }, '')).error)
     assert.ok(!fs.existsSync(join(dir, 'calls')))
   })
 
   await t.test('each SDK component requires its own review and literal booleans', async () => {
-    for (const component of ['java', 'kotlin', 'gradle']) {
+    for (const component of ['java', 'kotlin', 'processors', 'native']) {
       const result = await review(component)
       assert.match(result.text, /Download fixture[\s\S]*Package terms\n$/)
       assert.match(result.review, /^[a-f0-9]{64}$/)

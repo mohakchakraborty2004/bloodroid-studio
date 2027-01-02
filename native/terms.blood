@@ -58,6 +58,14 @@ fn sdk_package(repo: str, path: str, archive: str) -> bool {
     section(package, "<channelRef", "/>") == " ref=\"channel-0\"" && section(package, "<uses-license", "/>") == " ref=\"android-sdk-license\"" && package.contains("<url>$archive</url>") && !package.contains("<remotePackage")
 }
 
+pub fn index() -> str needs { bs.sys.Host } {
+    let data = metadata("https://dl.google.com/android/repository/repository2-3.xml")
+    let repo = section(data, "<sdk:sdk-repository ", "</sdk:sdk-repository>")
+    if repo.contains("<!") || repo.contains("&") { return "" }
+    let license = section(repo, "<license id=\"android-sdk-license\" type=\"text\">", "</license>")
+    if pinned(license, PACKAGES) { repo.to_owned() } else { "" }
+}
+
 fn sdk_terms() -> str needs { bs.sys.Host } {
     let url = "https://developer.android.com/studio/terms?hl=en"
     let page = metadata(url)
@@ -74,10 +82,10 @@ fn sdk_terms() -> str needs { bs.sys.Host } {
     if !sdk_package(repo, "platforms;android-35", "platform-35_r02.zip") || !sdk_package(repo, "build-tools;34.0.0", archive) { return "" }
     let sdk = section(repo, "<license id=\"android-sdk-license\" type=\"text\">", "</license>")
     if !pinned(sdk, PACKAGES) { return "" }
-    "1. Android SDK download\n$url\n\n$download\n\n2. Android SDK packages (Platform 35 and Build Tools 34.0.0)\n$index\n\n$sdk"
+    "1. Android SDK download\n$url\n\n$download\n\n2. Android SDK packages (Platform 35, Build Tools 34.0.0, NDK and CMake)\n$index\n\n$sdk"
 }
 
-fn supported(component: str) -> bool { component == "java" || component == "kotlin" || component == "gradle" || component == "adb" }
+fn supported(component: str) -> bool { component == "native" || component == "processors" || component == "java" || component == "kotlin" || component == "adb" }
 
 fn agreements(component: str) -> str needs { bs.sys.Host } { if component == "adb" { platform_terms() } else { sdk_terms() } }
 

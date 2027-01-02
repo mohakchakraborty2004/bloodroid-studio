@@ -1,0 +1,70 @@
+namespace bs.forge_graph
+
+test "Kotlin has room for JVM adapters within the compiler budget" {
+    let kotlin = tool("compiler.jar", "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", ["-Xshare:auto"])
+    assert has(kotlin, "-Xmx496m") && has(kotlin, "-XX:ReservedCodeCacheSize=64m")
+    assert !has(kotlin, "-Xmx512m") && has(kotlin, "-Xshare:auto")
+    let d8 = tool("r8.jar", "com.android.tools.r8.D8", [])
+    assert has(d8, "-Xmx512m") && !has(d8, "-XX:ReservedCodeCacheSize=64m")
+}
+
+test "kotlin-test gets exactly one framework adapter for the selected suite" {
+    let base = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test\",\"version\":\"2.1.21\"}"
+    let explicit = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test-junit5\"}"
+    let jupiter = "{\"configuration\":\"testImplementation\",\"group\":\"org.junit.jupiter\",\"name\":\"junit-jupiter-api\"}"
+    let device = "{\"configuration\":\"androidTestImplementation\",\"group\":\"org.junit.jupiter\",\"name\":\"junit-jupiter-api\"}"
+    let added = test_framework([base.clone(), device], "test", "", "", "2.0.0")
+    assert added.contains("\"kotlin-test-junit\"") && added.contains("\"2.1.21\"")
+    assert test_framework([jupiter.clone(), base.clone()], "test", "", "", "").contains("\"kotlin-test-junit5\"")
+    assert test_framework([base.clone(), explicit], "test", "", "", "").is_empty()
+    assert test_framework([base], "androidTest", "", "", "").is_empty()
+    assert test_framework([jupiter], "test", "", "", "2.1.21").is_empty()
+}
+
+test "a test framework from a different flavor does not select the adapter" {
+    let base = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test\"}"
+    let ng = "{\"configuration\":\"testPaidImplementation\",\"group\":\"org.testng\",\"name\":\"testng\"}"
+    let free = test_framework([ng.clone(), base.clone()], "test", "debug", "free", "2.1.21")
+    assert free.contains("\"kotlin-test-junit\"") && free.contains("\"2.1.21\"")
+    assert test_framework([ng, base], "test", "debug", "paid", "2.1.21").contains("\"kotlin-test-testng\"")
+}
+
+test "walk through newly admitted modules and stop at an existing node" {
+    provide { bs.sys.Host } {
+        let g = graph("/p", "/tmp")
+        g.suite = "lint"
+        let a = "{\"path\":\":a\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":b\"}]}"
+        let b = "{\"path\":\":b\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"implementation\",\"path\":\":c\"}]}"
+        let c = "{\"path\":\":c\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":a\"}]}"
+        assert enlist(mut g, a).is_empty()
+        assert reach(mut g, [a, b, c]).is_empty()
+        assert g.paths.len() == 3 && g.paths[2] == ":c"
+    }
+}
+
+test "Kotlin tuning requires a known affinity of one or two CPUs" {
+    for status in ["", "Name: builder", "Cpus_allowed: 0000", "Cpus_allowed: n/a", "Cpus_allowed: 07", "Cpus_allowed: ff"] {
+        let flags: Vec<str> = ["-Xshare:auto"]
+        tune_kotlin(mut flags, status)
+        assert flags.len() == 1 && flags[0] == "-Xshare:auto"
+    }
+    for status in ["Cpus_allowed: 8", "Name: builder\nCpus_allowed:\t00000001,00000002\nCpus_allowed_list: 1,32"] {
+        let flags: Vec<str> = ["-Xshare:auto"]
+        tune_kotlin(mut flags, status)
+        assert flags.len() == 4 && flags[0] == "-Xshare:auto"
+        assert flags[1] == "-Xms32m" && flags[2] == "-XX:+UseSerialGC" && flags[3] == "-XX:CompileThresholdScaling=0.5"
+    }
+}
+
+test "job overrides and the two-job fallback only affect scheduling" {
+    assert scheduling_cores("", "") == 2 && scheduling_cores("", "1") == 1
+    assert scheduling_cores("Cpus_allowed: 1", "") == 1
+    assert scheduling_cores("Cpus_allowed: 03", "8") == 8
+    assert scheduling_cores("Cpus_allowed: 0f", "0") == 4
+    assert scheduling_cores("Cpus_allowed: 0f", "2") == 2
+    let flags: Vec<str> = []
+    tune_kotlin(mut flags, "Cpus_allowed: 0f")
+    assert flags.is_empty()
+    tune_kotlin(mut flags, "Cpus_allowed: 03")
+    assert flags.len() == 3
+}

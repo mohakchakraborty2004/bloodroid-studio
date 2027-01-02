@@ -26,9 +26,9 @@ const operations = new Set([
   'info', 'open', 'create', 'refresh', 'list', 'read', 'save', 'analyze', 'index', 'search',
   'tools', 'install', 'license', 'progress', 'cancel', 'virtual', 'execute', 'screen',
   'devices', 'debug', 'code', 'vcs', 'diagnostics', 'cancelDiagnostics', 'profileSample', 'wireless',
-  'model', 'importModel', 'logcatFilters'
+  'model', 'logcatFilters', 'testList', 'testRun', 'testState', 'testStop'
 ])
-const long = new Set(['execute', 'importModel'])
+const long = new Set(['execute'])
 const MiB = 1024 * 1024
 
 function startHost(root, project) {
@@ -116,7 +116,7 @@ function startHost(root, project) {
     while (queue.length && active.size < 8) {
       const { op, body, bytes, resolve, reject } = queue.shift()
       queuedBytes -= bytes
-      invoke(op, body, long.has(op) ? 1_680_000 : 120_000).then(resolve, reject)
+      invoke(op, body, long.has(op) ? 4_200_000 : 120_000).then(resolve, reject)
     }
   }
 

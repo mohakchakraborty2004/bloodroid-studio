@@ -116,7 +116,8 @@ async function project(page) {
       }]}
       if (args.action === 'rename') {
         const sources = {...files,...args.edits}
-        return {sources,changes:Object.entries(sources).map(([path,value]) => {
+        const targets = window.onlyUsers ? {'Users.kt':sources['Users.kt']} : sources
+        return {sources,changes:Object.entries(targets).map(([path,value]) => {
           const start = value.indexOf('Model')
           return {path,start,end:start+5,before:'Model',text:args.newName}
         })}
@@ -124,7 +125,7 @@ async function project(page) {
       throw Error(args.action)
     }
     const ai = createIntelligence({
-      api,tabs,editor,getProject:()=>info,getCurrent:()=>current,
+      api,tabs,editor,getProject:()=>info,getCurrent:()=>current,lint:path=>window.lint?.[path] || [],
       openFile:(...args) => opened.push(args),status:m=>statuses.push(m),warn:m=>errors.push(String(m)),
       drawTabs(){},analyze(){},preview(){},problems(){},isTrusted:()=>!!window.trust,
       requestTrust:fn => { window.approve = () => { window.trust = true; fn() } }
@@ -142,6 +143,39 @@ async function rename(page) {
 }
 
 browserSuite('code actions', test => {
+  test('text resets skip empty diagnostics but display initial lint and refresh removals', async page => {
+    await project(page)
+    assert.deepEqual(await page.evaluate(() => {
+      const calls = []
+      const set = editor.setDiagnostics
+      editor.setDiagnostics = items => { calls.push(items.map(d=>d.message)); set(items) }
+      editor.setText(current.text,current.path)
+      ai.changed(current)
+      editor.replaceText('class New',6)
+      window.lint = {'Model.kt':[{line:1,column:1,message:'Lint'}]}
+      editor.setText(current.text,current.path)
+      ai.changed(current)
+      const initial = editor.context().issues.map(d=>d.message)
+      lint['Model.kt'] = []
+      ai.refresh()
+      return [calls,initial,editor.context().issues]
+    }),[[['Lint'],[]],['Lint'],[]])
+  })
+
+  test('staging changes only in another tab clears the active report', async page => {
+    await project(page)
+    await page.evaluate(() => {
+      window.onlyUsers = true
+      window.issues = [{line:1,column:7,message:'Old finding'}]
+    })
+    await page.waitForFunction("editor.context().issues.some(d=>d.message==='Old finding')")
+    await rename(page)
+    await page.evaluate('issues=[]')
+    await page.getByRole('button',{name:'Apply to tabs'}).click()
+    await page.waitForFunction('tabs.size === 2')
+    assert.deepEqual(await page.evaluate('[current.text,editor.context().issues]'),['class Model',[]])
+  })
+
   test('completion and import share one undo, keyboard and mouse navigate', async page => {
     await project(page)
     await page.keyboard.press('Control+Space')

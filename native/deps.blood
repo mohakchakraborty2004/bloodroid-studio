@@ -206,7 +206,7 @@ fn class_jar(path: str) -> bool needs { bs.sys.Host } {
 }
 
 fn fallback(reason: str) -> str {
-    let log = "Dependencies: ${reason}. Use Gradle for this build.\n"
+    let log = "Dependencies: ${reason}. This direct build cannot continue.\n"
     "{\"ok\":false,\"jars\":[],\"log\":${bs.json.quote(log)}}"
 }
 
@@ -277,7 +277,7 @@ fn summary(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, start: i64) {
 }
 
 // The generated single-app project. Its direct builder compiles and dexes
-// class-only JARs, so any Android library in the graph still needs Gradle.
+// class-only JARs, so Android libraries need the module graph.
 fn resolve() -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let root = bs.sys.env("BS_PROJECT")
@@ -310,7 +310,8 @@ fn resolve() -> str needs { bs.sys.Host } {
     while i < g.order.len() {
         if bs.deps_graph.library(w,g,i) is .Some(c) {
             if w.components[c].kind == .Aar {
-                return fallback("${bs.deps_data.coordinate(w,c)} is an Android library (AAR), which this direct build cannot merge yet")
+                let log = "Dependencies: ${bs.deps_data.coordinate(w,c)} is an Android library (AAR) and needs the module graph."
+                return "{\"ok\":false,\"needsGraph\":true,\"jars\":[],\"log\":${bs.json.quote(log)}}"
             }
         }
         i += 1
@@ -434,6 +435,10 @@ fn nodes(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Answer, m
             bs.mem.put(mut a.out,",\"variant\":")
             text(mut a.out,bs.deps_data.text(w,w.components[c].variant))
         }
+        if (bits & 1) != 0 && w.components[c].pom != 0 {
+            bs.mem.put(mut a.out,",\"pom\":")
+            text(mut a.out,bs.deps_data.text(w,w.components[c].pom))
+        }
         if library && a.fetch {
             let file = bs.deps_fetch.local(w,w.components[c].dir,w.components[c].file,"")
             let digest = bs.sys.read("${file}.sha256",65)
@@ -457,6 +462,7 @@ fn nodes(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Answer, m
                 part(mut a.out,dir,"res","res",true)
                 part(mut a.out,dir,"rtxt","R.txt",false)
                 part(mut a.out,dir,"proguard","proguard.txt",false)
+                part(mut a.out,dir,"profile","baseline-prof.txt",false)
                 part(mut a.out,dir,"jni","jni",true)
                 part(mut a.out,dir,"assets","assets",true)
                 bs.mem.put(mut a.out,",\"jars\":[")
@@ -509,6 +515,10 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
             return refused(mut w)
         }
     }
+    let wrappers = if fetch && (options.report || options.licenses) {
+        bs.deps_graph.supplements(mut w, runtime, options.licenses, options.report)
+    } else { Map.new<u64, str>() }
+    if bs.deps_data.failed(w) { return refused(mut w) }
     if !bs.deps_fetch.verify(mut w) { return refused(mut w) }
     let verified = bs.sys.now_ms()
     let unpacked = bs.deps_aar.aars()
@@ -536,9 +546,13 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
     bs.mem.put(mut a.out,"],\n\"compile\":[")
     bs.mem.copy(mut a.out, a.compile)
     bs.mem.put(mut a.out,"]")
+    if fetch && options.report {
+        bs.mem.put(mut a.out,",\n\"dependencyReport\":")
+        text(mut a.out,bs.deps_report.encoded(mut w, runtime, wrappers))
+    }
     let dexing: i64 = 0
     if options.predex && fetch {
-        if !bs.deps_dex.run(mut w,mut dexed,options.min_sdk) { return refused(mut w) }
+        if !bs.deps_dex.run(mut w, mut dexed, options.min_sdk, bs.json.get(request, "desugarRules")) { return refused(mut w) }
         dexing = bs.sys.now_ms() - unpacking
         bs.mem.put(mut a.out,",\n\"dex\":[")
         for d in 0..dexed.jars.len() {

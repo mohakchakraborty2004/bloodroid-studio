@@ -1,0 +1,80 @@
+namespace bs.test_xml
+
+test "references resolve and unknown ones stay" {
+    assert text_of("a &lt;b&gt; &amp; &quot;c&quot; &apos;") == "a <b> & \"c\" '"
+    assert text_of("&#65;&#x42;&#xe9;&#128512;") == "AB\u{e9}\u{1f600}"
+    assert text_of("&nope; & &#xZZ; &toolongtobeareference;") == "&nope; & &#xZZ; &toolongtobeareference;"
+    assert text_of("") == ""
+}
+
+test "attributes are found by whole name" {
+    let tag = "<testcase name=\"adds()\" classname=\"a.B\" time=\"0.012\" longname=\"x\""
+    assert attribute(tag, "name") == "adds()"
+    assert attribute(tag, "classname") == "a.B"
+    assert attribute(tag, "time") == "0.012"
+    assert attribute(tag, "missing") == ""
+    assert attribute("<issue message=\"a &gt; b\"", "message") == "a > b"
+}
+
+test "a tag ends outside attributes" {
+    let text = "<a b=\"x > y\" c=\"z\">rest"
+    assert tag_end(text, 0) == 18
+    assert tag_end("<open", 0) == 5
+}
+
+test "times become milliseconds" {
+    assert millis("1.234") == 1234
+    assert millis("0.5") == 500
+    assert millis("12") == 12000
+    assert millis("0.0019") == 1
+    assert millis("") == 0
+}
+
+test "a report gives each case its status and trace" {
+    let text = """
+        <testsuite name="a.B" tests="4">
+          <testcase name="passes()" classname="a.B" time="0.001"/>
+          <testcase name="fails" classname="a.B" time="1.5">
+            <failure message="x" type="java.lang.AssertionError">expected:&lt;1&gt; but was:&lt;2&gt;
+            at a.B.fails(B.java:9)</failure>
+          </testcase>
+          <testcase name="skipped" classname="a.B" time="0"><skipped/></testcase>
+          <testcase name="raw" classname="a.C" time="0.25"><failure><![CDATA[a < b]]></failure></testcase>
+        </testsuite>
+        """
+    let out: Vec<Case> = []
+    report(text, mut out)
+    assert out.len() == 4
+    assert out[0].name == "passes" && out[0].class == "a.B" && out[0].status == "passed" && out[0].ms == 1
+    assert out[1].status == "failed" && out[1].ms == 1500
+    assert out[1].trace.starts_with("expected:<1> but was:<2>\n") && out[1].trace.ends_with("(B.java:9)")
+    assert out[2].status == "skipped" && out[2].trace == ""
+    assert out[3].class == "a.C" && out[3].trace == "a < b" && out[3].ms == 250
+}
+
+test "a cut report does not trap" {
+    let out: Vec<Case> = []
+    report("<testcase name=\"a\" classname=\"b\"", mut out)
+    report("<testcase name=\"a\" classname=\"b\"><failure", mut out)
+    report("<testcase name=\"a\" classname=\"b\"><failure>x", mut out)
+    assert out.len() == 3 && out[2].status == "failed" && out[2].trace == "x"
+}
+
+test "only reports newer than the mark are read" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("xml")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let one = "<testcase name=\"one\" classname=\"A\" time=\"0\"/>"
+        std.sys.write_text(std.path.join(dir, "TEST-old.xml"), one)?
+        std.sys.write_text(std.path.join(dir, "mark"), "")?
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.write_text(std.path.join(dir, "TEST-b.xml"), "<testcase name=\"b\" classname=\"A\" time=\"0\"/>")?
+        std.sys.write_text(std.path.join(dir, "TEST-a.xml"), "<testcase name=\"a\" classname=\"A\" time=\"0\"/>")?
+        std.sys.write_text(std.path.join(dir, "other.xml"), one)?
+        let found = results(dir, std.path.join(dir, "mark"))
+        assert found.len() == 2 && found[0].name == "a" && found[1].name == "b"
+        assert results(dir, std.path.join(dir, "absent")).len() == 0
+        assert results(std.path.join(dir, "absent"), std.path.join(dir, "mark")).len() == 0
+    }
+}

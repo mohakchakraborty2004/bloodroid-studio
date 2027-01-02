@@ -30,7 +30,7 @@ export function prepareChanges(file, changes, originalCaret = file.view?.head ??
 }
 
 export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFile,drawTabs,
-    problems,preview,analyze,status,warn,isTrusted,requestTrust,isBuilding}) {
+    problems,preview,analyze,status,warn,isTrusted,requestTrust,isBuilding,lint = () => []}) {
     const reports = new WeakMap()
     let version = 0, operation = 0, idle, compileTimer, compiling, missed
     const dialog = document.createElement('dialog')
@@ -95,8 +95,14 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
             if (!unique.has(key) || d.fixes?.length) unique.set(key,{...d,path:s.path})
         }
         record.items = [...unique.values()]
-        editor.setDiagnostics(record.items)
+        refresh()
         problems()
+    }
+
+    // Compiler findings of the open file and what Android Lint said about it.
+    function refresh() {
+        const path = getCurrent()?.path
+        if (path) editor.setDiagnostics([...diagnostics(path),...lint(path)])
     }
 
     async function compiler(s, explicit = false) {
@@ -135,10 +141,14 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
         compiler(snapshot())
     }
 
-    function changed(file) {
+    function changed(file, textReset = true) {
         invalidate()
         if (!file || file !== getCurrent()) return
         reports.set(file,{text:file.text,project:[],compiler:[],items:[]})
+        // Opening or editing a buffer already clears its diagnostics. A change
+        // staged in another tab leaves the active editor untouched.
+        const initial = lint(file.path)
+        if (initial.length || !textReset) editor.setDiagnostics(initial)
         if (!supported(file.path)) return
         const s = snapshot()
         idle = setTimeout(async () => {
@@ -390,7 +400,7 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
     function updated(files,verb) {
         const active = getCurrent()
         for (const file of files) reports.delete(file)
-        changed(active)
+        changed(active,files.includes(active))
         drawTabs()
         problems()
         preview()
@@ -467,7 +477,7 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
     }
 
     editor.setAssistant({action,complete,accept,warn})
-    return {reset,changed,pause,resume,diagnostics,action}
+    return {reset,changed,pause,resume,diagnostics,action,refresh}
 }
 
 const style = `

@@ -64,3 +64,46 @@ pub fn sign(work: str, mut log: str) -> Packed needs { bs.sys.Host } {
     if !ready { bs.forge_helper.stage() }
     Packed { error: signed, attested: "" }
 }
+/// What the signing helper is told for a key. It goes over the helper's
+/// private socket and holds the passwords.
+pub fn sign_lines(work: str, key: bs.forge_sign.Key) -> Vec<str> {
+    let lines: Vec<str> = ["sign", "ks=${key.store}", "alias=${key.alias}", "pass=${key.pass}", "keypass=${key.key_pass}"]
+    if !key.v1.is_empty() { lines.push("v1=${key.v1}") }
+    lines.push("v2=${if key.v2.is_empty() { "true" } else { key.v2 }}")
+    lines.push("v3=${if key.v3.is_empty() { "false" } else { key.v3 }}")
+    if !key.v4.is_empty() { lines.push("v4=${key.v4}") }
+    lines.push("in=${bs.sys.join(work, "aligned.apk")}")
+    lines.push("out=${bs.sys.join(work, "signed.apk")}")
+    lines
+}
+
+
+/// Signs and verifies `aligned.apk` in `work` into `signed.apk` and returns
+/// the digest the helper verified. Nothing falls back to a command line here,
+/// where a password would be visible to other programs.
+pub fn sign_with(work: str, key: bs.forge_sign.Key, mut log: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    let start = bs.sys.now_ms()
+    let lines = sign_lines(work, key)
+    let sdk = bs.sys.join(work, "sdk.pb")
+    if bs.sys.is_file(sdk) { lines.push("sdk=$sdk") }
+    let id = bs.forge_helper.id()
+    let end = start + 60000
+    let begun = false
+    let reply = bs.forge_helper.request(lines, id, 300000)
+    while reply.state == 2 && bs.sys.now_ms() < end {
+        if !begun {
+            bs.forge_helper.start()
+            begun = true
+        }
+        bs.sys.sleep_ms(20)
+        reply = bs.forge_helper.request(lines, id, 300000)
+    }
+    // The helper leaves at once, and the key with it.
+    rest()
+    if reply.state == 2 { fail bs.forge_release.Failed { message: "The signing helper is unavailable. It needs a JDK and Android build tools." } }
+    if reply.state != 0 || !reply.text.starts_with("sha256=") || reply.text.len() < 71 {
+        fail bs.forge_release.Failed { message: "Cannot sign the APK. ${reply.text.trim()}" }
+    }
+    bs.apk.timing(mut log, "Sign and verify", start)
+    bs.sys.slice(reply.text, 7, 71).to_owned()
+}

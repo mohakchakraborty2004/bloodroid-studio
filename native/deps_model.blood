@@ -5,6 +5,8 @@
 //  "variant":{"buildType":"debug","flavors":["demo"]},
 //  "catalog":"gradle/libs.versions.toml",
 //  "force":["group:name:version"],
+//  "jitpack":true, "mozilla":true, optional repositories declared by the project
+//  "jvm":true,                    these libraries run on the build tools JVM
 //  "kotlin":true,                 the root applies the Kotlin plugin (default)
 //  "consistentResolution":true,   compile versions follow runtime (default,
 //                                 as the Android plugin did before 9.0)
@@ -27,6 +29,8 @@ pub struct Options {
     pub unpack: bool = true
     pub predex: bool = false
     pub signatures: bool = false
+    pub licenses: bool = false
+    pub report: bool = false
     pub min_sdk: u64 = 24
     pub consistent: bool = true
     pub forced: Vec<(u64, u64, u64)> = []
@@ -170,9 +174,14 @@ pub fn read(mut w: bs.deps_data.World, doc: str, project_root: str) -> Options n
     }
     variant(mut w, mut o, doc, bs.deps_module.top(b, top, "variant"))
     if starts(b, bs.deps_module.top(b, top, "unpack"), 'f') { o.unpack = false }
+    if starts(b, bs.deps_module.top(b, top, "dependencyReport"), 't') { o.report = true }
+    if starts(b, bs.deps_module.top(b, top, "licenses"), 't') { o.licenses = true }
     if starts(b, bs.deps_module.top(b, top, "predex"), 't') { o.predex = true }
     if starts(b, bs.deps_module.top(b, top, "signatures"), 't') { o.signatures = true }
     if starts(b, bs.deps_module.top(b, top, "offline"), 't') { w.offline = true }
+    w.jitpack = starts(b, bs.deps_module.top(b, top, "jitpack"), 't')
+    w.mozilla = starts(b, bs.deps_module.top(b, top, "mozilla"), 't')
+    if starts(b, bs.deps_module.top(b, top, "jvm"), 't') { w.jvm = true }
     if starts(b, bs.deps_module.top(b, top, "kotlin"), 'f') { w.kotlin = false }
     if starts(b, bs.deps_module.top(b, top, "consistentResolution"), 'f') { o.consistent = false }
     let sdk = bs.deps_module.top(b, top, "minSdk")

@@ -350,7 +350,7 @@ pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } 
         if bs.deps_data.failed(w) { return false }
         let it = w.components[c]
         if bs.deps_fetch.have(mut w, it.dir, it.file) != .Yes {
-            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in Google Maven or Maven Central")
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in ${bs.deps_fetch.repositories(w)}")
             return false
         }
         if it.sha != 0 && bs.sys.read(bs.deps_fetch.local(w, it.dir, it.file, ".sha256"), 65) != bs.deps_data.text(w, it.sha) {
@@ -360,4 +360,74 @@ pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } 
         bs.deps_fetch.used(mut w, it.dir, it.file)
     }
     !bs.deps_data.failed(w)
+}
+
+// Licence text lives in POMs even when the resolver used module metadata.
+// Some multiplatform libraries move their code to -android, but an explicit
+// AAR dependency still contributes the original coordinate to the list.
+// Keep those wrappers off the classpath and use their hashes only in the
+// dependency report. Both kinds of metadata share one verified fetch wave.
+pub fn supplements(mut w: bs.deps_data.World, g: Graph, licenses: bool, report: bool) -> Map<u64, str> needs { bs.sys.Host } {
+    let typed = Set.new<(u64, u64)>()
+    let wanted = bs.deps_data.TYPED_AAR | bs.deps_data.RUNTIME
+    for c in artifacts(w, g) {
+        for i in w.components[c].row..w.components[c].row_end {
+            let r = w.rows[i]
+            if (r.flags & wanted) == wanted { let _ = typed.insert((r.group, r.name)) }
+        }
+    }
+    let files: Vec<(u64, u64, u64, bool)> = []
+    for i in 0..g.order.len() {
+        let .Some(c) = library(w, g, i) else { continue }
+        let item = w.components[c]
+        if item.kind == .None && !typed.contains((item.group, item.name)) { continue }
+        let dir = bs.deps_fetch.rel_dir(mut w, item.group, item.name, item.version)
+        for wrapper in [false, true] {
+            if wrapper && (!report || item.kind != .None) { continue }
+            if !wrapper && !licenses { continue }
+            let file = bs.deps_fetch.file_name(mut w, item.name, item.version, if wrapper { ".aar" } else { ".pom" })
+            if (!wrapper || !w.offline) && bs.deps_fetch.have(mut w, dir, file) == .No {
+                bs.deps_fetch.want(mut w, dir, file, item.group, 0)
+            }
+            files.push((c, dir, file, wrapper))
+        }
+    }
+    let extra = Map.new<u64, str>()
+    if !bs.deps_fetch.wave(mut w) { return extra }
+    for (c, dir, file, wrapper) in files {
+        if bs.deps_fetch.have(mut w, dir, file) != .Yes { continue }
+        bs.deps_fetch.used(mut w, dir, file)
+        let path = bs.deps_fetch.local(w, dir, file, "")
+        if wrapper { extra.insert(c, path) } else {
+            let id = bs.deps_data.id(mut w, path)
+            w.components[c].pom = id
+        }
+    }
+    extra
+}
+
+/// Edges of the final runtime graph, after selection and path exclusions.
+/// Local projects all contribute direct dependencies of the base module.
+pub fn dependencies(w: bs.deps_data.World, g: Graph, i: u64, ids: Map<u64, u64>, mut out: Vec<u64>) {
+    let node = g.order[i]
+    let .Some(context) = g.nodes[node].context else { return }
+    let from: u64 = 0
+    let end: u64 = 0
+    if node < g.projects {
+        from = w.projects[node].row
+        end = w.projects[node].row_end
+    } else {
+        let .Some(c) = selected(w, g, i) else { return }
+        let item = w.components[c]
+        from = item.row
+        end = if (g.nodes[node].bits & PLATFORM) != 0 { item.plat_end } else { item.row_end }
+    }
+    for j in from..end {
+        let r = w.rows[j]
+        if (r.flags & bs.deps_data.RUNTIME) == 0 || (r.flags & bs.deps_data.PROJECT) != 0 { continue }
+        if bs.deps_data.excluded(w, context, r.group, r.name) { continue }
+        let .Some(unit) = w.by_ga.lookup((r.group, r.name)) else { continue }
+        let .Some(index) = ids.lookup(g.projects + unit) else { continue }
+        if node >= g.projects || !out.contains(index) { out.push(index) }
+    }
 }

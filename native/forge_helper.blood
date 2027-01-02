@@ -72,7 +72,7 @@ pub fn signer_jar() -> str needs { bs.sys.Host } {
 // Google's manifest merger 31.7.3 and what it loads, as shipped with the
 // Android Gradle plugin 8.7.3 that Studio installs. Only these exact files
 // may join the helper classpath. Group, artifact, version and SHA-256.
-const PINS: [str; 9] = [
+pub const PINS: [str; 9] = [
     "com.android.tools.build manifest-merger 31.7.3 f1a6e56adbd557d6bf34447a62ff4680642c799c397a4bc14a81256bd961e6ab",
     "com.android.tools common 31.7.3 abb5b2f28954ac09dcfb5d192e355af41236c8337afc08b16aa1adc0e8aebf63",
     "com.android.tools sdk-common 31.7.3 4fa44a7d9675df13da614dee512df90ad3e4308d0addb32ead99f57ce58f675f",

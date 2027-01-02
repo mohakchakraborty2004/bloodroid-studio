@@ -73,31 +73,16 @@ fn linked(path: str, root: str) -> bool needs { bs.sys.Host } {
     false
 }
 
-fn gradle(root: str, output: str, reason: str) -> str needs { bs.sys.Host } {
-    let wrapper = bs.sys.join(root, "gradlew")
-    let launcher = bs.sys.env("BS_GRADLE")
-    let args: Vec<str> = [launcher.clone()]
-    if bs.sys.is_file(wrapper) {
-        if !bs.sys.which(wrapper).is_empty() { args = bs.apk.command(wrapper) }
-        else { args = bs.apk.command("/bin/sh"); args.push(wrapper) }
-    } else if !launcher.starts_with("/") || !bs.sys.is_file(launcher) {
-        return bs.apk.fail("$reason\nProvide gradlew or install Gradle in Studio.")
-    }
-    bs.apk.extend(mut args, ["--console=plain", ":app:assembleDebug"])
-    let result = bs.sys.run_tail(args, root, "", 600000, 32000)
-    // Why the module graph did not build this project comes first.
-    let plain = reason == "Custom Android build requires Gradle." || reason.len() > 600
-    let log = "${if plain { "" } else { "$reason\n" }}${result.err}\n${result.out}"
-    if result.timed_out { return bs.apk.fail("Gradle timed out\n$log") }
-    if result.code != 0 {
-        return bs.apk.fail("Gradle exited with ${result.code}\n$log")
-    }
-    if linked(output, root) { return bs.apk.fail("Refusing symlink in Gradle output") }
-    bs.apk.verify(output, "Gradle :app:assembleDebug\n$log")
+// A refused graph must never activate an APK from a previous build.
+fn graph_build(root: str, output: str, named: str, variant: str, bundle: bool, abi: str) -> str needs { bs.sys.Host } {
+    let built = bs.forge_graph.build(root, output, named, variant, bundle, abi)
+    if !built.result.is_empty() { return built.result }
+    let what = if !variant.is_empty() { variant.clone() } else if !named.is_empty() { named.clone() } else { "this project" }
+    bs.apk.fail("Cannot build $what. ${built.reason}")
 }
 
 fn custom_project(root: str, src: str) -> bool needs { bs.sys.Host } {
-    bs.sys.exists(bs.sys.join(root, "gradlew")) || bs.sys.exists(bs.sys.join(root, "build.gradle")) ||
+    bs.sys.exists(bs.sys.join(root, "build.gradle")) ||
        bs.sys.exists(bs.sys.join(root,"build.gradle.kts")) || bs.sys.exists(bs.sys.join(root, "buildSrc")) ||
        bs.sys.exists(bs.sys.join(root,"settings.gradle.kts")) || bs.sys.exists(bs.sys.join(root,"app/build.gradle.kts")) ||
        bs.sys.exists(bs.sys.join(root,"app/src/debug")) || bs.sys.exists(bs.sys.join(root,"gradle.properties")) ||
@@ -116,7 +101,8 @@ fn current_inputs(src: str, suffix: str, libs: [str], kotlin: bool, expected: st
     if local_tree(suffix) {
         let fresh: Vec<str> = []
         let notes = ""
-        if !dependencies(root,suffix,mut fresh,mut notes).is_empty() { return false }
+        let graph = false
+        if !dependencies(root,suffix,mut fresh,mut notes,mut graph).is_empty() { return false }
         if kotlin { fresh.push(bs.sys.env("BS_KOTLIN_STDLIB")) }
         return expected == bs.build_cache.snapshot(current,fresh,kotlin).all
     }
@@ -130,10 +116,10 @@ fn direct(suffix: str, src: str, work: str, id: str, output: str, mut libs: Vec<
     let inputs: Vec<str> = []
     if !bs.apk.gather(src, "", mut inputs, 0) { return bs.apk.fail("Unsupported symlink or source path") }
     for i in 0..inputs.len() {
-        let file = inputs[i]
+        let file = inputs[i].clone()
         if file.starts_with(bs.sys.join(src,"java/")) || file.starts_with(bs.sys.join(src,"kotlin/")) {
             if file.ends_with(".java") { java.push(file.clone()) }
-            if file.ends_with(".kt") { kt.push(file.clone()) }
+            if file.ends_with(".kt") { kt.push(file) }
         }
     }
     if kt.len() > 0 {
@@ -232,7 +218,7 @@ fn direct(suffix: str, src: str, work: str, id: str, output: str, mut libs: Vec<
 
 // A single trailing declarations block may extend the generated script.
 // The resolver parses the entire block and rejects arbitrary Gradle logic.
-fn dependencies(root: str, suffix: str, mut libs: Vec<str>, mut notes: str) -> str needs { bs.sys.Host } {
+fn dependencies(root: str, suffix: str, mut libs: Vec<str>, mut notes: str, mut graph: bool) -> str needs { bs.sys.Host } {
     let local = local_tree(suffix)
     let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), "deps"), if local { "local" } else { "resolve" }]
     let child = bs.sys.run(args, root, "{}", 90000, 262144)
@@ -240,6 +226,7 @@ fn dependencies(root: str, suffix: str, mut libs: Vec<str>, mut notes: str) -> s
         return "Dependency resolver unavailable or timed out."
     }
     if !bs.json.boolval(child.out, "ok") {
+        graph = !local && bs.json.boolval(child.out, "needsGraph")
         let message = bs.json.get(child.out, "log")
         if !message.is_empty() && message.len() < 8192 { return message }
         return "Unsupported dependencies."
@@ -279,21 +266,29 @@ fn supported_sources(src: str) -> bool needs { bs.sys.Host } {
 // "kotlin" or "", or nothing when the model does not describe such a project.
 fn modelled(root: str) -> Vec<str> needs { bs.sys.Host } {
     let out: Vec<str> = []
-    let p = bs.project_model.load(root)
+    let p = bs.project_model.load(root, false)
     if p.mods.len() != 2 || p.env.global.len() > 0 || p.mods[0].plugins.len() > 0 { return out }
     let app = p.mods[1]
-    if app.path != ":app" || app.dir != "app" || bs.project_model.reasons(app, p.env).len() > 0 { return out }
+    if app.path != ":app" || app.dir != "app" || bs.project_model.reasons(p.rows[1], p.env).len() > 0 { return out }
     let kotlin = false
     for i in 0..app.plugins.len() {
         if app.plugins[i] == "org.jetbrains.kotlin.android" { kotlin = true }
         else if app.plugins[i] != "com.android.application" { return out }
     }
-    let space = bs.gradle_model.get(app.keys, app.vals, "namespace")
-    if !bs.gradle_model.is_android(app) || space.is_empty() ||
-       space != bs.gradle_model.get(app.keys, app.vals, "dc.applicationId") { return out }
-    out.push(space)
+    let space_id = bs.gradle_model.get(app.keys, app.vals, "namespace")
+    if !bs.gradle_model.is_android(app) || space_id.is_empty() ||
+       space_id != bs.gradle_model.get(app.keys, app.vals, "dc.applicationId") { return out }
+    out.push(space_id)
     out.push(if kotlin { "kotlin" } else { "" })
     out
+}
+
+// The ABIs to choose from, or "@" and the device that names them.
+fn abi_of(req: str) -> str {
+    let named = bs.json.get(req, "abi")
+    let serial = bs.json.get(req, "serial")
+    if !named.is_empty() || serial.is_empty() || bs.json.get(req, "action") == "build" { return named }
+    "@$serial"
 }
 
 fn build(req: str) -> str needs { bs.sys.Host } {
@@ -301,8 +296,21 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
     let root = bs.sys.env("BS_PROJECT")
     if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    // A project with several apps names the module to build. `abi` limits
+    // native code to the connected device.
+    let app_module = bs.json.get(req, "module")
+    let variant = bs.json.get(req, "variant")
+    let bundle = bs.json.boolval(req, "bundle")
+    let abi = if bundle { "" } else { abi_of(req) }
+    if !variant.is_empty() && (!bs.scaffold.printable(variant) || variant.len() > 200) { return bs.apk.fail("Unknown build variant") }
+    if !app_module.is_empty() && app_module != ":app" {
+        return graph_build(root, "", app_module, variant, bundle, abi)
+    }
     let output = bs.sys.join(root, "app/build/outputs/apk/debug/app-debug.apk")
     if linked(output, root) { return bs.apk.fail("Refusing symlink in APK output path") }
+    if (!variant.is_empty() && variant != "debug") || bundle {
+        return graph_build(root, output, "", variant, bundle, abi)
+    }
     let script = bs.sys.read(bs.sys.join(root, "app/build.gradle"), 131072)
     let settings = bs.sys.read(bs.sys.join(root, "settings.gradle"), 131072)
     let src = bs.sys.join(root, "app/src/main")
@@ -317,16 +325,8 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     if simple { suffix = bs.scaffold.trim(bs.sys.slice(script, prefix.len(), script.len())).to_owned() }
     if custom_project(root,src) || (!suffix.is_empty() && !suffix.starts_with("dependencies")) ||
        (!simple && (bs.sys.exists(bs.sys.join(root,"settings.gradle")) || bs.sys.exists(bs.sys.join(root,"app/build.gradle")))) {
-        // An app with modules or its own scripts builds as a module graph
-        // when the project model describes all of it.
-        if bs.sys.env("BS_FORGE_GRAPH") != "0" {
-            let graph = bs.forge_graph.build(root, output)
-            if !graph.result.is_empty() { return graph.result }
-            if !graph.reason.is_empty() {
-                return gradle(root, output, "Custom Android build requires Gradle. ${graph.reason}.")
-            }
-        }
-        return gradle(root, output, "Custom Android build requires Gradle.")
+        if bs.sys.env("BS_FORGE_GRAPH") == "0" { return bs.apk.fail("Module builds are disabled by BS_FORGE_GRAPH=0.") }
+        return graph_build(root, output, "", "", false, abi)
     }
     if linked(src, root) { return bs.apk.fail("Refusing symlink in source path") }
     if !simple {
@@ -338,8 +338,10 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     let libs: Vec<str> = []
     let notes = ""
     if !suffix.is_empty() {
-        let reason = dependencies(root, suffix, mut libs, mut notes)
-        if !reason.is_empty() { return gradle(root,output,reason) }
+        let graph = false
+        let reason = dependencies(root, suffix, mut libs, mut notes, mut graph)
+        if graph && bs.sys.env("BS_FORGE_GRAPH") != "0" { return graph_build(root, output, "", "", false, abi) }
+        if !reason.is_empty() { return bs.apk.fail(reason) }
     }
     if !bs.sys.mkdirs(bs.sys.parent(output)) { return bs.apk.fail("Cannot create APK output directory") }
     let work = bs.apk.temp(bs.sys.join(root, "app/build"))
@@ -352,6 +354,17 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     let log = "$notes${bs.json.get(result,"log")}"
     if !bs.json.boolval(result, "ok") { return bs.apk.fail(log) }
     bs.apk.success(log,output,bs.json.get(result,"package"),bs.json.get(result,"activity"),bs.json.get(result,"sha256"))
+}
+
+// Compiles the tests of one module for native/tester.blood, which runs them.
+fn tests(req: str) -> str needs { bs.sys.Host } {
+    if !bs.json.boolval(req, "trust") { return bs.apk.fail("Tests require project trust") }
+    let root = bs.sys.env("BS_PROJECT")
+    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    let path = bs.json.get(req, "module")
+    if bs.json.get(req, "set") == "androidTest" { return bs.forge_graph.device(root, path, abi_of(req)) }
+    if bs.json.get(req, "set") == "lint" { return bs.forge_graph.lint(root, path) }
+    bs.forge_graph.unit(root, path)
 }
 
 // Resources, merged manifest and generated sources for a complete model of
@@ -412,15 +425,57 @@ fn join(req: str) -> str needs { bs.sys.Host } {
     "{\"ok\":true}"
 }
 
+fn texts(req: str, name: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let item = bs.json.at(bs.json.field(req, name), i)
+        if item.is_empty() { break }
+        list.push(bs.json.unquote(item))
+        i += 1
+    }
+    list
+}
+
+// View binding classes for the layouts under `res`, written below the
+// private data directory. `layouts` and `namespaces` name the layouts of
+// other modules an `<include>` can point at.
+fn bindings(req: str) -> str needs { bs.sys.Host } {
+    let space = bs.json.get(req, "namespace")
+    let out = bs.json.get(req, "out")
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || !out.starts_with("$data/") || out.contains("/../") || !bs.scaffold.printable(out) ||
+       !bs.scaffold.valid_id(space, false) {
+        return bs.apk.fail("Expected a namespace and an output below the data directory")
+    }
+    let res = texts(req, "res")
+    let layouts = texts(req, "layouts")
+    let spaces = texts(req, "namespaces")
+    if layouts.len() != spaces.len() { return bs.apk.fail("Expected one namespace per layout") }
+    let error = bs.forge_binding.write(space, res, out, layouts, spaces)
+    if !error.is_empty() { return bs.apk.fail(error) }
+    "{\"ok\":true}"
+}
+
 fn say(text: str) needs { bs.sys.Host } { let _ = bs.sys.write_fd(1, "$text\n") }
+
+// Let the compiler process exit before the shrinker takes the heap.
+fn staged(req: str) -> str needs { bs.sys.Host } {
+    let child = bs.sys.run([bs.sys.join(bs.sys.env("BS_BIN"), "builder"), "stage"], "", req, 7200000, 67108864)
+    if child.code == 0 && !child.truncated && bs.json.valid(child.out) { return child.out.trim().clone() }
+    bs.apk.fail(if child.timed_out { "The build timed out after two hours." } else { "The build stopped. ${child.err.trim()}" })
+}
 
 fn route(op: str, req: str) -> str needs { bs.sys.Host } {
     match op {
         "create" => create(req)
-        "build" => build(req)
+        "build" => bs.forge_release.conclude(if bs.json.boolval(req, "bundle") || !(bs.json.get(req, "variant") is "" | "debug") { staged(req) } else { build(req) })
+        "stage" => build(req)
+        "tests" => tests(req)
         "resources" => resources(req)
         "code" => code(req)
         "join" => join(req)
+        "bindings" => bindings(req)
         _ => bs.json.error("Unknown builder operation")
     }
 }

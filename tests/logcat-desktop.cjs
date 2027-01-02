@@ -62,6 +62,8 @@ test('Logcat panel on a device', {skip:serial ? false : 'Set BS_LOGCAT_SERIAL to
   const context = browser.contexts()[0]
   const page = context.pages()[0] || await context.waitForEvent('page', {timeout:15000})
   page.setDefaultTimeout(20000)
+  // Keep the crash header and its frames in view on headless displays.
+  await page.setViewportSize({width:1500, height:1200})
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   const shot = async name => { if (shots) await page.screenshot({path:path.join(shots, name + '.png'), animations:'disabled'}) }
@@ -98,8 +100,10 @@ test('Logcat panel on a device', {skip:serial ? false : 'Set BS_LOGCAT_SERIAL to
     await filter('tag:Orbit level:error')
     await page.waitForFunction(() => document.querySelectorAll('.lc-row:not([hidden])').length === 3)
     // Only the frame in this project is a link, and it opens the editor there.
-    assert.deepEqual(await page.$$eval('.lc-view .lc-frame', links => links.map(a => a.textContent)), ['MainActivity.java:12'])
-    await page.click('.lc-view .lc-frame')
+    // Recycled rows can still contain a link from the previous filter.
+    const frames = page.locator('.lc-row:not([hidden]) .lc-frame')
+    assert.deepEqual(await frames.allTextContents(), ['MainActivity.java:12'])
+    await frames.click()
     await page.waitForSelector('#tabs :text("MainActivity.java")')
     await shot('logcat-3-stack-frame-opened')
 

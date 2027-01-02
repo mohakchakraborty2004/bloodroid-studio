@@ -1,27 +1,38 @@
-// Verified artifact cache with two fixed HTTPS repositories. Nothing here
+// Verified artifact cache with fixed HTTPS repositories. Nothing here
 // takes a repository URL, a redirect or a path from project or POM data:
 // every URL is a fixed origin followed by validated coordinate segments.
 //
 // $BS_DATA/maven-v2/<group path>/<name>/<version>/<file>          content
 //                                            .../<file>.sha256   local pin
-//                                            .../<file>.origin   google or central
+//                                            .../<file>.origin   repository name
 //                                            .../<file>.absent   known missing
 namespace bs.deps_fetch
 
 @derive(Copy, Eq)
-enum Repo { Google, Central }
+enum Repo { Google, Central, JitPack, Mozilla }
 
 fn origin(repo: Repo) -> str {
     match repo {
         .Google => "https://dl.google.com/dl/android/maven2/"
         .Central => "https://repo.maven.apache.org/maven2/"
+        .JitPack => "https://jitpack.io/"
+        .Mozilla => "https://maven.mozilla.org/maven2/"
     }
+}
+
+pub fn repository(name: str) -> str {
+    for repo in [Repo.Google, Repo.Central, Repo.JitPack, Repo.Mozilla] {
+        if name == origin_name(repo) { return origin(repo) }
+    }
+    ""
 }
 
 fn origin_name(repo: Repo) -> str {
     match repo {
         .Google => "google"
         .Central => "central"
+        .JitPack => "jitpack"
+        .Mozilla => "mozilla"
     }
 }
 
@@ -37,7 +48,24 @@ fn google_first(group: str) -> bool {
     false
 }
 
-fn repo_for(group: str, attempt: u64) -> Repo { if google_first(group) == (attempt == 0) { .Google } else { .Central } }
+fn repo_for(group: str, attempt: u64) -> Repo {
+    if attempt == 2 { return .JitPack }
+    if attempt == 3 { return .Mozilla }
+    if google_first(group) == (attempt == 0) { .Google } else { .Central }
+}
+
+// A miss with one set of repositories says nothing about a different set.
+fn absent(jitpack: bool, mozilla: bool) -> str {
+    if jitpack { return if mozilla { ".absent-3" } else { ".absent-1" } }
+    if mozilla { ".absent-2" } else { ".absent" }
+}
+
+pub fn repositories(w: bs.deps_data.World) -> str {
+    if w.jitpack && w.mozilla { return "Google Maven, Maven Central, JitPack or Mozilla Maven" }
+    if w.jitpack { return "Google Maven, Maven Central or JitPack" }
+    if w.mozilla { return "Google Maven, Maven Central or Mozilla Maven" }
+    "Google Maven or Maven Central"
+}
 
 // Directory identifier group/with/slashes/name/version. version 0 names the
 // directory of the library itself.
@@ -88,7 +116,7 @@ fn regular(path: str) -> Option<bool> needs { bs.sys.Host } {
 @derive(Copy, Eq)
 pub enum Cached { Yes, No, Absent }
 
-// Absent is known to be missing from both repositories.
+// Absent is known to be missing from all selected repositories.
 pub fn have(mut w: bs.deps_data.World, dir: u64, file: u64) -> Cached needs { bs.sys.Host } {
     let path = local(w, dir, file, "")
     let content = regular(path)
@@ -102,7 +130,7 @@ pub fn have(mut w: bs.deps_data.World, dir: u64, file: u64) -> Cached needs { bs
         bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): no pin for $path")
         return .No
     }
-    if bs.sys.exists("$path.absent") { .Absent } else { .No }
+    if bs.sys.exists("$path${absent(w.jitpack, w.mozilla)}") { .Absent } else { .No }
 }
 
 pub fn used(mut w: bs.deps_data.World, dir: u64, file: u64) { let _ = w.used.ensure((dir, file), ()) }
@@ -193,13 +221,20 @@ fn share(files: [str], start: u64, count: u64) -> [str] {
 @derive(Copy)
 struct Status { file: u64 = 0, sum: u64 = 0, old: u64 = 0 }
 
+fn may_follow(status: Status, pinned: bool) -> bool {
+    (status.file is 301 | 302 | 307 | 308) && (pinned || status.sum == 200 || status.old == 200)
+}
+
 // One curl process transfers a whole wave in parallel over reused HTTP/2
-// connections. It never follows a redirect or reads a curl configuration
-// file, and it reports the final status of every transfer.
-fn transfer(mut w: bs.deps_data.World, work: str, config: str, mut statuses: Vec<Status>) -> bool needs { bs.sys.Host } {
-    let args = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--proto", "=https", "--parallel", "--parallel-max", "48",
+// connections. Follow redirects only for artifacts with a checksum from
+// the original repository. Never follow a redirect for a checksum itself.
+fn transfer(mut w: bs.deps_data.World, work: str, config: str, mut statuses: Vec<Status>, follow: bool) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--proto", "=https", "--parallel", "--parallel-max", "48",
         "--connect-timeout", "10", "--max-time", "240", "--max-filesize", "268435456", "--retry", "2",
         "--write-out", "%{http_code} %{filename_effective}\\n", "--config", "-"]
+    if follow {
+        for arg in ["--location", "--proto-redir", "=https", "--max-redirs", "3"] { args.push(arg.clone()) }
+    }
     let left = w.deadline - bs.sys.now_ms()
     if left <= 0 {
         bs.deps_data.fail(mut w, "resolution time limit reached")
@@ -267,7 +302,7 @@ fn publish(mut w: bs.deps_data.World, q: u64, source: str, digest: str, repo: Re
 
 fn mark_absent(mut w: bs.deps_data.World, q: u64) needs { bs.sys.Host } {
     w.queue[q].done = true
-    let marker = local(w, w.queue[q].dir, w.queue[q].file, ".absent")
+    let marker = local(w, w.queue[q].dir, w.queue[q].file, absent(w.jitpack, w.mozilla))
     if bs.sys.mkdirs(bs.sys.parent(marker)) { let _ = bs.sys.write(marker, "") }
 }
 
@@ -288,7 +323,17 @@ fn attempt(mut w: bs.deps_data.World, work: str, todo: [u64], number: u64) needs
     }
     if config.len() == 0 { return }
     let statuses = Vec.filled<Status>(todo.len(), Status {})
-    if !transfer(mut w, work, config, mut statuses) { return }
+    if !transfer(mut w, work, config, mut statuses, false) { return }
+    let redirected = ""
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        let got = statuses[i]
+        if !item.done && may_follow(got, item.sha != 0) {
+            let repo = repo_for(bs.deps_data.text(w, item.group), number)
+            redirected.push("url = \"${origin(repo)}${describe(w, todo[i])}\"\noutput = \"f$i\"\n")
+        }
+    }
+    if !redirected.is_empty() && !transfer(mut w, work, redirected, mut statuses, true) { return }
     let names: Vec<str> = []
     let owners: Vec<u64> = []
     let legacy: Vec<str> = []
@@ -302,7 +347,7 @@ fn attempt(mut w: bs.deps_data.World, work: str, todo: [u64], number: u64) needs
             if item.sha == 0 && got.sum != 200 {
                 if got.old == 200 { legacy.push("f$i") } else { bs.deps_data.fail(mut w, "repository checksum unavailable for ${describe(w, todo[i])}") }
             }
-        } else if got.file != 404 {
+        } else if got.file != 404 && !(number > 1 && (got.file == 401 || got.file == 403)) {
             bs.deps_data.fail(mut w, "download failed for ${describe(w, todo[i])} with HTTP status ${got.file}")
         }
     }
@@ -342,7 +387,7 @@ fn attempt(mut w: bs.deps_data.World, work: str, todo: [u64], number: u64) needs
     }
 }
 
-// Download every queued file. A file missing from both repositories is not
+// Download every queued file. A file missing from all selected repositories is not
 // an error here: the caller decides whether it was optional.
 pub fn wave(mut w: bs.deps_data.World) -> bool needs { bs.sys.Host } {
     if bs.deps_data.failed(w) { return false }
@@ -359,7 +404,9 @@ pub fn wave(mut w: bs.deps_data.World) -> bool needs { bs.sys.Host } {
     }
     attempt(mut w, work, todo, 0)
     if !bs.deps_data.failed(w) { attempt(mut w, work, todo, 1) }
-    // Remember what neither repository has, so a warm run stays offline.
+    if w.jitpack && !bs.deps_data.failed(w) { attempt(mut w, work, todo, 2) }
+    if w.mozilla && !bs.deps_data.failed(w) { attempt(mut w, work, todo, 3) }
+    // Remember what no selected repository has so warm runs stay offline.
     for q in todo { if !bs.deps_data.failed(w) && !w.queue[q].done { mark_absent(mut w, q) } }
     bs.deps_proc.remove_tree(work)
     !bs.deps_data.failed(w)

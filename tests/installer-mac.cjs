@@ -104,7 +104,7 @@ for (const entry of fs.readdirSync(app, { recursive: true, withFileTypes: true }
 const payload = path.join(app, 'Contents/Resources/app')
 const bin = path.join(payload, 'build')
 assert.equal(JSON.parse(fs.readFileSync(path.join(payload, 'package.json'))).version, version)
-assert.deepEqual(fs.readdirSync(bin).sort(), ['analysis','builder','debugger','deps','device','diagnostics','guest','logcat','model','profiler','router','terminal','tools','vcs','workspace'])
+assert.deepEqual(fs.readdirSync(bin).sort(), ['analysis','builder','debugger','deps','device','diagnostics','guest','logcat','model','profiler','router','terminal','tester','tools','vcs','workspace'])
 for (const file of fs.readdirSync(bin)) {
   const data = fs.readFileSync(path.join(bin, file))
   assert.equal(data.readUInt32LE(0), 0xfeedfacf, file)

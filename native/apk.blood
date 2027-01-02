@@ -33,6 +33,19 @@ pub fn platform() -> str needs { bs.sys.Host } {
     if jar.len() > 0 { jar } else { "/usr/lib/android-sdk/platforms/android-23/android.jar" }
 }
 
+// Android's boot jar lacks the factory javac uses for Java 8 lambdas.
+// Build Tools supply a stub and D8 rewrites each call.
+pub fn lambda_stubs() -> str needs { bs.sys.Host } {
+    let dir = bs.sys.parent(tool("aapt"))
+    let jar = bs.sys.join(dir, "core-lambda-stubs.jar")
+    if !dir.is_empty() && bs.sys.is_file(jar) { jar } else { "" }
+}
+
+pub fn boot() -> str needs { bs.sys.Host } {
+    let stubs = lambda_stubs()
+    if stubs.is_empty() { platform() } else { "${platform()}:$stubs" }
+}
+
 pub fn java(classpath: str, entry: str) -> Vec<str> {
     ["java", "-XX:TieredStopAtLevel=1", "-Xmx512m", "-cp", "$classpath", "$entry"]
 }
@@ -72,7 +85,15 @@ pub fn gather(dir: str, suffix: str, mut files: Vec<str>, depth: i32) -> bool ne
     if depth > 64 || bs.sys.is_link(dir) { return false }
     for name in bs.sys.list(dir) {
         let path = bs.sys.join(dir, name)
-        if bs.sys.is_link(path) || !bs.scaffold.printable(path) { return false }
+        if !bs.scaffold.printable(path) { return false }
+        if bs.sys.is_link(path) {
+            // Preserve the asset name for links to files inside this project.
+            let root = bs.sys.real(bs.sys.env("BS_PROJECT"))
+            let real = bs.sys.real(path)
+            if root.is_empty() || !real.starts_with("$root/") || !bs.sys.is_file(real) || bs.sys.is_link(real) { return false }
+            if path.ends_with(suffix) { files.push(path) }
+            continue
+        }
         if bs.sys.is_dir(path) {
             if !gather(path, suffix, mut files, depth + 1) { return false }
         } else if !bs.sys.is_file(path) { return false } else if path.ends_with(suffix) { files.push(path) }
@@ -117,7 +138,7 @@ pub fn compile(work: str, sources: [str], kt: [str], libs: [str], mut log: str) 
     // Debug APKs keep local variable names for the debugger (-g).
     let javac: Vec<str> = [
         "javac", "-J-XX:TieredStopAtLevel=1", "-encoding", "UTF-8", "-proc:none", "-g", "-source", "8", "-target", "8",
-        "-bootclasspath", platform(), "-classpath", classpath, "-d", "classes",
+        "-bootclasspath", boot(), "-classpath", classpath, "-d", "classes",
     ]
     extend(mut javac, sources)
     let start = bs.sys.now_ms()

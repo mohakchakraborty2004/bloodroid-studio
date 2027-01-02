@@ -62,6 +62,7 @@
   <span class="spacer"></span>
   <button id="openSetup" title="Studio setup"><i data-i="setup"></i></button>
   <button id="save" title="Save file (Ctrl+S)"><i data-i="save"></i></button>
+  <label class="selector" id="variantBox" hidden><i data-i="layers"></i><select id="variant" aria-label="Build variant" title="Build variant"></select></label>
   <button data-action="build" title="Build APK (Ctrl+B)"><i data-i="hammer"></i><span>Build</span></button>
   <div class="divider"></div>
   <label class="selector"><i data-i="phone"></i><select id="device" aria-label="Deployment device"><option value="">No devices</option></select></label>
@@ -124,6 +125,7 @@
   <div id="tools">
     <button data-tool="Problems"><i data-i="error"></i>Problems<span id="count">0</span></button>
     <button data-tool="Build"><i data-i="hammer"></i>Build</button>
+    <button data-tool="Tests"><i data-i="flask"></i>Tests</button>
     <button data-tool="Logcat"><i data-i="log"></i>Logcat</button>
     <button data-tool="Debug"><i data-i="bug"></i>Debug</button>
     <button data-tool="Profiler"><i data-i="pulse"></i>Profiler</button>

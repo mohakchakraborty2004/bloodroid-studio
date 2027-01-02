@@ -1,0 +1,165 @@
+/// The tools a release needs beyond the SDK: the R8 of the project's Android
+/// plugin, the profile compiler in that plugin, and bundletool. The
+/// dependency resolver downloads, verifies and keeps them, so the network is
+/// needed once per plugin version.
+namespace bs.forge_tools
+
+pub struct Kit {
+    pub r8: str = ""
+    pub plugin: str = ""
+    pub kotlin: str = ""
+    pub asm: str = ""
+    pub bundletool: str = ""
+}
+
+priv const BUNDLETOOL: str = "com.android.tools.build:bundletool:1.18.3"
+
+/// One library as the resolver is asked for it, without what it depends on.
+priv fn alone(id: str) -> str { "{\"configuration\":\"implementation\",\"module\":${std.json.encode(id)},\"transitive\":false}" }
+
+/// What the profile compiler in the Android plugin runs with.
+priv fn profile_tools() -> str { "${alone("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")},${alone("org.ow2.asm:asm:9.8")}" }
+
+/// The request for the resolver: a module of its own with these libraries.
+pub fn wanted(modules: str) -> str {
+    "{\"schema\":1,\"root\":\":tools\",\"variant\":{\"buildType\":\"release\",\"flavors\":[]},\"kotlin\":false,\"modules\":{\":tools\":{\"dependencies\":[$modules]}}}"
+}
+
+/// The file of a library in the resolver's answer, whatever its version.
+pub fn component(reply: str, id: str) -> str {
+    let doc = std.json.Doc.parse(reply) catch { std.json.Bad { .. } => return "" }
+    let .Some(parts) = doc.root().get("components") else { return "" }
+    let it = parts.elems()
+    while it.next(parts) is .Some(c) {
+        if bs.forge_doc.field(c, "id").starts_with("$id:") { return bs.forge_doc.field(c, "file") }
+    }
+    ""
+}
+
+/// The libraries something runs with, as a class path.
+pub fn runtime(reply: str) -> str {
+    let doc = std.json.Doc.parse(reply) catch { std.json.Bad { .. } => return "" }
+    let .Some(jars) = doc.root().get("runtime") else { return "" }
+    let out = ""
+    let it = jars.elems()
+    while it.next(jars) is .Some(jar) {
+        if !out.is_empty() { out.push(":") }
+        out.push(bs.forge_doc.text(jar))
+    }
+    out
+}
+
+priv fn fetch(modules: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    let child = bs.sys.run([bs.sys.join(bs.sys.env("BS_BIN"), "deps"), "graph"], bs.sys.env("BS_PROJECT"), wanted(modules), 1200000, 4194304)
+    if child.code == 0 && !child.truncated && bs.forge_variant.val(child.out, "ok") == "true" { return child.out }
+    let why = bs.forge_variant.val(child.out, "error")
+    fail bs.forge_release.Failed { message: if !why.is_empty() && why.len() < 4096 { why } else { "the dependency resolver failed" } }
+}
+
+/// The tools for a build with plugin version `agp`. `d8` is the D8 of the
+/// SDK, which a build that does not minify uses.
+pub fn kit(agp: str, minify: bool, bundle: bool, d8: str) -> Kit
+    needs { bs.sys.Host } fails { bs.forge_release.Failed }
+{
+    let t = Kit { r8: d8.clone() }
+    let known = bs.forge_r8.release_version(agp)
+    let plugin = alone("com.android.tools.build:gradle:$agp")
+    if minify {
+        if !known { fail bs.forge_release.Failed { message: "The Android Gradle plugin version is unknown, so its R8 cannot be chosen." } }
+        let reply = fetch("${alone("com.android.tools.build:builder:$agp")},$plugin,${profile_tools()}") catch {
+            bs.forge_release.Failed { message } => fail bs.forge_release.Failed { message: "Cannot get R8 for this project: $message" }
+        }
+        t.r8 = component(reply, "com.android.tools.build:builder")
+        t.profile(reply)
+        if !bs.sys.is_file(t.r8) || !bs.sys.is_file(t.plugin) { fail bs.forge_release.Failed { message: "Cannot get R8 for this project." } }
+    } else if known {
+        // Without the profile compiler a build that does not minify only
+        // misses the startup profile.
+        let reply = fetch("$plugin,${profile_tools()}") catch { bs.forge_release.Failed { .. } => "" }
+        t.profile(reply)
+    }
+    if bundle {
+        let reply = fetch("{\"configuration\":\"implementation\",\"module\":\"$BUNDLETOOL\"}") catch {
+            bs.forge_release.Failed { message } => fail bs.forge_release.Failed { message: "Cannot get bundletool: $message" }
+        }
+        t.bundletool = runtime(reply)
+        if t.bundletool.is_empty() { fail bs.forge_release.Failed { message: "Cannot get bundletool." } }
+    }
+    t
+}
+
+priv fn Kit.profile(mut t: Kit, reply: str) {
+    t.plugin = component(reply, "com.android.tools.build:gradle")
+    t.kotlin = component(reply, "org.jetbrains.kotlin:kotlin-stdlib")
+    t.asm = component(reply, "org.ow2.asm:asm")
+}
+
+/// The folder with the classes of a release helper, compiled once against the
+/// library it drives. "" when that is not possible.
+pub fn classes(name: str, classpath: str) -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    let source = bs.sys.join(bs.sys.join(bs.sys.env("BS_APP"), "forge"), "$name.java")
+    if !data.starts_with("/") || bs.sys.is_link(data) || !bs.sys.is_file(source) { return "" }
+    let real = bs.sys.real(bs.sys.which("javac"))
+    if real.is_empty() { return "" }
+    let id = std.enc.hex_32(std.crypto.sha256("$name\n$classpath\n${bs.forge_helper.stat_id(source)}\n${bs.forge_helper.stat_id(real)}"))
+    let home = bs.sys.join(data, "forge-release")
+    let dir = bs.sys.join(home, id)
+    let made = bs.sys.join(dir, "$name.class")
+    if bs.sys.is_file(made) { return dir }
+    if bs.sys.is_link(home) || !bs.sys.mkdirs(home) { return "" }
+    let work = bs.apk.temp(home)
+    if work.is_empty() { return "" }
+    let failed = bs.apk.step([
+        "javac", "-J-XX:TieredStopAtLevel=1", "-Xlint:none", "-proc:none", "-cp", classpath.clone(), "-d", work.clone(), source,
+    ], work)
+    // Another build may have made the same folder first, which is as good.
+    if !failed.is_empty() || !bs.sys.rename(work, dir) { bs.apk.cleanup(work) }
+    if bs.sys.is_file(made) { dir } else { "" }
+}
+
+/// A cold install has no Gradle cache. Fetch the same pinned merger the helper
+/// verifies, and publish the set only when every checksum matches.
+pub fn merger() -> str needs { bs.sys.Host } {
+    if !bs.forge_helper.enabled() || !bs.forge_helper.merger().is_empty() { return "" }
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let list = ""
+    for item in bs.forge_helper.PINS {
+        let part = item.split(" ")
+        if !list.is_empty() { list.push(",") }
+        list.push(alone("${part[0]}:${part[1]}:${part[2]}"))
+    }
+    let reply = fetch(list) catch { bs.forge_release.Failed { message } => return message }
+    let home = bs.sys.join(data, "manifest-merger")
+    let failed = "the data folder is not writable"
+    if bs.sys.is_link(home) || !bs.sys.mkdirs(home) { return failed }
+    let work = bs.apk.temp(home)
+    if work.is_empty() { return failed }
+    defer bs.apk.cleanup(work)
+    for item in bs.forge_helper.PINS {
+        let part = item.split(" ")
+        let from = component(reply, "${part[0]}:${part[1]}")
+        let to = bs.sys.join(work, "${part[1]}-${part[2]}.jar")
+        if !bs.sys.is_file(from) || !bs.apk.step(["/bin/cp", from, to.clone()], work).is_empty() { return "${part[1]} is missing" }
+        if bs.artifact_digest.content(to) != part[3] { return "${part[1]} has the wrong checksum" }
+    }
+    if !bs.sys.rename(work, bs.sys.join(home, "31.7.3")) && bs.forge_helper.merger().is_empty() { return failed }
+    ""
+}
+
+/// The desugared library and the companion JAR with the conversion rules.
+pub fn desugar(dependencies: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    runtime(fetch(dependencies)?)
+}
+
+/// The APK dependency report is encrypted in a JVM without signing keys.
+pub fn encrypt(report: str, work: str) needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    let tools = runtime(fetch("${alone("com.google.crypto.tink:tink:1.7.0")},${alone("com.google.protobuf:protobuf-java:3.22.3")},${alone("com.google.code.gson:gson:2.11.0")}")?)
+    let helper = classes("ForgeSdk", tools)
+    if helper.is_empty() { fail bs.forge_release.Failed { message: "Cannot prepare the SDK dependency report." } }
+    let child = bs.sys.run(["java", "-Xmx64m", "-XX:TieredStopAtLevel=1", "-cp", "$helper:$tools", "ForgeSdk"], work, report, 60000, 8192)
+    if child.code != 0 || !bs.sys.is_file("$work/sdk.pb") {
+        fail bs.forge_release.Failed { message: "Cannot encrypt the SDK dependency report." }
+    }
+}

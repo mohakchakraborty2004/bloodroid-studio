@@ -4,7 +4,17 @@ namespace bs.project_model
 // Built from the build files alone. See docs/project-model.md.
 pub struct Project {
     pub env: bs.gradle_model.Env,
+    // Evaluated projects that are still in this process: the root, and every
+    // project of a small build. Large builds keep only `rows`.
     pub mods: Vec<bs.gradle_model.Mod>,
+    pub rows: Vec<Row>,
+}
+
+// What is kept of one evaluated project.
+pub struct Row {
+    pub path: str,
+    pub own: Vec<str>,
+    pub json: str,
 }
 
 fn len(s: str) -> u64 { s.len() }
@@ -13,6 +23,19 @@ fn byte(s: str, i: u64) -> i32 { bs.text.byte(s, i) }
 
 fn properties(mut e: bs.gradle_model.Env) needs { bs.sys.Host } {
     let text = bs.gradle_model.read(mut e, "gradle.properties")
+    property_lines(mut e, text)
+}
+
+// The user's own gradle.properties wins over the project's, as in Gradle.
+fn user_properties(mut e: bs.gradle_model.Env) needs { bs.sys.Host } {
+    let home = bs.sys.env("GRADLE_USER_HOME")
+    if len(home) == 0 && len(bs.sys.env("HOME")) > 0 { home = bs.sys.join(bs.sys.env("HOME"), ".gradle") }
+    if !home.starts_with("/") { return }
+    let text = bs.sys.read(bs.sys.join(home, "gradle.properties"), 1048576)
+    property_lines(mut e, text)
+}
+
+fn property_lines(mut e: bs.gradle_model.Env, text: str) {
     let n = len(text)
     let i: u64 = 0
     while i < n {
@@ -40,6 +63,147 @@ fn add_module(mut e: bs.gradle_model.Env, given: str) {
     e.paths.push(path.clone())
     e.dirs.push(bs.text.replace(bs.text.sub(path, 1, len(path)), ":", "/"))
     e.files.push("")
+    e.home.push("")
+}
+
+// Text written in one call of a settings script, such as `include(":a", ":b")`.
+fn plain_calls(sc: bs.gradle_syntax.Script, name: str, kind: i32, mut out: Vec<str>) -> bool {
+    let clear = true
+    let st = sc.nodes[1].first
+    while st != 0 {
+        if sc.nodes[st].kind == kind && bs.gradle_model.head(sc, st) == name {
+            let mark = out.len()
+            strings(sc, st, mut out)
+            if out.len() == mark { clear = false }
+        } else if sc.nodes[st].kind == 16 || sc.nodes[st].kind == 23 { clear = false }
+        st = sc.nodes[st].next
+    }
+    clear
+}
+
+// Projects of included builds that stand in for published modules. Each is
+// one more project, `:<build>:<path>`, as Gradle names it.
+fn adopt(mut e: bs.gradle_model.Env) needs { bs.sys.Host } {
+    let i: u64 = 0
+    let seen: Vec<str> = []
+    while i < e.subs.len() {
+        let bar = bs.text.find(e.subs[i], 0, "|")
+        let last = bs.text.find(e.subs[i], bar + 1, "|")
+        let build = bs.text.sub(e.subs[i], 0, bar)
+        let path = bs.text.sub(e.subs[i], last + 1, len(e.subs[i]))
+        i += 1
+        if !bs.gradle_model.has(seen, build) {
+            seen.push(build.clone())
+            let file = bs.sys.join(build, "settings.gradle.kts")
+            let text = bs.gradle_model.read(mut e, file)
+            if len(text) == 0 { file = bs.sys.join(build, "settings.gradle"); text = bs.gradle_model.read(mut e, file) }
+            let sc = bs.gradle_syntax.parse(text, file)
+            let paths: Vec<str> = []
+            if len(text) == 0 || !plain_calls(sc, "include", 6, mut paths) {
+                bs.gradle_model.unique(mut e.global, bs.text.cat2(file, ": the projects of this included build are computed"))
+            }
+            if bs.sys.exists(bs.sys.join(e.root, bs.sys.join(build, "gradle/libs.versions.toml"))) {
+                bs.gradle_model.unique(mut e.global, cat("included build ", build, " has its own version catalog, which is not supported"))
+            }
+            let k: u64 = 0
+            while k < paths.len() {
+                e.far.push(cat(build, "|", if paths[k].starts_with(":") { paths[k].clone() } else { bs.text.cat2(":", paths[k]) }))
+                k += 1
+            }
+        }
+        add_included(mut e, build, path)
+    }
+}
+
+// Queue only projects reachable from a substitution. Deduplication also stops cycles.
+fn add_included(mut e: bs.gradle_model.Env, build: str, path: str) {
+    if !bs.gradle_model.has(e.far, cat(build, "|", path)) {
+        bs.gradle_model.unique(mut e.global, cat("included build ", build, cat(" has no project ", path, "")))
+        return
+    }
+    let whole = far_path(build, path)
+    if bs.gradle_model.has(e.paths, whole) { return }
+    e.paths.push(whole)
+    e.dirs.push(bs.sys.join(build, bs.text.replace(bs.text.sub(path, 1, len(path)), ":", "/")))
+    e.files.push("")
+    e.home.push(build.clone())
+}
+
+fn far_path(build: str, path: str) -> str { cat(":", bs.text.replace(build, "/", ":"), path) }
+
+// A project of an included build sees the names of its own build.
+fn evaluate_far(mut e: bs.gradle_model.Env, i: u64, file: str) -> bs.gradle_model.Mod needs { bs.sys.Host } {
+    let build = e.home[i].clone()
+    let own = e.name.clone()
+    let mine: Vec<str> = []
+    let k: u64 = 0
+    while k < e.far.len() {
+        if e.far[k].starts_with(bs.text.cat2(build, "|")) { mine.push(bs.text.sub(e.far[k], len(build) + 1, len(e.far[k]))) }
+        k += 1
+    }
+    let paths = e.paths.clone()
+    let whole = paths[i].clone()
+    let names: Vec<str> = []
+    let set_file = bs.sys.join(build, "settings.gradle.kts")
+    if !bs.sys.exists(bs.sys.join(e.root, set_file)) { set_file = bs.sys.join(build, "settings.gradle") }
+    let sc = bs.gradle_syntax.parse(bs.gradle_model.read(mut e, set_file), set_file)
+    plain_calls(sc, "rootProject.name", 10, mut names)
+    e.name = if names.len() > 0 { names[0].clone() } else { bs.text.sub(build, last_slash(build), len(build)) }
+    e.paths = mine
+    let m = bs.gradle_model.new_module(bs.text.sub(whole, len(far_path(build, "")), len(whole)), e.dirs[i], file)
+    let top_file = build_file(mut e, build, "")
+    if len(top_file) > 0 {
+        let top_text = bs.gradle_model.read(mut e, top_file)
+        let id = bs.gradle_model.register(mut e, top_text, top_file)
+        let top = e.scripts[id].clone()
+        shared(top, true, mut m, mut e)
+    }
+    let sid = bs.gradle_model.register(mut e, bs.gradle_model.read(mut e, file), file)
+    let body = e.scripts[sid].clone()
+    bs.gradle_model.run_script(body, mut m, mut e)
+    bs.gradle_model.finish(mut m, mut e)
+    e.name = own
+    e.paths = paths
+    m.path = whole
+    k = 0
+    let lead = "\"kind\":\"project\",\"path\":"
+    while k < m.djson.len() {
+        if m.djson[k].starts_with(lead) {
+            let path = bs.json.unquote(bs.text.sub(m.djson[k], len(lead), len(m.djson[k])))
+            add_included(mut e, build, path)
+            m.djson[k] = bs.text.cat2(lead, bs.json.quote(far_path(build, path)))
+        }
+        k += 1
+    }
+    m
+}
+
+@overflow(wrap)
+fn last_slash(s: str) -> u64 {
+    let i = len(s)
+    while i > 0 && byte(s, i - 1) != 47 { i -= 1 }
+    i
+}
+
+// A dependency on a module that an included build replaces is one on its project.
+fn substitute(mut m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
+    let s: u64 = 0
+    while s < e.subs.len() {
+        let bar = bs.text.find(e.subs[s], 0, "|")
+        let last = bs.text.find(e.subs[s], bar + 1, "|")
+        let coord = bs.text.sub(e.subs[s], bar + 1, last)
+        let path = bs.text.sub(e.subs[s], last + 1, len(e.subs[s]))
+        let build = bs.text.sub(e.subs[s], 0, bar)
+        s += 1
+        let colon = bs.text.find(coord, 0, ":")
+        let second = bs.text.find(coord, colon + 1, ":")
+        let lead = cat(cat("\"kind\":\"module\",\"group\":", bs.json.quote(bs.text.sub(coord, 0, colon)), ",\"name\":"), bs.json.quote(bs.text.sub(coord, colon + 1, second)), ",")
+        let k: u64 = 0
+        while k < m.djson.len() {
+            if m.djson[k].starts_with(lead) { m.djson[k] = cat("\"kind\":\"project\",\"path\":", bs.json.quote(far_path(build, path)), "") }
+            k += 1
+        }
+    }
 }
 
 fn catalog(mut e: bs.gradle_model.Env, name: str, rel: str) needs { bs.sys.Host } {
@@ -70,7 +234,7 @@ fn catalogs(sc: bs.gradle_syntax.Script, block: u64, mut e: bs.gradle_model.Env,
         let name = h.clone()
         if bs.gradle_model.word(" create register maybeCreate ", h) {
             let v = bs.gradle_model.eval(sc, bs.gradle_model.arg(sc, st, 0), mut s, mut e)
-            name = v.s
+            name = v.s.clone()
         }
         let file = ""
         let plain = inner != 0 && len(name) > 0
@@ -80,7 +244,7 @@ fn catalogs(sc: bs.gradle_syntax.Script, block: u64, mut e: bs.gradle_model.Env,
             if bs.gradle_model.head(sc, s2) == "from" && from != 0 && sc.nodes[from].kind == 6 &&
                bs.gradle_model.word(" files file ", bs.gradle_model.tail(bs.gradle_model.path(sc, bs.gradle_model.child(sc, from, 0)))) {
                 let v = bs.gradle_model.eval(sc, bs.gradle_model.arg(sc, from, 0), mut s, mut e)
-                if bs.gradle_model.scalar(v) { file = bs.gradle_model.normalize(bs.sys.join(bs.sys.parent(sc.file), v.s), e.root) }
+                if bs.gradle_model.scalar(v) { file = bs.gradle_model.normalize(bs.sys.join(bs.sys.parent(sc.file).to_owned(), v.s), e.root) }
                 else { plain = false }
             } else { plain = false }
             s2 = sc.nodes[s2].next
@@ -91,7 +255,7 @@ fn catalogs(sc: bs.gradle_syntax.Script, block: u64, mut e: bs.gradle_model.Env,
     }
 }
 
-fn project_dir(sc: bs.gradle_syntax.Script, st: u64, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) -> bool {
+fn project_dir(sc: bs.gradle_syntax.Script, st: u64, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) -> bool needs { bs.sys.Host } {
     let target = bs.gradle_model.child(sc, st, 0)
     if sc.nodes[st].kind != 10 || sc.nodes[target].kind != 5 { return false }
     let owner = bs.gradle_model.child(sc, target, 0)
@@ -106,7 +270,7 @@ fn project_dir(sc: bs.gradle_syntax.Script, st: u64, mut e: bs.gradle_model.Env,
     if what == "buildFileName" {
         let v = bs.gradle_model.eval(sc, value, mut s, mut e)
         if !bs.gradle_model.scalar(v) { return false }
-        e.files[i] = v.s
+        e.files[i] = v.s.clone()
         return true
     }
     if what != "projectDir" || sc.nodes[value].kind != 6 { return false }
@@ -126,16 +290,69 @@ fn project_dir(sc: bs.gradle_syntax.Script, st: u64, mut e: bs.gradle_model.Env,
 }
 
 fn harmless_settings_plugin(id: str) -> bool {
-    id.starts_with("org.gradle.toolchains.") || id.starts_with("com.gradle.") || id.ends_with(".ben-manes.versions") || id == "org.gradle.toolchains.foojay-resolver-convention"
+    id.starts_with("org.gradle.toolchains.") || id.starts_with("com.gradle.") || id == "org.gradle.toolchains.foojay-resolver" ||
+        id == "com.autonomousapps.build-health" || id == "org.jetbrains.kotlinx.kover.aggregation" || id.ends_with(".ben-manes.versions") || id == "org.gradle.toolchains.foojay-resolver-convention"
 }
 
-fn settings(sc: bs.gradle_syntax.Script, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) needs { bs.sys.Host } {
-    let st = sc.nodes[1].first
+fn strings(sc: bs.gradle_syntax.Script, n: u64, mut out: Vec<str>) {
+    if n == 0 { return }
+    if sc.nodes[n].kind == 2 { out.push(bs.gradle_syntax.text(sc, n)) }
+    let c = sc.nodes[n].first
+    while c != 0 {
+        strings(sc, c, mut out)
+        c = sc.nodes[c].next
+    }
+}
+
+// includeBuild("x") { dependencySubstitution { substitute(module("g:a")).using(project(":p")) } }
+fn substitutions(sc: bs.gradle_syntax.Script, block: u64, build: str, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) needs { bs.sys.Host } {
+    let st = if block != 0 { sc.nodes[block].first } else { 0 }
+    while st != 0 {
+        if sc.nodes[st].kind == 16 {
+            let t = bs.gradle_model.truth_of(bs.gradle_model.eval(sc, bs.gradle_model.child(sc, st, 0), mut s, mut e))
+            if t < 0 { global(mut e, sc, st, cat("settings script condition cannot be evaluated: `", bs.gradle_syntax.snippet(sc, bs.gradle_model.child(sc, st, 0)), "`")) }
+            else { substitutions(sc, bs.gradle_model.child(sc, st, if t == 1 { 1 } else { 2 }), build, mut e, mut s) }
+        } else if bs.gradle_model.head(sc, st) == "dependencySubstitution" { substitutions(sc, bs.gradle_model.body(sc, st), build, mut e, mut s) }
+        else if bs.gradle_model.leftmost(sc, st) == "substitute" {
+            let found: Vec<str> = []
+            strings(sc, st, mut found)
+            if found.len() == 2 { e.subs.push(cat(cat(build, "|", found[0]), "|", found[1])) }
+            else { global(mut e, sc, st, cat("dependency substitution is not understood: `", bs.gradle_syntax.snippet(sc, st), "`")) }
+        }
+        st = sc.nodes[st].next
+    }
+}
+
+fn included(sc: bs.gradle_syntax.Script, st: u64, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) needs { bs.sys.Host } {
+    let v = bs.gradle_model.eval(sc, bs.gradle_model.arg(sc, st, 0), mut s, mut e)
+    if !bs.gradle_model.scalar(v) { global(mut e, sc, st, "included build is chosen by code"); return }
+    let dir = bs.gradle_model.normalize(bs.sys.join(e.root, v.s), e.root)
+    bs.gradle_model.unique(mut e.builds, dir)
+    substitutions(sc, bs.gradle_model.body(sc, st), dir, mut e, mut s)
+}
+
+fn settings(sc: bs.gradle_syntax.Script, block: u64, mut e: bs.gradle_model.Env, mut s: bs.gradle_model.Mod) needs { bs.sys.Host } {
+    let st = if block != 0 { sc.nodes[block].first } else { 0 }
     while st != 0 {
         let k = sc.nodes[st].kind
         let h = if k == 6 || k == 10 { bs.gradle_model.head(sc, st) } else { "" }
         let inner = bs.gradle_model.body(sc, st)
-        if k == 13 {
+        if k == 16 {
+            let t = bs.gradle_model.truth_of(bs.gradle_model.eval(sc, bs.gradle_model.child(sc, st, 0), mut s, mut e))
+            if t < 0 { global(mut e, sc, st, cat("settings script condition cannot be evaluated: `", bs.gradle_syntax.snippet(sc, bs.gradle_model.child(sc, st, 0)), "`")) }
+            else { settings(sc, bs.gradle_model.child(sc, st, if t == 1 { 1 } else { 2 }), mut e, mut s) }
+        } else if k == 17 || k == 18 || k == 26 {
+        } else if k == 23 || (k == 6 && bs.gradle_model.word(" forEach each ", bs.gradle_model.tail(h))) {
+            let plan = bs.gradle_model.loop_plan(sc, st, mut s, mut e)
+            if plan.block == 0 { global(mut e, sc, st, cat("settings script is not declarative: `", bs.gradle_syntax.snippet(sc, st), "`")) }
+            let i: u64 = 0
+            while plan.block != 0 && i < plan.items.len() {
+                let mark = bs.gradle_model.bind(mut s, plan.var, plan.items[i])
+                settings(sc, plan.block, mut e, mut s)
+                bs.gradle_model.unbind(mut s, mark)
+                i += 1
+            }
+        } else if k == 13 {
             let t = bs.gradle_syntax.text(sc, st)
             if !t.starts_with("fun ") && !t.starts_with("def ") { global(mut e, sc, st, cat("settings script runs code: `", bs.gradle_syntax.snippet(sc, st), "`")) }
         } else if k == 11 {
@@ -144,11 +361,7 @@ fn settings(sc: bs.gradle_syntax.Script, mut e: bs.gradle_model.Env, mut s: bs.g
         } else if h == "pluginManagement" && inner != 0 {
             let s2 = sc.nodes[inner].first
             while s2 != 0 {
-                if bs.gradle_model.head(sc, s2) == "includeBuild" {
-                    let v = bs.gradle_model.eval(sc, bs.gradle_model.arg(sc, s2, 0), mut s, mut e)
-                    if bs.gradle_model.scalar(v) { bs.gradle_model.unique(mut e.builds, bs.gradle_model.normalize(bs.sys.join(e.root, v.s), e.root)) }
-                    else { global(mut e, sc, s2, "included build is chosen by code") }
-                }
+                if bs.gradle_model.head(sc, s2) == "includeBuild" { included(sc, s2, mut e, mut s) }
                 s2 = sc.nodes[s2].next
             }
         } else if h == "dependencyResolutionManagement" && inner != 0 {
@@ -162,7 +375,7 @@ fn settings(sc: bs.gradle_syntax.Script, mut e: bs.gradle_model.Env, mut s: bs.g
             while s2 != 0 {
                 let id = first_text(sc, s2)
                 if len(id) == 0 { id = bs.gradle_model.leftmost(sc, s2) }
-                if !harmless_settings_plugin(id) { global(mut e, sc, s2, cat("settings plugin '", id, "' is not understood by the native reader")) }
+                if !harmless_settings_plugin(id) { global(mut e, sc, s2, cat("settings plugin '", id, "' is not supported: Bloodroid has no native build for it")) }
                 s2 = sc.nodes[s2].next
             }
         } else if h == "include" && k == 6 {
@@ -176,17 +389,14 @@ fn settings(sc: bs.gradle_syntax.Script, mut e: bs.gradle_model.Env, mut s: bs.g
                 } else { global(mut e, sc, st, cat("included projects are computed: `", bs.gradle_syntax.snippet(sc, st), "`")) }
                 c = sc.nodes[c].next
             }
-        } else if h == "includeBuild" && k == 6 {
-            let v = bs.gradle_model.eval(sc, bs.gradle_model.arg(sc, st, 0), mut s, mut e)
-            if bs.gradle_model.scalar(v) { bs.gradle_model.unique(mut e.builds, bs.gradle_model.normalize(bs.sys.join(e.root, v.s), e.root)) }
-            else { global(mut e, sc, st, "included build is chosen by code") }
-        } else if h == "rootProject.name" && k == 10 {
+        } else if h == "includeBuild" && k == 6 { included(sc, st, mut e, mut s) }
+        else if h == "rootProject.name" && k == 10 {
             let v = bs.gradle_model.eval(sc, bs.gradle_model.child(sc, st, 1), mut s, mut e)
-            if bs.gradle_model.scalar(v) { e.name = v.s }
+            if bs.gradle_model.scalar(v) { e.name = v.s.clone() }
         } else if h == "enableFeaturePreview" {
             if first_text(sc, st) == "TYPESAFE_PROJECT_ACCESSORS" { e.accessors = true }
         } else if project_dir(sc, st, mut e, mut s) {
-        } else if !bs.gradle_model.word(" check require develocity gradleEnterprise buildCache toolchainManagement buildscript pluginManagement dependencyResolutionManagement ", h) {
+        } else if !bs.gradle_model.word(" check require develocity gradleEnterprise buildCache toolchainManagement buildscript pluginManagement dependencyResolutionManagement println logger apply ", bs.gradle_model.lead(if len(h) > 0 { h } else { bs.gradle_model.leftmost(sc, st) })) {
             global(mut e, sc, st, cat("settings script is not declarative: `", bs.gradle_syntax.snippet(sc, st), "`"))
         }
         st = sc.nodes[st].next
@@ -263,9 +473,10 @@ fn declared_ids(mut e: bs.gradle_model.Env, text: str, from: str) {
     }
 }
 
-// Build logic is hashed, never read as a model: any change invalidates the cache.
+// Every file of the build logic is an input of the model. Its Kotlin and
+// Groovy sources are read for the plugins and functions they declare.
 @overflow(wrap)
-fn build_logic(mut e: bs.gradle_model.Env, dir: str, from: str, depth: i32, mut budget: Vec<u64>) needs { bs.sys.Host } {
+fn build_logic(mut e: bs.gradle_model.Env, dir: str, from: str, depth: i32, mut budget: Vec<u64>, mut ids: Vec<str>, mut classes: Vec<str>) needs { bs.sys.Host } {
     let full = bs.sys.join(e.root, dir)
     if depth > 10 || bs.sys.is_link(full) || !bs.sys.is_dir(full) { return }
     e.inputs.push(bs.text.cat2(dir, "/"))
@@ -280,7 +491,7 @@ fn build_logic(mut e: bs.gradle_model.Env, dir: str, from: str, depth: i32, mut 
         i += 1
         if bs.sys.is_link(path) { continue }
         if bs.sys.is_dir(path) {
-            if !skipped(name) { build_logic(mut e, rel, from, depth + 1, mut budget) }
+            if !skipped(name) { build_logic(mut e, rel, from, depth + 1, mut budget, mut ids, mut classes) }
             continue
         }
         if budget[0] == 0 { continue }
@@ -293,9 +504,32 @@ fn build_logic(mut e: bs.gradle_model.Env, dir: str, from: str, depth: i32, mut 
                     e.conv.push(bs.text.sub(name, 0, end))
                     e.conv_from.push(from.clone())
                 }
-            } else { declared_ids(mut e, text, from) }
-        }
+                bs.gradle_logic.source(mut e, rel, text)
+            } else {
+                declared_ids(mut e, text, from)
+                bs.gradle_logic.declared(mut e, rel, text, mut ids, mut classes)
+            }
+        } else if rel.contains("/src/main/") && (name.ends_with(".kt") || name.ends_with(".kts") || name.ends_with(".groovy")) {
+            bs.gradle_logic.source(mut e, rel, text)
+        } else if rel.contains("/META-INF/gradle-plugins/") { bs.gradle_logic.descriptor(rel, text, mut ids, mut classes) }
     }
+}
+
+// An included build is build logic when it builds Gradle plugins. Others,
+// such as a library that replaces a published module, are projects to build.
+fn logic_build(mut e: bs.gradle_model.Env, dir: str) -> bool needs { bs.sys.Host } {
+    if dir == "buildSrc" { return true }
+    let names = bs.sys.list(bs.sys.join(e.root, dir))
+    names.push("")
+    let i: u64 = 0
+    while i < names.len() {
+        let sub = if len(names[i]) > 0 { bs.sys.join(dir, names[i]) } else { dir }
+        let t = bs.sys.read(bs.sys.join(bs.sys.join(e.root, sub), "build.gradle.kts"), 262144)
+        if len(t) == 0 { t = bs.sys.read(bs.sys.join(bs.sys.join(e.root, sub), "build.gradle"), 262144) }
+        if t.contains("kotlin-dsl") || t.contains("gradlePlugin") || t.contains("java-gradle-plugin") || t.contains("groovy-gradle-plugin") { return true }
+        i += 1
+    }
+    false
 }
 
 fn build_file(mut e: bs.gradle_model.Env, dir: str, custom: str) -> str needs { bs.sys.Host } {
@@ -326,12 +560,18 @@ fn shared(sc: bs.gradle_syntax.Script, all: bool, mut m: bs.gradle_model.Mod, mu
     }
 }
 
-pub fn load(root: str) -> Project needs { bs.sys.Host } {
+// `live` reads signing settings: see gradle_model.Env.
+pub fn load(root: str, live: bool) -> Project needs { bs.sys.Host } {
     let e = bs.gradle_model.Env { root: root.clone(), pk: [], pv: [], xk: [], xv: [], cats: [],
         paths: [], dirs: [], files: [], accessors: false, builds: [], conv: [],
-        conv_from: [], inputs: [], texts: [], global: [], name: "" }
+        conv_from: [], inputs: [], texts: [], global: [], name: "", scripts: [],
+        fnn: [], fns: [], fnd: [], fno: [], obn: [], obs: [], obd: [],
+        gvn: [], gvs: [], gvd: [], plid: [], pls: [], pld: [],
+        exts: [], subs: [], home: [], far: [], shs: [], shn: [], shk: [], she: [], tpk: [], tps: [], live: live }
     let mods: Vec<bs.gradle_model.Mod> = []
+    let rows: Vec<Row> = []
     properties(mut e)
+    if live { user_properties(mut e) }
     bs.gradle_model.read(mut e, "gradle/wrapper/gradle-wrapper.properties")
     catalog(mut e, "libs", "gradle/libs.versions.toml")
     let groovy = bs.gradle_model.read(mut e, "settings.gradle")
@@ -339,58 +579,272 @@ pub fn load(root: str) -> Project needs { bs.sys.Host } {
     let scratch = bs.gradle_model.new_module(":settings", "", "")
     if len(groovy) > 0 {
         let sc = bs.gradle_syntax.parse(groovy, "settings.gradle")
-        settings(sc, mut e, mut scratch)
+        settings(sc, 1, mut e, mut scratch)
     } else if len(kotlin) > 0 {
         let sc = bs.gradle_syntax.parse(kotlin, "settings.gradle.kts")
-        settings(sc, mut e, mut scratch)
+        settings(sc, 1, mut e, mut scratch)
     }
     let budget: Vec<u64> = []
+    let ids: Vec<str> = []
+    let classes: Vec<str> = []
     budget.push(4000)
     if bs.sys.is_dir(bs.sys.join(root, "buildSrc")) { bs.gradle_model.unique(mut e.builds, "buildSrc") }
     let b: u64 = 0
     while b < e.builds.len() {
         let dir = e.builds[b]
-        if len(dir) > 0 { build_logic(mut e, dir, dir, 0, mut budget) }
+        if len(dir) > 0 && logic_build(mut e, dir) { build_logic(mut e, dir, dir, 0, mut budget, mut ids, mut classes) }
         b += 1
     }
+    bs.gradle_logic.link(mut e, ids, classes)
+    adopt(mut e)
     if budget[0] == 0 { bs.gradle_model.unique(mut e.global, "build logic has more than 4000 files") }
 
     // The root project comes first: its `ext` values and shared blocks reach every project.
     let root_file = build_file(mut e, "", "")
     let root_text = if len(root_file) > 0 { bs.gradle_model.read(mut e, root_file) } else { "" }
-    let root_script = bs.gradle_syntax.parse(root_text, root_file)
+    let root_id = bs.gradle_model.register(mut e, root_text, root_file)
+    let root_script = e.scripts[root_id].clone()
     let top = bs.gradle_model.new_module(":", "", root_file)
     shared(root_script, true, mut top, mut e)
-    bs.gradle_model.run(root_script, 1, 0, "", mut top, mut e)
-    bs.gradle_model.finish(mut top)
+    bs.gradle_model.run_script(root_script, mut top, mut e)
+    bs.gradle_model.finish(mut top, mut e)
     let w: u64 = 0
     while w < top.wide.len() {
         if e.global.len() < 8 { bs.gradle_model.unique(mut e.global, top.wide[w]) }
         w += 1
     }
+    rows.push(row(top, e))
     mods.push(top)
+    // The reader never frees memory, so a large build is evaluated a few
+    // projects at a time in short-lived copies of this process. Each copy sends
+    // back only what is kept, and a project that stops the reader costs one row.
+    let apart = e.paths.len() > 24 && bs.sys.env("BS_MODEL_INLINE") != "1"
     let i: u64 = 0
     while i < e.paths.len() {
-        let dir = e.dirs[i]
-        let file = build_file(mut e, dir, e.files[i])
-        if len(file) > 0 {
-            let text = bs.gradle_model.read(mut e, file)
-            let m = bs.gradle_model.new_module(e.paths[i], dir, file)
-            shared(root_script, true, mut m, mut e)
-            let sc = bs.gradle_syntax.parse(text, file)
-            bs.gradle_model.run(sc, 1, 0, "", mut m, mut e)
-            bs.gradle_model.finish(mut m)
-            mods.push(m)
+        if apart {
+            // Four at a time keeps a copy's garbage near 3 MB at little cost in forks.
+            let step: u64 = 4
+            let end = if i + step < e.paths.len() { i + step } else { e.paths.len() }
+            if !batch(mut e, root_script, i, end, mut rows) {
+                let j = i
+                while j < end {
+                    if !batch(mut e, root_script, j, j + 1, mut rows) { rows.push(stopped(mut e, j)) }
+                    j += 1
+                }
+            }
+            i = end
+        } else {
+            let file = build_file(mut e, e.dirs[i], e.files[i])
+            if len(file) > 0 {
+                let m = evaluate(mut e, root_script, i, file)
+                rows.push(row(m, e))
+                mods.push(m)
+            }
+            i += 1
         }
+    }
+    Project { env: e, mods: mods, rows: rows }
+}
+
+fn evaluate(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, i: u64, file: str) -> bs.gradle_model.Mod needs { bs.sys.Host } {
+    if len(e.home[i]) > 0 {
+        let own = evaluate_far(mut e, i, file)
+        substitute(mut own, e)
+        return own
+    }
+    let text = bs.gradle_model.read(mut e, file)
+    let m = bs.gradle_model.new_module(e.paths[i], e.dirs[i], file)
+    shared(root_script, true, mut m, mut e)
+    bs.gradle_model.replay(mut m, mut e)
+    let sid = bs.gradle_model.register(mut e, text, file)
+    let sc = e.scripts[sid].clone()
+    bs.gradle_model.run_script(sc, mut m, mut e)
+    bs.gradle_model.finish(mut m, mut e)
+    substitute(mut m, e)
+    m
+}
+
+fn row(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> Row {
+    let own: Vec<str> = []
+    // A root project that builds nothing keeps its own task logic to itself.
+    let quiet = m.path == ":" && !bs.gradle_model.is_android(m) && !bs.gradle_model.has(m.plugins, "java")
+    let i: u64 = 0
+    while !quiet && i < m.reasons.len() {
+        bs.gradle_model.unique(mut own, m.reasons[i])
         i += 1
     }
-    Project { env: e, mods: mods }
+    Row { path: m.path.clone(), own: own, json: render(m, e) }
+}
+
+// A project whose evaluation ended the reader. It is reported, never guessed.
+fn stopped(mut e: bs.gradle_model.Env, i: u64) -> Row needs { bs.sys.Host } {
+    let file = build_file(mut e, e.dirs[i], e.files[i])
+    let m = bs.gradle_model.new_module(e.paths[i], e.dirs[i], file)
+    let own: Vec<str> = []
+    own.push("its build file could not be evaluated: the reader stopped while running it")
+    Row { path: m.path, own: own, json: render(m, e) }
+}
+
+fn field(mut out: str, s: str) {
+    out.push(bs.text.int(len(s).to_i32()))
+    out.push(":")
+    out.push(s)
+}
+
+// The next length-prefixed field, or pos[0] past the end when the data is cut short.
+@overflow(wrap)
+fn take(data: str, mut pos: Vec<u64>) -> str {
+    let i = pos[0]
+    let n: u64 = 0
+    let digits: u64 = 0
+    while i < len(data) && byte(data, i) >= 48 && byte(data, i) <= 57 && digits < 9 {
+        n = n * 10 + (byte(data, i) - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= len(data) || byte(data, i) != 58 || i + 1 + n > len(data) {
+        pos[0] = len(data) + 1
+        return ""
+    }
+    pos[0] = i + 1 + n
+    bs.text.sub(data, i + 1, i + 1 + n)
+}
+
+@overflow(wrap)
+fn count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < len(s) && i < 9 && byte(s, i) >= 48 && byte(s, i) <= 57 {
+        n = n * 10 + (byte(s, i) - 48).to_u64()
+        i += 1
+    }
+    n
+}
+
+// A copy of this process. `pid` is 0 inside the copy, which writes to `fd`; the
+// original reads from `fd`. Both are -1 when no copy could be made.
+@derive(Copy)
+struct Branch { pid: i32, fd: i32 }
+
+fn branch() -> Branch needs { bs.sys.Host } {
+    let ends: [i32; 2] = [-1, -1]
+    if bs.sys.C.pipe(mut ends) != 0 { return Branch { pid: -1, fd: -1 } }
+    let pid = bs.sys.C.fork()
+    if pid != 0 { let _ = bs.sys.close(ends[1]) }
+    if pid < 0 {
+        let _ = bs.sys.close(ends[0])
+        return Branch { pid: -1, fd: -1 }
+    }
+    if pid == 0 {
+        let _ = bs.sys.close(ends[0])
+        return Branch { pid: 0, fd: ends[1] }
+    }
+    Branch { pid, fd: ends[0] }
+}
+
+fn reap(pid: i32) -> i32 needs { bs.sys.Host } {
+    let status: i32 = 0
+    if pid > 1 { let _ = bs.sys.C.waitpid(pid, mut status, 0) }
+    status
+}
+
+// Evaluates projects [from, to) in a copy of this process. False when the copy
+// did not finish; nothing of it is kept then.
+@overflow(wrap)
+fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from: u64, to: u64, mut rows: Vec<Row>) -> bool needs { bs.sys.Host } {
+    let inputs = e.inputs.len()
+    let global = e.global.len()
+    let cached = e.xk.len()
+    let scheduled = e.paths.len()
+    let b = branch()
+    if b.pid < 0 { return false }
+    if b.pid == 0 {
+        let out = ""
+        let i = from
+        while i < to {
+            let file = build_file(mut e, e.dirs[i], e.files[i])
+            if len(file) > 0 {
+                // Tests name a project here to stand in for one that stops the reader.
+                if bs.sys.env("BS_MODEL_FAULT") == e.paths[i] { bs.sys.C.exit(9) }
+                let m = evaluate(mut e, root_script, i, file)
+                let r = row(m, e)
+                field(mut out, "m")
+                field(mut out, r.path)
+                field(mut out, r.json)
+                field(mut out, bs.text.int(r.own.len().to_i32()))
+                let k: u64 = 0
+                while k < r.own.len() { field(mut out, r.own[k]); k += 1 }
+            }
+            i += 1
+        }
+        // An included project can depend on another project of its own build.
+        // The parent owns the work queue. Send it the new paths after evaluation.
+        i = scheduled
+        while i < e.paths.len() {
+            field(mut out, "p")
+            field(mut out, e.home[i])
+            field(mut out, bs.text.sub(e.paths[i], len(far_path(e.home[i], "")), len(e.paths[i])))
+            i += 1
+        }
+        i = inputs
+        while i < e.inputs.len() { field(mut out, "i"); field(mut out, e.inputs[i]); i += 1 }
+        i = global
+        while i < e.global.len() { field(mut out, "g"); field(mut out, e.global[i]); i += 1 }
+        i = cached
+        while i < e.xk.len() { field(mut out, "x"); field(mut out, e.xk[i]); field(mut out, e.xv[i]); i += 1 }
+        field(mut out, "e")
+        let ok = bs.sys.write_fd(b.fd, out)
+        bs.sys.C.exit(if ok { 0 } else { 1 })
+    }
+    let data = bs.sys.read_fd(b.fd, 33554432)
+    let _ = bs.sys.close(b.fd)
+    let status = reap(b.pid)
+    let pos: Vec<u64> = []
+    pos.push(0)
+    let got: Vec<Row> = []
+    let builds: Vec<str> = []
+    let paths: Vec<str> = []
+    let ins: Vec<str> = []
+    let globals: Vec<str> = []
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let done = false
+    while !done && pos[0] < len(data) {
+        let tag = take(data, mut pos)
+        if tag == "m" {
+            let path = take(data, mut pos)
+            let json = take(data, mut pos)
+            let n = count(take(data, mut pos))
+            let own: Vec<str> = []
+            while n > 0 && pos[0] <= len(data) { own.push(take(data, mut pos)); n -= 1 }
+            got.push(Row { path: path, own: own, json: json })
+        } else if tag == "p" { builds.push(take(data, mut pos)); paths.push(take(data, mut pos)) }
+        else if tag == "i" { ins.push(take(data, mut pos)) }
+        else if tag == "g" { globals.push(take(data, mut pos)) }
+        else if tag == "x" { keys.push(take(data, mut pos)); values.push(take(data, mut pos)) }
+        else if tag == "e" { done = true }
+        else { pos[0] = len(data) + 1 }
+    }
+    if !done || status != 0 || pos[0] != len(data) { return false }
+    let i: u64 = 0
+    for k in 0..builds.len() { add_included(mut e, builds[k], paths[k]) }
+    while i < got.len() { rows.push(Row { path: got[i].path.clone(), own: got[i].own.clone(), json: got[i].json.clone() }); i += 1 }
+    i = 0
+    while i < ins.len() { bs.gradle_model.noted(mut e, ins[i]); i += 1 }
+    i = 0
+    while i < globals.len() { bs.gradle_model.unique(mut e.global, globals[i]); i += 1 }
+    i = 0
+    while i < keys.len() {
+        if bs.gradle_model.index(e.xk, keys[i]) == e.xk.len() { e.xk.push(keys[i].clone()); e.xv.push(values[i].clone()) }
+        i += 1
+    }
+    true
 }
 
 // The bytes that decide whether a cached model is still valid.
 pub fn fingerprint(root: str, inputs: Vec<str>) -> str needs { bs.sys.Host } {
     let out = ""
-    out.push("bloodroid-project-model-2\n")
+    out.push("bloodroid-project-model-4\n")
     let i: u64 = 0
     while i < inputs.len() {
         let rel = inputs[i]
@@ -406,6 +860,7 @@ pub fn fingerprint(root: str, inputs: Vec<str>) -> str needs { bs.sys.Host } {
         out.push(data)
         i += 1
     }
+    out.push("variant-packaging-2\n")
     bs.artifact_digest.hash(out)
 }
 
@@ -434,6 +889,31 @@ fn number(mut out: str, m: bs.gradle_model.Mod, label: str, key: str) {
     if i == m.keys.len() { out.push("null") }
     else if digits(m.vals[i]) { out.push(m.vals[i]) }
     else { out.push(bs.json.quote(m.vals[i])) }
+}
+
+// One list of packaging rules, written only when the build sets it.
+fn rules(mut out: str, m: bs.gradle_model.Mod, name: str, key: str) {
+    let list = bs.gradle_model.get(m.keys, m.vals, key)
+    if len(list) == 0 { return }
+    out.push(cat(",\"", name, "\":["))
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < len(list) {
+        let end = bs.text.find(list, at, "\n")
+        if end > at {
+            if count > 0 { out.push(",") }
+            out.push(bs.json.quote(bs.text.sub(list, at, end)))
+            count += 1
+        }
+        at = end + 1
+    }
+    out.push("]")
+}
+
+// A setting that is only written when the build sets it.
+fn option(mut out: str, m: bs.gradle_model.Mod, name: str, key: str) {
+    let value = bs.gradle_model.get(m.keys, m.vals, key)
+    if len(value) > 0 { out.push(cat(if len(out) > 0 { "," } else { "" }, bs.json.quote(name), bs.text.cat2(":", bs.json.quote(value)))) }
 }
 
 fn flag(mut out: str, m: bs.gradle_model.Mod, label: str, key: str, default: bool) {
@@ -550,6 +1030,9 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
     out.push("{")
     item(mut out, m, "namespace", "namespace")
     out.push(",")
+    let agp = bs.gradle_model.agp_version(e)
+    text(mut out, "agp", agp, len(agp) > 0)
+    out.push(",")
     let sdk = bs.gradle_model.index(m.keys, "compileSdk")
     let level = if sdk < m.keys.len() { m.vals[sdk].clone() } else { "" }
     if level.starts_with("android-") { level = bs.text.sub(level, 8, len(level)) }
@@ -574,9 +1057,12 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
     while i < m.types.len() { bs.gradle_model.unique(mut types, m.types[i]); i += 1 }
     bs.gradle_model.sort(mut types)
     i = 0
+    let shown: i32 = 0
     while i < types.len() {
         let p = cat("bt.", types[i], ".")
-        if i > 0 { out.push(",") }
+        if bs.gradle_model.get(m.keys, m.vals, bs.text.cat2(p, "absent")) == "true" { i += 1; continue }
+        if shown > 0 { out.push(",") }
+        shown += 1
         out.push("{")
         text(mut out, "name", types[i], true)
         out.push(",")
@@ -650,7 +1136,17 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
         flag(mut out, m, features[i], bs.text.cat2("bf.", features[i]), false)
         i += 1
     }
-    out.push("},\"compileOptions\":{")
+    out.push("}")
+    rules(mut out, m, "excludes", "pk.res.excludes")
+    rules(mut out, m, "pickFirsts", "pk.res.pickFirsts")
+    rules(mut out, m, "merges", "pk.res.merges")
+    rules(mut out, m, "jniExcludes", "pk.jni.excludes")
+    rules(mut out, m, "jniPickFirsts", "pk.jni.pickFirsts")
+    if len(bs.gradle_model.get(m.keys, m.vals, "pk.jni.legacy")) > 0 {
+        out.push(",")
+        flag(mut out, m, "jniLegacyPackaging", "pk.jni.legacy", false)
+    }
+    out.push(",\"compileOptions\":{")
     item(mut out, m, "sourceCompatibility", "co.sourceCompatibility")
     out.push(",")
     item(mut out, m, "targetCompatibility", "co.targetCompatibility")
@@ -658,7 +1154,159 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
     flag(mut out, m, "coreLibraryDesugaringEnabled", "co.desugar", false)
     out.push("},\"sourceSets\":")
     source_sets(mut out, m, e)
+    out.push(",\"options\":")
+    option_rows(mut out, m)
+    // Native code, packaging and tests. Left out when a project sets none of it.
+    i = 0
+    while i < m.nkey.len() {
+        out.push(if i == 0 { ",\"settings\":[{" } else { ",{" })
+        text(mut out, "scope", m.nscope[i], true)
+        out.push(",")
+        text(mut out, "key", m.nkey[i], true)
+        out.push(",")
+        text(mut out, "value", m.nval[i], true)
     out.push("}")
+        i += 1
+    }
+    if m.nkey.len() > 0 { out.push("]") }
+    out.push("}")
+}
+
+// Settings a release build needs, in the order the build files give them. "="
+// starts a list again, "+" adds to it and "?" marks one that could not be read.
+pub fn option_rows(mut out: str, m: bs.gradle_model.Mod) {
+    out.push("[")
+    let i: u64 = 0
+    while i < m.oscope.len() {
+        if i > 0 { out.push(",") }
+        out.push("{")
+        text(mut out, "scope", m.oscope[i], true)
+        out.push(",")
+        text(mut out, "name", m.oname[i], true)
+        out.push(",")
+        text(mut out, "op", m.oop[i], true)
+        if len(m.okey[i]) > 0 { out.push(","); text(mut out, "key", m.okey[i], true) }
+        out.push(",")
+        text(mut out, "value", m.ovalue[i], true)
+        out.push("}")
+        i += 1
+    }
+    out.push("]")
+}
+
+// What the build logic of the project adds to the sources: tasks that write
+// them, constants, and Kotlin compiler plugins.
+fn made(mut out: str, m: bs.gradle_model.Mod) {
+    let i: u64 = 0
+    while i < m.made_to.len() && i < 32 {
+        let id = cat("made.", bs.text.int(i.to_i32()), ".")
+        out.push(if i == 0 { ",\"generated\":[{" } else { ",{" })
+        text(mut out, "into", m.made_to[i], true)
+        out.push(",")
+        item(mut out, m, "task", bs.text.cat2(id, "type"))
+        out.push(",")
+        item(mut out, m, "file", bs.text.cat2(id, "file"))
+        out.push(",")
+        item(mut out, m, "output", bs.text.cat2(id, "out"))
+        let libs = bs.gradle_model.index(m.keys, bs.text.cat2(id, "libs"))
+        if libs < m.keys.len() { out.push(bs.text.cat2(",\"libraries\":", m.vals[libs])) }
+        out.push(",\"properties\":{")
+        let k: u64 = 0
+        let first = true
+        let lead = bs.text.cat2(id, "p.")
+        while k < m.keys.len() {
+            if m.keys[k].starts_with(lead) {
+                out.push(cat(if first { "" } else { "," }, bs.json.quote(bs.text.sub(m.keys[k], lead.len(), len(m.keys[k]))), bs.text.cat2(":", m.vals[k])))
+                first = false
+            }
+            k += 1
+        }
+        out.push("}}")
+        i += 1
+    }
+    if i > 0 { out.push("]") }
+    let plugins = ""
+    let fields = ""
+    i = 0
+    while i < m.keys.len() {
+        if m.keys[i].starts_with("kp.") {
+            plugins.push(cat(if len(plugins) > 0 { ",{\"" } else { "{\"" }, m.vals[i], cat("\":", bs.json.quote(bs.text.sub(m.keys[i], 3, len(m.keys[i]))), "}")))
+        }
+        if m.keys[i].starts_with("gb.f.") {
+            let bar = bs.text.find(m.vals[i], 0, "|")
+            let v = bs.gradle_model.unpack(bs.text.sub(m.vals[i], bar + 1, len(m.vals[i])))
+            fields.push(cat(if len(fields) > 0 { ",{\"type\":" } else { "{\"type\":" }, bs.json.quote(bs.text.sub(m.vals[i], 0, bar)),
+                cat(",\"name\":", bs.json.quote(bs.text.sub(m.keys[i], 5, len(m.keys[i]))), cat(",\"value\":", bs.json.quote(v.s), "}"))))
+        }
+        i += 1
+    }
+    if len(plugins) > 0 { out.push(cat(",\"compilerPlugins\":[", plugins, "]")) }
+    if len(fields) > 0 {
+        out.push(",\"constants\":{")
+        item(mut out, m, "package", "gb.packageName")
+        out.push(",")
+        item(mut out, m, "class", "gb.className")
+        out.push(cat(",\"fields\":[", fields, "]}"))
+    }
+}
+
+// The source sets that one target of a multiplatform module compiles, the
+// common one first, and the settings of its Compose resources.
+fn multiplatform(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
+    let android = bs.gradle_model.targets_android(m)
+    let groups = bs.gradle_model.get(m.keys, m.vals, if android { "kmp.groups" } else { "kmp.jgroups" })
+    out.push(cat(",\"multiplatform\":{\"target\":", if android { "\"android\"" } else { "\"jvm\"" }, ",\"sourceSets\":[\"commonMain\""))
+    let from: u64 = 0
+    while from < len(groups) {
+        let to = bs.text.find(groups, from, " ")
+        out.push(cat(",", bs.json.quote(bs.text.cat2(bs.text.sub(groups, from, to), "Main")), ""))
+        from = to + 1
+    }
+    out.push(if android { ",\"androidMain\"]" } else { ",\"jvmMain\"]" })
+    if bs.gradle_model.has(m.plugins, "org.jetbrains.compose") {
+        let space = bs.gradle_model.get(m.keys, m.vals, "cr.packageOfResClass")
+        if len(space) == 0 { space = resource_package(m, e) }
+        let class = bs.gradle_model.get(m.keys, m.vals, "cr.nameOfResClass")
+        out.push(cat(",\"resources\":{\"package\":", bs.json.quote(space), cat(",\"class\":", bs.json.quote(if len(class) > 0 { class } else { "Res" }), ",")))
+        flag(mut out, m, "public", "cr.publicResClass", false)
+        out.push(",")
+        item(mut out, m, "generate", "cr.generateResClass")
+        out.push("}")
+    }
+    out.push("}")
+}
+
+// The package the Compose plugin picks: group and project name.
+fn resource_package(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
+    let at = last_colon(m.path)
+    let whole = cat(group_of(m, e), ".", bs.text.sub(m.path, at, len(m.path)))
+    let out = ""
+    let i: u64 = 0
+    while i < len(whole) {
+        let c = byte(whole, i)
+        let letter = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46
+        if !letter { bs.text.put(mut out, 95) } else if c >= 65 && c <= 90 { bs.text.put(mut out, (c + 32)) } else { bs.text.put(mut out, c) }
+        i += 1
+    }
+    out.push(".generated.resources")
+    out
+}
+
+// The group of a project: written in its script, or the path above it.
+@overflow(wrap)
+fn group_of(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
+    let given = bs.gradle_model.get(m.keys, m.vals, "group")
+    if len(given) > 0 { return given }
+    let at = last_colon(m.path)
+    let root = if len(e.name) > 0 { e.name } else { bs.text.sub(e.root, last_slash(e.root), len(e.root)) }
+    if at > 1 { cat(root, ".", bs.text.replace(bs.text.sub(m.path, 1, at - 1), ":", ".")) } else { root }
+}
+
+@overflow(wrap)
+fn last_colon(s: str) -> u64 {
+    let i = len(s)
+    while i > 0 && byte(s, i - 1) != 58 { i -= 1 }
+    i
 }
 
 // One project, in the same shape the Gradle importer writes.
@@ -684,7 +1332,7 @@ pub fn render(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
         i += 1
     }
     out.push("],\"android\":")
-    if bs.gradle_model.is_android(m) { android(mut out, m, e) } else { out.push("null") }
+    if bs.gradle_model.targets_android(m) { android(mut out, m, e) } else { out.push("null") }
     out.push(",\"java\":")
     if bs.gradle_model.has(m.plugins, "java") {
         out.push("{")
@@ -694,13 +1342,77 @@ pub fn render(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
         out.push("}")
     } else { out.push("null") }
     out.push(",\"kotlin\":")
-    if bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.android") || bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.jvm") {
+    if bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.android") || bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.jvm") || bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.multiplatform") {
         out.push("{")
         item(mut out, m, "jvmTarget", "kt.jvmTarget")
+        if bs.gradle_model.index(m.keys, "kt.taskJvmTarget") < m.keys.len() {
+            out.push(",")
+            item(mut out, m, "compileTaskJvmTarget", "kt.taskJvmTarget")
+        }
         out.push("}")
     } else { out.push("null") }
     out.push(",")
     item(mut out, m, "jvmToolchain", "java.toolchain")
+    let args = ""
+    i = 0
+    while i < m.keys.len() {
+        if m.keys[i].starts_with("ksp.") {
+            args.push(cat(if len(args) > 0 { "," } else { "" }, bs.json.quote(cat(bs.text.sub(m.keys[i], 4, len(m.keys[i])), "=", m.vals[i])), ""))
+        }
+        i += 1
+    }
+    if len(args) > 0 { out.push(cat(",\"kspArgs\":[", args, "]")) }
+    if len(bs.gradle_model.get(m.keys, m.vals, "room.schema")) > 0 {
+        out.push(cat(",\"roomSchemaDirectory\":", bs.json.quote(bs.gradle_model.get(m.keys, m.vals, "room.schema")), ""))
+    }
+    if bs.gradle_model.has(m.plugins, "com.google.protobuf") {
+        out.push(cat(",\"protobuf\":{\"protoc\":", bs.json.quote(bs.gradle_model.get(m.keys, m.vals, "pb.protoc")), ",\"languages\":["))
+        let langs = ""
+        i = 0
+        while i < m.keys.len() {
+            if m.keys[i].starts_with("pb.lang.") {
+                let name = bs.text.sub(m.keys[i], 8, len(m.keys[i]))
+                let text = if m.vals[i].starts_with("-") { bs.text.cat2("-", name) } else { cat(name, ":", bs.text.sub(m.vals[i], 1, len(m.vals[i]))) }
+                langs.push(cat(if len(langs) > 0 { "," } else { "" }, bs.json.quote(text), ""))
+            }
+            i += 1
+        }
+        out.push(cat(langs, "]", ""))
+        if len(bs.gradle_model.get(m.keys, m.vals, "pb.plugins")) > 0 { out.push(",\"plugins\":true") }
+        if len(bs.gradle_model.get(m.keys, m.vals, "pb.local")) > 0 { out.push(",\"localCompiler\":true") }
+        out.push("}")
+    }
+    if bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.multiplatform") || bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.jvm") {
+        out.push(cat(",\"group\":", bs.json.quote(group_of(m, e)), ""))
+    }
+    if bs.gradle_model.has(m.plugins, "org.jetbrains.kotlin.multiplatform") { multiplatform(mut out, m, e) }
+    made(mut out, m)
+    // What the Kotlin compiler and its Compose plugin are told.
+    rules(mut out, m, "compilerArgs", "kt.freeCompilerArgs")
+    rules(mut out, m, "optIn", "kt.optIn")
+    let more = ""
+    option(mut more, m, "languageVersion", "kt.languageVersion")
+    option(mut more, m, "apiVersion", "kt.apiVersion")
+    option(mut more, m, "progressiveMode", "kt.progressiveMode")
+    option(mut more, m, "javaParameters", "kt.javaParameters")
+    option(mut more, m, "moduleName", "kt.moduleName")
+    if len(more) > 0 { out.push(cat(",\"compilerOptions\":{", more, "}")) }
+    rules(mut out, m, "composeStability", "cc.stability")
+    rules(mut out, m, "composeFlags", "cc.flags")
+    let compose = ""
+    option(mut compose, m, "sourceInformation", "cc.includeSourceInformation")
+    option(mut compose, m, "generateFunctionKeyMetaClasses", "cc.generateFunctionKeyMetaClasses")
+    option(mut compose, m, "traceMarkersEnabled", "cc.includeTraceMarkers")
+    if len(compose) > 0 { out.push(cat(",\"composeCompiler\":{", compose, "}")) }
+    // The tool versions the build scripts name, when they name them.
+    if len(bs.gradle_model.kotlin_version(e)) > 0 { out.push(cat(",\"kotlinVersion\":", bs.json.quote(bs.gradle_model.kotlin_version(e)), "")) }
+    if bs.gradle_model.has(m.plugins, "com.google.devtools.ksp") && len(bs.gradle_model.ksp_version(e)) > 0 {
+        out.push(cat(",\"kspVersion\":", bs.json.quote(bs.gradle_model.ksp_version(e)), ""))
+    }
+    if bs.gradle_model.targets_android(m) && len(bs.gradle_model.agp_version(e)) > 0 {
+        out.push(cat(",\"agpVersion\":", bs.json.quote(bs.gradle_model.agp_version(e)), ""))
+        if bs.gradle_model.get(m.keys, m.vals, "enableKotlin") == "false" { out.push(",\"enableKotlin\":false") }
+    }
     out.push(",\"dependencies\":[")
     let rows: Vec<str> = []
     i = 0
@@ -723,15 +1435,13 @@ pub fn render(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
     out
 }
 
-pub fn reasons(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> Vec<str> {
+pub fn reasons(r: Row, e: bs.gradle_model.Env) -> Vec<str> {
     let all: Vec<str> = []
     let i: u64 = 0
     while i < e.global.len() { all.push(e.global[i].clone()); i += 1 }
-    // A root project that builds nothing keeps its own task logic to itself.
-    if m.path == ":" && !bs.gradle_model.is_android(m) && !bs.gradle_model.has(m.plugins, "java") { return all }
     i = 0
-    while i < m.reasons.len() {
-        bs.gradle_model.unique(mut all, m.reasons[i])
+    while i < r.own.len() {
+        bs.gradle_model.unique(mut all, r.own[i])
         i += 1
     }
     all

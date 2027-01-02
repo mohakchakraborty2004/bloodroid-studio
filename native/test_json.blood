@@ -1,0 +1,72 @@
+/// Reads of requests, project models and build plans, from `native/json.blood`. Values are
+/// walked in place with `std.json.Cursor`, which accepts only strict JSON.
+namespace bs.test_json
+
+/// Whether `data` is one JSON object and nothing else.
+pub fn valid(data: [u8]) -> bool {
+    let text = std.bytes.trim_ascii(data)
+    let c = std.json.Cursor.new(text)
+    try { c.kind()? is .Object && c.raw()?.len() == text.len() } catch { std.json.Bad { .. } => false }
+}
+
+/// The value of a key that is present and not null.
+pub fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } {
+    c.opt_field(key) catch { std.json.Bad { .. } => .None }
+}
+
+/// The text of a value: a string without its quotes, any other value as written.
+pub fn plain(c: std.json.Cursor) -> str {
+    try {
+        if c.kind()? is .Str { c.as_str()? } else { std.text.from_utf8_lossy(c.raw()?) }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// The text of a key, or "" when it is missing or null.
+pub fn text(c: std.json.Cursor, key: str) -> str {
+    let .Some(v) = field(c, key) else { return "" }
+    plain(v)
+}
+
+/// Whether a key holds `true`.
+pub fn flag(c: std.json.Cursor, key: str) -> bool {
+    c.opt_bool(key) catch { std.json.Bad { .. } => .None } ?? false
+}
+
+/// Whether a key holds an object.
+pub fn has_object(c: std.json.Cursor, key: str) -> bool {
+    let .Some(v) = field(c, key) else { return false }
+    try { v.kind()? is .Object } catch { std.json.Bad { .. } => false }
+}
+
+/// The next element of an array, or `.None` at its end and in anything that is not an array.
+pub fn next(mut list: std.json.Cursor) -> Option<std.json.Cursor> from { list } {
+    list.next_elem() catch { std.json.Bad { .. } => .None }
+}
+
+/// The first object of an array whose `key` holds the text `value`.
+pub fn find(all: std.json.Cursor, key: str, value: str) -> Option<std.json.Cursor> from { all } {
+    let list = all
+    let i: u64 = 0
+    while next(mut list) is .Some(item) {
+        if text(item, key) == value { return try { .Some(all.index(i)?) } catch { std.json.Bad { .. } => .None } }
+        i += 1
+    }
+    .None
+}
+
+/// The strings of the array under a key.
+pub fn strings(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = field(c, key) else { return out }
+    while next(mut list) is .Some(item) { out.push(plain(item)) }
+    out
+}
+
+/// `{"error":"..."}`, the answer of a refused operation.
+pub fn error(message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+    out
+}

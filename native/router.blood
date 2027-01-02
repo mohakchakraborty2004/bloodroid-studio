@@ -15,8 +15,7 @@ fn ok(response: str) -> bool { bs.json.boolval(response, "ok") }
 
 fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
     let seconds: i64 = match operation {
-        "build" => 720
-        "import" => 1560
+        "build" => if bs.json.boolval(req, "bundle") || !bs.json.get(req, "variant").is_empty() { 3900 } else { 1500 }
         "execute" => 660
         _ => 110
     }
@@ -36,6 +35,11 @@ fn close_debugger() needs { bs.sys.Host } {
     if bs.sys.exists(state("debug.lock")) { let _ = call("debugger", "close", "{}") }
 }
 
+// Test jobs belong to the session and project that started them.
+fn close_tests() needs { bs.sys.Host } {
+    if bs.sys.exists(state("tests.pid")) { let _ = call("tester", "testStop", "{}") }
+}
+
 // Apply the tools worker's environment. Returns "" or an error response.
 fn configure() -> str needs { bs.sys.Host } {
     // Only the tools worker may select compiler and standard library jars.
@@ -45,7 +49,7 @@ fn configure() -> str needs { bs.sys.Host } {
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
     // Never apply arbitrary environment keys returned by a subprocess.
-    for name in ["PATH", "JAVA_HOME", "GRADLE_USER_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_GRADLE"] {
+    for name in ["PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8"] {
         let value = bs.json.get(env, name)
         if value.len() > 0 { bs.sys.setenv(name, value) }
     }
@@ -93,6 +97,7 @@ fn switch_project(path: str, create: bool, req: str) -> str needs { bs.sys.Host 
         activate(old, previous)
         configure()
         close_debugger()
+        close_tests()
     }
     bs.sys.remove(state("artifact.json"))
     if !remember(canonical, token) { return bs.json.error("Cannot save project session") }
@@ -146,19 +151,24 @@ fn execute(req: str) -> str needs { bs.sys.Host } {
     let build = action is "build" | "run" | "debug" | "apply"
     let emulator = action is "emulator" | "emulator-connect" | "emulator-stop"
     if !build && !emulator && !(action is "attach" | "logcat" | "stop") { return bs.json.error("Unknown action") }
+    let bundle = bs.json.boolval(req, "bundle")
+    if bundle && action != "build" { return bs.json.error("An App Bundle cannot be installed. Build an APK to run the app.") }
     if build && !bs.json.boolval(req, "trust") {
         return bs.json.error("Confirm that you trust this project's build scripts")
     }
     let problem = settled("building")
     if problem.len() > 0 { return problem }
+    if build && bs.sys.exists(state("tests.pid")) && bs.json.boolval(call("tester", "testState", "{\"from\":2147483647}"), "active") {
+        return bs.json.error("Wait for the tests to finish or stop them before building")
+    }
     problem = if emulator || action == "build" { configure() } else { prepare(req) }
     if problem.len() > 0 { return problem }
     let path = state("artifact.json")
     let artifact = ""
     if build {
-        bs.sys.remove(path)
+        if !bundle { bs.sys.remove(path) }
         artifact = call("builder", "build", req)
-        if !ok(artifact) { return artifact }
+        if bundle || !ok(artifact) { return artifact }
         if !bs.sys.atomic(path, artifact) { return bs.json.error("Could not remember the built APK") }
         if action == "build" { return artifact }
     } else if !emulator && !bs.sys.is_file(path) { return bs.json.error("Build or run the app first") }
@@ -212,7 +222,7 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
     let first = op == "info"
     // Locks are scoped to this request process. Child workers close inherited
     // descriptors before exec, so daemon lifetimes never extend a lock.
-    if (change || op is "execute" | "importModel") && bs.sys.lock(state("busy.lock"), true, false) < 0 {
+    if (change || op is "execute" | "testRun") && bs.sys.lock(state("busy.lock"), true, false) < 0 {
         return bs.json.error("Wait for the current task to finish")
     }
     let project = bs.sys.lock(state("project.lock"), change || first, true)
@@ -246,15 +256,17 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
             call("analysis", op, req)
         }
         "execute" => execute(req)
-        // Reading build files runs nothing. Importing runs Gradle, so it needs trust.
-        "model" => call("model", "read", "{}")
-        "importModel" => {
+        "testList" | "testState" | "testStop" => call("tester", op, req)
+        "testRun" => {
             if !bs.json.boolval(req, "trust") { return bs.json.error("Confirm that you trust this project's build scripts") }
-            let problem = settled("importing")
-            if problem.len() == 0 { problem = configure() }
+            let problem = settled("running tests")
             if problem.len() > 0 { return problem }
-            call("model", "import", "{\"trust\":true}")
+            problem = if bs.json.get(req, "set") == "androidTest" { prepare(req) } else { configure() }
+            if problem.len() > 0 { return problem }
+            call("tester", op, req)
         }
+        // Reading build files runs no project code and needs no trust confirmation.
+        "model" => call("model", "read", "{}")
         "debug" => {
             // Waiting for the app to stop can take a long time. Never hold the
             // project while it does. The session already owns its ADB settings.
@@ -300,12 +312,16 @@ fn route(op: str, req: str) -> str needs { bs.sys.Host } {
             activate(bs.json.get(identity, "root"), bs.json.get(identity, "key"))
             configure()
             close_debugger()
+            close_tests()
             call("tools", "close", "{}")
             call("guest", "close", "{}")
             "{\"ok\":true}"
         }
         "tools" | "license" | "install" | "cancel" | "progress" => {
             if op == "install" && bs.sys.lock(state("busy.lock"), true, false) < 0 { return bs.json.error("Finish the current task before setup") }
+            // Setup offers the SDK packages requested by the open project.
+            let identity = bs.sys.read(state("project.json"), 65536)
+            activate(bs.json.get(identity, "root"), bs.json.get(identity, "key"))
             call("tools", op, req)
         }
         "devices" | "virtual" => {
