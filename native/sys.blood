@@ -145,6 +145,33 @@ pub fn rename(a: str, b: str) -> bool needs { Host } {
     valid(a) && valid(b) && (try { std.os.rename_bytes(a, b)?; true } catch { std.os.Errno { .. } => false })
 }
 
+// Stage across filesystems only on EXDEV (18 on both Linux and Darwin).
+// Keep the output intact until the complete private copy can replace it.
+pub fn publish(source: str, output: str) -> bool needs { Host } {
+    if !valid(source) || !valid(output) { return false }
+    let error = try { std.os.rename_bytes(source, output)?; 0 } catch { std.os.Errno { code } => code }
+    if error != 18 { return error == 0 }
+    if !is_file(source) { return false }
+    let fd = open(source, std.os.O_RDONLY | std.os.o_nofollow())
+    if fd < 0 { return false }
+    let tmp = mkstemp("$output.XXXXXX")
+    if tmp.fd < 0 { C.close(fd); return false }
+    let chunk = Vec.filled<u8>(65536, 0)
+    let complete = false
+    loop {
+        let n = C.read(fd, mut chunk)
+        if n <= 0 { complete = n == 0; break }
+        if !write_fd(tmp.fd, chunk.view_of()[..n.to_u64()]) { break }
+    }
+    C.close(fd)
+    if C.close(tmp.fd) == 0 && complete && rename(tmp.path, output) {
+        remove(source)
+        return true
+    }
+    remove(tmp.path)
+    false
+}
+
 fn runnable(path: str) -> bool needs { Host } { is_file(path) && C.access(c(path), 1) == 0 }
 
 pub fn which(name: str) -> str needs { Host } {

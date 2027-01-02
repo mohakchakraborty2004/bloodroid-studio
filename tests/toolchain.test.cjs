@@ -74,6 +74,20 @@ test('worker arguments must be literal manifest entries', options, () => {
   }
 })
 
+test('guest integration entry points are discoverable by blood build', () => {
+  // The compiler excludes *_tests.blood, *_spec.blood and tests.blood
+  // outside blood test. The guest drivers must run as standalone programs.
+  const native = path.join(root, 'native')
+  const files = fs.readdirSync(native, {recursive: true})
+    .filter(name => name.endsWith('.blood') && !/(?:^|\/|_)tests\.blood$|_spec\.blood$/.test(name))
+    .map(name => fs.readFileSync(path.join(native, name), 'utf8'))
+  for (const driver of ['guest_test', 'disk_test']) {
+    const entries = files.filter(source => source.includes('namespace bs.' + driver + '\n') &&
+      /^pub fn main\(\)/m.test(source))
+    assert.equal(entries.length, 1, 'expected one build entry for bs.' + driver + '.main')
+  }
+})
+
 test('another compiler is refused, even if it reports the pinned version', options, t => {
   const c = copy(t)
   c.replace('blood', stub)
@@ -148,9 +162,12 @@ test('every built worker comes from the pinned compiler', options, t => {
   const [stamp, ...lines] = fs.readFileSync(record, 'utf8').trim().split('\n')
   assert.equal(stamp + '\n', run(script, ['stamp']).out)
   const sums = new Map(lines.map(line => line.split(' ')))
+  let bytes = 0
   for (const worker of fs.readFileSync(path.join(root, 'packaging/native.list'), 'utf8').trim().split('\n')) {
     if (process.platform === 'darwin' && ['image', 'provision', 'runner'].includes(worker)) continue
     const data = fs.readFileSync(path.join(root, 'build', worker))
+    bytes += data.length
     assert.equal(crypto.createHash('sha256').update(data).digest('hex'), sums.get(worker), `build/${worker} was not built by build.sh`)
   }
+  t.diagnostic(`Native workers on ${process.platform}-${process.arch} total ${bytes} bytes`)
 })

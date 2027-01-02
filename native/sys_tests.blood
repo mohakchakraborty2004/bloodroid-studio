@@ -29,6 +29,29 @@ test "sys files" {
     }
 }
 
+test "publish preserves the last APK on failure and streams across file systems" {
+    provide { Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = real(t.path())
+        let output = "$dir/debug.apk"
+        assert create(output, "previous")
+        assert !publish("$dir/missing", output) && read(output, 20) == "previous"
+        assert create("$dir/current", "local") && publish("$dir/current", output)
+        assert !exists("$dir/current") && read(output, 20) == "local"
+        if !mac() && is_dir("/dev/shm") {
+            let stage = mkstemp("/dev/shm/bs-publish.XXXXXX")
+            assert stage.fd >= 0
+            let data = Vec.filled<u8>(131073, 173)
+            assert write_fd(stage.fd, data) && close(stage.fd) == 0
+            assert mkdirs("$dir/blocked") && !publish(stage.path, "$dir/blocked")
+            assert is_file(stage.path) && is_dir("$dir/blocked") && list(dir).len() == 2
+            assert publish(stage.path, output) && !exists(stage.path)
+            assert read_bytes(output, 131074) == data && list(dir).len() == 2
+        }
+    }
+}
+
 test "sys children" {
     provide { Host } {
         let input = "a\0b!"
