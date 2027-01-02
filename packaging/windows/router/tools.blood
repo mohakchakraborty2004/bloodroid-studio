@@ -1,0 +1,53 @@
+// Read-only Windows SDK discovery. An installed SDK alone does not imply
+// that Studio's APK builder or device workers are available.
+namespace bs.tools
+
+fn installed(root: str, relative: str) -> str needs { bs.sys.Host } {
+    if !std.path.is_fully_qualified_win(root) { return "" }
+    let path = bs.sys.join(root, relative)
+    if bs.sys.is_file(path) { path } else { "" }
+}
+
+fn inspect(env: bool) -> str needs { bs.sys.Host } {
+    let sdk = ""
+    for root in [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT"), bs.sys.join(bs.sys.env("LOCALAPPDATA"), "Android\\Sdk")] {
+        if std.path.is_fully_qualified_win(root) && bs.sys.is_dir(root) {
+            sdk = root.clone()
+            break
+        }
+    }
+    let java = bs.sys.env("JAVA_HOME")
+    if installed(java, "bin\\java.exe") == "" || installed(java, "bin\\javac.exe") == "" { java = "" }
+    let adb = installed(sdk, "platform-tools\\adb.exe")
+    let emulator = installed(sdk, "emulator\\emulator.exe")
+    let jar = installed(sdk, "platforms\\android-35\\android.jar")
+    if env {
+        let result = ""
+        for (name, value) in [("JAVA_HOME", java), ("ANDROID_HOME", sdk.clone()), ("ANDROID_SDK_ROOT", sdk),
+            ("BS_ANDROID_JAR", jar), ("BS_ADB", adb), ("BS_EMULATOR", emulator)] {
+            if value.len() == 0 { continue }
+            if result.len() > 0 { result.push(",") }
+            result.push("\"$name\":${bs.json.quote(value)}")
+        }
+        return "{$result}"
+    }
+    let details = "Windows discovery only. Setup and APK builds are unavailable."
+    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("ADB", adb), ("Emulator", emulator)] {
+        details.push("\n$name: ${if value.len() == 0 { "missing" } else { value }}")
+    }
+    "{\"java\":false,\"kotlin\":false,\"gradle\":false,\"adb\":false,\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        if args.len() != 1 || !bs.json.request(bs.json.read()) { return 1 }
+        let result = match args[0] {
+            "tools" => inspect(false)
+            "env" => inspect(true)
+            "progress" | "cancel" | "close" => "{\"active\":false}"
+            _ => bs.json.error("Managed tool installation is unavailable on Windows.")
+        }
+        if bs.sys.write_fd(1, result) { 0 } else { 1 }
+    }
+}

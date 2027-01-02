@@ -1,5 +1,5 @@
 #Requires -Version 7
-# Disposable feasibility check. Never stage, publish or run a Studio worker.
+# Disposable feasibility check. No distribution or published artifacts.
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Requires Windows x64'
@@ -48,22 +48,50 @@ try {
     if (!(Select-String -Quiet -LiteralPath "$source/package.blood" -Pattern 'toolchain: "0\.0\.30"')) {
         throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
     }
+    # Select the Windows system layer without modifying the Unix package.
+    $root = "$work/Studio probe"
+    New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
+    Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
+    foreach ($file in 'router','json','device_text') {
+        Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
+    }
+    Push-Location "$work/src"
+    try {
+        foreach ($worker in 'router','tools') {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }
+            $bytes = (Get-Item -LiteralPath "$root/build/$worker.exe").Length
+            Write-Host "$worker compiled in $($timer.ElapsedMilliseconds) ms, $bytes bytes"
+        }
+    } finally {
+        Pop-Location
+    }
+    & node "$PSScriptRoot/native-smoke.cjs" $root
+    if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
+    & npm ci
+    if ($LASTEXITCODE -ne 0) { throw 'Clean install failed' }
+    Copy-Item -LiteralPath "$PSScriptRoot/../../web" -Destination "$root/web" -Recurse
+    $env:STUDIO_SMOKE_ROOT = $root
+    & node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop startup failed' }
+
+    # Probe the unported builder independently. Surface any new failure.
     Push-Location $source
     try {
-        $failed = @()
-        foreach ($worker in 'router','builder') {
-            Write-Host "Compiling bs.$worker.main"
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            & $blood build "bs.$worker.main" --offline -o "$work/$worker.exe"
-            Write-Host "$worker compiler exit $LASTEXITCODE after $($timer.ElapsedMilliseconds) ms"
-            if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$work/$worker.exe")) {
-                $failed += $worker
-            }
-        }
-        if ($failed.Count) {
-            $message = "Windows native build blocked: $($failed -join ', '). No Studio package, APK or app benchmarks."
+        $log = & $blood build bs.builder.main --offline -o "$work/builder.exe" 2>&1
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            $symbols = [regex]::Matches(($log -join "`n"), 'undefined symbol: (\w+)') |
+                ForEach-Object { $_.Groups[1].Value }
+            $known = 'mkdtemp','mkstemp','waitpid','kill','usleep','syscall','getdtablesize','fork','setsid','lstat','flock','setenv','poll','pipe','link'
+            if (!$symbols -or ($symbols | Where-Object { $_ -notin $known })) { throw 'Unexpected builder failure' }
+            $message = "Windows APK build blocked by POSIX symbols: $($symbols -join ', '). No Windows package."
             Write-Host "::warning::$message"
             if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message }
+        } else {
+            Write-Host 'Builder linked. APK validation and packaging still required.'
         }
     } finally {
         Pop-Location
@@ -71,3 +99,4 @@ try {
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }
+exit 0

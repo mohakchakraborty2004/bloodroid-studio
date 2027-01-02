@@ -1,0 +1,150 @@
+// Windows system layer for the one-shot Studio router only. This package
+// shares native/router.blood, json.blood and device_text.blood with Unix.
+namespace bs.sys
+
+pub extern service Win {
+    fn set(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+}
+pub layer C = { std.sys.SystemStdio, Win }
+pub layer Host = { std.sys.Host, std.os.Libc, Win }
+
+pub fn setenv(name: str, value: str) -> bool needs { Win } {
+    !name.contains("\0") && !value.contains("\0") &&
+        Win.set(std.sys.utf8_to_utf16_nul(name), std.sys.utf8_to_utf16_nul(value)) != 0
+}
+
+pub fn env(name: str) -> str needs { std.sys.Env } {
+    if std.os.env_bytes(name) is .Some(value) { return std.text.from_utf8_lossy(value) }
+    if name == "HOME" && std.os.env_bytes("USERPROFILE") is .Some(home) { return std.text.from_utf8_lossy(home) }
+    ""
+}
+
+pub fn args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for arg in std.os.args_bytes() { out.push(std.text.from_utf8_lossy(arg)) }
+    out
+}
+
+pub fn join(a: str, b: str) -> str { std.path.join_in(.Windows, a, b) }
+
+pub fn slice(s: str, start: u64, end: u64) -> view str {
+    if start >= end || end > s.len() { return "" }
+    s[s.floor_char_boundary(start)..s.floor_char_boundary(end)]
+}
+
+pub fn text(move data: Vec<u8>) -> str { std.bytes.Bytes.from_vec(move data).into_str_lossy() }
+
+pub fn read_fd_bytes(fd: i32, limit: u64) -> Vec<u8> needs { std.sys.Stdio } {
+    if fd != 0 { return [] }
+    try { std.sys.Stdio.read_all_bytes(limit)?.into_vec() } catch { std.sys.IoError { .. } => [] }
+}
+
+pub fn write_fd(fd: i32, data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        if fd == 1 { std.sys.Stdio.write_out(data)? }
+        else if fd == 2 { std.sys.Stdio.write_err_bytes(data)? }
+        else { return false }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn real(path: str) -> str needs { Host } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => "" }
+}
+
+fn kind(path: str) -> u16 needs { std.os.Libc } {
+    try { std.sys.stat_mode(std.os.stat_bytes(path)?) & 0xf000 } catch { std.os.Errno { .. } => 0 }
+}
+pub fn exists(path: str) -> bool needs { Host } { kind(path) != 0 }
+pub fn is_file(path: str) -> bool needs { Host } { kind(path) == 0x8000 }
+pub fn is_dir(path: str) -> bool needs { Host } { kind(path) == 0x4000 }
+
+pub fn remove(path: str) -> bool needs { Host } {
+    try { std.os.unlink_bytes(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn read(path: str, limit: u64) -> str needs { Host } {
+    try { std.sys.Fs.read_regular_bounded_nofollow(path, limit)?.into_str_lossy() }
+    catch { std.sys.IoError { .. } => "" }
+}
+
+pub fn atomic(path: str, data: [u8]) -> bool needs { Host } {
+    try { std.sys.Fs.write_atomic(path, data)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// The std Windows descriptor owns the HANDLE and uses LockFileEx. Session
+// locks live until explicit unlock or process exit, never in child workers.
+pub fn lock(path: str, exclusive: bool, wait: bool) -> i32 needs { Host } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open_bytes(path, flags, 384) catch { std.os.Errno { .. } => return -1 }
+    let mode: std.os.FlockMode = if exclusive {
+        if wait { .Exclusive } else { .ExclusiveNonBlocking }
+    } else {
+        if wait { .Shared } else { .SharedNonBlocking }
+    }
+    let ok = try { std.os.flock(fd, mode)?; true } catch { std.os.Errno { .. } => false }
+    if ok { return std.os.into_raw(move fd) }
+    std.os.close_quiet(move fd)
+    -1
+}
+
+pub fn unlock(raw: i32) needs { Host } {
+    if raw >= 0 { std.os.close_quiet(std.os.from_raw(raw)) }
+}
+
+pub struct Output {
+    pub code: i32
+    pub out: str
+    pub timed_out: bool
+    pub truncated: bool
+}
+
+fn failure(timeout: bool) -> Output {
+    Output { code: -1, out: "", timed_out: timeout, truncated: false }
+}
+
+// std.sys.spawn_io owns a Windows Job Object and waits for the child via
+// its process handle. Keep only the router protocol stream, bounded by limit.
+pub fn run_group(argv: [str], dir: str, input: [u8], timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    if argv.len() != 2 || timeout_ms <= 0 || !std.path.is_fully_qualified_win(argv[0]) { return failure(false) }
+    let cmd = std.sys.command("${argv[0]}.exe")
+    std.sys.arg(mut cmd, argv[1])
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, timeout_ms.to_u64() * 1000000)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return failure(false) }
+    let data = std.bytes.Bytes.new()
+    let error: Option<std.sys.IoError> = try {
+        child.write_all(input)?
+        child.close_stdin()
+        while data.len() <= limit && child.read_stdout_some(mut data)? > 0 {}
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) {
+        child.abort()
+        return failure(e.kind is .TimedOut)
+    }
+    if data.len() > limit {
+        child.abort()
+        return Output { code: -1, out: "", timed_out: false, truncated: true }
+    }
+    let status = child.close_exit() catch { std.sys.IoError { kind, .. } => return failure(kind is .TimedOut) }
+    let code = match status { .Code { code } => code.to_i32(), _ => -1 }
+    Output { code, out: data.into_str_lossy(), timed_out: false, truncated: false }
+}
+
+// Windows has no execv handoff. Forward inherited streams while retaining
+// ownership of the worker job, then propagate its exit status.
+pub fn replace_worker(path: str, op: str, arg: str) needs { Host } {
+    if !std.path.is_fully_qualified_win(path) { return }
+    let cmd = std.sys.command("$path.exe")
+    std.sys.arg(mut cmd, op)
+    std.sys.arg(mut cmd, arg)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return }
+    let status = child.wait() catch { std.sys.IoError { .. } => return }
+    std.os.exit(match status { .Code { code } => code, _ => 1 })
+}
