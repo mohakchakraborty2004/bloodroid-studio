@@ -87,7 +87,7 @@ fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str 
 
 fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str {
     let out = ""
-    out.push(cat("{\"version\":8,\"root\":", bs.json.quote(root), ",\"hash\":"))
+    out.push(cat("{\"version\":11,\"root\":", bs.json.quote(root), ",\"hash\":"))
     out.push(cat(bs.json.quote(hash), ",\"inputs\":", list(inputs)))
     out.push(cat(",\"summary\":", sum, ",\"modules\":"))
     out.push(modules)
@@ -96,7 +96,7 @@ fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str
 }
 
 fn fresh(root: str) -> str needs { bs.sys.Host } {
-    let p = bs.project_model.load(root)
+    let p = bs.project_model.load(root, false)
     let hash = bs.project_model.fingerprint(root, p.env.inputs)
     let paths: Vec<str> = []
     let states: Vec<str> = []
@@ -127,7 +127,7 @@ fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
     if usable(data) {
         let old = bs.sys.read(file, 33554432)
-        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "8" {
+        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "11" {
             let inputs: Vec<str> = []
             strings(bs.json.field(old, "inputs"), mut inputs)
             let hash = bs.project_model.fingerprint(root, inputs)
@@ -142,6 +142,40 @@ fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
     made
 }
 
+// The variants of the app that is built, and the one built by default.
+fn variants(modules: str) -> str {
+    let app = ""
+    let at = bs.json.first(modules)
+    while at < len(modules) && at > 0 {
+        let end = bs.json.stop(modules, at)
+        if end <= at { break }
+        let row = bs.json.slice(modules, at, end)
+        if bs.json.field(row, "plugins").contains("\"com.android.application\"") &&
+           (app == "" || bs.json.get(row, "path") == ":app") { app = row.to_owned() }
+        at = bs.json.after(modules, end)
+    }
+    if app == "" { return "null" }
+    let model = bs.json.field(app, "android").to_owned()
+    let android = bs.forge_variant.Android.parse(model)
+    let first = android.choose("")
+    let list = android.all()
+    let out = ""
+    out.push(cat("{\"module\":", bs.json.quote(bs.json.get(app, "path")), ",\"default\":"))
+    out.push(cat(bs.json.quote(bs.forge_variant.name(first.build_type, first.flavors)), ",\"list\":[", ""))
+    let i: u64 = 0
+    while i < list.len() && i < 500 {
+        let kind = android.type_of(list[i].build_type)
+        if i > 0 { out.push(",") }
+        out.push(cat("{\"name\":", bs.json.quote(bs.forge_variant.name(list[i].build_type, list[i].flavors)), ",\"buildType\":"))
+        out.push(cat(bs.json.quote(list[i].build_type), ",\"flavors\":", bs.json.quote(list[i].flavors)))
+        out.push(if bs.json.boolval(kind, "debuggable") { ",\"debuggable\":true" } else { ",\"debuggable\":false" })
+        out.push(if bs.json.boolval(kind, "minifyEnabled") { ",\"minified\":true}" } else { ",\"minified\":false}" })
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
 @overflow(wrap)
 fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str needs { bs.sys.Host } {
     let sum = bs.json.field(rec, "summary")
@@ -149,6 +183,7 @@ fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str need
     out.push(cat("{\"ok\":true,\"cached\":", if cached { "true" } else { "false" }, ",\"ms\":"))
     out.push(bs.text.int((bs.sys.now_ms() - start).to_i32()))
     if len(log) > 0 { out.push(bs.text.cat2(",\"log\":", bs.json.quote(log))) }
+    out.push(bs.text.cat2(",\"variants\":", variants(bs.json.field(rec, "modules"))))
     if full { out.push(bs.text.cat2(",\"modules\":", bs.json.field(rec, "modules"))) }
     out.push(",")
     out.push(bs.text.sub(sum, 1, len(sum)))
@@ -168,4 +203,29 @@ pub fn read(req: str) -> str needs { bs.sys.Host } {
     let cached: Vec<bool> = []
     let rec = current(root, mut cached)
     respond(rec, cached.len() > 0, start, bs.json.boolval(req, "full"), "")
+}
+
+// Signing settings of the app modules, read now with the environment and the
+// user's Gradle properties. The answer goes to the builder over a pipe. It is
+// never cached, logged or written to disk, because it can hold passwords.
+pub fn signing() -> str needs { bs.sys.Host } {
+    let root = project_root()
+    if len(root) == 0 { return bs.json.error("Open an Android project first") }
+    let p = bs.project_model.load(root, true)
+    let out = ""
+    out.push("{\"ok\":true,\"modules\":[")
+    let i: u64 = 0
+    let n: i32 = 0
+    while i < p.rows.len() {
+        let row = bs.text.cat2("{", bs.text.cat2(p.rows[i].json, "}"))
+        if bs.json.field(row, "plugins").contains("\"com.android.application\"") {
+            if n > 0 { out.push(",") }
+            n += 1
+            out.push(cat("{\"path\":", bs.json.quote(p.rows[i].path), ",\"options\":"))
+            out.push(bs.text.cat2(bs.json.field(bs.json.field(row, "android"), "options"), "}"))
+        }
+        i += 1
+    }
+    out.push("]}")
+    out
 }

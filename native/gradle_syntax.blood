@@ -56,6 +56,8 @@ fn open_end(s: str, t: Tok) -> bool {
     let c = byte(s, t.start)
     let n = t.end - t.start
     if n == 2 { return !at(s, t.start, "!!") && !at(s, t.start, "++") && !at(s, t.start, "--") }
+    // `import a.b.*` is complete.
+    if c == 42 && t.start > 0 && byte(s, t.start - 1) == 46 { return false }
     c == 44 || c == 61 || c == 43 || c == 46 || c == 58 || c == 40 || c == 91 || c == 123 ||
         c == 63 || c == 45 || c == 42 || c == 60
 }
@@ -740,6 +742,21 @@ fn class_node(mut p: Script) -> u64 {
     node
 }
 
+// `try { }` with its body only: the handlers run nothing the reader follows.
+fn try_node(mut p: Script) -> u64 {
+    let t = p.toks[p.pos]
+    let node = add(mut p, 25, t.start, t.end, t.line)
+    p.pos += 1
+    let body = branch(mut p)
+    link(mut p, node, body)
+    while is(mut p, p.pos, "catch") || is(mut p, p.pos, "finally") {
+        p.pos += 1
+        if is(mut p, p.pos, "(") { skip_pair(mut p, "(", ")") }
+        if is(mut p, p.pos, "{") { skip_pair(mut p, "{", "}") } else { p.bad = true; break }
+    }
+    return node
+}
+
 @overflow(wrap)
 fn primary(mut p: Script, command: bool) -> u64 {
     let k = kind(mut p, p.pos)
@@ -749,6 +766,7 @@ fn primary(mut p: Script, command: bool) -> u64 {
         if k == 7 { flag(mut p, node, 1) }
     } else if k == 3 { node = leaf(mut p, 3) }
     else if k == 1 && is(mut p, p.pos, "if") && is(mut p, p.pos + 1, "(") { node = if_node(mut p) }
+    else if k == 1 && is(mut p, p.pos, "try") && is(mut p, p.pos + 1, "{") { node = try_node(mut p) }
     else if k == 1 && is(mut p, p.pos, "when") && (is(mut p, p.pos + 1, "(") || is(mut p, p.pos + 1, "{")) { node = when_node(mut p) }
     else if k == 1 && (is(mut p, p.pos, "throw") || is(mut p, p.pos, "return")) && !is(mut p, p.pos + 1, "=") && !is(mut p, p.pos + 1, ".") {
         let jump = leaf(mut p, if is(mut p, p.pos, "throw") { 28 } else { 24 })
@@ -1050,19 +1068,7 @@ fn simple(mut p: Script) -> u64 {
     if is(mut p, start, "if") && is(mut p, start + 1, "(") { return primary(mut p, false) }
     if is(mut p, start, "when") && (is(mut p, start + 1, "(") || is(mut p, start + 1, "{")) { return primary(mut p, false) }
     if is(mut p, start, "for") && is(mut p, start + 1, "(") { return for_node(mut p, first) }
-    if is(mut p, start, "try") && is(mut p, start + 1, "{") {
-        let t = p.toks[start]
-        let node = add(mut p, 25, t.start, t.end, t.line)
-        p.pos += 1
-        let body = branch(mut p)
-        link(mut p, node, body)
-        while is(mut p, p.pos, "catch") || is(mut p, p.pos, "finally") {
-            p.pos += 1
-            if is(mut p, p.pos, "(") { skip_pair(mut p, "(", ")") }
-            if is(mut p, p.pos, "{") { skip_pair(mut p, "{", "}") } else { p.bad = true; break }
-        }
-        return node
-    }
+    if is(mut p, start, "try") && is(mut p, start + 1, "{") { return try_node(mut p) }
     if is(mut p, start, "return") || is(mut p, start, "throw") { return primary(mut p, false) }
     if is(mut p, start, "typealias") && kind(mut p, start + 1) == 1 { skip(mut p); return 0 }
     if word(mut p, start, " while do switch break continue ") && !is(mut p, start + 1, "=") && !is(mut p, start + 1, ".") { return code(mut p, first) }

@@ -485,7 +485,7 @@ ${android}codegen { schema = file("api.json") }
 `)
   const result = call()
   assert.equal(result.state, 'partial')
-  assert.deepEqual([result.native, result.unread], [3, 5])
+  assert.deepEqual([result.native, result.unread], [4, 4])
   const reasons = name => module(result, name).reasons
   assert.deepEqual(reasons(':plain'), [])
   assert.equal(module(result, ':plain').status, 'native')
@@ -500,11 +500,74 @@ ${android}codegen { schema = file("api.json") }
   ])
   assert.match(reasons(':computed')[0], /line 6: defaultConfig\.versionCode cannot be read: /)
   assert.ok(reasons(':computed').some(r => /line 8: .*the version catalog has no library 'missing\.library'/.test(r)), reasons(':computed').join('\n'))
-  assert.deepEqual(reasons(':native'), ['native/build.gradle.kts line 5: native code is built with CMake or ndk-build'])
+  // Native code is described, and the builder compiles it.
+  assert.deepEqual(reasons(':native'), [])
+  const [cmake] = module(result, ':native').android.settings.filter(s => s.key === 'cmake.path')
+  assert.match(cmake.value, /CMakeLists\.txt$/)
   // An unknown plugin is named. Its block is never skipped to produce some build.
   assert.equal(reasons(':unknown')[0], "unknown/build.gradle.kts line 3: plugin 'org.example.codegen' is not supported: Bloodroid has no native build for it")
-  assert.match(result.summary, /^5 projects cannot be built\. :convention: convention\/build\.gradle\.kts line 2: convention plugin/)
-  assert.deepEqual(result.projects.find(p => p.path === ':native'), { path: ':native', status: 'unread', reason: 'native/build.gradle.kts line 5: native code is built with CMake or ndk-build' })
+  assert.match(result.summary, /^4 projects cannot be built\. :convention: convention\/build\.gradle\.kts line 2: convention plugin/)
+  assert.deepEqual(result.projects.find(p => p.path === ':convention'), { path: ':convention', status: 'unread', reason: "convention/build.gradle.kts line 2: convention plugin 'sample.android.library' from build-logic has no source Bloodroid can read" })
+})
+
+test('native code, packaging and test settings in both languages', t => {
+  const { write, call, module } = fixture(t)
+  write('settings.gradle', "include ':a', ':b'\n")
+  write('a/build.gradle', `plugins { id 'com.android.application' version '8.13.0' }
+android {
+  namespace 'org.example.a'
+  compileSdk 35
+  ndkVersion '27.0.12077973'
+  defaultConfig {
+    testInstrumentationRunner 'org.example.Runner'
+    testInstrumentationRunnerArguments clearPackageData: 'true'
+    testInstrumentationRunnerArgument 'shards', System.getenv('CI_SHARDS').trim()
+    ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    externalNativeBuild { cmake { arguments '-DA=1', '-DB=2'; cppFlags '-Wall' } }
+  }
+  buildTypes { debug { ndk { abiFilters.clear(); abiFilters 'x86' } } }
+  externalNativeBuild { ndkBuild { path 'jni/Android.mk' } }
+  packagingOptions { jniLibs { useLegacyPackaging true; testOnly += ['**/libt.so']; pickFirsts += ['**/libc++_shared.so'] } }
+  testOptions { unitTests { includeAndroidResources = true; returnDefaultValues true } }
+  lint { disable 'HardcodedText', 'NewApi'; checkDependencies true }
+}
+`)
+  write('b/build.gradle.kts', `plugins { id("com.android.library") }
+android {
+    namespace = "org.example.b"
+    compileSdk = 35
+    defaultConfig {
+        testInstrumentationRunnerArguments["size"] = "small"
+        ndk { abiFilters += listOf("arm64-v8a") }
+    }
+    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    buildFeatures { prefabPublishing = true }
+    prefab { create("b") { headers = "include" } }
+    testOptions { unitTests.isReturnDefaultValues = true }
+    lint { checkOnly += "NewApi"; checkDependencies = false }
+}
+`)
+  const result = call()
+  assert.equal(result.state, 'native', result.summary)
+  const rows = name => module(result, name).android.settings.map(s => [s.scope, s.key, s.value].join(' ').trim()
+    .replace(/ \/.*\/([ab]\/)/, ' $1')).sort()
+  assert.deepEqual(rows(':a'), [
+    'buildType:debug ndk.abiFilters x86',
+    'defaultConfig cmake.arguments -DA=1', 'defaultConfig cmake.arguments -DB=2', 'defaultConfig cmake.cppFlags -Wall',
+    'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig ndk.abiFilters x86_64',
+    'defaultConfig testArgument.clearPackageData true', 'defaultConfig testInstrumentationRunner org.example.Runner',
+    'jniLibs.pickFirsts **/libc++_shared.so', 'jniLibs.testOnly **/libt.so', 'jniLibs.useLegacyPackaging true',
+    'lint.checkDependencies true', 'lint.disable HardcodedText', 'lint.disable NewApi', 'ndkBuild.path jni/Android.mk', 'ndkVersion 27.0.12077973',
+    // Only a test run needs this one, so only a test run is refused for it.
+    'tests.unread a/build.gradle line 9: testInstrumentationRunnerArgument cannot be read: environment variables are not read',
+    'unitTests.includeAndroidResources true', 'unitTests.returnDefaultValues true',
+  ])
+  assert.deepEqual(rows(':b'), [
+    'cmake.path b/src/main/cpp/CMakeLists.txt', 'cmake.version 3.22.1',
+    'defaultConfig ndk.abiFilters arm64-v8a', 'defaultConfig testArgument.size small',
+    'lint.checkDependencies false', 'lint.checkOnly NewApi', 'prefab b', 'prefab:b.headers include', 'unitTests.returnDefaultValues true',
+  ])
+  assert.equal(module(result, ':a').android.agp, '8.13.0')
 })
 
 test('convention plugins, precompiled scripts and buildSrc are evaluated like Gradle does', t => {
@@ -573,12 +636,15 @@ internal fun Project.configureFlavors(commonExtension: CommonExtension<*, *, *, 
 }
 `)
   write('build-logic/convention/src/main/kotlin/AndroidApplicationConventionPlugin.kt', `import com.android.build.api.dsl.ApplicationExtension
+import com.android.build.api.dsl.Lint
 import org.example.buildlogic.configureFlavors
 import org.example.buildlogic.configureKotlinAndroid
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.apply
 import org.gradle.kotlin.dsl.configure
+
+private fun Lint.configure() { checkDependencies = true }
 
 class AndroidApplicationConventionPlugin : Plugin<Project> {
     override fun apply(target: Project) {
@@ -587,6 +653,7 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
             apply(plugin = "org.jetbrains.kotlin.android")
             extensions.configure<ApplicationExtension> {
                 configureKotlinAndroid(this)
+                lint(Lint::configure)
                 defaultConfig.targetSdk = Versions.target
                 configureFlavors(this)
             }
@@ -651,6 +718,7 @@ ${settings([':app', ':feature:home', ':core:model'])}enableFeaturePreview("TYPES
   assert.deepEqual([app.android.namespace, app.android.applicationId, app.android.compileSdk, app.android.minSdk, app.android.targetSdk, app.android.versionCode],
     ['org.example.app', 'org.example.app', '35', '24', '35', 3])
   assert.deepEqual(app.android.compileOptions, { sourceCompatibility: '17', targetCompatibility: '17', coreLibraryDesugaringEnabled: false })
+  assert.equal(app.android.settings.find(s => s.key === 'lint.checkDependencies')?.value, 'true')
   assert.deepEqual(app.android.flavorDimensions, ['tier'])
   assert.deepEqual(app.android.productFlavors.map(f => [f.name, f.dimension, f.applicationIdSuffix]), [['demo', 'tier', '.demo'], ['prod', 'tier', null]])
   assert.deepEqual(app.dependencies.map(d => d.configuration + ' ' + (d.path || d.group + ':' + d.name + ':' + d.version)).sort(),
@@ -825,6 +893,11 @@ androidComponents {
   // A field a variant callback adds, with the default of a provider that has no value.
   assert.deepEqual(app.android.buildConfigFields, [{ scope: 'variants', name: 'BACKEND_URL', type: 'String', value: '"http://example.com"' }])
 
+  // Fields for some variants only are not given to all of them.
+  const script = fs.readFileSync(path.join(f.root, 'app/build.gradle.kts'), 'utf8')
+  f.write('app/build.gradle.kts', script.replace('onVariants {', 'onVariants(selector().withBuildType("release")) {'))
+  assert.match(f.module(f.call(), ':app').reasons.join(), /adds BuildConfig fields to some variants only/)
+  f.write('app/build.gradle.kts', script)
   // A module can turn the Android plugin's own Kotlin support off.
   assert.equal(app.enableKotlin, undefined)
   const kotlinOff = fs.readFileSync(path.join(f.root, 'app/build.gradle.kts'), 'utf8')
@@ -856,6 +929,167 @@ protobuf {
 `)
   const grpc = f.module(f.call(), ':proto').protobuf
   assert.deepEqual(grpc, { protoc: 'com.google.protobuf:protoc:4.29.2', languages: ['-java'], plugins: true })
+})
+
+test('multiplatform modules, included builds, and what build logic generates', t => {
+  const f = fixture(t)
+  f.write('settings.gradle.kts', `pluginManagement { includeBuild("build-logic"); repositories { google(); mavenCentral() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "Many"
+includeBuild("parts") {
+    dependencySubstitution { substitute(module("x.parts:kit")).using(project(":ui:kit")) }
+}
+include(":app", ":flags", ":rules")
+`)
+  f.write('gradle.properties', 'rules.on=true\n')
+  f.write('gradle/libs.versions.toml', '[libraries]\npoet = { module = "com.squareup:kotlinpoet", version = "2.0.0" }\n')
+  f.write('app/build.gradle.kts', `plugins { id("com.android.application") version "9.0.0"; id("sample.rules") }
+android { namespace = "a.app"; compileSdk = 36; defaultConfig { minSdk = 26 } }
+dependencies { implementation("x.parts:kit:1.0"); implementation(project(":flags")) }
+`)
+  f.write('parts/settings.gradle.kts', 'rootProject.name = "parts"\ninclude(":ui:kit", ":base")\n')
+  f.write('parts/base/build.gradle.kts', 'plugins { id("org.jetbrains.kotlin.jvm") version "2.3.0" }\n')
+  f.write('parts/ui/kit/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform"); id("com.android.kotlin.multiplatform.library") }
+kotlin {
+    android { namespace = "x.kit"; compileSdk = 36; minSdk = 26; androidResources.enable = true }
+    jvm()
+    sourceSets {
+        val here = rootProject.name == "parts"
+        commonMain.dependencies { if (here) api(project(":base")) else api("wrong:name:1") }
+        androidMain.dependencies { implementation("androidx.core:core:1.15.0") }
+        jvmMain.dependencies { implementation("only:desktop:1") }
+        commonTest.dependencies { implementation("only:tests:1") }
+    }
+}
+`)
+  f.write('flags/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform"); id("com.android.kotlin.multiplatform.library"); id("sample.flags") }
+kotlin { android { namespace = "a.flags"; compileSdk = 36; minSdk = 26 } }
+`)
+  f.write('rules/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.jvm"); id("com.github.gmazzo.buildconfig") version "5.5.1" }
+buildConfig {
+    packageName("a.rules")
+    val on = try { providers.gradleProperty("rules.on").get().toBooleanStrict() } catch (e: IllegalArgumentException) { throw GradleException("bad") }
+    buildConfigField(name = "ON", value = on)
+    buildConfigField(name = "NAME", value = "rules")
+}
+`)
+  f.write('build-logic/settings.gradle.kts', `dependencyResolutionManagement { versionCatalogs { create("libs") { from(files("../gradle/libs.versions.toml")) } } }
+include(":plugin")
+`)
+  f.write('build-logic/plugin/build.gradle.kts', `plugins { \`kotlin-dsl\` }
+dependencies { implementation(libs.poet); implementation("g:n:1"); compileOnly("not:this:1"); testImplementation("nor:this:1") }
+gradlePlugin { plugins {
+    register("flags") { id = "sample.flags"; implementationClass = "logic.FlagsPlugin" }
+    register("rules") { id = "sample.rules"; implementationClass = "logic.RulesPlugin" }
+} }
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/Write.kt', `package logic
+
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.*
+
+abstract class WriteFlags : DefaultTask() {
+    @get:Input abstract val label: Property<String>
+    @get:InputFile abstract val list: RegularFileProperty
+    @get:OutputDirectory abstract val into: DirectoryProperty
+    @TaskAction fun write() {}
+}
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/FlagsPlugin.kt', `package logic
+
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.kotlin.dsl.getByType
+import org.gradle.kotlin.dsl.register
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+
+class FlagsPlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        val owner = name
+        val task = tasks.register<WriteFlags>("writeFlags") {
+            label.set(owner)
+            list.set(rootProject.layout.projectDirectory.file("flags.txt"))
+            into.set(layout.buildDirectory.dir("generated/flags"))
+        }
+        extensions.getByType<KotlinMultiplatformExtension>().sourceSets.named("commonMain") {
+            kotlin.srcDir(task.flatMap { it.into })
+        }
+    }
+}
+`)
+  f.write('build-logic/plugin/src/main/kotlin/logic/RulesPlugin.kt', `package logic
+
+import org.gradle.api.Project
+import org.gradle.api.provider.Provider
+import org.jetbrains.kotlin.gradle.plugin.*
+
+class RulesPlugin : KotlinCompilerPluginSupportPlugin {
+    override fun apply(target: Project) {
+        target.configurations.configureEach {
+            resolutionStrategy.dependencySubstitution { substitute(module("a:rules")).using(project(":rules")) }
+        }
+    }
+    override fun getCompilerPluginId(): String = "a.rules"
+    override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(groupId = "a", artifactId = "rules", version = "1")
+    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean = true
+    override fun applyToCompilation(kotlinCompilation: KotlinCompilation<*>): Provider<List<SubpluginOption>> =
+        kotlinCompilation.target.project.provider { emptyList() }
+}
+`)
+  const model = f.call()
+  assert.deepEqual(model.modules.filter(m => m.reasons.length).map(m => [m.path, m.reasons]), [])
+  const deps = m => m.dependencies.map(d => `${d.configuration} ${d.path || [d.group, d.name].join(':')}`).sort()
+  const app = f.module(model, ':app')
+  assert.deepEqual(deps(app), ['implementation :flags', 'implementation :parts:ui:kit'])
+  assert.deepEqual(app.compilerPlugins, [{ project: ':rules' }])
+  const kit = f.module(model, ':parts:ui:kit')
+  assert.equal(kit.dir, 'parts/ui/kit')
+  assert.equal(kit.android.namespace, 'x.kit')
+  assert.equal(kit.multiplatform.target, 'android')
+  assert.deepEqual(kit.multiplatform.sourceSets, ['commonMain', 'androidMain'])
+  assert.ok(deps(kit).includes('commonMainApi :parts:base'), deps(kit).join())
+  assert.ok(deps(kit).includes('androidMainImplementation androidx.core:core'))
+  assert.ok(f.module(model, ':parts:base'))
+  const [made] = f.module(model, ':flags').generated
+  assert.equal(made.into, 'commonMain|kotlin')
+  assert.equal(made.task, 'WriteFlags')
+  assert.equal(made.output, 'into')
+  assert.equal(made.file, 'build-logic/plugin/src/main/kotlin/logic/Write.kt')
+  assert.deepEqual(made.libraries, ['com.squareup:kotlinpoet:2.0.0', 'g:n:1'])
+  assert.equal(made.properties.label, 'flags')
+  assert.equal(made.properties.list, path.join(f.root, 'flags.txt'))
+  assert.deepEqual(f.module(model, ':rules').constants, { package: 'a.rules', class: null,
+    fields: [{ type: 'Boolean', name: 'ON', value: 'true' }, { type: 'String', name: 'NAME', value: 'rules' }] })
+  // What only looks supported is refused by name.
+  f.write('flags/build.gradle.kts', `plugins { id("org.jetbrains.kotlin.multiplatform") }
+kotlin { jvm(); sourceSets { val shared by creating { dependsOn(commonMain.get()) } } }
+`)
+  assert.notDeepEqual(f.module(f.call(), ':flags').reasons, [])
+})
+
+test('included project dependencies cross batches without pulling in unrelated siblings', t => {
+  const f = fixture(t)
+  f.write('settings.gradle.kts', settings([':app', ...Array.from({ length: 25 }, (_, i) => ':module' + i)]) + `
+includeBuild("parts") {
+    dependencySubstitution { substitute(module("x.parts:kit")).using(project(":kit")) }
+}
+`)
+  f.write('app/build.gradle.kts', 'dependencies { implementation("x.parts:kit:1.0") }')
+  f.write('parts/settings.gradle.kts', 'include(":kit", ":base", ":leaf", ":other")')
+  f.write('parts/kit/build.gradle.kts', 'dependencies { api(project(":base")) }')
+  f.write('parts/base/build.gradle.kts', 'dependencies { api(project(":leaf")) }')
+  f.write('parts/leaf/build.gradle.kts', 'dependencies { api(project(":base")) }')
+  f.write('parts/other/build.gradle.kts', 'plugins { id("unused.plugin") }')
+  const model = f.call()
+  assert.deepEqual(model.modules.filter(m => m.path.startsWith(':parts:')).map(m => m.path).sort(),
+    [':parts:base', ':parts:kit', ':parts:leaf'])
+  assert.equal(f.module(model, ':parts:base').dependencies[0].path, ':parts:leaf')
+  assert.equal(f.call().cached, true)
+  f.write('parts/base/build.gradle.kts', 'plugins { id("java") }')
+  assert.equal(f.module(f.call(), ':parts:leaf'), undefined)
 })
 
 test('control flow, functions and properties in build scripts', t => {

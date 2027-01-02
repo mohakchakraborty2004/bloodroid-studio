@@ -41,8 +41,12 @@ native libraries or unsupported dependencies, Studio uses the wrapper or
 the managed Gradle launcher. It requests `:app:assembleDebug` and expects the
 standard debug output path. If Gradle is unavailable, install it in Studio
 or supply a compatible project wrapper. A failed build returns the error
-without trying another build system. Projects with alternate modules,
-flavor-specific tasks or renamed APK outputs require their own Gradle workflow.
+without trying another build system. Projects with renamed APK outputs
+require their own Gradle workflow.
+
+Other variants of a project, release APKs and App Bundles are built by the
+module graph as well, with the project's own version of R8 and its signing
+key. See [Build variants, release APKs and App Bundles](release-builds.md).
 
 Studio reads the Gradle build files of every project without running Gradle
 and shows the result in the status bar. See [Project model](project-model.md).
@@ -54,6 +58,10 @@ own, in parallel within the cores and memory of the machine, and only again
 when its sources or the ABI of a module below it change. See [Module
 builds](module-builds.md). When the project uses something that build does
 not cover, Studio runs Gradle and the log starts with the reason.
+
+C and C++ code is part of the same build: see [Native code](native-builds.md).
+Unit tests, device tests and Android Lint run from the **Tests** panel: see
+[Tests and Android Lint](tests.md).
 
 ## Direct compilation and reuse
 
@@ -71,7 +79,8 @@ not cover, Studio runs Gradle and the log starts with the reason.
 3. Studio joins the linked resources and the compressed DEX files into one
    aligned archive and signs it with `~/.android/debug.keystore`. On first
    use it creates this debug key outside the project. Keep signing keys out
-   of version control. This key is for development only.
+   of version control. This key is for development only. [Release
+   builds](release-builds.md) sign with the key the project names.
 4. The worker verifies the signature and reads the application ID and launcher
    from the APK before replacing the previous direct build. A failed build
    may leave an older APK on disk. Deploy only the latest successful result.

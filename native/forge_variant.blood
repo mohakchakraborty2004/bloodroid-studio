@@ -1,0 +1,459 @@
+/// Build variants: which build type and flavors a module uses, and what the
+/// build files say for them. Everything here reads the project model only.
+/// Flavors are words in the order of their dimensions, such as "free store".
+/// The first dimension has the highest priority, as in the Android plugin.
+namespace bs.forge_variant
+
+/// One entry of the `options` list of a module: a setting of one scope.
+/// An entry whose op is "?" could not be read, so a build that needs the
+/// option must refuse.
+pub struct Entry {
+    pub scope: str
+    pub name: str
+    pub key: str
+    pub op: str
+    pub value: str
+}
+
+/// A build type or a product flavor, with its JSON for the fields a caller reads.
+pub struct Named {
+    pub name: str
+    pub dimension: str
+    pub raw: str
+}
+
+/// The `android` object of a module's model, read once.
+pub struct Android {
+    pub raw: str
+    pub options: Vec<Entry>
+    pub types: Vec<Named>
+    pub flavors: Vec<Named>
+    pub dimensions: Vec<str>
+}
+
+pub struct Choice {
+    pub build_type: str
+    pub flavors: str
+}
+
+priv fn named(list: Option<std.json.DocNode>) -> Vec<Named> {
+    let out: Vec<Named> = []
+    let .Some(array) = list else { return out }
+    let it = array.elems()
+    while it.next(array) is .Some(item) {
+        out.push(Named {
+            name: bs.forge_doc.field(item, "name"),
+            dimension: bs.forge_doc.field(item, "dimension"),
+            raw: bs.forge_doc.raw(item),
+        })
+    }
+    out
+}
+
+/// Reads the `android` object. Text that is not an object reads as a module
+/// without Android settings, which a plain JVM library is.
+pub fn Android.parse(text: str) -> Android {
+    let empty = Android { raw: "", options: [], types: [], flavors: [], dimensions: [] }
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return empty }
+    let root = doc.root()
+    if !root.is_object() { return empty }
+    let options: Vec<Entry> = []
+    if root.get("options") is .Some(array) {
+        let it = array.elems()
+        while it.next(array) is .Some(item) {
+            options.push(Entry {
+                scope: bs.forge_doc.field(item, "scope"),
+                name: bs.forge_doc.field(item, "name"),
+                key: bs.forge_doc.field(item, "key"),
+                op: bs.forge_doc.field(item, "op"),
+                value: bs.forge_doc.field(item, "value"),
+            })
+        }
+    }
+    let dimensions: Vec<str> = []
+    if root.get("flavorDimensions") is .Some(array) {
+        let it = array.elems()
+        while it.next(array) is .Some(item) { dimensions.push(bs.forge_doc.text(item)) }
+    }
+    Android {
+        raw: "$text",
+        options,
+        types: named(root.get("buildTypes")),
+        flavors: named(root.get("productFlavors")),
+        dimensions,
+    }
+}
+
+/// A field of JSON text, as text. Empty when the text is not an object.
+pub fn val(object: str, key: str) -> str {
+    let doc = std.json.Doc.parse(object) catch { std.json.Bad { .. } => return "" }
+    bs.forge_doc.field(doc.root(), key)
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.split(" ") {
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    out
+}
+
+priv fn before(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+pub fn first_case(s: str, upper: bool) -> str {
+    if s.is_empty() { return "" }
+    let c = s.byte(0)
+    let first: u8 = if upper && c >= 'a' && c <= 'z' { c - 32 }
+        else if !upper && c >= 'A' && c <= 'Z' { c + 32 }
+        else { return s.clone() }
+    let out = ""
+    if first < 128 { out.push_byte(first) }
+    out.push(s[1..])
+    out
+}
+
+/// `freeStore` for the flavors free and store.
+pub fn combined(flavors: str) -> str {
+    let all = ""
+    for word in words(flavors) {
+        if all.is_empty() { all.push(word) } else { all.push(first_case(word, true)) }
+    }
+    all
+}
+
+pub fn name(build_type: str, flavors: str) -> str {
+    let all = combined(flavors)
+    if all.is_empty() { return build_type.clone() }
+    all.push(first_case(build_type, true))
+    all
+}
+
+/// Source sets, lowest priority first: main, the flavors with the first
+/// dimension last, their combination, the build type and the variant.
+/// A plain JVM library has only main.
+pub fn sets(jvm: bool, build_type: str, flavors: str) -> Vec<str> {
+    let out: Vec<str> = ["main"]
+    if jvm { return out }
+    let list = words(flavors)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        out.push(list[i].clone())
+    }
+    if list.len() > 1 { out.push(combined(flavors)) }
+    out.push(build_type.clone())
+    if list.len() > 0 { out.push(name(build_type, flavors)) }
+    out
+}
+
+/// Scopes of the build files that hold for the variant, lowest priority first.
+priv fn scopes(build_type: str, flavors: str) -> Vec<str> {
+    let out: Vec<str> = ["defaultConfig"]
+    let list = words(flavors)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        out.push("flavor:${list[i]}")
+    }
+    out.push("buildType:$build_type")
+    out
+}
+
+priv const BASES: str = " implementation api compileOnly compileOnlyApi runtimeOnly annotationProcessor kapt ksp coreLibraryDesugaring "
+
+/// `freeImplementation` is `implementation` in the free variant and nothing in
+/// another. Returns the plain configuration, or "" outside this variant.
+pub fn base(build_type: str, flavors: str, conf: str) -> str {
+    if BASES.contains(" $conf ") { return conf.clone() }
+    let list = sets(false, build_type, flavors)
+    for i in 1..list.len() {
+        let set = list[i]
+        if conf.starts_with(set) && conf.len() > set.len() {
+            let tail: str = conf[set.len()..].clone()
+            let rest = first_case(tail, false)
+            if BASES.contains(" $rest ") { return rest }
+        }
+    }
+    ""
+}
+
+/// Entries of a scoped list that hold for the variant, as a JSON array. A later
+/// scope replaces the same name of an earlier one.
+pub fn scoped(array: str, build_type: str, flavors: str) -> str {
+    let names: Vec<str> = []
+    let kept: Vec<str> = []
+    let order = scopes(build_type, flavors)
+    // What a variant callback adds comes last and wins.
+    order.push("variants")
+    let doc = std.json.Doc.parse(array) catch { std.json.Bad { .. } => return "[]" }
+    let root = doc.root()
+    if !root.is_array() { return "[]" }
+    for scope in order {
+        let it = root.elems()
+        while it.next(root) is .Some(item) {
+            if bs.forge_doc.field(item, "scope") != scope { continue }
+            let key = bs.forge_doc.field(item, "name")
+            let at = names.len()
+            for k in 0..names.len() {
+                if names[k] == key { at = k }
+            }
+            if at < names.len() { kept[at] = bs.forge_doc.raw(item) }
+            else {
+                names.push(key)
+                kept.push(bs.forge_doc.raw(item))
+            }
+        }
+    }
+    let joined = std.text.join(kept, ",")
+    "[$joined]"
+}
+
+priv fn listed(list: Vec<Named>, want: str) -> Option<view Named> {
+    for i in 0..list.len() {
+        if list[i].name == want { return list.get_view(i) }
+    }
+    .None
+}
+
+/// The JSON of a build type, or "" when the module has none of that name.
+pub fn Android.type_of(a: Android, build_type: str) -> str {
+    if listed(a.types, build_type) is .Some(found) { found.raw.clone() } else { "" }
+}
+
+priv fn Android.flavor_of(a: Android, flavor: str) -> str {
+    if listed(a.flavors, flavor) is .Some(found) { found.raw.clone() } else { "" }
+}
+
+/// A value such as versionCode: the first flavor that sets it, otherwise the
+/// default config.
+pub fn Android.setting(a: Android, flavors: str, key: str) -> str {
+    for flavor in words(flavors) {
+        let found = val(a.flavor_of(flavor), key)
+        if !found.is_empty() { return found }
+    }
+    val(a.raw, key)
+}
+
+/// Suffixes add up from the default config over the flavors to the build type.
+/// Parts of an application ID are joined by a dot, parts of a version are not.
+pub fn Android.suffix(a: Android, build_type: str, flavors: str, key: str) -> str {
+    let parts: Vec<str> = []
+    let own = a.option("", "", key)
+    if own.len() > 0 { parts.push(own[own.len() - 1].value.clone()) }
+    for flavor in words(flavors) { parts.push(val(a.flavor_of(flavor), key)) }
+    parts.push(val(a.type_of(build_type), key))
+    let dotted = key == "applicationIdSuffix"
+    let out = ""
+    for part in parts {
+        if part.is_empty() { continue }
+        if dotted && !part.starts_with(".") { out.push(".") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn copy(e: Entry) -> Entry {
+    Entry { scope: e.scope.clone(), name: e.name.clone(), key: e.key.clone(), op: e.op.clone(), value: e.value.clone() }
+}
+
+/// The entries of one option that hold for the variant, in order. `=` starts
+/// over within a scope, and a key replaces an earlier one.
+pub fn Android.option(a: Android, build_type: str, flavors: str, want: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for scope in scopes(build_type, flavors) {
+        let base_len = out.len()
+        for item in a.options {
+            if item.scope != scope || item.name != want { continue }
+            if item.op == "=" {
+                out.truncate(base_len)
+                if item.value.is_empty() { continue }
+            }
+            let at = out.len()
+            if !item.key.is_empty() && want == "manifestPlaceholders" {
+                for k in 0..out.len() {
+                    if out[k].key == item.key { at = k }
+                }
+            }
+            if at < out.len() { out[at] = copy(item) } else { out.push(copy(item)) }
+        }
+    }
+    out
+}
+
+/// The same for options of the whole android block.
+pub fn Android.overall(a: Android, want: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for item in a.options {
+        if item.scope != "android" || item.name != want { continue }
+        if item.op == "=" { out.clear() }
+        if !item.value.is_empty() { out.push(copy(item)) }
+    }
+    out
+}
+
+/// Where an option could not be read, or "".
+pub fn unread(list: Vec<Entry>) -> str {
+    for item in list {
+        if item.op == "?" { return item.value.clone() }
+    }
+    ""
+}
+
+// --- Choosing variants -------------------------------------------------------
+
+priv fn Android.in_dimension(a: Android, d: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for flavor in a.flavors {
+        let single = flavor.dimension.is_empty() && a.dimensions.len() == 1
+        if single || flavor.dimension == a.dimensions[d] { out.push(flavor.name.clone()) }
+    }
+    out
+}
+
+priv fn Android.marked(a: Android, scope: str) -> bool {
+    let on = false
+    for item in a.options {
+        if item.scope == scope && item.name == "isDefault" && !item.value.is_empty() { on = item.value == "true" }
+    }
+    on
+}
+
+priv fn Android.disabled(a: Android, variant: str) -> bool {
+    for item in a.options {
+        if item.scope == "variants" && item.name == "disabled" && item.value == variant { return true }
+    }
+    false
+}
+
+/// Every variant of an app that its filters leave on. Flavors of the first
+/// dimension vary slowest, and build types keep the order of the model:
+/// debug, release, rest.
+pub fn Android.all(a: Android) -> Vec<Choice> {
+    let groups: Vec<str> = [""]
+    for d in 0..a.dimensions.len() {
+        let here = a.in_dimension(d)
+        if here.is_empty() { continue }
+        let next: Vec<str> = []
+        for group in groups {
+            for flavor in here {
+                next.push(if group.is_empty() { flavor.clone() } else { "$group $flavor" })
+            }
+        }
+        groups = next
+    }
+    let out: Vec<Choice> = []
+    for group in groups {
+        for kind in a.types {
+            if !a.disabled(name(kind.name, group)) {
+                out.push(Choice { build_type: kind.name.clone(), flavors: group.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn Android.better(a: Android, x: Choice, y: Choice) -> bool {
+    if x.build_type != y.build_type {
+        let p = a.marked("buildType:${x.build_type}")
+        let q = a.marked("buildType:${y.build_type}")
+        if p != q { return p }
+        if x.build_type == "debug" { return true }
+        if y.build_type == "debug" { return false }
+        return before(x.build_type, y.build_type)
+    }
+    let p = words(x.flavors)
+    let q = words(y.flavors)
+    for i in 0..std.num.min(p.len(), q.len()) {
+        if p[i] == q[i] { continue }
+        let m = a.marked("flavor:${p[i]}")
+        let n = a.marked("flavor:${q[i]}")
+        if m != n { return m }
+        return before(p[i], q[i])
+    }
+    false
+}
+
+/// The variant called `want`. Without a name it is the one Android Studio
+/// selects: a build type or flavor marked as default, otherwise debug and the
+/// first flavor by name. An unknown or disabled name gives an empty choice.
+pub fn Android.choose(a: Android, want: str) -> Choice {
+    let list = a.all()
+    let best = list.len()
+    for i in 0..list.len() {
+        if !want.is_empty() {
+            if name(list[i].build_type, list[i].flavors) == want { best = i }
+        } else if best == list.len() || a.better(list[i], list[best]) { best = i }
+    }
+    if best == list.len() { return Choice { build_type: "", flavors: "" } }
+    Choice { build_type: list[best].build_type.clone(), flavors: list[best].flavors.clone() }
+}
+
+priv fn Android.strategy(a: Android, build_type: str, flavors: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in a.option(build_type, flavors, "missingDimensionStrategy") {
+        if item.key != key { continue }
+        for part in item.value.split(",") { out.push(part.trim().clone()) }
+    }
+    out
+}
+
+priv fn Android.fallbacks(a: Android, scope: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in a.options {
+        if item.scope != scope || item.name != "matchingFallbacks" { continue }
+        if item.op == "=" { out.clear() }
+        if !item.value.is_empty() { out.push(item.value.clone()) }
+    }
+    out
+}
+
+priv fn first_of(wanted: Vec<str>, present: Vec<str>) -> str {
+    for want in wanted {
+        if present.contains(want) { return want.clone() }
+    }
+    ""
+}
+
+/// The variant of a library module that serves the app's. A module has the
+/// app's build type or flavor by name, one the app names as a fallback, or a
+/// flavor for a dimension the app does not have. When none of these decides
+/// and there is more than one flavor, `flavors` starts with "!" and a reason.
+pub fn Android.matching(app: Android, build_type: str, flavors: str, lib: Android) -> Choice {
+    let names: Vec<str> = []
+    for kind in lib.types { names.push(kind.name.clone()) }
+    let kind = build_type.clone()
+    if !names.contains(build_type) {
+        kind = first_of(app.fallbacks("buildType:$build_type"), names)
+        if kind.is_empty() { return Choice { build_type: "", flavors: "!no build type matches $build_type" } }
+    }
+    let chosen = words(flavors)
+    let out = ""
+    for d in 0..lib.dimensions.len() {
+        let here = lib.in_dimension(d)
+        let dim = lib.dimensions[d]
+        if here.is_empty() { continue }
+        let found = ""
+        let shared = false
+        for o in 0..app.dimensions.len() {
+            if app.dimensions[o] != dim { continue }
+            shared = true
+            let of_app = app.in_dimension(o)
+            for flavor in chosen {
+                if !of_app.contains(flavor) { continue }
+                found = if here.contains(flavor) { flavor.clone() } else { first_of(app.fallbacks("flavor:$flavor"), here) }
+            }
+        }
+        if !shared { found = first_of(app.strategy(build_type, flavors, dim), here) }
+        if found.is_empty() && here.len() == 1 { found = here[0].clone() }
+        if found.is_empty() { return Choice { build_type: kind, flavors: "!no flavor of dimension $dim matches the app" } }
+        if !out.is_empty() { out.push(" ") }
+        out.push(found)
+    }
+    Choice { build_type: kind, flavors: out }
+}

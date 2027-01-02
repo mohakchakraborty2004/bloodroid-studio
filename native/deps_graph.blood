@@ -350,7 +350,7 @@ pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } 
         if bs.deps_data.failed(w) { return false }
         let it = w.components[c]
         if bs.deps_fetch.have(mut w, it.dir, it.file) != .Yes {
-            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in Google Maven or Maven Central")
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, c)} – artifact not found in ${bs.deps_fetch.repositories(w)}")
             return false
         }
         if it.sha != 0 && bs.sys.read(bs.deps_fetch.local(w, it.dir, it.file, ".sha256"), 65) != bs.deps_data.text(w, it.sha) {
@@ -358,6 +358,39 @@ pub fn check(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } 
             return false
         }
         bs.deps_fetch.used(mut w, it.dir, it.file)
+    }
+    !bs.deps_data.failed(w)
+}
+
+// Licence text lives in POMs even when the resolver used module metadata.
+// Some multiplatform libraries move their code to -android, but an explicit
+// AAR dependency still contributes the original coordinate to the list.
+pub fn poms(mut w: bs.deps_data.World, g: Graph) -> bool needs { bs.sys.Host } {
+    let typed = Set.new<(u64, u64)>()
+    let wanted = bs.deps_data.TYPED_AAR | bs.deps_data.RUNTIME
+    for c in artifacts(w, g) {
+        for i in w.components[c].row..w.components[c].row_end {
+            let r = w.rows[i]
+            if (r.flags & wanted) == wanted { let _ = typed.insert((r.group, r.name)) }
+        }
+    }
+    let files: Vec<(u64, u64, u64)> = []
+    for i in 0..g.order.len() {
+        let .Some(c) = library(w, g, i) else { continue }
+        let item = w.components[c]
+        if item.kind == .None && !typed.contains((item.group, item.name)) { continue }
+        let dir = bs.deps_fetch.rel_dir(mut w, item.group, item.name, item.version)
+        let file = bs.deps_fetch.file_name(mut w, item.name, item.version, ".pom")
+        if bs.deps_fetch.have(mut w, dir, file) == .No { bs.deps_fetch.want(mut w, dir, file, item.group, 0) }
+        files.push((c, dir, file))
+    }
+    if !bs.deps_fetch.wave(mut w) { return false }
+    for (c, dir, file) in files {
+        if bs.deps_fetch.have(mut w, dir, file) != .Yes { continue }
+        bs.deps_fetch.used(mut w, dir, file)
+        let path = bs.deps_fetch.local(w, dir, file, "")
+        let id = bs.deps_data.id(mut w, path)
+        w.components[c].pom = id
     }
     !bs.deps_data.failed(w)
 }

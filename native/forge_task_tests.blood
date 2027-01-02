@@ -1,0 +1,24 @@
+namespace bs.forge_task
+
+fn sample_entry(text: str) -> str {
+    let toks: Vec<bs.gradle_syntax.Tok> = []
+    bs.gradle_syntax.lex(text, mut toks)
+    let part = Part { file: 0, name: "Flags", from: 0, to: toks.len(), start: 0, end: text.len(), used: true }
+    entry(text, toks, part, "test.logic")
+}
+
+test "generated-source task reads typed values and invokes only its declared action" {
+    let src = sample_entry("abstract class Flags : DefaultTask() {\nabstract val label: Property<String>\nabstract val into: DirectoryProperty\n@TaskAction fun write() {}\n}")
+    assert src.contains("Given.text(\"label\")")
+    assert src.contains("Given.directory(\"into\")")
+    assert src.contains("BloodroidRun().write()")
+    assert source_root("logic/src/main/java/app/Flags.kt") == "logic/src/main/java"
+    assert source_root("logic/src/main/kotlin/app/Flags.kt") == "logic/src/main/kotlin"
+    assert source_root("logic/Flags.kt") == ""
+}
+
+test "unsupported build tasks fail explicitly" {
+    assert sample_entry("abstract class Flags { fun write() {} }").starts_with("\u{1}it has no task action")
+    assert sample_entry("abstract class Flags { @TaskAction fun x() {} @TaskAction fun y() {} }").starts_with("\u{1}it has several")
+    assert sample_entry("abstract class Flags {\nabstract val label: Provider<Float>\n@TaskAction fun x() {}\n}").starts_with("\u{1}its property label")
+}

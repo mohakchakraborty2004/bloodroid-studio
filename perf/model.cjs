@@ -30,6 +30,9 @@ function canonical(m, exported = false) {
   for (const k of ['kotlinVersion', 'agpVersion', 'kspVersion', 'kspArgs', 'roomSchemaDirectory', 'protobuf',
     'compilerArgs', 'optIn', 'compilerOptions', 'composeStability', 'composeFlags', 'composeCompiler']) delete rest[k]
   if (rest.android) for (const k of ['excludes', 'pickFirsts', 'merges', 'jniExcludes', 'jniPickFirsts', 'jniLegacyPackaging']) delete rest.android[k]
+  // Settings of native code, packaging and tests, release options and the plugin
+  // version: an export from Gradle does not carry them. Builds check them.
+  if (rest.android) for (const k of ['settings', 'options', 'agp']) delete rest.android[k]
   if (rest.android) rest.android.buildConfigFields = (rest.android.buildConfigFields || []).filter(f => f.scope !== 'variants')
   if (rest.kotlin) {
     delete rest.kotlin.compileTaskJvmTarget

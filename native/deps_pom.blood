@@ -10,7 +10,7 @@ struct Node { tag: u64, tag_end: u64, body: u64, body_end: u64, next: u64 }
 
 // A raw dependency entry. Every field is a name of the pool, 0 when absent.
 @derive(Copy)
-struct Entry { group: u64, name: u64, version: u64, scope: u64, optional: u64, excl: u64 }
+struct Entry { group: u64, name: u64, version: u64, scope: u64, packaging: u64, optional: u64, excl: u64 }
 
 // An effective managed entry.
 @derive(Copy)
@@ -167,8 +167,9 @@ fn entries(mut w: bs.deps_data.World, nodes: [Node], doc: str, parent: u64) -> V
         }
         let (group, name, version) = gav(mut w.pool, nodes, doc, i)
         let scope = field(mut w.pool, nodes, doc, i, "scope")
+        let packaging = field(mut w.pool, nodes, doc, i, "type")
         let optional = field(mut w.pool, nodes, doc, i, "optional")
-        out.push(Entry { group, name, version, scope, optional, excl: bs.deps_data.set_of(mut w, move items) })
+        out.push(Entry { group, name, version, scope, packaging, optional, excl: bs.deps_data.set_of(mut w, move items) })
     }
     out
 }
@@ -347,7 +348,7 @@ pub fn load(mut w: bs.deps_data.World, mut ps: Poms, c: u64) -> bool needs { bs.
             if docs.len() == 0 {
                 let dir = bs.deps_fetch.rel_dir(mut w, group, name, version)
                 let file = bs.deps_fetch.file_name(mut w, name, version, ".pom")
-                reason = if bs.deps_fetch.have(mut w, dir, file) == .Yes { "invalid POM" } else { "not found in Google Maven or Maven Central" }
+                reason = if bs.deps_fetch.have(mut w, dir, file) == .Yes { "invalid POM" } else { "not found in ${bs.deps_fetch.repositories(w)}" }
             }
             bs.deps_data.component_error(mut w, c, reason)
             return true
@@ -387,6 +388,7 @@ fn fill(mut w: bs.deps_data.World, ps: Poms, docs: [u64], c: u64) {
     let .Some(managed) = first.effective else { return }
     let runtime = bs.deps_data.id(mut w, "runtime")
     let compile = bs.deps_data.id(mut w, "compile")
+    let aar = bs.deps_data.id(mut w, "aar")
     let yes = bs.deps_data.id(mut w, "true")
     let seen: Map<(u64, u64), ()> = Map.new()
     for d in docs {
@@ -405,6 +407,7 @@ fn fill(mut w: bs.deps_data.World, ps: Poms, docs: [u64], c: u64) {
             }
             let flags = if scope == 0 || scope == compile { bs.deps_data.API } else if scope == runtime { bs.deps_data.RUNTIME } else { 0 }
             if flags == 0 || expand(mut w, ps, docs, e.optional) == yes { continue }
+            if expand(mut w, ps, docs, e.packaging) == aar { flags |= bs.deps_data.TYPED_AAR }
             let fixed = plain(mut w, v)
             w.rows.push(bs.deps_data.Row { group: g, name: a, version: fixed, strict: 0, flags, excl })
         }

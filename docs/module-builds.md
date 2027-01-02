@@ -16,11 +16,13 @@ external libraries.
   dependencies. The app is `:app`, or the only application module.
 - Java and Kotlin sources in `src/main/java`, `src/main/kotlin` and the
   `debug` source set, resources, manifests and assets of every module.
-- Product flavors. The debug variant is built with the first flavor by name
-  of each dimension, which is also Android Studio's default variant, and a
-  library module follows the flavor the app uses. The source sets of the
-  flavor (`src/free`, `src/freeDebug`), its dependencies
-  (`freeImplementation`), its `resValue`s and `BuildConfig` fields are taken.
+- Every build variant. Without a choice it is the debug variant with the
+  first flavor by name of each dimension, which is also Android Studio's
+  default. A library module follows the build type and flavors the app uses.
+  The source sets, dependencies, `resValue`s, `BuildConfig` fields,
+  placeholders and suffixes of each are taken. Release variants and App
+  Bundles are described in [Release builds](release-builds.md).
+- Java resources in `src/<set>/resources`.
 - View binding. Each layout gets the class Gradle generates, with the same
   text: nullable fields for views missing from a configuration, `<include>`
   and `<merge>` layouts, and `tools:viewBindingIgnore`.
@@ -28,6 +30,9 @@ external libraries.
   from the app's classpath and run inside the same `javac` process as the
   module's compile. A dependency that only carries annotations starts no
   processing.
+- Native code with CMake and `ndk-build`, prefab packages, ABI filters,
+  prebuilt libraries and those of Android libraries. See [Native
+  code](native-builds.md).
 - Kotlin with the compiler version the project names, its compiler options
   (`freeCompilerArgs`, `optIn`, language version) and the Compose,
   serialization and parcelize compiler plugins. The Compose stability file
@@ -44,23 +49,23 @@ external libraries.
 - The resources that the Google Services, Crashlytics and OSS licences
   plugins add to a debug build.
 - Files in `src/main/resources`.
-- Native libraries of Android libraries, stored uncompressed and aligned on
-  16 KB pages.
 - Maven dependencies of every module, including Android libraries, through
   the [native resolver](dependencies.md). Resources and manifests go through
   [aapt2 and the manifest merger](android-resources.md).
-- The debug variant, a minimum SDK of 21 or higher, and the Java level the
+- A minimum SDK of 21 or higher, and the Java level the
   build files ask for.
+
+The same graph compiles the [tests](tests.md) of a module.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
 source sets of the variant that is built, data binding, AIDL, kapt,
-Protobuf compiler plugins such as gRPC, native libraries in the project
-itself, packaging rules that merge files or change native libraries, file
-dependencies, a Java level above Studio's JDK, plugins the graph does not
-know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
-debug builds](android-build.md), and a single app with custom scripts keeps
-its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
+Protobuf compiler plugins such as gRPC, core library desugaring in a release
+or an App Bundle, packaging rules that merge files, file dependencies, a Java
+level above Studio's JDK, plugins the graph does not know, and a module the
+project model could not read. A generated single app keeps the direct build
+described in [Android debug builds](android-build.md), and a single app with
+custom scripts keeps its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
 with modules.
 
 ## What runs again
@@ -246,9 +251,8 @@ Gradle's 23,967 except one empty `R` of a library, the same resource table
 `app-metadata.properties`, and a merged manifest with the same 61 elements,
 the ones from libraries in another order. All 117 view binding sources are
 byte for byte Gradle's. With `android.nonTransitiveRClass=false`, as here,
-module `R` classes carry every symbol of the app instead of only those of
-their dependencies: 207 more `R` inner classes, none of them used
-differently. DEX files are per module (45 against 23). Both APKs install and
+module `R` classes carry the symbols of their own dependencies, as Gradle's
+do. DEX files are per module (45 against 23). Both APKs install and
 start on an Android 15 emulator and show the same first screen.
 
 ### A Kotlin and Compose app: Now in Android

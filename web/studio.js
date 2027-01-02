@@ -89,7 +89,7 @@ function requestTrust(callback) {
 const intelligence = createIntelligence({
   editor,api,tabs,getCurrent:()=>current,getProject:()=>project,openFile,drawTabs,
   problems,preview,analyze,status,warn,isTrusted:()=>!!(trusted || compilerTrusted),requestTrust,
-  isBuilding:()=>building
+  isBuilding:()=>building,lint:path=>lintProblems(path)
 })
 $('codeActions').onclick = () => intelligence.action('actions')
 const terminal = createTerminal({node,button,warn,getProject:()=>project})
@@ -115,7 +115,7 @@ async function analyze(file) {
   if (panel === 'Symbols') drawList()
 }
 function problems() {
-  const errors = [...index.diagnostics]
+  const errors = [...index.diagnostics,...lintProblems()]
   for (const file of tabs.values()) {
     for (const d of intelligence.diagnostics(file.path) || []) errors.push({...d,path:file.path})
   }
@@ -175,7 +175,36 @@ function modelDetails() {
   }
   return lines.join('\n')
 }
+// The build variant. Without a choice Studio builds the project's default one.
+const variantKey = () => 'bloodroid.variant:'+project?.root
+const variants = () => model?.variants?.list || []
+function chosenVariant() {
+  const name = $('variant').value
+  return variants().find(v => v.name === name)
+}
+function drawVariants() {
+  const list = variants(), el = $('variant')
+  $('variantBox').hidden = list.length < 2
+  let saved
+  try { saved = localStorage.getItem(variantKey()) } catch { /* private mode */ }
+  el.replaceChildren(...list.map(v => {
+    const option = node('option',v.name)
+    option.value = v.name
+    return option
+  }))
+  el.value = list.some(v => v.name === saved) ? saved : model?.variants?.default || ''
+}
+$('variant').onchange = () => {
+  const name = $('variant').value
+  try {
+    if (name === model?.variants?.default) localStorage.removeItem(variantKey())
+    else localStorage.setItem(variantKey(),name)
+  } catch { /* private mode */ }
+  status('Build variant: '+name)
+  if (tool === 'Build') showTool('Build')
+}
 function drawModel() {
+  drawVariants()
   const el = $('model')
   el.hidden = !model
   if (!model) return
@@ -221,7 +250,7 @@ async function openFile(path, line, column, length) {
     analyze(file)
     preview()
   }
-  if (line) editor.goTo(line,column,column+(length || 0))
+  if (line) editor.goTo(line,column || 1,(column || 1)+(length || 0))
   if (layouts().includes(path)) {
     layout = path
     $('layout').value = path
@@ -659,6 +688,8 @@ async function loadProject(info) {
   folded.clear()
   layout = null
   logs = {}
+  lintFound = new Map()
+  tests?.reset()
   index = {symbols:[],diagnostics:[]}
   blank()
   drawTabs()
@@ -800,7 +831,11 @@ async function refreshDevices() {
 // Logcat is loaded when its panel is first opened. Until then it costs
 // nothing, and its stream runs only while the panel is on screen.
 let logcat, logcatLoading
+// The same goes for the tests of the project. Lint problems stay listed until
+// the next check of their module or an edit of the file.
+let tests, testsLoading, lintFound = new Map()
 let stackNames, stackListed
+const canOpenFrame = (file,type) => !!project && (project.partial || stackFiles(file,type).length>0)
 function stackFiles(file, type) {
   // Source files by name, rebuilt when the project listing changes.
   if (stackListed !== project.files) {
@@ -835,16 +870,48 @@ async function mountLogcat(output) {
       document.head.append(style)
       const {createLogcat} = await import('./logcat.js')
       logcat = createLogcat({api,node,button,warn,getProject:()=>project,getSerial:()=>$('device').value,
-        getDevices:()=>inventory.devices,openFrame:openStackFrame,
-        canOpen:(file,type)=>!!project && (project.partial || stackFiles(file,type).length>0)})
+        getDevices:()=>inventory.devices,openFrame:openStackFrame,canOpen:canOpenFrame})
     })()
     await logcatLoading
   }
   if (tool === 'Logcat' && !output.querySelector('.logcat')) logcat.mount(output)
 }
+async function mountTests(output) {
+  if (!tests) {
+    testsLoading ??= (async()=>{
+      const style = node('link')
+      style.rel = 'stylesheet'
+      style.href = '/tests.css'
+      document.head.append(style)
+      const {createTests} = await import('./tests.js')
+      tests = createTests({api,node,button,icon,warn,status,getProject:()=>project,getSerial:()=>$('device').value,
+        trust:go=>trusted ? go() : trustBuild('Trust & run',go),save:()=>saveAll(),openFile,openFrame:openStackFrame,
+        canOpen:canOpenFrame,onIssues:lintReport})
+    })()
+    await testsLoading
+  }
+  if (tool === 'Tests' && !output.querySelector('.tests')) tests.mount(output)
+}
+function lintReport(module,issues) {
+  lintFound.set(module,issues.filter(i=>i.file).map(i=>({path:i.file,line:i.line || 1,column:i.column || 1,
+    severity:/error|fatal/i.test(i.severity) ? 'error' : 'warning',message:i.message+' ['+i.id+']',text:tabs.get(i.file)?.saved})))
+  problems()
+  intelligence.refresh()
+}
+function lintProblems(path) {
+  const found = [...lintFound.values()].flat().filter(i=>!path || i.path === path)
+  // Lines move when a checked file is edited.
+  return found.filter(i=>{
+    const file = tabs.get(i.path)
+    if (!file) return true
+    i.text ??= file.saved
+    return file.text === i.text
+  })
+}
 function showTool(name) {
   if (tool === 'Profiler') profiler.reset()
   if (tool === 'Logcat') logcat?.unmount($('output'))
+  if (tool === 'Tests') tests?.unmount($('output'))
   tool = name
   const output = $('output')
   output.hidden = !tool
@@ -856,6 +923,7 @@ function showTool(name) {
   if (tool === 'Problems') return problems()
   if (tool === 'Profiler') return profiler.mount(output)
   if (tool === 'Logcat') return mountLogcat(output).catch(warn)
+  if (tool === 'Tests') return mountTests(output).catch(warn)
   if (tool === 'Debug') return debugSession.mount(output)
   const actions = node('div','','actions')
   output.append(actions)
@@ -912,6 +980,7 @@ function showTool(name) {
   }
   if (tool === 'Build') {
     actions.append(button('Build APK',()=>execute('build')))
+    if (variants().length) actions.append(button('Build App Bundle',()=>execute('bundle'),'secondary'))
     if ($('device').value) actions.append(button('Apply changes',()=>execute('apply'),'secondary'))
     if ($('device').value) actions.append(button('View screen',viewScreen,'secondary'))
   }
@@ -963,9 +1032,12 @@ async function missingTools() {
 }
 async function execute(action,avd,emulatorSerial,auto) {
   if (running) return
-  const build = ['run','debug','build','apply'].includes(action)
+  const bundle = action === 'bundle'
+  const variant = chosenVariant()
+  if (action === 'debug' && variant && !variant.debuggable) return warn(variant.name+' cannot be debugged. Select a debuggable build variant.')
+  const build = ['run','debug','build','bundle','apply'].includes(action)
   const serial = emulatorSerial || $('device').value
-  if (!serial && !['build','emulator'].includes(action)) return requestDevice()
+  if (!serial && !['build','bundle','emulator'].includes(action)) return requestDevice()
   if (mac && build && !auto) {
     const key = project.key
     const missing = await missingTools()
@@ -973,7 +1045,7 @@ async function execute(action,avd,emulatorSerial,auto) {
     if (missing) return setup.open(missing)
   }
   const buildKey = project.key
-  if (build && !trusted) return trustBuild('Trust & '+action,() => execute(action,avd))
+  if (build && !trusted) return trustBuild('Trust & '+(bundle ? 'build' : action),() => execute(action,avd))
   const emulator = ['emulator','emulator-connect','emulator-stop'].includes(action)
   const destination = emulator ? 'Devices' : ({logcat:'Logcat',debug:'Debug',attach:'Debug'})[action] || 'Build'
   const debugs = destination === 'Debug'
@@ -992,14 +1064,15 @@ async function execute(action,avd,emulatorSerial,auto) {
     // An automatic Apply builds what was saved and leaves other edited tabs alone.
     if (build && !auto) await saveAll()
     if (!relevant()) return
-    status(build && serial==='@studio' && action!=='build'?'Building and deploying… First install may take several minutes.':action+' in progress…')
-    logs[destination] = build?'Building debug APK…':'Contacting Android tools…'
+    status(build && serial==='@studio' && !['build','bundle'].includes(action)?'Building and deploying… First install may take several minutes.':action+' in progress…')
+    logs[destination] = build?'Building '+(variant?.name || 'debug')+(bundle?' App Bundle…':' APK…'):'Contacting Android tools…'
     // Breakpoints reach the session before the app runs its first line.
     if (debugs) await debugSession.begin()
     if (!relevant()) return
     if (visible()) showTool(destination)
     intelligence.pause()
-    const result = await api('execute',{action,serial,trust:trusted,avd,confirm:action==='emulator-stop'})
+    const result = await api('execute',{action:bundle?'build':action,serial,trust:trusted,avd,confirm:action==='emulator-stop',
+      ...(build && variant && (bundle || variant.name !== model.variants.default) && {variant:variant.name}),...(bundle && {bundle})})
     if (!relevant()) return
     ok = result.ok
     status(ok ? action+' completed' : action+' failed')

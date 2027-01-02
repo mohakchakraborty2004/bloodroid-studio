@@ -72,6 +72,9 @@ export function createLogcat({api, node, button, warn, getProject, getSerial, ge
   function disconnect() {
     session++
     if (stream?.id != null) host.logcatStop(stream.id)
+    clearTimeout(restore)
+    shown = null
+    held = 0
     stream = null
   }
 
@@ -206,9 +209,15 @@ export function createLogcat({api, node, button, warn, getProject, getSerial, ge
     message(cells[5], flags & 8 ? value + '…' : value, flags & 3)
   }
 
+  let shown = null, held = 0, restore = 0
+
   function summary(s) {
     const r = s.status
     if (!r) return
+    shown = s
+    paused = r.state === 'paused'
+    pauseButton.textContent = paused || r.state === 'ended' ? 'Resume' : 'Pause'
+    if (performance.now() < held) return
     const parts = [r.hits === r.entries ? r.entries + ' entries' : r.hits + ' of ' + r.entries + ' entries']
     if (r.dropped) parts.push(r.dropped + ' older dropped')
     if (r.crashes) parts.push(r.crashes + (r.crashes === 1 ? ' crash' : ' crashes'))
@@ -218,8 +227,14 @@ export function createLogcat({api, node, button, warn, getProject, getSerial, ge
     if (r.state === 'waiting' || r.state === 'ended') parts.push(r.note || 'Stopped')
     state.textContent = parts.join(' · ')
     state.classList.toggle('red', r.state === 'ended' || r.state === 'waiting')
-    paused = r.state === 'paused'
-    pauseButton.textContent = paused || r.state === 'ended' ? 'Resume' : 'Pause'
+  }
+
+  // A short answer to a button stays readable; the counts return after it.
+  function brief(value) {
+    note(value)
+    held = performance.now() + 2000
+    clearTimeout(restore)
+    restore = setTimeout(() => { held = 0; if (shown) summary(shown) }, 2000)
   }
 
   function note(value) {
@@ -287,7 +302,7 @@ export function createLogcat({api, node, button, warn, getProject, getSerial, ge
     const from = s.selected >= 0 ? s.selected : s.follow ? (back ? s.end : s.base - 1) : s.first + (back ? 0 : 2)
     const reply = await command({op:'crash', row:from, back})
     if (!reply) return
-    if (reply.row < 0) return note(back ? 'No earlier crash.' : 'No later crash.')
+    if (reply.row < 0) return brief(back ? 'No earlier crash.' : 'No later crash.')
     show(reply.row)
   }
 

@@ -17,6 +17,7 @@ pub fn main() -> u8 {
         let req = bs.json.read()
         if !bs.json.valid(req) { return say(bs.json.error("Invalid request")) }
         if op == "read" { return say(bs.model_store.read(req)) }
+        if op == "signing" { return say(bs.model_store.signing()) }
         say(bs.json.error("Unknown model operation"))
     }
 }
