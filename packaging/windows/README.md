@@ -29,6 +29,10 @@ The desktop test loads the extracted manifest, Electron entry point, preload, ed
 
 The script verifies APK alignment and signatures independently using Android Build Tools. It logs build and startup times, ZIP and extracted bytes, and summed Electron working sets. Shared pages can count more than once. The JDK, Android SDK, Kotlin jars and Blood compiler are outside the portable package.
 
+## Retaining a local Windows candidate
+
+On Windows x64, run `./packaging/windows/probe.ps1 -OutputDirectory ../windows-candidate` from a clean checkout of the intended commit. Use a new directory with an existing parent. The default probe deletes its temporary ZIP. With this option, a successful run retains the tested archive, `PROVENANCE.json` and `SHA256SUMS`. The probe hashes the ZIP before extraction and verifies the retained bytes after the build, launch, edit, signature and diagnostic checks. The output is a local unsigned Windows candidate. Nothing is uploaded, signed for Windows or released.
+
 ## Comparing packaged startup
 
 Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 host with Git and the Windows `PROCESS_MEMORY_COUNTERS_EX2` API. The same verified compiler and Electron runtime produce three disposable packages.

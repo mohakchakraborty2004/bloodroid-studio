@@ -9,6 +9,9 @@ function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
     & node "$Packaging/stage.cjs" "$BuildRoot/build" "$Work/toolchain" $stage
     if ($LASTEXITCODE -ne 0) { throw 'Windows staging failed' }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $false)
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$archive.sha256", $digest)
+    Write-Host "ZIP SHA-256 $digest"
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
     $bytes = (Get-ChildItem -LiteralPath $dest -File -Recurse | Measure-Object Length -Sum).Sum
     Write-Host "Experimental ZIP $((Get-Item -LiteralPath $archive).Length) bytes, extracted $bytes bytes"

@@ -1,9 +1,16 @@
 #Requires -Version 7
-# Disposable feasibility check. No distribution or published artifacts.
-param([switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer)
+# Keep a local copy only on request and after all checks pass.
+param([switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Requires Windows x64'
+}
+$commit = git rev-parse HEAD
+if ($LASTEXITCODE) { throw 'Cannot identify Studio sources' }
+if ($OutputDirectory) {
+    $changes = git status --porcelain
+    if ($LASTEXITCODE -or $changes) { throw 'Retain packages only from a clean checkout' }
+    if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a new Windows output directory' }
 }
 $source = Resolve-Path "$PSScriptRoot/../../native"
 $archive = 'blood-0.0.30-windows-x86_64.zip'
@@ -45,7 +52,7 @@ try {
         Pop-Location
     }
 
-    Write-Host "Studio sources: $(git rev-parse HEAD)"
+    Write-Host "Studio sources: $commit"
     . "$PSScriptRoot/workers.ps1"
     $root = Join-Path $work 'Studio probe'
     New-Item -ItemType Directory -Path "$root/profile" | Out-Null
@@ -99,6 +106,10 @@ try {
     & node "$PSScriptRoot/diagnostics-smoke.cjs" $root
     if ($LASTEXITCODE -ne 0) { throw "Windows editor diagnostics failed" }
     if ($analysisExit -ne 0) { throw "Windows analysis failed" }
+    if ($OutputDirectory) {
+        & node "$PSScriptRoot/retain.cjs" "$work/experimental.zip" $OutputDirectory $commit $hash
+        if ($LASTEXITCODE) { throw 'Cannot retain the verified Windows ZIP' }
+    }
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }
