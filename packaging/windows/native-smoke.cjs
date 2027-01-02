@@ -21,8 +21,8 @@ async function test(root) {
       await assert.rejects(host.request('open', {key:info.key, root:invalid}), /absolute project folder/)
     }
     const tools = await host.request('tools')
-    assert.equal(tools.java, false)
-    assert.match(tools.details, /discovery only/)
+    assert.equal(tools.java, true, tools.details)
+    assert.match(tools.details, /Experimental Windows/)
     const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
     if (sdk && fs.existsSync(path.join(sdk, 'platform-tools', 'adb.exe'))) {
       assert.ok(tools.details.includes(path.join(sdk, 'platform-tools', 'adb.exe')))

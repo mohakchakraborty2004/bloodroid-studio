@@ -44,6 +44,9 @@ fn configure() -> str needs { bs.sys.Host } {
     }
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
+    if std.os.target() is .Windows {
+        bs.sys.setenv("BS_WIN_BUILD_TOOLS", bs.json.get(env, "BS_WIN_BUILD_TOOLS"))
+    }
     // Never apply arbitrary environment keys returned by a subprocess.
     for name in ["PATH", "JAVA_HOME", "GRADLE_USER_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_GRADLE"] {
         let value = bs.json.get(env, name)

@@ -86,3 +86,21 @@ pub fn lstat(path: str) -> Option<[i64; 32]> needs { Host } {
     words[5] = stat.changed.ns
     .Some(words)
 }
+
+// LockFileEx requires a file. Hold one per user across sessions until the
+// one-shot workspace process exits. No lock files in the project itself.
+pub fn save_lock(dir: i32) -> bool needs { Host } {
+    let data = env("BS_DATA")
+    dir >= 0 && absolute(data) && mkdirs(data) && lock(join(data, "save.lock"), true, false) >= 0
+}
+
+pub struct Temp { pub fd: i32, pub path: str }
+
+pub fn save_temp(dir: i32) -> Temp needs { Host } {
+    let nonce = try { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+        catch { std.os.Errno { .. } => return Temp { fd: -1, path: "" } }
+    let path = ".bloodroid-$nonce"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = bs.files.open_at(dir, path, flags, 384)
+    Temp { fd, path }
+}

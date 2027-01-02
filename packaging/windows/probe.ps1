@@ -53,12 +53,12 @@ try {
     New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/apk/system.blood" -Destination "$work/src"
-    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path') {
+    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path','tree','workspace_worker') {
         Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
     }
     Push-Location "$work/src"
     try {
-        foreach ($worker in 'router','tools','builder') {
+        foreach ($worker in 'router','tools','builder','workspace') {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
             if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }
@@ -68,6 +68,8 @@ try {
     } finally {
         Pop-Location
     }
+    & "$PSScriptRoot/apk.ps1" -Root $root
+    Remove-Item Env:BS_WIN_BUILD_TOOLS,Env:BS_ANDROID_JAR
     & node "$PSScriptRoot/native-smoke.cjs" $root
     if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
     & npm ci
@@ -99,7 +101,6 @@ try {
         Pop-Location
     }
 
-    & "$PSScriptRoot/apk.ps1" -Root $root
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

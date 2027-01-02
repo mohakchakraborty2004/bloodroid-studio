@@ -56,8 +56,25 @@ pub fn generated_at(dir: [u8]) -> bool {
 pub fn basename(path: str) -> view str {
     let b: [u8] = path
     let i = b.len()
-    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    while i > 0 && b[i - 1] != '/' && (!(std.os.target() is .Windows) || b[i - 1] != '\\') { i -= 1 }
     path[i..]
+}
+
+// Workspace names use slash separators. Never let a component introduce
+// a drive, stream, implicit traversal, DOS device or a Win32 spelling alias.
+fn windows_component(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") ||
+       name.contains(":") || name.contains("\\") || name.contains("~") { return false }
+    let end = bs.mem.until(name, 0, '.')
+    while end > 0 && name.byte(end - 1) == ' ' { end -= 1 }
+    let stem = std.text.ascii_lower_str(name[..end].clone())
+    if stem is "nul" | "aux" | "prn" | "con" | "conin$" | "conout$" { return false }
+    if stem.starts_with("com") || stem.starts_with("lpt") {
+        for n in ["0","1","2","3","4","5","6","7","8","9","¹","²","³"] {
+            if stem[3..] == n { return false }
+        }
+    }
+    true
 }
 
 pub fn valid(path: str) -> bool {
@@ -66,10 +83,12 @@ pub fn valid(path: str) -> bool {
     let start: u64 = 0
     for i in 0..b.len() {
         if b[i] == '/' {
+            if std.os.target() is .Windows && (!windows_component(path[start..i]) || !allowed_at(std.text.ascii_lower_str(path[start..i].clone()))) { return false }
             if !allowed_at(b[start..i]) { return false }
             start = i + 1
         }
     }
+    if std.os.target() is .Windows && !windows_component(path[start..]) { return false }
     source_at(b[start..])
 }
 
@@ -135,6 +154,10 @@ fn make_dir(dir: i32, name: str) needs { std.os.Libc } {
 }
 
 pub fn root_fd(root: str) -> i32 needs { bs.sys.Host } {
+    if std.os.target() is .Windows {
+        if root.len() <= 3 || root.byte(1) != ':' || !bs.sys.absolute(root) || root.contains("\0") { return -1 }
+        return descend(bs.sys.open(root[..3], dir_flags()), root[3..].clone().replace("\\", "/"), false)
+    }
     if !root.starts_with("/") || root.len() < 2 || bs.mem.until(root, 0, 0) < root.len() { return -1 }
     descend(bs.sys.open("/", dir_flags()), root[1..], false)
 }

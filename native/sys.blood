@@ -14,6 +14,7 @@ pub extern service C {
     fn dup2(fd: i32, dst: i32) -> i32 = "dup2"
     fn execv(@ptr path: [u8], @ptr argv: [u64]) -> i32 = "execv"
     fn exit(code: i32) = "_exit"
+    fn fchdir(fd: i32) -> i32 = "fchdir"
     fn flock(fd: i32, operation: i32) -> i32 = "flock"
     fn fork() -> i32 = "fork"
     fn ftruncate(fd: i32, size: i64) -> i32 = "ftruncate"
@@ -234,6 +235,16 @@ pub fn write(path: str, data: [u8]) -> bool needs { Host } {
 
 // An open private file named by the pattern with its XXXXXX replaced.
 pub struct Temp { pub fd: i32, pub path: str }
+
+pub fn save_lock(dir: i32) -> bool needs { Host } {
+    C.flock(dir, std.os.LOCK_EX | std.os.LOCK_NB) == 0
+}
+
+// mkstemp has no *at variant, so the one-shot worker changes to the pinned parent.
+pub fn save_temp(dir: i32) -> Temp needs { Host } {
+    if C.fchdir(dir) != 0 { return Temp { fd: -1, path: "" } }
+    mkstemp(".bloodroid-XXXXXX")
+}
 
 pub fn mkstemp(pattern: str) -> Temp needs { Host } {
     if !valid(pattern) { return Temp { fd: -1, path: "" } }

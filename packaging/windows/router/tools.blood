@@ -8,6 +8,25 @@ fn installed(root: str, relative: str) -> str needs { bs.sys.Host } {
     if bs.sys.is_file(path) { path } else { "" }
 }
 
+// Select the newest complete stable SDK installation. Launcher scripts
+// identify jar locations only. The builder always invokes java.exe directly.
+pub fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.absolute(sdk) { return "" }
+    let base = bs.sys.join(sdk, "build-tools")
+    let names = bs.sys.list(base)
+    names.sort_unstable_by { a, b => b.cmp(a) }
+    for name in names {
+        if name.len() < 6 || name.byte(2) != '.' || name.contains("-") { continue }
+        let dir = bs.sys.join(base, name)
+        let ok = true
+        for tool in ["aapt.exe","zipalign.exe","apksigner.bat","d8.bat","lib/apksigner.jar","lib/d8.jar"] {
+            if installed(dir, tool) == "" { ok = false; break }
+        }
+        if ok { return dir }
+    }
+    ""
+}
+
 fn inspect(env: bool) -> str needs { bs.sys.Host } {
     let sdk = ""
     for root in [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT"), bs.sys.join(bs.sys.env("LOCALAPPDATA"), "Android\\Sdk")] {
@@ -21,21 +40,23 @@ fn inspect(env: bool) -> str needs { bs.sys.Host } {
     let adb = installed(sdk, "platform-tools\\adb.exe")
     let emulator = installed(sdk, "emulator\\emulator.exe")
     let jar = installed(sdk, "platforms\\android-35\\android.jar")
+    let tools = build_tools(sdk)
     if env {
         let result = ""
         for (name, value) in [("JAVA_HOME", java), ("ANDROID_HOME", sdk.clone()), ("ANDROID_SDK_ROOT", sdk),
-            ("BS_ANDROID_JAR", jar), ("BS_ADB", adb), ("BS_EMULATOR", emulator)] {
+            ("BS_WIN_BUILD_TOOLS", tools), ("BS_ANDROID_JAR", jar), ("BS_ADB", adb), ("BS_EMULATOR", emulator)] {
             if value.len() == 0 { continue }
             if result.len() > 0 { result.push(",") }
             result.push("\"$name\":${bs.json.quote(value)}")
         }
         return "{$result}"
     }
-    let details = "Windows discovery only. Setup and APK builds are unavailable."
-    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("ADB", adb), ("Emulator", emulator)] {
+    let ready = java != "" && jar != "" && tools != ""
+    let details = "Experimental Windows Java builds. Managed setup is unavailable."
+    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("Build Tools", tools), ("ADB", adb), ("Emulator", emulator)] {
         details.push("\n$name: ${if value.len() == 0 { "missing" } else { value }}")
     }
-    "{\"java\":false,\"kotlin\":false,\"gradle\":false,\"adb\":false,\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
+    "{\"java\":$ready,\"kotlin\":false,\"gradle\":false,\"adb\":false,\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
 }
 
 pub fn main() -> u8 {
