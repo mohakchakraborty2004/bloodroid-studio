@@ -1,0 +1,103 @@
+namespace bs.forge_license
+
+priv const POM: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- a comment with <name>wrong</name> -->
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <parent><name>Parent</name></parent>
+  <name>Kit &amp; <![CDATA[<Tools>]]> &#233;&#x41;</name>
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+    </license>
+  </licenses>
+  <dependencies><dependency><name>no</name></dependency></dependencies>
+</project>
+"""
+
+priv const TWO: str = """
+<project><licenses>
+<license><name>MIT</name><url>https://mit.example</url></license>
+<license><name>BSD</name><url>https://bsd.example</url></license>
+</licenses></project>
+"""
+
+test "a POM gives the name and the address of its licence" {
+    let n = Notice.new()
+    n.described("com.example:kit", POM)
+    assert n.text.to_str()? == "https://www.apache.org/licenses/LICENSE-2.0.txt\n"
+    assert n.list.to_str()? == "0:47 Kit & <Tools> \u{e9}A\n"
+}
+
+test "a text is stored once and a library is listed once" {
+    let n = Notice.new()
+    n.described("com.example:kit", POM)
+    n.described("com.example:kit", POM)
+    n.add("other", "Other", "https://www.apache.org/licenses/LICENSE-2.0.txt")
+    n.add("third", "Third", "text")
+    assert n.text.to_str()? == "https://www.apache.org/licenses/LICENSE-2.0.txt\ntext\n"
+    assert n.list.to_str()? == "0:47 Kit & <Tools> \u{e9}A\n0:47 Other\n48:4 Third\n"
+}
+
+test "several licences are listed under the name of the library, which falls back to its coordinate" {
+    let n = Notice.new()
+    n.described("com.example:two", TWO)
+    assert n.list.to_str()? == "0:19 com.example:two\n20:19 com.example:two\n"
+    assert n.text.to_str()? == "https://mit.example\nhttps://bsd.example\n"
+    // The same library again adds nothing: its keys are taken.
+    n.described("com.example:two", TWO)
+    assert n.list.len() == 43
+    let none = Notice.new()
+    none.described("com.example:bare", "<project><name> </name></project>")
+    assert none.list.is_empty()
+}
+
+test "a list a library carries is cut from its text" {
+    let n = Notice.new()
+    n.carried("{\"Zed\":{\"start\":4,\"length\":3},\"Abc\":{\"start\":0,\"length\":3},\"Far\":{\"start\":6,\"length\":9}}", "abc\ndef")
+    assert n.list.to_str()? == "0:3 Zed\n4:3 Abc\n"
+    assert n.text.to_str()? == "def\nabc\n"
+    n.carried("not json", "abc")
+    n.carried("", "abc")
+    assert n.list.len() == 16
+}
+
+test "libraries come by group, name and version, and only those the app runs with" {
+    let reply = """
+{"components":[
+{"id":"b.group:lib:1.0","kind":"jar","runtime":true,"file":"/m/b.jar","pom":"/m/b.pom"},
+{"id":"a.group:zeta:2.0","kind":"aar","runtime":true,"file":"/m/z.aar","pom":"/m/z.pom","aar":{"dir":"/x/z"}},
+{"id":"a.group:alpha:2.0","kind":"none","runtime":true,"pom":"/m/alpha.pom"},
+{"id":"a.group:compile-only:1.0","kind":"jar","runtime":false,"file":"/m/c.jar"},
+{"id":"a.group:bom:1.0","kind":"none","runtime":true}
+]}
+"""
+    let list = parts(reply)
+    assert list.len() == 3
+    assert list[0].id == "a.group:alpha:2.0" && list[0].jar == "" && list[0].dir == ""
+    assert list[1].id == "a.group:zeta:2.0" && list[1].dir == "/x/z" && list[1].jar == ""
+    assert list[2].id == "b.group:lib:1.0" && list[2].jar == "/m/b.jar"
+    assert parts("nothing").is_empty()
+}
+
+test "files are read where the resolver put them" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.Fs.make_dir_all("/x/z")?
+        std.sys.write_text("/m/z.pom", POM)?
+        std.sys.write_text("/m/skip-license.pom", POM)?
+        std.sys.write_text("/x/z/third_party_licenses.json", "{\"Inner\":{\"start\":0,\"length\":5}}")?
+        std.sys.write_text("/x/z/third_party_licenses.txt", "inner")?
+        let reply = """
+{"components":[
+{"id":"a:z:1","kind":"aar","runtime":true,"file":"/m/z.aar","pom":"/m/z.pom","aar":{"dir":"/x/z"}},
+{"id":"a:skip-license:1","kind":"aar","runtime":true,"file":"/m/s.aar","pom":"/m/skip-license.pom","aar":{"dir":"/x/none"}},
+{"id":"a:gone:1","kind":"jar","runtime":true,"file":"/m/gone.jar","pom":"/m/gone.pom"}
+]}
+"""
+        write(reply, "/out/raw")?
+        assert std.sys.Fs.read_text("/out/raw/third_party_license_metadata")? == "0:47 Kit & <Tools> \u{e9}A\n48:5 Inner\n"
+        assert std.sys.Fs.read_text("/out/raw/third_party_licenses")? == "https://www.apache.org/licenses/LICENSE-2.0.txt\ninner\n"
+    }
+}

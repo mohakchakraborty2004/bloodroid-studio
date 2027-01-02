@@ -64,12 +64,14 @@ test('fresh macOS setup and one-time consent fail closed before writing tools', 
   const s = call('tools')
   assert.equal(s.java, false)
   assert.equal(s.kotlin, false)
-  assert.equal(s.gradle, false)
+  assert.doesNotMatch(JSON.stringify(s), /gradle/i)
+  assert.match(call('license', {component:'gradle',network:true}).error, /Unknown license/)
+  assert.match(call('license', {network:true}).error, /Unknown license/)
   assert.equal(s.javaNeedsSDK, true)
   assert.match(s.javaPlan, /JDK 17, Android API 35, Build Tools 34/)
   assert.doesNotMatch(s.javaPlan, /Gradle|Platform Tools|Kotlin/)
   assert.ok(call('license', {component:'java'}).error)
-  for (const component of ['java','kotlin','gradle','adb']) {
+  for (const component of ['java','kotlin','processors','native','gradle','adb']) {
     for (const extra of [{}, {network:'true'}, {network:true}, {network:true,acceptDownload:true,
       acceptSDK:true, review:'not-a-real-review'}]) {
       assert.ok(call('install',{component,...extra}).error)
@@ -98,8 +100,7 @@ test('standalone ADB, JDK and split Android SDK paths are discovered independent
   assert.equal(s.java, true)
   assert.equal(s.kotlin, false)
   assert.equal(s.kotlinNeedsSDK, false)
-  assert.equal(s.gradleNeedsSDK, false)
-  assert.equal(s.gradlePlan, 'Gradle 8.9')
+  assert.doesNotMatch(JSON.stringify(s), /gradle/i)
   const result = call('env')
   assert.equal(result.BS_ANDROID_JAR, jar)
   assert.equal(result.BS_ADB, adb)
@@ -111,6 +112,32 @@ test('standalone ADB, JDK and split Android SDK paths are discovered independent
   assert.equal(call('tools').adb, false)
   fs.unlinkSync(path.join(bt,'d8'))
   assert.equal(call('tools').java, false)
+})
+
+test('an upgrade ignores a verified Gradle install and preserves existing files', async t => {
+  const {call, home, data, write, java, platform, build, finish} = fixture(t)
+  java()
+  const sdk = path.join(home, 'Library/Android/sdk')
+  platform(sdk)
+  build(sdk)
+  const digest = 'd725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab'
+  const files = [
+    'gradle-8.9/.verified-' + digest, 'gradle-8.9/bin/gradle', 'gradle-8.9/lib/gradle-launcher-8.9.jar',
+    'gradle-home/.gradle-8.9-ready', 'gradle-home/gradle.properties', 'gradle-home/caches/user-data'
+  ].map(file => write(path.join(data, file), 'preserve'))
+  const state = call('tools')
+  assert.equal(state.java, true)
+  assert.doesNotMatch(JSON.stringify(state), /gradle/i)
+  const env = call('env')
+  assert.equal(env.BS_GRADLE, undefined)
+  assert.equal(env.GRADLE_USER_HOME, undefined)
+  assert.ok(!env.PATH.split(':').includes(path.join(data, 'gradle-8.9/bin')))
+  assert.match(call('install', {component:'gradle',network:true}).error, /supported download/)
+  assert.ok(!call('install', {component:'java',network:true}).error)
+  const job = await finish()
+  assert.equal(job.ok, true, job.log)
+  assert.doesNotMatch(job.log, /Gradle|Downloading/)
+  for (const file of files) assert.equal(fs.readFileSync(file, 'utf8'), 'preserve')
 })
 
 test('Java reuse needs no downloads and leaves an existing SDK and ADB alone', async t => {
@@ -204,7 +231,7 @@ test('Kotlin setup plans a compatible D8 and leaves Java available after a netwo
 
 // Build a disposable worker. Only the download transport, agreement text and
 // pins are fixtures. The installed binary has no URL or checksum overrides.
-test('offline macOS JDK and API archive install retries after a corrupt download', {
+test('offline JDK, API and native tool installs retry after corrupt downloads', {
   skip: process.platform !== 'linux' && 'Linux build fixture'
 }, async t => {
   const {execFileSync} = require('node:child_process')
@@ -231,12 +258,31 @@ test('offline macOS JDK and API archive install retries after a corrupt download
   execFileSync('jar',['cf',platformFile,'android-35'],{cwd:dir})
   const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
   const source = name => fs.readFileSync(path.join(__dirname,name+'.blood'),'utf8')
+  // The SDK host is the build machine. The NDK zip has a single root
+  // directory, while the CMake zip starts directly with bin/.
+  write(path.join(dir,'ndk/build/cmake/android.toolchain.cmake'),'toolchain')
+  write(path.join(dir,'bin/cmake'),'cmake')
+  const packages = [['ndk','27.0.12077973'],['cmake','3.22.1']].map(([name, version]) => {
+    const file = path.join(home,name+'.zip')
+    execFileSync('jar',['cMf',file,name === 'ndk' ? 'ndk' : 'bin'],{cwd:dir})
+    const raw = fs.readFileSync(file)
+    return '<remotePackage path="'+name+';'+version+'">' +
+      '<uses-license ref="android-sdk-license"/><channelRef ref="channel-0"/>' +
+      '<archive><host-os>linux</host-os><complete><size>'+raw.length+'</size>' +
+      '<checksum type="sha1">'+createHash('sha1').update(raw).digest('hex')+'</checksum>' +
+      '<url>'+name+'.zip</url></complete></archive></remotePackage>'
+  })
+  write(path.join(home,'sdk.xml'),packages.join(''))
   const terms = source('terms').replace(/fn agreements\(.*$/m,
     'fn agreements(component: str) -> str needs { bs.sys.Host } { "Fixture only $component" }')
     .replaceAll('/usr/bin/curl','/bin/false')
+    .replace(/pub fn index\(\)[^]*?\n}/,
+      'pub fn index() -> str needs { bs.sys.Host } { bs.sys.read(bs.sys.join(bs.sys.env("HOME"), "sdk.xml"), 8192) }')
   const main = source('tools')
     .replace(/"\/usr\/bin\/curl",[^]*?pkg.url.clone\(\),/,
       '"/bin/cp", home(if pkg.url.ends_with(".tar.gz") { "JDK fixture.tar.gz" } else { pkg.name.clone() }), output.clone(),')
+    .replace(/"\/usr\/bin\/curl",[^]*?repository\/\$\{a.file\}"/,
+      '"/bin/cp", home(a.file), output.clone()')
     .replace(/let pin = if arm \{ "[0-9a-f]{64}"/,'let pin = if arm { "'+hash(jdkFile)+'"')
     .replace(/google\("platform-35_r02.zip", "[0-9a-f]{64}"/,'google("platform-35_r02.zip","'+hash(platformFile)+'"')
   assert.ok(!main.includes('/usr/bin/curl') && main.includes(hash(jdkFile)) && main.includes(hash(platformFile)))
@@ -270,4 +316,28 @@ test('offline macOS JDK and API archive install retries after a corrupt download
   assert.equal(paths.BS_ADB,adb)
   assert.ok(paths.PATH.split(':').includes(bt))
   assert.ok(!fs.existsSync(path.join(data,'android-sdk/licenses')))
+
+  function nativeReview() {
+    const request = {network:true,component:'native'}
+    const license = call('license',request)
+    assert.equal(license.text,'Fixture only native')
+    return {...request,review:license.review,acceptDownload:true,acceptSDK:true}
+  }
+  const zip = path.join(home,'ndk.zip')
+  const ndk = fs.readFileSync(zip)
+  write(zip,'damaged')
+  const bad = nativeReview()
+  assert.ok(!call('install',bad).error)
+  const rejected = await finish()
+  assert.equal(rejected.ok,false)
+  assert.match(rejected.log,/Checksum mismatch/)
+  assert.ok(!fs.existsSync(path.join(data,'android-sdk/ndk/27.0.12077973')))
+  assert.ok(call('install',bad).error)
+  write(zip,ndk)
+  assert.ok(!call('install',nativeReview()).error)
+  const installed = await finish()
+  assert.equal(installed.ok,true,installed.log)
+  assert.equal(call('tools').native,true)
+  assert.equal(fs.readFileSync(path.join(data,'android-sdk/ndk/27.0.12077973/build/cmake/android.toolchain.cmake'),'utf8'),'toolchain')
+  assert.equal(fs.readFileSync(path.join(data,'android-sdk/cmake/3.22.1/bin/cmake'),'utf8'),'cmake')
 })

@@ -176,6 +176,8 @@ pub fn build(root: str, src: str, work: str, java: [str], kt: [str], generated: 
     }
     push_all(mut lines, "java", java)
     push(mut lines, "boot", bs.apk.platform())
+    let stubs = bs.apk.lambda_stubs()
+    if !stubs.is_empty() { push(mut lines, "boot", stubs) }
     push_all(mut lines, "cp", libs)
     push(mut lines, "d8", d8)
     if libs.len() > 0 {

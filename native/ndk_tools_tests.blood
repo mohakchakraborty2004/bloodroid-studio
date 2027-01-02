@@ -1,0 +1,39 @@
+namespace bs.ndk_tools
+
+test "versions compare by number" {
+    assert newer("3.22.1", "3.22") && newer("3.31.0", "3.4.9") && newer("10", "9.9.9")
+    assert !newer("3.22.1", "3.22.1") && !newer("3.22", "3.22.1") && !newer("3.22.0", "3.22")
+}
+
+test "a version cannot leave its folder" {
+    assert version_ok("27.0.12077973") && version_ok("3")
+    assert !version_ok("") && !version_ok(".1") && !version_ok("1.") && !version_ok("1..2") && !version_ok("1/2") && !version_ok("27.0-beta1")
+    assert !version_ok("111111111111111111111111111111111")
+}
+
+test "the plugin decides the NDK of a project that names none" {
+    assert default_ndk("") == "27.0.12077973" && default_ndk("9.1.0") == "28.2.13676358" && default_ndk("9.0.0") == "28.2.13676358"
+    assert default_ndk("8.13.0") == "27.0.12077973" && default_ndk("8.7.0") == "27.0.12077973" && default_ndk("8.6.1") == "26.1.10909125"
+    assert default_ndk("8.4.0") == "26.1.10909125" && default_ndk("8.3.2") == "25.1.8937393" && default_ndk("7.4.2") == "25.1.8937393"
+}
+
+test "the exact CMake wins, and a plus takes the newest above it" {
+    provide { bs.sys.Host } { provide { std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("ndk-tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("BS_DATA", t.path())
+        let sdk = bs.sys.real(t.path())
+        for v in ["3.10.2", "3.22.1", "3.31.0", "4.0.beta"] {
+            assert bs.sys.mkdirs("$sdk/android-sdk/cmake/$v/bin") && bs.sys.write("$sdk/android-sdk/cmake/$v/bin/cmake", "")
+        }
+        assert bs.sys.mkdirs("$sdk/android-sdk/cmake/3.99.0")
+        assert cmake("") == "$sdk/android-sdk/cmake/3.22.1" && cmake("3.10.2") == "$sdk/android-sdk/cmake/3.10.2"
+        assert cmake("3.18.1+") == "$sdk/android-sdk/cmake/3.31.0" && cmake("3.22.1+") == "$sdk/android-sdk/cmake/3.22.1"
+        assert cmake("3.18.1") == "" && cmake("3.32.0+") == "" && cmake("../x") == ""
+        assert ndk("27.0.12077973") == ""
+        assert bs.sys.mkdirs("$sdk/android-sdk/ndk/27.0.12077973/build/cmake")
+        assert bs.sys.write("$sdk/android-sdk/ndk/27.0.12077973/build/cmake/android.toolchain.cmake", "")
+        assert ndk("27.0.12077973") == "$sdk/android-sdk/ndk/27.0.12077973"
+        assert ndk("$sdk/android-sdk/ndk/27.0.12077973") == "$sdk/android-sdk/ndk/27.0.12077973" && ndk("$sdk") == ""
+    } }
+}

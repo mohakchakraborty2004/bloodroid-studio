@@ -44,25 +44,24 @@ test('scaffold validates before writing and preserves UTF-8', t => {
   assert.ok(call('create', {root, name: 'Another', package: 'com.example.other'}).error)
 })
 
-test('trust is explicit, wrapper failures retain status and never return stale APKs', t => {
-  const {create, root, call, build} = fixture(t)
-  create()
-  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "$PWD $@" >&2\ntouch ran\nexit 12\n')
+test('trust is explicit and a wrapper cannot override a native build failure', t => {
+  const {create, root, call, build, env} = fixture(t)
+  create('kotlin')
+  delete env.BS_KOTLIN_CP
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran\nexit 0\n')
   for (const trust of [undefined, false, 'true']) assert.equal(call('build', {trust}).ok, false)
-  assert.equal(fs.existsSync(path.join(root, 'ran')), false)
+  const output = path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')
+  fs.mkdirSync(path.dirname(output), {recursive:true})
+  fs.writeFileSync(output, 'old')
   const result = build()
   assert.equal(result.ok, false)
   assert.equal(result.apk, '')
-  assert.ok(result.log.includes(root + ' --console=plain :app:assembleDebug'), result.log)
-  assert.match(result.log, /12/)
-  fs.writeFileSync(path.join(root, "gradlew"), "head -c 200000 /dev/zero | tr '\\000' x\necho END\nexit 1\n")
-  const log = build().log
-  assert.ok(log.length <= 65536)
-  assert.ok(log.endsWith("END\n"))
-  fs.writeFileSync(path.join(root, 'gradlew'), 'exit 0\n')
-  assert.match(build().log, /Missing debug APK/)
+  assert.match(result.log, /Install Kotlin tools/)
+  assert.equal(fs.readFileSync(output, 'utf8'), 'old')
+  fs.renameSync(path.join(root, 'app/build'), path.join(root, 'app/previous'))
   fs.symlinkSync(path.join(root, 'app/src'), path.join(root, 'app/build'))
   assert.match(build().log, /symlink/)
+  assert.equal(fs.existsSync(path.join(root, 'ran')), false)
 })
 
 const sdk = '/usr/lib/android-sdk/build-tools/debian'
@@ -183,14 +182,18 @@ test('only the declared local class JARs are compiled, dexed and cached', {
   assert.ok(verify(edited).includes('Llib/Dependency$Second;'))
 })
 
-test('custom app behavior requires Gradle and Kotlin is never downloaded by the builder', t => {
+test('both template and flavored builds report missing Kotlin tools without downloading them', t => {
   const {create, root, env, build} = fixture(t)
   create('kotlin')
   delete env.BS_KOTLIN_CP
-  delete env.BS_GRADLE
+  // Reach the Kotlin preflight even on hosts without an Android SDK.
+  env.BS_KOTLIN_STDLIB = path.join(env.HOME, 'kotlin-stdlib-2.1.21.jar')
+  env.BS_ANDROID_JAR = env.BS_R8 = process.execPath
+  for (const tool of ['aapt','aapt2']) fs.symlinkSync(process.execPath, path.join(env.HOME, tool))
+  env.PATH = env.HOME + path.delimiter + env.PATH
   assert.match(build().log, /Install Kotlin tools/)
-  fs.appendFileSync(path.join(root, 'app/build.gradle'), '\nandroid { productFlavors { demo {} } }\n')
-  assert.match(build().log, /Gradle/)
+  fs.appendFileSync(path.join(root, 'app/build.gradle'), "\nandroid { flavorDimensions 'tier'\n productFlavors { demo { dimension 'tier' } } }\n")
+  assert.match(build().log, /Install Kotlin tools/)
 })
 
 test('an edit during compilation cannot publish a stale artifact', {skip: !hasSdk}, t => {

@@ -44,22 +44,21 @@ test('managed ADB discovery after launch and constrained screen actions', t => {
   ])
 })
 
-test('wrapper failure is bounded and cannot activate a stale artifact', t => {
+test('unsupported build cannot run its wrapper or activate a stale artifact', t => {
   const {call, write, create, project, env} = session(t)
   create()
   const execute = () => call('execute', {action:'build', trust:true})
   write('app/build/outputs/apk/debug/app-debug.apk', 'old apk')
-  write('gradlew', 'printf "%s\\n" "$PWD $@" >&2\nexit 12\n')
+  write('gradlew', 'touch ran-wrapper\nexit 12\n')
+  const script = path.join(project, 'app/build.gradle')
+  fs.writeFileSync(script, fs.readFileSync(script, 'utf8').replace('plugins {', "plugins {\n    id 'com.example.unhandled'"))
   const result = execute()
   assert.equal(result.ok, false)
   assert.equal(result.apk, '')
-  assert.ok(result.log.includes(project), result.log)
-  assert.match(result.log, /12/)
+  assert.match(result.log, /com\.example\.unhandled/)
+  assert.ok(result.log.length <= 65536)
+  assert.ok(!fs.existsSync(path.join(project, 'ran-wrapper')))
   assert.ok(!fs.existsSync(path.join(env.BS_SESSION, 'artifact.json')))
-  write('gradlew', 'head -c 200000 /dev/zero | tr "\\000" x\necho END\nexit 1\n')
-  const log = execute().log
-  assert.ok(log.length <= 65536)
-  assert.ok(log.endsWith('END\n'), 'Truncated log must retain the last line')
 })
 
 test('real Java APK, scoped deploy, PID-filtered logs and failed rebuild', {

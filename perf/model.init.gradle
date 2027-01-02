@@ -1,6 +1,5 @@
-// Bloodroid Studio project model export. Studio runs Gradle with this init
-// script once per change to the build files. It only reads the configured
-// projects and writes the same JSON the native reader produces.
+// Developer-only reference export used by perf/model.cjs --gradle.
+// Studio reads projects natively and never loads this script.
 import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.FileCollectionDependency
 import org.gradle.api.artifacts.ProjectDependency
@@ -188,6 +187,8 @@ def describe = { project ->
     def isAndroid = ['com.android.application', 'com.android.library', 'com.android.test',
                      'com.android.dynamic-feature'].any { has(it) }
     module.android = isAndroid && android != null ? describeAndroid(project, android) : null
+    // AGP 9 defaults to enabled. The native model records only an opt-out.
+    if (isAndroid && (attempt { android.enableKotlin }) == false) module.enableKotlin = false
     def java = attempt { project.extensions.findByName('java') }
     module.java = has('java') ? [
         sourceCompatibility: javaLevel(attempt { java.rawSourceCompatibility }),

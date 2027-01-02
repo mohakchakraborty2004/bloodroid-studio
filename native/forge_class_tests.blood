@@ -1,0 +1,38 @@
+namespace bs.forge_class
+
+test "Hilt redirects the superclass and invokespecial while preserving existing constants" {
+    // A extends B. Its sole method is A() { super(); }.
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x34\x00\x0a")
+    data.push_bytes(b"\x01\x00\x01A\x07\x00\x01\x01\x00\x01B\x07\x00\x03")
+    data.push_bytes(b"\x01\x00\x06<init>\x01\x00\x03()V\x0c\x00\x05\x00\x06")
+    data.push_bytes(b"\x0a\x00\x04\x00\x07\x01\x00\x04Code")
+    let pool_end = data.len()
+    data.push_bytes(b"\x00\x21\x00\x02\x00\x04\x00\x00\x00\x00\x00\x01")
+    data.push_bytes(b"\x00\x01\x00\x05\x00\x06\x00\x01\x00\x09\x00\x00\x00\x11")
+    data.push_bytes(b"\x00\x01\x00\x01\x00\x00\x00\x05\x2a\xb7\x00\x08\xb1")
+    data.push_bytes(b"\x00\x00\x00\x00\x00\x00")
+    let input = data.view_of()
+    match changed(input, "Hilt_A") {
+        .Ok(out) => {
+            let moved = out.len() - input.len()
+            assert u16at(out, 8) == 13
+            assert bs.mem.is(bs.mem.part(out, 10, pool_end), input[10..pool_end])
+            assert u16at(out, pool_end + moved + 4) == 11
+            assert u16at(out, out.len() - 9) == 12
+            assert u16at(input, input.len() - 9) == 8
+        }
+        .Err(_) => { assert false }
+    }
+    for i in 0..input.len() {
+        assert changed(input[..i], "Hilt_A") is .Err(_)
+    }
+}
+
+test "JVM switch padding, signed bounds, wide increments and invalid opcodes" {
+    assert width(b"\xab\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 0, 0, 12) == 12
+    assert width(b"\xaa\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00", 0, 0, 24) == 24
+    assert width(b"\xaa", 0, 0, 1) == 0
+    assert width(b"\xc4\x84", 0, 0, 6) == 6
+    assert width(b"\xff", 0, 0, 1) == 0
+}

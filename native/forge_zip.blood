@@ -1,4 +1,4 @@
-// Joins ZIP archives without recompressing and aligns stored entries on four
+// Joins ZIP archives without recompressing and aligns stored native libraries on 16 KiB pages and other entries on four
 // bytes, like `zipalign 4`. This replaces `aapt add` plus zipalign when the
 // compressed DEX entries are already in a cached archive.
 // ZIP64, encrypted entries and duplicate names are refused, never guessed.
@@ -40,9 +40,11 @@ fn data(mut z: Out, part: [u8]) needs { bs.sys.C } {
     if part.len() < CHUNK { z.buf.push_bytes(part) } else { z.ok = z.ok && bs.sys.write_fd(z.fd, part) }
 }
 
-fn pad(method: u64, start: u64) -> u64 {
+fn pad(method: u64, name: [u8], start: u64) -> u64 {
     // Only stored data is mapped directly by Android and needs alignment.
-    if method == 0 { (4 - start % 4) % 4 } else { 0 }
+    if method != 0 { return 0 }
+    let unit: u64 = if bs.mem.ends(name, ".so") { 16384 } else { 4 }
+    (unit - start % unit) % unit
 }
 
 // The output must not exist yet.
@@ -133,7 +135,7 @@ fn entry(p: [u8], mut input: Input) -> Entry fails { Refused } {
 // The local header and the data. Returns the offset of the header.
 fn local(mut z: Out, p: [u8], e: Entry, name: [u8]) -> u64 needs { bs.sys.C } fails { Refused } {
     let offset = z.len
-    let gap = pad(e.method, offset + 30 + name.len())
+    let gap = pad(e.method, name, offset + 30 + name.len())
     if offset + 30 + name.len() + gap + e.packed >= 0xffffffff { fail Refused { why: "archive too large" } }
     let head = bs.mem.new(64)
     put32(mut head, 0x04034b50)
@@ -188,7 +190,7 @@ fn store_all(mut z: Out, names: [str], parts: [Vec<u8>]) needs { bs.sys.C } fail
         let name = names[i]
         let size = parts[i].len()
         let offset = z.len
-        let gap = pad(0, offset + 30 + name.len())
+        let gap = pad(0, name, offset + 30 + name.len())
         if offset + size >= 0x7fffffff { fail Refused { why: "Archive too large" } }
         let header = bs.mem.new(64)
         put16(mut header, 10)

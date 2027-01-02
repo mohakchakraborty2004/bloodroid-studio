@@ -1,0 +1,15 @@
+namespace bs.deps_module
+
+test "build tools prefer JVM variants while applications prefer Android" {
+    let android = " {\"org.jetbrains.kotlin.platform.type\":\"androidJvm\",\"org.gradle.jvm.environment\":\"android\"}"
+    let jvm = " {\"org.jetbrains.kotlin.platform.type\":\"jvm\",\"org.gradle.jvm.environment\":\"standard-jvm\"}"
+    assert score(android, 1, true, false, true, false) > score(jvm, 1, true, false, true, false)
+    assert score(android, 1, false, false, true, true) < score(jvm, 1, false, false, true, true)
+}
+
+test "only JVM consumers prefer the standard JVM artifact" {
+    let android = " {\"org.gradle.jvm.environment\":\"android\"}"
+    let jvm = " {\"org.gradle.jvm.environment\":\"standard-jvm\"}"
+    assert score(android, 1, false, false, false, false) > score(jvm, 1, false, false, false, false)
+    assert score(android, 1, false, false, false, true) < score(jvm, 1, false, false, false, true)
+}

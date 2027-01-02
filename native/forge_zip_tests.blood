@@ -53,3 +53,10 @@ test "zip damage is refused" {
         }
     }
 }
+
+test "native library alignment applies only to stored entries" {
+    assert pad(0, "lib/arm64-v8a/libtest.so", 16385) == 16383
+    assert pad(0, "lib/arm64-v8a/libtest.so", 16384) == 0
+    assert pad(0, "classes.dex", 17) == 3
+    assert pad(8, "lib/arm64-v8a/libtest.so", 17) == 0
+}

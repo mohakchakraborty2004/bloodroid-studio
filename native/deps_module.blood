@@ -116,7 +116,7 @@ pub fn named(mut p: bs.deps_pool.Pool, doc: str, obj: u64, key: str) -> u64 { st
 // module without the Kotlin plugin does not ask for a Kotlin platform, so
 // there a jvm variant ties with an androidJvm one and Gradle's preference
 // for plain JARs decides.
-fn score(b: [u8], attrs: u64, api: bool, platform: bool, kotlin: bool) -> u64 {
+fn score(b: [u8], attrs: u64, api: bool, platform: bool, kotlin: bool, jvm: bool) -> u64 {
     let s: u64 = 1
     let category = member(b, attrs, "org.gradle.category")
     if platform {
@@ -132,12 +132,12 @@ fn score(b: [u8], attrs: u64, api: bool, platform: bool, kotlin: bool) -> u64 {
     else { return 0 }
     let target = member(b, attrs, "org.jetbrains.kotlin.platform.type")
     if target == 0 || is(b, target, "jvm") { s += 20000 }
-    else if is(b, target, "androidJvm") { s += if kotlin { 30000 } else { 20000 } }
+    else if is(b, target, "androidJvm") { s += if jvm { 10000 } else if kotlin { 30000 } else { 20000 } }
     else { return 0 }
     let environment = member(b, attrs, "org.gradle.jvm.environment")
     if environment == 0 { s += 2000 }
-    else if is(b, environment, "android") { s += 3000 }
-    else if is(b, environment, "standard-jvm") { s += 1000 }
+    else if is(b, environment, "android") { s += if jvm { 1000 } else { 3000 } }
+    else if is(b, environment, "standard-jvm") { s += if jvm { 3000 } else { 1000 } }
     else { return 0 }
     let build = member(b, attrs, "com.android.build.api.attributes.BuildTypeAttr")
     if build == 0 { s += 400 }
@@ -293,7 +293,7 @@ pub fn load(mut w: bs.deps_data.World, doc: str, c: u64) -> bool {
         if own(mut w.pool, doc, variant, group, name) || own(mut w.pool, doc, variant, it.group, it.name) {
             let attrs = member(doc, variant, "attributes")
             for k: u64 in 0..4 {
-                let s = score(doc, attrs, k % 2 == 1, k >= 2, w.kotlin)
+                let s = score(doc, attrs, k % 2 == 1, k >= 2, w.kotlin, w.jvm)
                 if s > high[k] {
                     high[k] = s
                     best[k] = variant

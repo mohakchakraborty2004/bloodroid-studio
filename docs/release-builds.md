@@ -1,0 +1,159 @@
+# Build variants, release APKs and App Bundles, without Gradle
+
+Studio builds any variant of an app the [module graph](module-builds.md)
+covers: a release APK or an App Bundle, shrunk by R8, signed with the
+project's own key and written where Gradle would write it.
+
+## Choosing a variant
+
+The **Build variant** list in the toolbar shows the variants of the app. It
+stays hidden when there is only one. Build, Run and Apply use the chosen
+variant, and Studio remembers it for each project. **Build App Bundle** in
+the Build panel writes an `.aab`. A variant that is not debuggable can be
+built, installed and run, but not debugged. A bundle cannot be installed on
+a device.
+
+![A release variant chosen in the toolbar and built without Gradle](images/release-variant-picker.png)
+
+The variants come from the [project model](project-model.md):
+
+- every build type with every combination of one flavor per dimension, in
+  the order `flavorDimensions` gives, named as Gradle names them
+  (`freePlayRelease`)
+- without the ones that `androidComponents { beforeVariants { ... } }` or
+  `variantFilter` turns off
+
+The default is the debuggable build type with the first flavor of each
+dimension, or the ones marked `isDefault`.
+
+## What a variant takes
+
+| Part | Order, the last one wins |
+| --- | --- |
+| Sources, Java resources, assets, `res`, manifests | `main`, flavors from the last dimension to the first, the flavor combination (`src/freePlay`), the build type, the variant (`src/freePlayRelease`) |
+| `buildConfigField`, `resValue`, `manifestPlaceholders` | default config, flavors from the last dimension to the first, the build type |
+| Dependencies | `implementation`, `freeImplementation`, `releaseImplementation`, `freePlayImplementation`, `freePlayReleaseImplementation` and the `api`, `compileOnly` and `runtimeOnly` forms |
+| `applicationIdSuffix`, `versionNameSuffix` | joined: flavors from the first dimension to the last, then the build type |
+
+A library module follows the app's build type and flavors. Where it has no
+match, `matchingFallbacks` and `missingDimensionStrategy` decide, and without
+them the build stops with the reason.
+
+## Shrinking
+
+With `minifyEnabled`, R8 runs once over the whole app. It is the R8 inside
+the Android Gradle plugin version the project names, downloaded from
+Google's Maven repository and verified by the [dependency
+resolver](dependencies.md), so the result matches the project's Gradle
+build. It runs in full mode unless `gradle.properties` has
+`android.enableR8.fullMode=false`. Its rules are:
+
+- `proguardFiles`, with the plugin's own default files
+- `consumerProguardFiles` of library modules
+- the rules in AARs and JARs, including those for a range of R8 versions
+  under `META-INF/com.android.tools`
+- the rules `aapt2` writes for classes named in the manifest and layouts.
+  With optimized resource shrinking, the default since plugin 9.0, R8 reads
+  both itself
+
+With `shrinkResources`, R8 also removes unused resources and honours
+`tools:keep`, `tools:discard` and `tools:shrinkMode` in `res/raw`. Resource
+paths are shortened as the plugin does. Baseline profiles of the app and its
+libraries follow the renamed classes into `assets/dexopt`, and
+`startup-prof.txt` orders the DEX files.
+
+`mapping.txt`, `usage.txt`, `seeds.txt` and `configuration.txt` are in
+`app/build/outputs/mapping/<variant>`. Keep `mapping.txt` of every release:
+without it a stack trace cannot be read. A bundle carries it as metadata.
+
+A build type without `minifyEnabled` goes through D8 in release mode.
+
+## Signing
+
+The key is the `signingConfig` of the build type or flavor. Studio reads it
+from the build files when it signs, including values the scripts take from
+`local.properties`, `gradle.properties` or the environment. To sign without
+changing the build files, use either of these. They win over the build
+files.
+
+| `local.properties` | Environment |
+| --- | --- |
+| `android.injected.signing.store.file` | `BS_SIGNING_STORE_FILE` |
+| `android.injected.signing.store.password` | `BS_SIGNING_STORE_PASSWORD` |
+| `android.injected.signing.key.alias` | `BS_SIGNING_KEY_ALIAS` |
+| `android.injected.signing.key.password` | `BS_SIGNING_KEY_PASSWORD` |
+
+Keep `local.properties` and keystores out of version control. Passwords go
+from the reader to the signer through pipes. Studio never writes them to its
+data directory, the log or a command line.
+
+An APK gets the v1 scheme when the minimum SDK is below 24, and v2. The
+`enableV1Signing` to `enableV4Signing` options change that. With v4 the
+signature is beside the APK as `.apk.idsig`. Every signature is checked
+before the APK replaces the last one. A bundle has a JAR signature.
+
+Without a signing configuration the APK is complete but unsigned and named
+`app-release-unsigned.apk`, as in Gradle. Android does not install it.
+
+## Java library desugaring and licences
+
+For a release with `coreLibraryDesugaringEnabled`, declare the
+`coreLibraryDesugaring` dependency. Studio resolves it separately from the
+app, passes its rules to D8 or R8, and uses L8 to package the library code
+the app needs. For release variants using `com.google.android.gms.oss-licenses-plugin`,
+Studio generates `third_party_licenses` and `third_party_license_metadata`
+from the runtime libraries and their POMs.
+
+## Memory and time
+
+R8 holds the whole app in memory, so it is the largest step of a build. The
+release step starts after every compiler has exited, runs R8 on two threads
+and chooses an initial heap of 512 to 1000 MiB based on the size of the
+libraries. This leaves room for the editor, builder and native JVM allocations.
+If R8 runs out of heap and memory is available, Studio logs the retry and
+raises the heap by 25 percent. Setting `BS_R8_HEAP_MB` to a value of at
+least 256 fixes the heap and disables retries. The initial heap is separate
+from the total memory used by Studio and the build processes.
+
+Each variant keeps its own build state. After a build finishes, all workers
+exit. An unchanged variant reuses its recorded output.
+
+To compare a native build with Gradle, build the same variant with the same
+test key and use `perf/forge/release-compare.cjs`. It compares the package,
+DEX files, class and method counts, and resources. ZIP alignment can make
+up a large fraction of a small APK that contains uncompressed native libraries.
+In bundles, Studio omits paths to the original resource files.
+
+![AntennaPod's release build, made without Gradle, on Android 15](images/release-antennapod.png)
+
+## Unsupported release builds
+
+The [limits of the module graph](module-builds.md) hold for every variant.
+For unsupported features such as kapt in the module graph or data binding,
+Studio names the module and stops before publishing an APK or App Bundle.
+
+Left out of the outputs, without effect on the app:
+
+- `META-INF/com/android/build/gradle/app-metadata.properties` and
+  `META-INF/version-control-info.textproto`
+- the dependency list for the Play Console and `r8.json` in a bundle
+- lint. Gradle's `assembleRelease` runs `lintVital`, Studio does not. The
+  build log says so.
+
+`splits`, dynamic feature modules, asset packs, `generateLocaleConfig`,
+pseudo locales and the `optimization { }` block also go to Gradle, with the
+reason in the log.
+
+## Checks
+
+```sh
+node --test tests/release.test.cjs
+BS_RELEASE_APK=1 node --test tests/release.test.cjs    # builds and inspects real outputs
+node perf/forge/release-compare.cjs OURS.apk GRADLE.apk
+node perf/forge/r8-replay.cjs DUMP AGP_VERSION GRADLE.apk OUT.apk
+```
+
+`release-compare.cjs` compares size, DEX files, classes, methods and
+resources and fails above 1 percent. `r8-replay.cjs` runs the release step
+on the R8 inputs of a Gradle build. This is an isolated control only. It cannot
+verify a native build or measure the memory used by the full application.

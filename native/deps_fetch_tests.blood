@@ -1,0 +1,21 @@
+namespace bs.deps_fetch
+
+test "only redirects with an original checksum can be followed" {
+    assert !may_follow(Status { file: 302 }, false)
+    assert !may_follow(Status { file: 302, sum: 301 }, false)
+    assert may_follow(Status { file: 308 }, true)
+    assert may_follow(Status { file: 301, sum: 200 }, false)
+    assert may_follow(Status { file: 307, old: 200 }, false)
+    assert !may_follow(Status { file: 404, sum: 200 }, false)
+}
+
+test "optional repository cache misses are isolated" {
+    assert absent(false, false) == ".absent"
+    assert absent(true, false) == ".absent-1"
+    assert absent(false, true) == ".absent-2"
+    assert absent(true, true) == ".absent-3"
+    assert repo_for("com.example", 0) == .Central
+    assert repo_for("androidx.core", 0) == .Google
+    assert repo_for("com.example", 2) == .JitPack
+    assert repo_for("com.example", 3) == .Mozilla
+}

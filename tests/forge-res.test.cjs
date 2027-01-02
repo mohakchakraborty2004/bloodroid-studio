@@ -176,6 +176,19 @@ test('sets link in overlay order and each namespace gets its own R class', sdk, 
   assert.ok(fields(out, 'com.example.core').has('layout main'))
   assert.ok(!fields(out, 'com.lib.one').has('string core_only'))
 
+  // A module that names what it uses sees that and its own, nothing else.
+  const named = {...model, transitiveR:true, sets:model.sets.map(s => s.kind === 'module' ? {...s, uses:[]} : s)}
+  assert.equal(call('resources', {trust:true, model:named, out}).ok, true)
+  assert.ok(fields(out, 'com.example.core').has('string core_only'))
+  assert.ok(!fields(out, 'com.example.core').has('layout main'))
+  assert.ok(!fields(out, 'com.example.core').has('string lib_only'))
+  const library = model.sets.find(s => s.kind === 'aar' && s.namespace === 'com.lib.one').name
+  named.sets = named.sets.map(s => s.uses ? {...s, uses:[library]} : s)
+  assert.equal(call('resources', {trust:true, model:named, out}).ok, true)
+  assert.ok(fields(out, 'com.example.core').has('string lib_only'))
+  assert.ok(!fields(out, 'com.example.core').has('layout main'))
+  assert.ok(fields(out, 'com.example.app').has('layout main'))
+
   // Invalid input is reported with the file, and trust is required.
   write(strings, read(strings).replace('<resources>', '<resources><string name="broken">'))
   const broken = call('resources', {trust:true, model, out})

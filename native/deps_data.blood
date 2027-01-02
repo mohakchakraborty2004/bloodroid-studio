@@ -11,6 +11,7 @@ pub const PLATFORM: u64 = 16     // targets the platform (BOM) variant
 pub const ENFORCED: u64 = 32     // enforced platform, or a forced version
 pub const FLAT: u64 = 64         // transitive = false
 pub const PROJECT: u64 = 128     // name is a project path
+pub const TYPED_AAR: u64 = 512   // a POM requests this AAR explicitly
 pub const API: u64 = 7           // RUNTIME | COMPILE | EXPORT
 
 @derive(Copy, Eq)
@@ -43,6 +44,7 @@ pub struct Component {
     // Read from Gradle module metadata, not from a POM.
     pub module: bool = false
     pub variant: u64 = 0
+    pub pom: u64 = 0
 }
 
 // A local project.
@@ -60,6 +62,9 @@ pub struct World {
     pub dir: str
     pub offline: bool
     pub kotlin: bool = true
+    pub jvm: bool = false
+    pub jitpack: bool = false
+    pub mozilla: bool = false
     pub deadline: i64
     pub rows: Vec<Row> = []
     // Exclusion sets: sorted (group, name) pairs where either side can be
