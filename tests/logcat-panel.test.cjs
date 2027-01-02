@@ -231,6 +231,23 @@ browserSuite('Logcat panel', test => {
     await page.waitForFunction(() => window.model.saved.length === 0)
   })
 
+  test('a missing crash notice survives new rows, then restores the latest count', async page => {
+    await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+    await open(page)
+    await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'))
+    const state = () => page.textContent('.lc-state')
+    for (const [i, direction, notice] of [[0, '↑', 'No earlier crash.'], [1, '↓', 'No later crash.']]) {
+      await page.getByRole('button', {name:direction + ' Crash'}).evaluate(button => button.click())
+      assert.equal(await state(), notice)
+      await page.evaluate(rows => window.model.push(rows), entries(i, i + 1))
+      await page.clock.fastForward(1999)
+      assert.equal((await texts(page)).at(-1), 'message ' + i)
+      assert.equal(await state(), notice)
+      await page.clock.fastForward(1)
+      assert.equal(await state(), (i + 1) + ' entries')
+    }
+  })
+
   test('crashes stand out, stack frames open the editor, and an entry opens whole', async page => {
     await open(page)
     const trace = 'FATAL EXCEPTION: main\njava.lang.IllegalStateException: boom\n\tat com.example.orbit.Main.run(Main.kt:42)\n' +

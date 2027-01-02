@@ -122,6 +122,8 @@ test('modules build once, in parallel, and only again when their inputs or an AB
     'Lcom/example/util/Words;', 'Lcom/example/feature/R$string;', 'Lcom/example/multi/core/R$string;', 'Lkotlin/jvm/internal/Intrinsics;']) {
     assert.ok(dex.includes(name), name)
   }
+  // The debugger shows Java locals by the names the compiler records.
+  assert.ok(dex.includes('described'), 'Java local names are in the DEX')
   assert.match(run('aapt', 'dump', 'badging', apk), /uses-permission: name='android.permission.VIBRATE'/)
   run('apksigner', 'verify', apk)
   run('zipalign', '-c', '4', apk)
