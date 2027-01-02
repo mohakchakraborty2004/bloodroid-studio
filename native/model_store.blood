@@ -97,7 +97,9 @@ fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str
 
 fn fresh(root: str) -> str needs { bs.sys.Host } {
     let p = bs.project_model.load(root, false)
-    let hash = bs.project_model.fingerprint(root, p.env.inputs)
+    let hash = if p.env.inputs.len() > 0 && p.env.inputs[0] == "bloodforge.toml" {
+        bs.bloodforge.fingerprint(p.env)
+    } else { bs.project_model.fingerprint(root, p.env.inputs) }
     let paths: Vec<str> = []
     let states: Vec<str> = []
     let whys: Vec<str> = []

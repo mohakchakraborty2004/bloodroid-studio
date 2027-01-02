@@ -129,6 +129,8 @@ test('unsupported native behavior fails with the location and never invokes a wr
     ['[app.buildConfig]\nBAD = "unterminated', /unterminated quoted string/],
     ['[app.strings]\nx = "a"\n[app.stringsFrom]\nx = "x.properties#k"', /duplicate resValue/],
     ['[app.stringsFrom]\nx = "../outside.properties#k"', /project-relative/],
+    ['[app.stringsFrom]\nx = "C:/config/app.properties#k"', /project-relative/],
+    ['[app.rawJson]\nflags = "config/catalog:flags.json"', /project-relative/],
     ['implementation = [":missing"]', /undeclared library ':missing'/],
     ['[app.stringsFrom]\nx = "missing.properties#k"', /missing.properties.*missing/],
   ]) {
@@ -145,6 +147,31 @@ test('unsupported native behavior fails with the location and never invokes a wr
     assert.match(refused.log, /bloodforge\.toml line 8: unsupported generation table \[app.tasks\]/)
   }
   assert.match(build({trust:false}).log, /trust/)
+})
+
+test('cross-module diagnostics identify the originating declaration', t => {
+  const {write, read} = project(t)
+  write('bloodforge.toml', config + 'implementation = [":missing"]\n[library.other]\ncompileSdk = 35\n')
+  assert.match(read().reason, /bloodforge\.toml line 8: :app depends on undeclared library ':missing'/)
+  write('bloodforge.toml', config + '[library.other]\ncompileSdk = 35\nminSdk = 21\n')
+  assert.match(read().reason, /bloodforge\.toml line 8: :other requires namespace/)
+})
+
+test('raw resources preserve valid UTF-8, track edits and reject malformed input', t => {
+  const {write, read} = project(t)
+  write('bloodforge.toml', config + '[app.rawJson]\nflags = "catalog.json"')
+  const original = '{"name":"✓ �"}\n'
+  write('catalog.json', original)
+  const first = read()
+  assert.equal(first.modules[0].android.rawJson[0].value, original)
+  write('catalog.json', '{"name":"✓ x"}\n')
+  assert.notEqual(read().hash, first.hash)
+  write('catalog.json', Buffer.from([34, 255, 34]))
+  assert.match(read().reason, /catalog.json.*UTF-8/)
+  write('catalog.json', 'null'.padEnd(65537))
+  assert.match(read().reason, /catalog.json.*65536/)
+  write('catalog.json', 'broken')
+  assert.match(read().reason, /catalog.json.*invalid JSON/)
 })
 
 test('inputs cannot be missing, duplicated, ambiguous or reached through links', t => {

@@ -56,7 +56,7 @@ fn integer(raw: str) -> i32 fails { Invalid } {
 
 fn input(mut e: bs.gradle_model.Env, rel: str) -> str needs { bs.sys.Host } fails { Invalid } {
     let path = e.root.clone()
-    if rel.starts_with("/") || rel.contains("//") { fail Invalid { reason: "expected a project-relative input path, got '$rel'" } }
+    if rel.starts_with("/") || rel.contains("//") || rel.contains(":") { fail Invalid { reason: "expected a project-relative input path, got '$rel'" } }
     for part in rel.split("/") {
         if part.is_empty() || part == "." || part == ".." || part.contains("\\") {
             fail Invalid { reason: "expected a project-relative input path, got '$rel'" }
@@ -68,13 +68,27 @@ fn input(mut e: bs.gradle_model.Env, rel: str) -> str needs { bs.sys.Host } fail
     let at = bs.gradle_model.index(e.inputs, rel)
     if at < e.inputs.len() { return e.texts[at].clone() }
     if at >= 64 { fail Invalid { reason: "more than 64 configuration inputs" } }
-    let data = bs.sys.read(path, 65537)
-    if data.is_empty() || data.len() > 65536 || data.contains("\u{fffd}") {
+    let bytes = bs.sys.read_bytes(path, 65537)
+    if bytes.len() == 0 || bytes.len() > 65536 || !std.bytes.is_valid_utf8(bytes) {
         fail Invalid { reason: "'$rel' must contain 1–65536 bytes of readable UTF-8 text" }
     }
+    let data = bs.sys.text(move bytes)
     e.inputs.push(rel.clone())
     e.texts.push(data.clone())
     data
+}
+
+// Hash exactly the snapshots used for generation, even if an input is edited
+// between project loading and rendering the model.
+pub fn fingerprint(e: bs.gradle_model.Env) -> str {
+    let out = "bloodforge-native-1\n"
+    for i in 0..e.inputs.len() {
+        out.push("${e.inputs[i].len()}:")
+        out.push(e.inputs[i])
+        out.push("${e.texts[i].len()}:")
+        out.push(e.texts[i])
+    }
+    bs.artifact_digest.hash(out)
 }
 
 // A deliberate subset of .properties. Ambiguous escapes, continuations,
@@ -211,7 +225,7 @@ fn unmixed(root: str, dir: str) needs { bs.sys.Host } fails { Invalid } {
     }
 }
 
-fn validate(m: bs.gradle_model.Mod, paths: Vec<str>) fails { Invalid } {
+fn validate(m: bs.gradle_model.Mod, paths: Vec<str>, keys: Vec<str>, lines: Vec<i32>, mut line_no: i32) fails { Invalid } {
     for key in ["namespace", "compileSdk", "dc.minSdk", "dc.targetSdk"] {
         if key == "dc.targetSdk" && m.path != ":app" { continue }
         if !bs.gradle_model.has(m.keys, key) {
@@ -222,9 +236,14 @@ fn validate(m: bs.gradle_model.Mod, paths: Vec<str>) fails { Invalid } {
     let compile = bs.text.num(bs.gradle_model.get(m.keys, m.vals, "compileSdk"))
     let target = if m.path == ":app" { bs.text.num(bs.gradle_model.get(m.keys, m.vals, "dc.targetSdk")) } else { compile }
     if min > target || target > compile { fail Invalid { reason: "${m.path} requires minSdk <= targetSdk <= compileSdk" } }
-    for dep in m.djson {
+    for i in 0..m.djson.len() {
+        let dep = m.djson[i]
         let path = bs.json.get("{$dep}", "path")
-        if !path.is_empty() && !bs.gradle_model.has(paths, path) { fail Invalid { reason: "${m.path} depends on undeclared library '$path'" } }
+        if !path.is_empty() && !bs.gradle_model.has(paths, path) {
+            let table = if m.path == ":app" { "app" } else { "library.${m.dir}" }
+            line_no = lines[bs.gradle_model.index(keys, "$table.${m.dconf[i]}")]
+            fail Invalid { reason: "${m.path} depends on undeclared library '$path'" }
+        }
     }
 }
 
@@ -233,6 +252,9 @@ fn parse(mut e: bs.gradle_model.Env, mut mods: Vec<bs.gradle_model.Mod>, mut lin
     unmixed(e.root, "")?
     let tables: Vec<str> = []
     let keys: Vec<str> = []
+    let lines: Vec<i32> = []
+    let headers: Vec<i32> = []
+    let generated: u64 = 0
     let at: u64 = 0
     let table = ""
     let section = ""
@@ -267,6 +289,7 @@ fn parse(mut e: bs.gradle_model.Env, mut mods: Vec<bs.gradle_model.Mod>, mut lin
                 unmixed(e.root, dir)?
                 let m = bs.gradle_model.new_module(path, dir, FILE)
                 m.plugins.push(if dir == "app" { "com.android.application" } else { "com.android.library" })
+                headers.push(line_no)
                 mods.push(m)
                 e.paths.push(path)
                 e.dirs.push(dir)
@@ -294,15 +317,22 @@ fn parse(mut e: bs.gradle_model.Env, mut mods: Vec<bs.gradle_model.Mod>, mut lin
         if table.is_empty() { fail Invalid { reason: "unsupported top-level key '$key'. Start with [app]" } }
         if bs.gradle_model.has(keys, "$table.$key") { fail Invalid { reason: "duplicate $table.$key" } }
         keys.push("$table.$key")
+        lines.push(line_no)
         if keys.len() > 1024 { fail Invalid { reason: "more than 1024 declarations" } }
         try {
             if section.is_empty() { setting(mut mods[at], key, raw)? }
-            else { generate(mut mods[at], mut e, section, scope, key, raw)? }
+            else {
+                generate(mut mods[at], mut e, section, scope, key, raw)?
+                generated += mods[at].fvalue[mods[at].fvalue.len() - 1].len()
+                if generated > 4194304 { fail Invalid { reason: "generated values exceed 4 MiB" } }
+            }
         } catch { Invalid { reason } => fail Invalid { reason: "$table.$key: $reason" } }
     }
+    line_no = 0
     if !bs.gradle_model.has(e.paths, ":app") { fail Invalid { reason: "missing [app] table" } }
     for i in 0..mods.len() {
-        validate(mods[i], e.paths)?
+        line_no = headers[i]
+        validate(mods[i], e.paths, keys, lines, mut line_no)?
         if mods[i].path == ":app" && !bs.gradle_model.has(mods[i].keys, "dc.applicationId") {
             let id = bs.gradle_model.get(mods[i].keys, mods[i].vals, "namespace")
             bs.gradle_model.set(mut mods[i].keys, mut mods[i].vals, "dc.applicationId", id)

@@ -129,6 +129,9 @@ The reader accepts a small TOML subset. Use one declaration per line, bare
 keys, double-quoted strings with `\\` and `\"` escapes, and `#` comments
 outside strings. Each UTF-8 input is limited to 64 KiB, with at most 64
 inputs including the configuration, 128 modules and 1,024 declarations.
+Generated values across all modules are limited to 4 MiB in total.
+Use forward slashes for project-relative input paths. Drive letters and
+colons in paths are unsupported.
 Unknown tables or keys, shell commands, arbitrary tasks, callback code and
 binary plugins have no implicit equivalents. For example, `[app.tasks.exec]`
 reports the table name and line and stops before building.
