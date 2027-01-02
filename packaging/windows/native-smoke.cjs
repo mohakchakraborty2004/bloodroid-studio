@@ -53,6 +53,9 @@ async function test(root) {
     for (const [jdk, sdk, why] of [['C:fake',root,/local JDK/], [root,root,/javac/], [process.env.JAVA_HOME,root,/platform 35/]]) {
       await assert.rejects(host.request('install', {component:'java',jdk,sdk}), why)
     }
+    for (const folder of [root, 'C:relative', path.join(sdk,'platform-tools')+';bad']) {
+      await assert.rejects(host.request('install', {component:'adb',folder}), /Platform Tools/)
+    }
     assert.equal((await host.request('tools')).java, true)
   } finally {
     await host.stop()

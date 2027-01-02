@@ -56,11 +56,44 @@ fn jdk_ready(root: str) -> bool needs { bs.sys.Host } {
 
 fn settings() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "windows-sdk.json") }
 
+fn adb_settings() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "windows-adb.json") }
+
+fn local_dir(dir: str) -> bool needs { bs.sys.Host } {
+    bs.sys.absolute(dir) && dir.len() >= 3 && dir.byte(1) == ':' && !dir.contains(";") && !bs.sys.is_link(dir)
+}
+
+fn save(path: str, json: str) -> bool needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    bs.sys.absolute(data) && !bs.sys.is_link(data) && bs.sys.mkdirs(data) && !bs.sys.is_link(path) && bs.sys.atomic(path, json)
+}
+
+// Keep an independently selected Platform Tools folder when the JDK changes.
+fn platform_adb(dir: str) -> str needs { bs.sys.Host } {
+    if !local_dir(dir) { return "" }
+    let adb = installed(dir, "adb.exe")
+    if adb.is_empty() || bs.sys.is_link(adb) { return "" }
+    adb
+}
+
+fn choose_adb(req: str) -> str needs { bs.sys.Host } {
+    let dir = bs.json.get(req, "folder")
+    let adb = platform_adb(dir)
+    if adb.is_empty() { return bs.json.error("Choose a trusted local Platform Tools folder containing adb.exe.") }
+    let result = bs.sys.run([adb, "version"], dir, "", 10000, 4096)
+    if result.code != 0 || !result.out.starts_with("Android Debug Bridge version ") {
+        return bs.json.error("Cannot verify adb.exe version. Choose a complete Android Platform Tools installation.")
+    }
+    if !save(adb_settings(), "{\"folder\":${bs.json.quote(dir)}}") {
+        return bs.json.error("Cannot save Platform Tools location")
+    }
+    "{\"component\":\"adb\",\"active\":false,\"ok\":true,\"log\":\"Local Android Platform Tools verified.\"}"
+}
+
 fn choose(req: str) -> str needs { bs.sys.Host } {
     let sdk = bs.json.get(req, "sdk")
     let jdk = bs.json.get(req, "jdk")
     for dir in [sdk.clone(), jdk.clone()] {
-        if !bs.sys.absolute(dir) || dir.len() < 3 || dir.byte(1) != ':' || dir.contains(";") || bs.sys.is_link(dir) {
+        if !local_dir(dir) {
             return bs.json.error("Select trusted local JDK and SDK folders.")
         }
     }
@@ -68,9 +101,7 @@ fn choose(req: str) -> str needs { bs.sys.Host } {
     if installed(sdk, "platforms/android-35/android.jar").is_empty() || build_tools(sdk).is_empty() {
         return bs.json.error("Choose an Android SDK with platform 35 and stable Android Build Tools.")
     }
-    let data = bs.sys.env("BS_DATA")
-    if !bs.sys.absolute(data) || bs.sys.is_link(data) || !bs.sys.mkdirs(data) || bs.sys.is_link(settings()) ||
-       !bs.sys.atomic(settings(), "{\"jdk\":${bs.json.quote(jdk)},\"sdk\":${bs.json.quote(sdk)}}") {
+    if !save(settings(), "{\"jdk\":${bs.json.quote(jdk)},\"sdk\":${bs.json.quote(sdk)}}") {
         return bs.json.error("Cannot save SDK locations")
     }
     "{\"component\":\"java\",\"active\":false,\"ok\":true,\"log\":\"Local JDK and SDK configured.\"}"
@@ -90,7 +121,8 @@ fn inspect(env: bool) -> str needs { bs.sys.Host } {
     let java = bs.json.get(config, "jdk")
     if java.is_empty() { java = bs.sys.env("JAVA_HOME") }
     if !jdk_ready(java) { java = "" }
-    let adb = installed(sdk, "platform-tools\\adb.exe")
+    let folder = bs.json.get(bs.sys.read(adb_settings(), 65536), "folder")
+    let adb = if folder.is_empty() { installed(sdk, "platform-tools\\adb.exe") } else { platform_adb(folder) }
     let emulator = installed(sdk, "emulator\\emulator.exe")
     let jar = installed(sdk, "platforms\\android-35\\android.jar")
     let tools = build_tools(sdk)
@@ -120,7 +152,11 @@ pub fn main() -> u8 {
         let req = bs.json.read()
         if args.len() != 1 || !bs.json.request(req) { return 1 }
         let result = match args[0] {
-            "install" => if bs.json.get(req, "component") == "java" { choose(req) } else { install(req) }
+            "install" => match bs.json.get(req, "component") {
+                "java" => choose(req)
+                "adb" => choose_adb(req)
+                _ => install(req)
+            }
             "tools" => inspect(false)
             "env" => inspect(true)
             "progress" | "cancel" | "close" => "{\"active\":false}"

@@ -11,8 +11,10 @@ const apk = path.join(project, 'app/build/outputs/apk/debug/app-debug.apk')
 const jdk = process.env.JAVA_HOME
 const sdk = process.env.ANDROID_HOME
 for (const key of ['JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'BS_WIN_BUILD_TOOLS', 'BS_ANDROID_JAR']) delete process.env[key]
+process.env.LOCALAPPDATA = path.join(root, 'profile')
 dialog.showOpenDialog = async (_win, {title}) => {
   console.log('Native dialog', title)
+  if (title.includes('trusted Android Platform Tools')) return {filePaths:[path.join(sdk, 'platform-tools')]}
   if (title.includes('trusted JDK')) return {filePaths:[jdk]}
   if (title.includes('trusted Android SDK')) return {filePaths:[sdk]}
   throw new Error('Unexpected dialog ' + title)
@@ -70,11 +72,20 @@ async function editAndBuild(project) {
     }
   }
   if ((await window.bloodroid.request('tools')).java) throw new Error('Expected missing JDK')
-  $('#homeList [data-setup=java]').click()
+  if ((await window.bloodroid.request('tools')).adb) throw new Error('Expected missing ADB')
+  $('#homeList [data-setup=adb]').click()
+  await until('choose ADB', () => $('#review .primary')?.textContent === 'Choose folder')
+  $('#review .primary').click()
+  await until('ADB ready', () => $('#components .adb')?.parentElement.querySelector('.ready'))
+  const standalone = await window.bloodroid.request('devices')
+  if (!standalone.adbPath || standalone.adbError) throw new Error(standalone.adbError || 'Missing standalone ADB')
+  $('#components [data-setup=java]').click()
   await until('choose folders', () => $('#review .primary')?.textContent === 'Choose folders')
   $('#review .primary').click()
   await until('Java ready', () => $('#components .java')?.parentElement.querySelector('.ready'))
   if (!(await window.bloodroid.request('tools')).java) throw new Error('Missing JDK after selection')
+  const withSDK = await window.bloodroid.request('devices')
+  if (withSDK.adbPath !== standalone.adbPath || withSDK.adbError) throw new Error('ADB selection changed')
   $('#closeSetup').click()
   const start = performance.now()
   $('#welcomeOpen').click()

@@ -113,14 +113,19 @@ function restrictWindow(win) {
   web.on('render-process-gone', disconnect)
   web.on('destroyed', disconnect)
   bind('request', async (op, args) => {
-    if (process.platform !== 'win32' || op !== 'install' || args?.component !== 'java') {
+    if (process.platform !== 'win32' || op !== 'install' || !['java','adb'].includes(args?.component)) {
       return host.request(op, args)
     }
-    // Compiler selection must come from the native dialogs. A renderer
+    // Executable selection must come from the native dialogs. A renderer
     // cannot provide its own executable directory in a setup request.
     if (selecting || !visible()) throw new Error('Finish choosing a folder first')
     selecting = true
     try {
+      if (args.component === 'adb') {
+        const folder = await chooseDirectory(win, 'Choose a trusted Android Platform Tools folder containing adb.exe')
+        if (!folder) return {active:false}
+        return host.request('install', {component:'adb', folder:await realpath(folder)})
+      }
       const jdk = await chooseDirectory(win, 'Choose a trusted JDK 17 installation')
       if (!jdk) return {active:false}
       const sdk = await chooseDirectory(win, 'Choose a trusted Android SDK with platform 35')

@@ -140,11 +140,11 @@ pub fn handle(req: str, adb: str) -> str needs { bs.sys.Host } {
             input = "$code\n"
         } else if has(req, "code") { return bs.json.error("Only pairing accepts a code") }
     }
-    if !adb.starts_with("/") { return failure("tools") }
+    if !bs.sys.absolute(adb) { return failure("tools") }
     // ADB passes the code to its server. Do not send it to a remote server
     // or launch a client/server configured to trace protocol messages.
     let socket = bs.sys.env("ADB_SERVER_SOCKET")
-    if (socket.len() > 0 && !socket.starts_with("localfilesystem:/")) || bs.sys.env("ANDROID_ADB_SERVER_ADDRESS").len() > 0 || bs.sys.env("ANDROID_ADB_SERVER_PORT").len() > 0 || bs.sys.env("ADB_TRACE").len() > 0 {
+    if (socket.len() > 0 && (std.os.target() is .Windows || !socket.starts_with("localfilesystem:/"))) || bs.sys.env("ANDROID_ADB_SERVER_ADDRESS").len() > 0 || bs.sys.env("ANDROID_ADB_SERVER_PORT").len() > 0 || bs.sys.env("ADB_TRACE").len() > 0 {
         return failure("environment")
     }
     // Showing a code changes nothing, so it need not wait for a running scan.

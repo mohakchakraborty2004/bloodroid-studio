@@ -19,6 +19,15 @@ async function test(root) {
       const disk = path.join(project, source)
       const before = fs.readFileSync(disk)
       await assert.rejects(host.request('profileSample', {key,serial:'bad serial'}), /Select a connected device/)
+      if (compiler === 'javac') {
+        const qr = {key, action:'qr', service:'studio-A123456789', secret:'1234abcdefgh'}
+        await assert.rejects(host.request('wireless', qr), /confirmation/)
+        await assert.rejects(host.request('wireless', {key,trust:true,action:'pair',endpoint:'invalid'}), /private IPv4/)
+        const reply = await host.request('wireless', {...qr,trust:true})
+        if (reply.ok) assert.ok(reply.rows.length > 20)
+        else assert.equal(reply.reason, 'discovery')
+        console.log('Wireless request guards passed. ADB mDNS check', reply.ok ? 'QR ready' : 'discovery unavailable')
+      }
       const request = {key, path:source, text:bad, revision:17}
       await assert.rejects(host.request('diagnostics', request), /confirmation/)
       const errors = await host.request('diagnostics', {...request, trust:true})

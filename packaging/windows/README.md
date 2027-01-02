@@ -21,7 +21,7 @@ The script copies shared sources named in `sources.list` and the Windows adapter
 | Kotlin | Refuse setup without consent, verify downloaded jars, detect a modified jar and build a signed Kotlin template APK. |
 | Module graph | Read the project model, compile a Kotlin Android app and a JVM library, verify a cached rebuild, edit the library and inspect the new DEX files and asset. |
 | Editor | Run the shared analysis suite and check unsaved Java and Kotlin errors and fixes with the installed compilers. |
-| Devices | Query installed ADB and reject an invalid profiler target. A connected device is not required. |
+| Devices | Select standalone Platform Tools before configuring a JDK, check adb.exe version and inventory, test wireless confirmation, local mDNS availability, the pairing stdin protocol and invalid profiler targets. A connected device is not required. |
 | Terminal | Confirm trust, launch cmd.exe through ConPTY, exchange split and combined packets, resize and stop. |
 | Packaging | Stage Electron, workers, templates, editor and notices. Extract to a new path, start the production executable and check the project window and clean shutdown. |
 
@@ -29,6 +29,6 @@ The script verifies APK alignment and signatures independently using Android Bui
 
 ## Limits
 
-This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
+This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK or a standalone Android Platform Tools folder. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
 
-The test does not establish USB deployment, live profiler samples, emulator operation or physical desktop behavior. Git, debugging, Logcat streaming, screen streaming, wireless pairing, the Linux virtual device and the warm build helper are unavailable. Other Windows architectures and UNC projects remain untested.
+The test does not establish USB deployment, phone pairing, live profiler samples, emulator operation or physical desktop behavior. Git, debugging, Logcat streaming, screen streaming, the Linux virtual device and the warm build helper are unavailable. Other Windows architectures and UNC projects remain untested.

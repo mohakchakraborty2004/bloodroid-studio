@@ -8,6 +8,10 @@ pub fn main() -> u8 {
         let root = bs.sys.env("STUDIO_SMOKE_ROOT")
         if !std.path.is_fully_qualified_win(root) { return 1 }
         let file = bs.sys.join(root, "contended.lock")
+        if args.len() == 2 && args[0] == "pair" && args[1] == "fixture" {
+            if bs.sys.read_fd(0, 64) != "012345\n" { return 9 }
+            return if bs.sys.write_fd(1, "received") { 0 } else { 10 }
+        }
         if args.len() == 1 {
             if args[0] == "sleep" {
                 std.sys.Clock.sleep(std.time.millis(3000))
@@ -20,6 +24,9 @@ pub fn main() -> u8 {
             return 0
         }
         let path = bs.sys.join(root, "lifecycle")
+        // Match the ADB command shape. The code belongs only on stdin.
+        let sent = bs.sys.run([path.clone(), "pair", "fixture"], "", "012345\n", 5000, 64)
+        if sent.code != 0 || sent.out != "received" { return 11 }
         let held = bs.sys.lock(file, false, true)
         if held < 0 { return 4 }
         let busy = bs.sys.run_group([path.clone(), "lock"], root, "", 5000, 64)
