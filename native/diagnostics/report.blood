@@ -130,6 +130,8 @@ pub fn render(s: Snapshot, output: [u8], code: i32) -> Option<str> {
     let name = "${bs.files.basename(s.path)}:"
     let prefix = "source/$name"
     let absolute = "${s.work}/$prefix"
+    let win_prefix = if std.os.target() is .Windows { prefix.replace("/", "\\") } else { prefix.clone() }
+    let win_absolute = if std.os.target() is .Windows { absolute.replace("/", "\\") } else { absolute.clone() }
 
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ok\":true,\"path\":")
@@ -147,6 +149,8 @@ pub fn render(s: Snapshot, output: [u8], code: i32) -> Option<str> {
         let header = next_line(output, mut next)
         let pos = if header.starts_with(prefix) { prefix.len() }
             else if header.starts_with(absolute) { absolute.len() }
+            else if header.starts_with(win_prefix) { win_prefix.len() }
+            else if header.starts_with(win_absolute) { win_absolute.len() }
             else if header.starts_with(name) { name.len() }
             else { continue }
         let line = coordinate(header, mut pos)

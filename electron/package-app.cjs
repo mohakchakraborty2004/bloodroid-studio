@@ -35,7 +35,9 @@ function stageApp(root, app, bin, platform = 'linux') {
   }
   // The experimental Windows package has an explicit, CI-tested subset.
   const windows = platform === 'win32'
-  const workers = windows ? ['router', 'tools', 'builder', 'workspace', 'terminal', 'model', 'deps', 'analysis', 'device'] : programs
+  const workers = windows
+    ? fs.readFileSync(path.join(root, 'packaging/windows/native.list'), 'utf8').trim().split(/\s+/)
+    : programs
   for (const program of workers) {
     if (platform !== 'linux' && ['image', 'provision', 'runner'].includes(program)) continue
     const tool = path.basename(program) + (windows ? '.exe' : '')

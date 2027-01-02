@@ -7,7 +7,7 @@ $archive = Join-Path $Work 'experimental.zip'
 $dest = Join-Path $Work 'Portable Studio'
 & node "$PSScriptRoot/stage.cjs" "$Root/build" "$Work/toolchain" $stage
 if ($LASTEXITCODE -ne 0) { throw 'Windows staging failed' }
-[IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Fastest', $false)
+[IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $false)
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
 $bytes = (Get-ChildItem -LiteralPath $dest -File -Recurse | Measure-Object Length -Sum).Sum
 Write-Host "Experimental ZIP $((Get-Item -LiteralPath $archive).Length) bytes, extracted $bytes bytes"

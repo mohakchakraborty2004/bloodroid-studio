@@ -48,8 +48,10 @@ fn configure() -> str needs { bs.sys.Host } {
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
     if std.os.target() is .Windows {
-        if !bs.sys.setenv("BS_R8", "") { return bs.json.error("Cannot reset R8") }
-        bs.sys.setenv("BS_WIN_BUILD_TOOLS", bs.json.get(env, "BS_WIN_BUILD_TOOLS"))
+        for name in ["BS_WIN_BUILD_TOOLS", "BS_R8", "BS_ANDROID_JAR", "BS_ADB", "BS_EMULATOR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if !bs.sys.setenv(name, bs.json.get(env, name)) { return bs.json.error("Cannot select Windows build tools") }
+        }
+        return ""
     }
     // Never apply arbitrary environment keys returned by a subprocess.
     for name in ["PATH", "JAVA_HOME", "GRADLE_USER_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_GRADLE"] {

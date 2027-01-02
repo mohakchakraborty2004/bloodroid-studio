@@ -22,6 +22,8 @@ pub extern service Unix {
 pub layer C = { std.sys.SystemStdio, std.os.Libc, Win, Unix }
 pub layer Host = { std.sys.Host, std.os.Libc, Win, Unix }
 
+pub fn clear_option(name: str) -> bool needs { Win } { setenv(name, "") }
+
 pub fn setenv(name: str, value: str) -> bool needs { Win } {
     !name.contains("\0") && !value.contains("\0") &&
         Win.set(std.sys.utf8_to_utf16_nul(name), std.sys.utf8_to_utf16_nul(value)) != 0
@@ -47,6 +49,8 @@ pub fn slice(s: str, start: u64, end: u64) -> view str {
 }
 
 pub fn text(move data: Vec<u8>) -> str { std.bytes.Bytes.from_vec(move data).into_str_lossy() }
+
+pub fn read_fd(fd: i32, limit: u64) -> str needs { C } { text(read_fd_bytes(fd, limit)) }
 
 pub fn read_fd_bytes(fd: i32, limit: u64) -> Vec<u8> needs { C } {
     if fd < 0 { return [] }
