@@ -167,7 +167,9 @@ function indexing(pending) {
 }
 // How Studio knows this project's modules: it reads the build files itself.
 // A project whose build logic it cannot follow is listed with the reason.
-const buildFile = path => /(^|\/)(settings\.gradle|build\.gradle|gradle\.properties)(\.kts)?$|\.versions\.toml$|(^|\/)(buildSrc|build-logic)\//.test(path)
+const buildFile = path => path === 'bloodforge.toml' ||
+  (paths.has('bloodforge.toml') && /\.(properties|json)$/.test(path)) ||
+  /(^|\/)(settings\.gradle|build\.gradle|gradle\.properties)(\.kts)?$|\.versions\.toml$|(^|\/)(buildSrc|build-logic)\//.test(path)
 function modelDetails() {
   const lines = [model.summary,'',model.native+' read natively'+(model.unread ? ' · '+model.unread+' cannot be built' : ''),'']
   for (const p of model.projects) {
