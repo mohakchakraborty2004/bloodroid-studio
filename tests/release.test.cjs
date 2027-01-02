@@ -134,6 +134,8 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   // Strings are unescaped once, not again on the way through the proto format.
   assert.ok(run('aapt2', 'dump', 'xmltree', '--file', 'AndroidManifest.xml', apk).includes('"/.*\\..*/.*"'))
   const names = run('unzip', '-Z1', apk).split('\n')
+  const lib = names.findIndex(n => n.endsWith('.so'))
+  assert.ok(names.indexOf('classes.dex') < lib && lib < names.indexOf('resources.arsc'))
   assert.ok(names.includes('com/example/note.properties'))
   assert.ok(names.includes('assets/dexopt/baseline.prof'))
   const dex = run('unzip', '-p', apk, 'classes.dex')
