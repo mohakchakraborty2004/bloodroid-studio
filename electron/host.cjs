@@ -16,7 +16,7 @@ function projectPath(args, defaultApp = false) {
 }
 
 const operations = new Set([
-  'info', 'open', 'create', 'refresh', 'list', 'read', 'save', 'analyze', 'index', 'search',
+  'info', 'open', 'create', 'refresh', 'stamps', 'list', 'read', 'save', 'analyze', 'index', 'search',
   'tools', 'install', 'license', 'progress', 'cancel', 'virtual', 'execute', 'screen',
   'devices', 'debug', 'code', 'vcs', 'diagnostics', 'cancelDiagnostics', 'profileSample', 'wireless',
   'model', 'logcatFilters', 'testList', 'testRun', 'testState', 'testStop'

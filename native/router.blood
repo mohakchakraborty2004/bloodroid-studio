@@ -256,7 +256,7 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
     if root.len() == 0 { return bs.json.error("Create or open an Android project first") }
     if bs.sys.real(root) != root { return bs.json.error("Project path changed. Reopen the project.") }
     match op {
-        "refresh" | "list" | "read" | "save" => {
+        "refresh" | "stamps" | "list" | "read" | "save" => {
             if op == "save" && bs.sys.lock(state("writer.lock"), true, true) < 0 { return bs.json.error("Cannot lock editor changes") }
             call("workspace", op, req)
         }

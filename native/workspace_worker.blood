@@ -141,6 +141,24 @@ fn save(root: str, path: str, req: str) -> str needs { bs.sys.Host } {
     response
 }
 
+fn stamps(root: str, req: str) -> str needs { bs.sys.Host } {
+    let out = "{\"stamps\":{"
+    let mut wrote = false
+    for item in bs.json.items(bs.json.field(req, "paths")) {
+        let path = bs.json.unquote(item)
+        if !bs.files.valid(path) { continue }
+        let stamp = bs.files.stamp(root, path)
+        if stamp.len() == 0 { continue }
+        if wrote { out.push(",") }
+        wrote = true
+        bs.json.push_quoted(mut out, path)
+        out.push(":")
+        bs.json.push_quoted(mut out, stamp)
+    }
+    out.push("}}")
+    out
+}
+
 fn request(op: str, req: str) -> str needs { bs.sys.Host } {
     if bs.files.failed(req) || !bs.json.valid(req) { return bs.json.error("Invalid request") }
     if op == "open" {
@@ -151,6 +169,7 @@ fn request(op: str, req: str) -> str needs { bs.sys.Host } {
     let root = bs.sys.env("BS_PROJECT")
     if op == "info" || op == "refresh" { return info(root) }
     if op == "list" { return list(root, req) }
+    if op == "stamps" { return stamps(root, req) }
     let path = bs.json.get(req, "path")
     if !bs.files.valid(path) { return bs.json.error("Choose a supported source file inside the project") }
     if op == "read" { return read(root, path) }
