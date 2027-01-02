@@ -30,7 +30,7 @@ enum Match {
     Contains { text: Vec<u8> },
     Exact { text: Vec<u8> },
     // An index into the filter's patterns.
-    Pattern { index: u64 },
+    Pattern { index: u64, required: u8 },
     Mine,
 }
 
@@ -190,6 +190,17 @@ fn Query.pattern(mut q: Query, value: [u8], start: u64) -> u64 needs { Regex } f
     q.filter.patterns.len() - 1
 }
 
+// A leading literal is mandatory unless it can be skipped or another branch
+// can match. Keep the test conservative even for escaped or bracketed pipes.
+// Only use characters whose value is independent of case folding.
+fn required_byte(pattern: [u8]) -> u8 {
+    let c = bs.mem.byte(pattern, 0)
+    if (c < '0' || c > '9') && c != '_' && c != '-' && c != '/' && c != ':' { return 0 }
+    let next = bs.mem.byte(pattern, 1)
+    if next == '*' || next == '+' || next == '?' || next == '{' || bs.mem.until(pattern, 0, '|') < pattern.len() { return 0 }
+    c
+}
+
 fn Query.term(mut q: Query) -> Node needs { Regex } fails { Problem } {
     let start = q.pos
     let i = start
@@ -237,7 +248,7 @@ fn Query.term(mut q: Query) -> Node needs { Regex } fails { Problem } {
     if mine { q.filter.by_mine = true }
     let how: Match = if mine { .Mine } else {
         match mode {
-            '~' => .Pattern { index: q.pattern(value, start)? }
+            '~' => .Pattern { index: q.pattern(value, start)?, required: required_byte(value) }
             '=' => .Exact { text: move value }
             _ => .Contains { text: move low }
         }
@@ -350,7 +361,8 @@ fn Filter.found(f: Filter, how: Match, text: [u8]) -> bool needs { Regex } {
         .Contains { text: wanted } => contains(text, wanted)
         .Exact { text: wanted } => bs.mem.is(text, wanted)
         .Mine => f.mine.len() > 0 && bs.mem.is(text, f.mine)
-        .Pattern { index } => {
+        .Pattern { index, required } => {
+            if required != 0 && bs.mem.until(text, 0, required) == text.len() { return false }
             // REG_STARTEND takes the range from the first span, so NUL is
             // ordinary. Offsets are 64 bits wide on Darwin and 32 elsewhere.
             let n = text.len()
@@ -407,6 +419,9 @@ fn Filter.check(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: 
         }
     }
 }
+
+@inline
+pub fn Filter.unfiltered(f: Filter) -> bool { f.root is .None }
 
 pub fn Filter.matches(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64) -> bool needs { Regex } {
     if f.root is .Some(root) { f.check(r, p, e, now, root) } else { true }
