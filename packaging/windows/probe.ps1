@@ -44,10 +44,7 @@ try {
         Pop-Location
     }
 
-    if (!(Test-Path -LiteralPath "$source/package.blood")) {
-        Write-Host '::warning::Studio native probe skipped until the pinned sources are available.'
-        return
-    }
+    Write-Host "Studio sources: $(git rev-parse HEAD)"
     if (!(Select-String -Quiet -LiteralPath "$source/package.blood" -Pattern 'toolchain: "0\.0\.30"')) {
         throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
     }
@@ -56,7 +53,9 @@ try {
         $failed = @()
         foreach ($worker in 'router','builder') {
             Write-Host "Compiling bs.$worker.main"
+            $timer = [Diagnostics.Stopwatch]::StartNew()
             & $blood build "bs.$worker.main" --offline -o "$work/$worker.exe"
+            Write-Host "$worker compiler exit $LASTEXITCODE after $($timer.ElapsedMilliseconds) ms"
             if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$work/$worker.exe")) {
                 $failed += $worker
             }
