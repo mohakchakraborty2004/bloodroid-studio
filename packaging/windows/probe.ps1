@@ -1,6 +1,6 @@
 #Requires -Version 7
 # Disposable feasibility check. No distribution or published artifacts.
-param([switch]$CompareStartup)
+param([switch]$CompareStartup, [switch]$ReferenceFirst)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Requires Windows x64'
@@ -102,7 +102,7 @@ try {
     $roaming = $env:APPDATA
     # Keep the historical rebuild opt-in outside this experimental PR.
     $compare = $CompareStartup -or $env:GITHUB_REF -eq 'refs/pull/66/merge'
-    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root -CompareStartup:$compare
+    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root -CompareStartup:$compare -ReferenceFirst:$ReferenceFirst
     $env:APPDATA = $roaming
     & node "$PSScriptRoot/kotlin-smoke.cjs" $root $sdkTools
     if ($LASTEXITCODE -ne 0) { throw "Kotlin setup or APK failed" }

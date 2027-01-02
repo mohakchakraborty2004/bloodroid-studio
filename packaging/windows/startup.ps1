@@ -1,5 +1,5 @@
 # Invoked by portable.ps1 after staging the candidate. No prebuilt workers.
-param([string]$Work, [string]$Root, [string]$Current)
+param([string]$Work, [string]$Root, [string]$Current, [switch]$ReferenceFirst)
 $ErrorActionPreference = 'Stop'
 $commit = '1fef5f92cc776344a5da084bbc7444adccb0c82a'
 $reference = Join-Path $Work 'reference'
@@ -48,6 +48,7 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
     $start.ArgumentList.Add('--project')
     $start.ArgumentList.Add("$Root\Orbit Project")
     $idle = @()
+    $privateIdle = @()
     $peak = 0
     $ready = 0
     $window = 0
@@ -62,10 +63,13 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
             if (!$ready -and $studio.MainWindowTitle -like '*Orbit Project*') { $ready = $clock.ElapsedMilliseconds }
             # Use concurrent samples, never the sum of each process's historical peak.
             [long]$bytes = 0
+            [long]$privateBytes = 0
             $count = 0
             foreach ($proc in [Diagnostics.Process]::GetProcessesByName('Bloodroid Studio')) {
                 try {
-                    $bytes += $proc.WorkingSet64
+                    $resident = $proc.WorkingSet64
+                    $privateBytes += $proc.PrivateMemorySize64
+                    $bytes += $resident
                     $count++
                 } catch [InvalidOperationException] {
                     # A transient child can exit between enumeration and sampling.
@@ -76,6 +80,7 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
             if ($ready -and $clock.ElapsedMilliseconds -ge $ready + 3000) {
                 if ($count -lt 3) { throw 'Incomplete idle Electron process sample' }
                 $idle += $bytes
+                $privateIdle += $privateBytes
             }
         } until ($ready -and $clock.ElapsedMilliseconds -ge $ready + 4000)
         if (!$window -or $idle.Count -lt 5) { throw 'Insufficient startup or memory observations' }
@@ -85,6 +90,7 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
         $sample = [pscustomobject]@{
             pair = $Pair; build = $Label; windowMs = $window; startupMs = $ready
             idleKiB = [math]::Round((Get-Median $idle) / 1KB)
+            privateIdleKiB = [math]::Round((Get-Median $privateIdle) / 1KB)
             peakKiB = [math]::Round($peak / 1KB)
         }
         Write-Host "Studio launch $($sample | ConvertTo-Json -Compress)"
@@ -100,7 +106,7 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
 $packages = @{ reference = "$reference/Portable Studio"; current = $Current }
 $results = @()
 foreach ($pair in 0..8) {
-    $order = if ($pair % 2) { 'current','reference' } else { 'reference','current' }
+    $order = if ($ReferenceFirst -xor ($pair % 2)) { 'reference','current' } else { 'current','reference' }
     foreach ($label in $order) {
         $sample = Measure-StudioLaunch $packages[$label] $label $pair
         if ($pair) { $results += $sample }
@@ -109,7 +115,7 @@ foreach ($pair in 0..8) {
 foreach ($label in 'reference','current') {
     $rows = @($results | Where-Object build -eq $label)
     $medians = [ordered]@{ build = $label; launches = $rows.Count }
-    foreach ($metric in 'windowMs','startupMs','idleKiB','peakKiB') {
+    foreach ($metric in 'windowMs','startupMs','idleKiB','peakKiB','privateIdleKiB') {
         $medians[$metric] = Get-Median $rows.$metric
     }
     Write-Host "Studio medians $($medians | ConvertTo-Json -Compress)"
