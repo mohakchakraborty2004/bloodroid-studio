@@ -119,13 +119,8 @@ app.once('browser-window-created', async (_event, win) => {
   await assert.rejects(web.executeJavaScript(start), /unavailable/)
   win.show()
   const shell = "bloodroid.terminalStart({key:'a'.repeat(32)})"
-  if (process.platform === 'win32') {
-    await assert.rejects(web.executeJavaScript(shell), /unavailable on Windows/)
-    assert.equal(confirmations, 0)
-  } else {
-    await assert.rejects(web.executeJavaScript(shell), /cancelled/)
-    assert.equal(confirmations, 1)
-  }
+  await assert.rejects(web.executeJavaScript(shell), /cancelled/)
+  assert.equal(confirmations, 1)
   if (fs.existsSync(terminal)) {
     const output = await web.executeJavaScript(`(async () => {
       const id = await ${shell}

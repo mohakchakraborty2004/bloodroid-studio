@@ -8,23 +8,44 @@ fn installed(root: str, relative: str) -> str needs { bs.sys.Host } {
     if bs.sys.is_file(path) { path } else { "" }
 }
 
+fn stable(name: str) -> u64 {
+    let version: u64 = 0
+    let part: u64 = 0
+    let digits: u32 = 0
+    let dots: u32 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '.' && dots < 2 && digits > 0 {
+            version = version * 10000 + part
+            part = 0
+            digits = 0
+            dots += 1
+        } else if c >= '0' && c <= '9' && digits < 4 {
+            part = part * 10 + (c - '0').to_u64()
+            digits += 1
+        } else { return 0 }
+    }
+    if dots == 2 && digits > 0 { version * 10000 + part } else { 0 }
+}
+
 // Select the newest complete stable SDK installation. Launcher scripts
 // identify jar locations only. The builder always invokes java.exe directly.
-pub fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
+fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
     if !bs.sys.absolute(sdk) { return "" }
     let base = bs.sys.join(sdk, "build-tools")
-    let names = bs.sys.list(base)
-    names.sort_unstable_by { a, b => b.cmp(a) }
-    for name in names {
-        if name.len() < 6 || name.byte(2) != '.' || name.contains("-") { continue }
+    let selected = ""
+    let best: u64 = 0
+    for name in bs.sys.list(base) {
+        let version = stable(name)
+        if version <= best { continue }
         let dir = bs.sys.join(base, name)
         let ok = true
         for tool in ["aapt.exe","zipalign.exe","apksigner.bat","d8.bat","lib/apksigner.jar","lib/d8.jar"] {
             if installed(dir, tool) == "" { ok = false; break }
         }
-        if ok { return dir }
+        if ok { best = version; selected = dir.clone() }
     }
-    ""
+    selected
 }
 
 fn inspect(env: bool) -> str needs { bs.sys.Host } {
@@ -36,7 +57,7 @@ fn inspect(env: bool) -> str needs { bs.sys.Host } {
         }
     }
     let java = bs.sys.env("JAVA_HOME")
-    if installed(java, "bin\\java.exe") == "" || installed(java, "bin\\javac.exe") == "" { java = "" }
+    if installed(java, "bin\\java.exe") == "" || installed(java, "bin\\javac.exe") == "" || installed(java, "bin\\keytool.exe") == "" { java = "" }
     let adb = installed(sdk, "platform-tools\\adb.exe")
     let emulator = installed(sdk, "emulator\\emulator.exe")
     let jar = installed(sdk, "platforms\\android-35\\android.jar")

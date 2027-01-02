@@ -27,8 +27,14 @@ test('Windows respects explicit SDK roots and falls back to the home profile', (
   assert.equal(hostPath('', 'win32', { ANDROID_SDK_ROOT: 'E:/SDK' }), 'E:\\SDK\\platform-tools;E:\\SDK\\emulator')
 })
 
-test('unsupported Windows staging fails before copying Unix workers', () => {
-  assert.throws(() => stageApp('.', '.', '.', 'win32'), /Cannot stage native workers for win32/)
+test('Windows staging never falls back to Unix workers', t => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'bs-win-'))
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}))
+  fs.writeFileSync(path.join(dir, 'router'), 'unix')
+  assert.throws(() => stageApp(path.resolve(__dirname, '..'), path.join(dir, 'app'), dir, 'win32'), /router\.exe/)
+  assert.ok(!fs.existsSync(path.join(dir, 'app')))
 })
 
 test('cancelling a Windows worker also stops its subprocess', {

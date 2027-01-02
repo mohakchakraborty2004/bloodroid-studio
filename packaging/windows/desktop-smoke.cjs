@@ -104,16 +104,19 @@ async function terminalSmoke() {
   const id = await api.terminalStart({key})
   try {
     await api.terminalResize(id, 160, 32)
-    await api.terminalWrite(id, 'echo %CD%\r')
-    await api.terminalWrite(id, 'set /a 481*7\r')
-    let output = ''
-    while (!output.includes('3367') || !output.includes('Orbit Project')) {
-      output += await Promise.race([
-        api.terminalRead(id),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('ConPTY timeout ' + output.slice(-200))), 8000))
-      ])
-      if (output.length > 65536) throw new Error('Unexpected output from ConPTY')
+    async function readUntil(marker) {
+      let output = ''
+      while (!output.includes(marker)) {
+        output += await Promise.race([
+          api.terminalRead(id),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Waiting for ' + marker + ': ' + output.slice(-200))), 8000))
+        ])
+        if (output.length > 65536) throw new Error('Unexpected output from ConPTY')
+      }
     }
+    await readUntil('Orbit Project>')
+    await api.terminalWrite(id, 'set /a 481*7\r')
+    await readUntil('3367')
   } finally {
     await api.terminalStop(id)
   }

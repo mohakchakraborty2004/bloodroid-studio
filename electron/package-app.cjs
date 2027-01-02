@@ -18,7 +18,7 @@ const assets = [
 ]
 
 function stageApp(root, app, bin, platform = 'linux') {
-  if (!['linux', 'darwin'].includes(platform)) {
+  if (!['linux', 'darwin', 'win32'].includes(platform)) {
     throw new Error('Cannot stage native workers for ' + platform)
   }
   const templates = fs.readdirSync(path.join(root, 'template')).filter(file => /^[\w.-]+\.(xml|java|kt|gradle)$/.test(file))
@@ -33,9 +33,12 @@ function stageApp(root, app, bin, platform = 'linux') {
     fs.copyFileSync(source, dest)
     fs.chmodSync(dest, executable ? 0o755 : 0o644)
   }
-  for (const program of programs) {
+  // The experimental Windows package has an explicit, CI-tested subset.
+  const windows = platform === 'win32'
+  const workers = windows ? ['router', 'tools', 'builder', 'workspace', 'terminal'] : programs
+  for (const program of workers) {
     if (platform !== 'linux' && ['image', 'provision', 'runner'].includes(program)) continue
-    const tool = path.basename(program)
+    const tool = path.basename(program) + (windows ? '.exe' : '')
     copy(path.join(bin, tool), 'build/' + tool, true)
   }
   for (const file of [...assets, ...templates.map(file => 'template/' + file)]) {

@@ -101,6 +101,7 @@ try {
         Pop-Location
     }
 
+    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }
