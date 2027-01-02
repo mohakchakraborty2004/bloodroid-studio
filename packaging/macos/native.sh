@@ -24,7 +24,6 @@ jobs=${JOBS:-2}
 mkdir -p "$work" "$XDG_CACHE_HOME"
 work=$(cd "$work" && pwd)
 
-
 for arch do
     case "$arch" in
         arm64) triple=arm64 zig=aarch64 ;;
@@ -40,7 +39,7 @@ for arch do
         mkdir -p "$ir"
         (cd native && "$root/blood" build "bs.$worker.main" --emit=ir --target="macos-$arch" -o "$ir/src")
         for source in "$ir"/src/*.ll; do
-            bash packaging/macos/ir.sh "$source" > "$ir/$(basename "$source")"
+            bash packaging/macos/ir.sh "$arch" "$source" > "$ir/$(basename "$source")"
         done
         if grep -n @os_sync_ "$ir"/*.ll >&2; then
             echo "native.sh: $worker needs a call that macOS 13 does not have" >&2
@@ -55,7 +54,7 @@ for arch do
         else
             zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$binary"
             # Drop private symbols before package.cjs signs the bundle.
-            llvm-strip-18 -x "$binary"
+            if [ "$arch" = arm64 ]; then llvm-strip-18 -x "$binary"; fi
             llvm-objdump-18 --macho --private-headers "$binary" > "$ir/headers"
         fi
         "$nm" -u "$binary" > "$ir/imports"

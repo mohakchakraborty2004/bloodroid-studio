@@ -175,16 +175,19 @@ test('every built worker comes from the pinned compiler', options, t => {
 test('macOS IR combines timed and untimed waits even with different declaration attributes',
   {skip:process.platform === 'win32'}, () => {
     const lines = [
+      'attributes #0 = { nounwind }',
       'declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32) nounwind',
       'declare i32 @os_sync_wait_on_address_with_timeout(i64, i64, i64, i32, i32, i64)',
       'declare i32 @os_sync_wake_by_address_all(ptr, i64, i32) nounwind',
       'declare i32 @os_sync_wake_by_address_any(ptr, i64, i32)',
       '  %r_66 = call i32 (i64, i64, i64, i32, i32, i64) @os_sync_wait_on_address_with_timeout(i64 %r_64, i64 %r_60, i64 4, i32 0, i32 32, i64 %r_65)'
     ]
-    for (const input of [lines.join('\n'), lines.reverse().join('\n')]) {
-      const r = spawnSync('bash', ['packaging/macos/ir.sh'], {cwd:root, input:input + '\n', encoding:'utf8'})
+    for (const arch of ['x64', 'arm64']) {
+      const input = lines.reverse().join('\n')
+      const r = spawnSync('bash', ['packaging/macos/ir.sh', arch], {cwd:root, input:input + '\n', encoding:'utf8'})
       assert.equal(r.status, 0, r.stderr)
       assert.doesNotMatch(r.stdout, /@os_sync_/)
+      assert.equal(r.stdout.includes('minsize'), arch === 'arm64')
       assert.equal(r.stdout.match(/declare i32 @__ulock_wait2/g)?.length, 1)
       assert.equal(r.stdout.match(/declare i32 @__ulock_wake/g)?.length, 1)
       assert.ok(r.stdout.includes('%r_66_addr = inttoptr i64 %r_64 to ptr'))
