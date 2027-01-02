@@ -12,11 +12,12 @@ function Get-HostManifest {
     }
 }
 
-# Both snapshots are pinned to migrated sources. The reference checkout
+# All snapshots are pinned to migrated sources. The reference checkout
 # was verified by startup.ps1. Only web assets are copied out of the repo.
 $revisions = [ordered]@{
     base = 'bb66d8a5f89d53017ebf11a6b46832e397782a7c'
     tests = '1ab9eb9356b72c952e82a26df15b5485c4850a26'
+    patched = 'd11f2a43569a025347f2509b84b877db7acfcd54'
 }
 $copies = Join-Path $Work 'renderers'
 New-Item -Path $copies -ItemType Directory | Out-Null
@@ -34,25 +35,16 @@ foreach ($label in $revisions.Keys) {
 
 $web = Join-Path $Current 'resources/app/web'
 $manifest = @(Get-HostManifest)
-$labels = @('current','reference','base','tests')
-# Only test the proposed guard while the app has the original #62 code.
-# Once upstream changes, compare the actual renderer without rewriting it.
-$original = "$copies/tests/intelligence.js"
-$code = [IO.File]::ReadAllText($original)
+$labels = @('current','reference','base','patched')
+# Overlay the shared fix only while Windows has the exact pre-fix source.
+# Keep newer Windows code intact if the diagnostics file changes upstream.
+$before = [IO.File]::ReadAllText("$copies/tests/intelligence.js")
 $live = [IO.File]::ReadAllText("$web/intelligence.js")
-if ($code.Replace("`r`n", "`n") -ceq $live.Replace("`r`n", "`n")) {
-    # setText and edits clear previous diagnostics before changed(). Keep
-    # later refreshes intact so empty results still clear previously shown lint.
-    $pattern = '        refresh\(\)(?=\r?\n        if \(!supported\(file\.path\)\))'
-    if ([regex]::Matches($code, $pattern).Count -ne 1) { throw 'Unexpected pinned diagnostics source' }
-    $change = "        const initial = lint(file.path)`n        if (initial.length) editor.setDiagnostics(initial)"
-    $guarded = [regex]::Replace($code, $pattern, $change)
-    Copy-Item -LiteralPath $web -Destination "$copies/guard" -Recurse
-    Copy-Item -LiteralPath "$copies/tests" -Destination "$copies/testsGuard" -Recurse
-    foreach ($name in 'guard','testsGuard') {
-        [IO.File]::WriteAllText("$copies/$name/intelligence.js", $guarded)
-    }
-    $labels += 'guard','testsGuard'
+if ($before.Replace("`r`n", "`n") -ceq $live.Replace("`r`n", "`n")) {
+    Copy-Item -LiteralPath $web -Destination "$copies/candidate" -Recurse
+    Copy-Item -LiteralPath "$copies/patched/intelligence.js" -Destination "$copies/candidate/intelligence.js" -Force
+    $labels = @('current','reference','base','tests','candidate','patched')
+    Write-Host "Renderer candidate uses Windows with intelligence.js from $($revisions.patched)"
 }
 $results = @()
 [IO.Directory]::Move($web, "$copies/current")
@@ -72,7 +64,7 @@ try {
 
                 # Keep interaction and fixture instrumentation out of startup
                 # and working set measurements. Never reuse a measured profile.
-                if ($label -in 'reference','current','guard') {
+                if ($label -in 'reference','current','candidate') {
                     $ui = Join-Path $Work "ui-$pair-$label"
                     New-Item -ItemType Directory -Path $ui | Out-Null
                     $roaming = $env:APPDATA
