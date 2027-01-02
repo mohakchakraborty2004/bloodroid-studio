@@ -592,6 +592,13 @@ class Marker : IrGenerationExtension {
 }
 `)
   write('util/src/main/java/com/example/util/Label.kt', 'package com.example.util.build\n\nobject BuildConfig2 { val label: String = if (BuildConfig.ON) BuildConfig.LABEL else "off" }\n')
+  // Parcelize supplies its own runtime even without a dependency declaration.
+  edit('feature/build.gradle', "id 'org.jetbrains.kotlin.android'", "id 'org.jetbrains.kotlin.android'\n    id 'kotlin-parcelize'")
+  write('feature/src/main/java/com/example/feature/Packet.kt', `package com.example.feature
+
+@kotlinx.parcelize.Parcelize
+data class Packet(val message: String) : android.os.Parcelable
+`)
   // AIDL in a library module, used by Kotlin.
   edit('feature/build.gradle', 'compileSdk 35', 'compileSdk 35\n    buildFeatures { aidl true }')
   write('feature/src/main/aidl/com/example/feature/IEcho.aidl', 'package com.example.feature;\n\ninterface IEcho { String echo(String text); }\n')
@@ -606,6 +613,8 @@ class Marker : IrGenerationExtension {
   const names = run('unzip', '-Z1', apk).split('\n')
   const dex = run('unzip', '-p', apk, 'classes*.dex')
   for (const made of ['Lcom/example/shared/PlaceKt;', 'Lcom/example/shared/flags/Flags;', 'Lcom/example/shared/res/Res;', 'Lcom/example/feature/IEcho$Stub;', 'costs $5']) assert.ok(dex.includes(made), made)
+  assert.ok(dex.includes('Lcom/example/feature/Packet$Creator;'))
+  assert.ok(dex.includes('Lkotlinx/parcelize/Parcelize;'))
   assert.ok(dex.includes('MARKED') && !dex.includes('MARK-ME'), 'the compiler plugin ran')
   assert.ok(!dex.includes('Lcom/example/rules/'), 'the compiler plugin stays out of the app')
   assert.ok(!names.some(name => name.includes('org.jetbrains.kotlin.compiler.plugin')))
