@@ -4,21 +4,25 @@ namespace bs.sys
 
 pub fn now_ms() -> i64 { (std.perf.now_ns() / 1000000).to_i64() }
 
-pub fn parent(path: str) -> str {
-    std.path.parent_in(.Windows, path) catch { std.NotFound => "" }
+pub fn parent(path: str) -> view str {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) != '/' && path.byte(n - 1) != '\\' { n -= 1 }
+    if n == 0 { return "." }
+    if n == 3 && path.byte(1) == ':' { return path[..3] }
+    path[..n - 1]
 }
 
 pub fn mkdirs(path: str) -> bool needs { Host } {
     try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn list(path: str) -> Vec<str> needs { Host } {
-    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
+pub fn list(path: view str) -> Vec<str> needs { Host } {
+    let entries = std.sys.Fs.list(path.to_owned()) catch { std.sys.IoError { .. } => return [] }
     [entry.name.clone() for entry in entries]
 }
 
 pub fn is_link(path: str) -> bool needs { Host } {
-    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => true }
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
 }
 
 pub fn write(path: str, data: [u8]) -> bool needs { Host } { atomic(path, data) }
@@ -58,20 +62,37 @@ pub fn which(name: str) -> str needs { Host } {
     if is_file(file) { file } else { "" }
 }
 
-pub fn run(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
-    if args.len() == 0 || input.len() > 0 || timeout_ms <= 0 { return failure(false) }
+pub struct RawOutput {
+    pub code: i32 = -1
+    pub out: Vec<u8> = []
+    pub err: Vec<u8> = []
+    pub timed_out: bool = false
+    pub truncated: bool = false
+}
+
+pub fn run_bytes(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> RawOutput needs { Host } {
+    if args.len() == 0 || input.len() > 0 || timeout_ms <= 0 { return RawOutput {} }
     let binary = if std.path.is_fully_qualified_win(args[0]) { args[0].clone() } else { which(args[0]) }
-    if !binary.ends_with(".exe") { return failure(false) }
+    if !binary.ends_with(".exe") { return RawOutput {} }
     let cmd = std.sys.command(binary)
     for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
-    std.sys.in_dir(mut cmd, dir)
+    std.sys.in_dir(mut cmd, dir.clone())
     std.sys.timeout(mut cmd, timeout_ms.to_u64() * 1000000)
-    let result = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { kind, .. } => return failure(kind is .TimedOut) }
+    let result = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { kind, .. } => return RawOutput { timed_out: kind is .TimedOut } }
     let code = match result.status { .Code { code } => code.to_i32(), _ => -1 }
-    Output {
+    RawOutput {
         code: if result.truncated || result.timed_out { -1 } else { code },
         timed_out: result.timed_out, truncated: result.truncated,
-        out: std.text.from_utf8_lossy(result.stdout), err: std.text.from_utf8_lossy(result.stderr)
+        out: result.stdout, err: result.stderr
+    }
+}
+
+pub fn run(args: [str], dir: view str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    if input.len() > 0 { return run_group(args, dir.to_owned(), input, timeout_ms, limit) }
+    let bytes = run_bytes(args, dir.to_owned(), input, timeout_ms, limit)
+    Output {
+        code: bytes.code, timed_out: bytes.timed_out, truncated: bytes.truncated,
+        out: std.text.from_utf8_lossy(bytes.out), err: std.text.from_utf8_lossy(bytes.err)
     }
 }
 

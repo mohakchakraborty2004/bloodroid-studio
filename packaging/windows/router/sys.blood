@@ -3,10 +3,20 @@
 namespace bs.sys
 
 pub extern service Win {
+    fn memory(process: u64, @ptr mut counters: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
+    fn close(handle: u64) -> i32 = "CloseHandle"
     fn set(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
 }
-pub layer C = { std.sys.SystemStdio, Win }
-pub layer Host = { std.sys.Host, std.os.Libc, Win }
+// Declarations for the Unix-only helper branches, unreachable on Windows.
+pub extern service Unix {
+    fn poll(@ptr mut fds: [i32], n: u64, ms: i32) -> i32 = "poll"
+    fn dup2(fd: i32, dst: i32) -> i32 = "dup2"
+}
+
+pub layer C = { std.sys.SystemStdio, std.os.Libc, Win, Unix }
+pub layer Host = { std.sys.Host, std.os.Libc, Win, Unix }
 
 pub fn setenv(name: str, value: str) -> bool needs { Win } {
     !name.contains("\0") && !value.contains("\0") &&
@@ -25,7 +35,7 @@ pub fn args() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-pub fn join(a: str, b: str) -> str { std.path.join_in(.Windows, a, b) }
+pub fn join(a: view str, b: view str) -> str { std.path.join_in(.Windows, a.to_owned(), b.to_owned()).replace("/", "\\") }
 
 pub fn slice(s: str, start: u64, end: u64) -> view str {
     if start >= end || end > s.len() { return "" }
@@ -34,12 +44,25 @@ pub fn slice(s: str, start: u64, end: u64) -> view str {
 
 pub fn text(move data: Vec<u8>) -> str { std.bytes.Bytes.from_vec(move data).into_str_lossy() }
 
-pub fn read_fd_bytes(fd: i32, limit: u64) -> Vec<u8> needs { std.sys.Stdio } {
-    if fd != 0 { return [] }
+pub fn read_fd_bytes(fd: i32, limit: u64) -> Vec<u8> needs { C } {
+    if fd < 0 { return [] }
+    if fd != 0 {
+        let data = std.bytes.Bytes.new()
+        let file = std.os.from_raw(fd)
+        let ok = try {
+            while data.len() < limit && data.read_from_fd_upto(file, limit - data.len())? > 0 {}
+            true
+        } catch { std.os.Errno { .. } => false }
+        std.os.into_raw(move file)
+        return if ok { data.into_vec() } else { [] }
+    }
     try { std.sys.Stdio.read_all_bytes(limit)?.into_vec() } catch { std.sys.IoError { .. } => [] }
 }
 
-pub fn write_fd(fd: i32, data: [u8]) -> bool needs { std.sys.Stdio } {
+pub fn write_fd(fd: i32, data: [u8]) -> bool needs { C } {
+    if fd > 2 {
+        return try { std.os.write_raw_all(fd, data)?; true } catch { std.os.Errno { .. } => false }
+    }
     try {
         if fd == 1 { std.sys.Stdio.write_out(data)? }
         else if fd == 2 { std.sys.Stdio.write_err_bytes(data)? }
@@ -142,6 +165,10 @@ pub fn replace_worker(path: str, op: str, arg: str) needs { Host } {
     let cmd = std.sys.command("$path.exe")
     std.sys.arg(mut cmd, op)
     std.sys.arg(mut cmd, arg)
+    inherit(cmd)
+}
+
+fn inherit(cmd: std.sys.Command) needs { Host } {
     let opts = std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
     }

@@ -52,12 +52,13 @@ try {
     $root = Join-Path $work 'Studio probe'
     New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
-    foreach ($file in 'router','json','device_text') {
+    Copy-Item -LiteralPath "$PSScriptRoot/apk/system.blood" -Destination "$work/src"
+    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path') {
         Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
     }
     Push-Location "$work/src"
     try {
-        foreach ($worker in 'router','tools') {
+        foreach ($worker in 'router','tools','builder') {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
             if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }
@@ -98,27 +99,7 @@ try {
         Pop-Location
     }
 
-    # Probe the unported builder independently. Surface any new failure.
-    Push-Location $source
-    try {
-        $log = & $blood build bs.builder.main --offline -o "$work/builder.exe" 2>&1
-        $code = $LASTEXITCODE
-        if ($code -ne 0) {
-            $log | ForEach-Object { Write-Host $_ }
-            $symbols = [regex]::Matches(($log -join "`n"), 'undefined symbol: (\w+)') |
-                ForEach-Object { $_.Groups[1].Value }
-            $known = 'mkdtemp','mkstemp','waitpid','kill','usleep','syscall','getdtablesize','fork','setsid','lstat','flock','setenv','poll','pipe','link'
-            if (!$symbols -or ($symbols | Where-Object { $_ -notin $known })) { throw 'Unexpected builder failure' }
-            $message = "Full Studio builder blocked by POSIX symbols: $($symbols -join ', '). No Windows package."
-            Write-Host "::warning::$message"
-            if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message }
-        } else {
-            Write-Host 'Builder linked. APK validation and packaging still required.'
-        }
-    } finally {
-        Pop-Location
-    }
-    & "$PSScriptRoot/apk.ps1" -Blood $blood -Work $work -Root $root -Source $source
+    & "$PSScriptRoot/apk.ps1" -Root $root
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

@@ -1,0 +1,40 @@
+namespace bs.sys
+
+pub fn sleep_ms(ms: u32) needs { Host } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+pub fn alive(pid: i32) -> bool needs { Host } {
+    if pid <= 0 { return false }
+    let handle = Win.process(0x100000, 0, pid.to_u32())
+    if handle == 0 { return false }
+    let running = Win.wait(handle, 0) == 258
+    Win.close(handle)
+    running
+}
+
+// A module inherits the builder's Job Object. Only the optional background
+// launcher asks for its own session. Redirect both streams to the same file.
+fn logged(args: [str], dir: str, log: str, detached: bool) -> i32 needs { Host } {
+    if args.len() == 0 || !std.path.is_fully_qualified_win(args[0]) { return -1 }
+    let cmd = std.sys.command(if args[0].ends_with(".exe") { args[0].clone() } else { "${args[0]}.exe" })
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+        own_group: false, reset_sigpipe: true, detached
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return -1 }
+    match std.sys.IoChild.detach(move child) {
+        .Ok { value } => value.to_i32()
+        .Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => { leftover.abort(); -1 }
+    }
+}
+
+pub fn child(args: [str], dir: str, log: str) -> i32 needs { Host } { logged(args, dir, log, false) }
+pub fn start(args: [str], dir: str, log: str) -> i32 needs { Host } { logged(args, dir, log, true) }
+
+pub fn exec(args: [str]) needs { Host } {
+    if args.len() == 0 { return }
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    inherit(cmd)
+}
