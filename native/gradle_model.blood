@@ -4776,6 +4776,9 @@ fn general(sc: bs.gradle_syntax.Script, st: u64, h: str, scope: i32, name: str, 
         if (scope == 12 || scope == 32) && configuration(cname) { return false }
         if cname == "configure" && scope != 0 { script(sc, st, h, mut m, mut e); return true }
         if reserved(cname) { return false }
+        // A helper for test modules in the build logic can have this name
+        // too. In an application script the Android DSL owns the callback.
+        if scope == 0 && m.frames == 0 && cname == "androidComponents" && has(m.plugins, "com.android.application") { return false }
         let f = find_fn(e, cname, count(sc, st) - 1, false, true)
         if f < e.fnn.len() {
             invoke_fn(sc, st, f, val(0, ""), mut m, mut e, false)

@@ -102,6 +102,24 @@ test('variants come from build types, flavor dimensions and filters, and Gradle 
   assert.match(build('paidPlayRelease', {bundle:true}).log, /wrapper --console=plain :app:bundlePaidPlayRelease/)
 })
 
+test('an Android test extension does not hide the app packaging callback', t => {
+  const {root, call} = project(t)
+  fs.unlinkSync(path.join(root, 'app/build.gradle'))
+  fs.writeFileSync(path.join(root, 'app/build.gradle.kts'), `
+plugins { id("com.android.application") }
+android { namespace = "com.example"; compileSdk = 36 }
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.resources.excludes.addAll("META-INF/*.version")
+    }
+}
+fun Project.androidComponents(block: TestAndroidComponentsExtension.() -> Unit) { }
+`)
+  const app = call('model', 'read', {full:true}).modules.find(m => m.path === ':app')
+  assert.deepEqual(app.android.options.filter(o => o.name === 'packaging.resources.excludes'),
+    [{scope:'variant:release', name:'packaging.resources.excludes', op:'+', value:'META-INF/*.version'}])
+})
+
 test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const {home, root, env, build, edit} = project(t)
   const run = (cmd, ...args) => execFileSync(cmd, args, {env, maxBuffer:64 << 20, stdio:['ignore', 'pipe', 'pipe']}).toString('latin1')
