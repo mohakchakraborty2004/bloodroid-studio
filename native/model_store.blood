@@ -87,7 +87,7 @@ fn summary(paths: Vec<str>, states: Vec<str>, whys: Vec<str>, hash: str) -> str 
 
 fn record(root: str, hash: str, inputs: Vec<str>, sum: str, modules: str) -> str {
     let out = ""
-    out.push(cat("{\"version\":3,\"root\":", bs.json.quote(root), ",\"hash\":"))
+    out.push(cat("{\"version\":4,\"root\":", bs.json.quote(root), ",\"hash\":"))
     out.push(cat(bs.json.quote(hash), ",\"inputs\":", list(inputs)))
     out.push(cat(",\"summary\":", sum, ",\"modules\":"))
     out.push(modules)
@@ -127,7 +127,7 @@ fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
     if usable(data) {
         let old = bs.sys.read(file, 33554432)
-        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "3" {
+        if len(old) > 0 && bs.json.valid(old) && bs.json.get(old, "root") == root && bs.json.field(old, "version") == "4" {
             let inputs: Vec<str> = []
             strings(bs.json.field(old, "inputs"), mut inputs)
             let hash = bs.project_model.fingerprint(root, inputs)

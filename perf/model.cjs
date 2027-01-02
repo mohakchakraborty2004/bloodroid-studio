@@ -26,6 +26,8 @@ function canonical(m, exported = false) {
   const only = process.env.MODEL_PLUGINS ? new Set(process.env.MODEL_PLUGINS.split(' ')) : null
   if (only) rest.plugins = (rest.plugins || []).filter(p => only.has(p))
   if (rest.android && typeof rest.android.compileSdk === 'string') rest.android.compileSdk = rest.android.compileSdk.replace(/\.0$/, '')
+  // Gradle's export has no packaging rules; they are checked by comparing APKs.
+  if (rest.android) for (const k of ['excludes', 'pickFirsts', 'merges', 'jniExcludes', 'jniPickFirsts', 'jniLegacyPackaging']) delete rest.android[k]
   if (rest.android) rest.android.buildConfigFields = (rest.android.buildConfigFields || []).filter(f => f.scope !== 'variants')
   if (rest.kotlin) {
     delete rest.kotlin.compileTaskJvmTarget

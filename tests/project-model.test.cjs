@@ -191,6 +191,8 @@ dependencies { api(libs.okhttp) }
     { name: 'staging', debuggable: true, minifyEnabled: true, shrinkResources: true, applicationIdSuffix: null, versionNameSuffix: '-staging' },
   ])
   assert.deepEqual(a.flavorDimensions, ['store', 'tier'])
+  assert.deepEqual(a.excludes, ['/META-INF/{AL2.0,LGPL2.1}'])
+  assert.equal(a.pickFirsts, undefined)
   assert.deepEqual(a.productFlavors.map(f => [f.name, f.dimension, f.applicationIdSuffix, f.versionNameSuffix]),
     [['free', 'tier', null, '-free'], ['play', 'store', '.play', null]])
   assert.deepEqual(a.buildConfigFields, [
@@ -307,6 +309,15 @@ android {
     }
     viewBinding { enabled = true }
     dataBinding.enabled = true
+    packagingOptions {
+        exclude 'META-INF/DEPENDENCIES'
+        pickFirst 'lib/x86/libc++_shared.so'
+        resources {
+            excludes += ["META-INF/CHANGES", "META-INF/README.md"]
+            merges.add('META-INF/spring.*')
+        }
+        jniLibs { useLegacyPackaging true; excludes += '**/libunused.so' }
+    }
     kotlinOptions { jvmTarget = '1.8' }
 }
 
@@ -347,6 +358,8 @@ dependencies { compileOnly 'com.android.tools.lint:lint-api:31.5.0' }
   assert.deepEqual(a.productFlavors.map(f => [f.name, f.dimension, f.minSdk]), [['demo', 'mode', null], ['full', 'mode', '24']])
   assert.deepEqual(a.resValues, [{ scope: 'defaultConfig', name: 'flavor', type: 'string', value: 'dev' }])
   assert.deepEqual(a.buildFeatures, { dataBinding: true, viewBinding: true })
+  assert.deepEqual([a.excludes, a.pickFirsts, a.merges, a.jniExcludes, a.jniLegacyPackaging],
+    [['META-INF/DEPENDENCIES', 'META-INF/CHANGES', 'META-INF/README.md'], ['lib/x86/libc++_shared.so'], ['META-INF/spring.*'], ['**/libunused.so'], true])
   assert.deepEqual(a.sourceSets, [
     { name: 'main', type: 'java', dirs: ['src/main/java', 'src/main/kotlin-gen'] },
     { name: 'main', type: 'res', dirs: ['res'] },

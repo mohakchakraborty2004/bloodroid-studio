@@ -414,6 +414,38 @@ fn join(req: str) -> str needs { bs.sys.Host } {
 
 fn say(text: str) needs { bs.sys.Host } { let _ = bs.sys.write_fd(1, "$text\n") }
 
+fn texts(req: str, name: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let item = bs.json.at(bs.json.field(req, name), i)
+        if item.is_empty() { break }
+        list.push(bs.json.unquote(item))
+        i += 1
+    }
+    list
+}
+
+// View binding classes for the layouts under `res`, written below the
+// private data directory. `layouts` and `namespaces` name the layouts of
+// other modules an `<include>` can point at.
+fn bindings(req: str) -> str needs { bs.sys.Host } {
+    let space = bs.json.get(req, "namespace")
+    let out = bs.json.get(req, "out")
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || !out.starts_with("$data/") || out.contains("/../") || !bs.scaffold.printable(out) ||
+       !bs.scaffold.valid_id(space, false) {
+        return bs.apk.fail("Expected a namespace and an output below the data directory")
+    }
+    let res = texts(req, "res")
+    let layouts = texts(req, "layouts")
+    let spaces = texts(req, "namespaces")
+    if layouts.len() != spaces.len() { return bs.apk.fail("Expected one namespace per layout") }
+    let error = bs.forge_binding.write(space, res, out, layouts, spaces)
+    if !error.is_empty() { return bs.apk.fail(error) }
+    "{\"ok\":true}"
+}
+
 fn route(op: str, req: str) -> str needs { bs.sys.Host } {
     match op {
         "create" => create(req)
@@ -421,6 +453,7 @@ fn route(op: str, req: str) -> str needs { bs.sys.Host } {
         "resources" => resources(req)
         "code" => code(req)
         "join" => join(req)
+        "bindings" => bindings(req)
         _ => bs.json.error("Unknown builder operation")
     }
 }

@@ -16,6 +16,20 @@ external libraries.
   dependencies. The app is `:app`, or the only application module.
 - Java and Kotlin sources in `src/main/java`, `src/main/kotlin` and the
   `debug` source set, resources, manifests and assets of every module.
+- Product flavors. The debug variant is built with the first flavor by name
+  of each dimension, which is also Android Studio's default variant, and a
+  library module follows the flavor the app uses. The source sets of the
+  flavor (`src/free`, `src/freeDebug`), its dependencies
+  (`freeImplementation`), its `resValue`s and `BuildConfig` fields are taken.
+- View binding. Each layout gets the class Gradle generates, with the same
+  text: nullable fields for views missing from a configuration, `<include>`
+  and `<merge>` layouts, and `tools:viewBindingIgnore`.
+- Java annotation processors (`annotationProcessor`). They resolve apart
+  from the app's classpath and run inside the same `javac` process as the
+  module's compile. A dependency that only carries annotations starts no
+  processing.
+- Native libraries of Android libraries, stored uncompressed and aligned on
+  16 KB pages.
 - Maven dependencies of every module, including Android libraries, through
   the [native resolver](dependencies.md). Resources and manifests go through
   [aapt2 and the manifest merger](android-resources.md).
@@ -23,12 +37,12 @@ external libraries.
   build files ask for.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
-example `:feature: product flavors need Gradle`. The reasons are product
-flavors, custom source sets, Compose, view binding, data binding, AIDL,
-annotation processors (kapt, KSP), core library desugaring, native
-libraries, file dependencies, a Java level above Studio's JDK, plugins the
-graph does not know, and a project model that still needs its one-time
-import. A generated single app keeps the direct build described in [Android
+example `:feature: kapt dependencies need Gradle`. The reasons are custom
+source sets, Compose, data binding, AIDL, Kotlin annotation processors
+(kapt, KSP), core library desugaring, native libraries in the project
+itself, packaging rules that merge files or change native libraries, file
+dependencies, a Java level above Studio's JDK, plugins the graph does not
+know, and a module the project model could not read. A generated single app keeps the direct build described in [Android
 debug builds](android-build.md), and a single app with custom scripts keeps
 its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
 with modules.
@@ -118,7 +132,9 @@ files the resolver keeps, until a dependency changes.
 
 Files that Gradle packages as Java resources are included:
 `kotlin_builtins`, version markers and `META-INF/services`, whose
-entries are joined. Kotlin module files are left out, as in Gradle. Assets come from the app, then modules, then libraries,
+entries are joined. Kotlin module files are left out, as in Gradle, and so
+are the licence and notice files Gradle leaves out by default and the files
+the app's `packaging { resources { excludes } }` names. Assets come from the app, then modules, then libraries,
 and the first copy of a path wins.
 
 ## State
@@ -187,6 +203,37 @@ entries of the AndroidX startup provider come in another order. The second
 APK installs and starts on an Android 9 emulator and shows text built from
 all three library modules.
 
+### A real app: AntennaPod
+
+AntennaPod 3.13 (35 modules in Java, product flavors, view binding in every
+Android module, Glide's annotation processor, 124 libraries) builds its
+`freeDebug` variant with no Gradle run. Against Gradle 9.3.1 with AGP 9.0.1 on
+the same sources, JDK 21, each command under `MemoryMax=4G` with no daemon
+left behind. Peak memory here is the anonymous memory of the whole process
+tree, sampled from the control group. Three rounds on 4 cores, one on 2.
+
+| Build | Module graph, 4 cores | Gradle, 4 cores | Module graph, 2 cores | Gradle, 2 cores |
+| --- | --- | --- | --- | --- |
+| Clean | 58 to 85 s, 1.6 to 1.8 GiB | 94 to 164 s, 2.1 to 2.3 GiB | 90 s, 1.4 GiB | 89 s, 2.1 GiB |
+| Unchanged | 1.4 to 2.1 s, 20 MiB | 28 to 48 s, 1.0 to 1.2 GiB | 1.0 s, 18 MiB | 20 s, 0.9 GiB |
+| Body edit in a bottom module | 5.7 to 7.3 s, 0.13 GiB | 25 to 34 s, 1.1 GiB | 6.4 s, 0.14 GiB | 26 s, 1.0 GiB |
+| Body edit in the app | 14 to 17 s, 0.34 GiB | 29 to 52 s, 1.2 to 1.3 GiB | 15 s, 0.36 GiB | 27 s, 1.1 GiB |
+
+A clean build is no faster than Gradle's on 2 cores, because each of the 35
+modules starts its own compiler and D8. Other work ran on the shared machine
+during these rounds, so the spread is wide.
+
+The APK against Gradle's (`perf/forge/apk-compare.cjs`): every class of
+Gradle's 23,967 except one empty `R` of a library, the same resource table
+(0 differences), the same packaged files except Gradle's
+`app-metadata.properties`, and a merged manifest with the same 61 elements,
+the ones from libraries in another order. All 117 view binding sources are
+byte for byte Gradle's. With `android.nonTransitiveRClass=false`, as here,
+module `R` classes carry every symbol of the app instead of only those of
+their dependencies: 207 more `R` inner classes, none of them used
+differently. DEX files are per module (45 against 23). Both APKs install and
+start on an Android 15 emulator and show the same first screen.
+
 ## Limits
 
 - Kotlin and Java compile with the command-line compilers here. The warm
@@ -200,3 +247,7 @@ all three library modules.
   in two DEX files.
 - A project with more than 90 modules uses Gradle: it would need a DEX merge
   step, which is not there.
+- Libraries are merged into the manifest in the order the resolver lists
+  them, which is not always Gradle's order. The elements are the same.
+- A Kotlin Multiplatform library whose Android part is an empty "anchor"
+  archive contributes no empty `R` class.

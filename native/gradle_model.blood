@@ -1555,10 +1555,50 @@ fn dimensions(sc: bs.gradle_syntax.Script, st: u64, mut m: Mod, mut e: Env) need
     }
 }
 
+// Packaging rules: the files of libraries that stay out of the APK, that are
+// taken from the first library that has them, or that are joined. `path` is
+// what follows `packaging`, such as `resources.excludes`.
+fn packaging(sc: bs.gradle_syntax.Script, st: u64, path: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
+    let inner = body(sc, st)
+    if inner != 0 && (len(path) == 0 || path == "resources" || path == "jniLibs" || path == "dex") {
+        let s2 = sc.nodes[inner].first
+        while s2 != 0 {
+            let h2 = head(sc, s2)
+            packaging(sc, s2, if len(path) == 0 { h2 } else { cat(path, ".", h2) }, mut m, mut e)
+            s2 = sc.nodes[s2].next
+        }
+        return
+    }
+    if path.starts_with("dex") { return }
+    let group = if path.starts_with("jniLibs") { "jni." } else { "res." }
+    let p = prop(path)
+    if p == "useLegacyPackaging" { store(sc, st, mut m, mut e, "pk.jni.legacy", "packaging.jniLibs.useLegacyPackaging"); return }
+    let name = ""
+    if p == "excludes" || p == "exclude" { name = "excludes" }
+    if p == "pickFirsts" || p == "pickFirst" { name = "pickFirsts" }
+    if p == "merges" || p == "merge" { name = "merges" }
+    if p == "keepDebugSymbols" || p == "doNotStrip" { return }
+    if len(name) == 0 { why(mut m, sc, st, cat("packaging rule is not understood: ", quoted(sc, st), "")); return }
+    let key = cat("pk.", group, name)
+    let list = if kind(sc, st) == 10 && sc.nodes[st].flag == 0 { "" } else { get(m.keys, m.vals, key) }
+    let c = child(sc, st, 1)
+    while c != 0 {
+        let v = eval(sc, c, mut m, mut e)
+        if scalar(v) { list = cat(list, v.s, "\n") }
+        else if v.kind == 5 {
+            let i: u64 = 0
+            while i < v.items.len() { list = cat(list, v.items[i], "\n"); i += 1 }
+        } else { blame(mut m, sc, st, cat("packaging.", path, ""), v) }
+        c = if kind(sc, st) == 10 { 0 } else { sc.nodes[c].next }
+    }
+    set(mut m.keys, mut m.vals, key, list)
+}
+
 fn android(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: Env) needs { bs.sys.Host } {
     let first = lead(h)
     let inner = body(sc, st)
     let dotted = h.contains(".")
+    if first == "packaging" || first == "packagingOptions" { packaging(sc, st, if dotted { rest(h) } else { "" }, mut m, mut e); return }
     if first == "defaultConfig" { if dotted { statement_at(sc, st, 2, rest(h), mut m, mut e) } else { run(sc, inner, 2, "", mut m, mut e) }; return }
     if h == "buildTypes" { run(sc, inner, 3, "", mut m, mut e); return }
     if h == "productFlavors" { run(sc, inner, 5, "", mut m, mut e); return }

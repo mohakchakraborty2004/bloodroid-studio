@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/screen_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <TextView android:id="@+id/title_text" android:text="a &gt; b" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <Button android:id="@+id/action.go" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <com.example.lib.FancyView android:id="@+id/fancy_view" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <com.example.lib.FancyView android:id="@+id/typed_as_text" tools:viewBindingType="android.widget.TextView" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <view class="com.example.lib.FancyView" android:id="@+id/classy" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <WebView android:id="@+id/web" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <View android:id="@+id/divider_line" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <ViewStub android:id="@+id/lazy_stub" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <SurfaceView android:id="@+id/surface" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <TextureView android:id="@+id/texture" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <fragment android:id="@+id/old_fragment" android:name="com.example.lib.OldFragment" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <androidx.fragment.app.FragmentContainerView android:id="@+id/container" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <include layout="@layout/plain_row" android:id="@+id/row_one" />
+    <include layout="@layout/shared_row" android:id="@+id/shared" />
+    <include layout="@layout/plain_text" />
+    <include layout="@layout/merged_part" android:id="@+id/merged" />
+    <ListView android:id="@android:id/list" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <TextView android:id="@android:id/empty" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <ProgressBar android:id="@id/predeclared" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <android.widget.Toolbar android:id="@+id/platform_toolbar" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <androidx.appcompat.widget.Toolbar android:id="@+id/compat_toolbar" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <ImageView android:id="@+id/Upper_case" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <ImageView android:id="@+id/zz9_plural_z" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <CheckBox android:id="@+id/portrait_only" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <Spinner android:id="@+id/changes_type" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+</LinearLayout>

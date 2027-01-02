@@ -72,7 +72,15 @@ pub fn gather(dir: str, suffix: str, mut files: Vec<str>, depth: i32) -> bool ne
     if depth > 64 || bs.sys.is_link(dir) { return false }
     for name in bs.sys.list(dir) {
         let path = bs.sys.join(dir, name)
-        if bs.sys.is_link(path) || !bs.scaffold.printable(path) { return false }
+        if !bs.scaffold.printable(path) { return false }
+        if bs.sys.is_link(path) {
+            // Preserve the asset name for links to files inside this project.
+            let root = bs.sys.real(bs.sys.env("BS_PROJECT"))
+            let real = bs.sys.real(path)
+            if root.is_empty() || !real.starts_with("$root/") || !bs.sys.is_file(real) || bs.sys.is_link(real) { return false }
+            if path.ends_with(suffix) { files.push(path) }
+            continue
+        }
         if bs.sys.is_dir(path) {
             if !gather(path, suffix, mut files, depth + 1) { return false }
         } else if !bs.sys.is_file(path) { return false } else if path.ends_with(suffix) { files.push(path) }

@@ -713,6 +713,25 @@ fn number(mut out: str, m: bs.gradle_model.Mod, label: str, key: str) {
     else { out.push(bs.json.quote(m.vals[i])) }
 }
 
+// One list of packaging rules, written only when the build sets it.
+fn rules(mut out: str, m: bs.gradle_model.Mod, name: str, key: str) {
+    let list = bs.gradle_model.get(m.keys, m.vals, key)
+    if len(list) == 0 { return }
+    out.push(cat(",\"", name, "\":["))
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < len(list) {
+        let end = bs.text.find(list, at, "\n")
+        if end > at {
+            if count > 0 { out.push(",") }
+            out.push(bs.json.quote(bs.text.sub(list, at, end)))
+            count += 1
+        }
+        at = end + 1
+    }
+    out.push("]")
+}
+
 fn flag(mut out: str, m: bs.gradle_model.Mod, label: str, key: str, default: bool) {
     let i = bs.gradle_model.index(m.keys, key)
     let on = if i < m.keys.len() { m.vals[i] == "true" } else { default }
@@ -930,7 +949,17 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
         flag(mut out, m, features[i], bs.text.cat2("bf.", features[i]), false)
         i += 1
     }
-    out.push("},\"compileOptions\":{")
+    out.push("}")
+    rules(mut out, m, "excludes", "pk.res.excludes")
+    rules(mut out, m, "pickFirsts", "pk.res.pickFirsts")
+    rules(mut out, m, "merges", "pk.res.merges")
+    rules(mut out, m, "jniExcludes", "pk.jni.excludes")
+    rules(mut out, m, "jniPickFirsts", "pk.jni.pickFirsts")
+    if len(bs.gradle_model.get(m.keys, m.vals, "pk.jni.legacy")) > 0 {
+        out.push(",")
+        flag(mut out, m, "jniLegacyPackaging", "pk.jni.legacy", false)
+    }
+    out.push(",\"compileOptions\":{")
     item(mut out, m, "sourceCompatibility", "co.sourceCompatibility")
     out.push(",")
     item(mut out, m, "targetCompatibility", "co.targetCompatibility")
