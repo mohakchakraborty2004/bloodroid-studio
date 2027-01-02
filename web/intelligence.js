@@ -141,11 +141,14 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
         compiler(snapshot())
     }
 
-    function changed(file) {
+    function changed(file, textReset = true) {
         invalidate()
         if (!file || file !== getCurrent()) return
         reports.set(file,{text:file.text,project:[],compiler:[],items:[]})
-        refresh()
+        // Opening or editing a buffer already clears its diagnostics. A change
+        // staged in another tab leaves the active editor untouched.
+        const initial = lint(file.path)
+        if (initial.length || !textReset) editor.setDiagnostics(initial)
         if (!supported(file.path)) return
         const s = snapshot()
         idle = setTimeout(async () => {
@@ -397,7 +400,7 @@ export function createIntelligence({editor,api,tabs,getCurrent,getProject,openFi
     function updated(files,verb) {
         const active = getCurrent()
         for (const file of files) reports.delete(file)
-        changed(active)
+        changed(active,files.includes(active))
         drawTabs()
         problems()
         preview()
