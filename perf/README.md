@@ -25,6 +25,11 @@ warm. The measured runs alternated order with a reference worker whose
 model output differed. Differences between the two profiles on this one
 host are too small to infer a hardware advantage.
 
+A second set of nine uncached reads after warm-up produced the following
+medians, in the same project order. On four CPUs they were 22.133,
+23.538 and 117.658 ms. On two CPUs they were 22.027, 23.362 and
+117.006 ms. The READMEs use the four-CPU column of the table above.
+
 ### Repeat a full read
 
 Use the [Linux build instructions](../docs/electron.md) at the revision
@@ -97,11 +102,86 @@ test environment. Keep the sandbox enabled for normal use.
 | 4 vCPU, 7 GiB | 731, 735 | 260,572 and 261,535 |
 | 2 vCPU, 4 GiB, no swap | 847, 867 | 259,823 and 259,404 |
 
-After 30 seconds at idle the harness summed `Pss` from
+After 20 seconds to settle, the harness took ten one-second readings.
+The median anonymous plus shared memory in the cgroup was 171 MiB in
+each run. That excludes file-backed pages. After 30 seconds it summed `Pss` from
 `/proc/<pid>/smaps_rollup` for the scope's processes. This includes
 each process's proportional share of shared pages. The two samples per
 profile describe a development build with warm OS caches. They do not
 establish packaged startup performance or a minimum RAM requirement.
+
+### First source index
+
+The same Linux host ran seven rounds per project and profile after one
+warm-up, alternating execution order with saved 0.3.2 workers. Both
+workers returned matching results after normalizing temporary paths,
+identifiers and timing fields. The table reports median wall time in ms.
+
+| Project | 4 vCPU, 0.3.2 | 4 vCPU, fd24374 | 2 vCPU, 0.3.2 | 2 vCPU, fd24374 |
+| --- | ---: | ---: | ---: | ---: |
+| AntennaPod | 330.2 | 156.6 | 330.1 | 156.3 |
+| Thunderbird | 1,316.1 | 660.0 | 1,317.9 | 662.1 |
+
+For each first index, start with empty `BS_SESSION` and `BS_DATA`
+directories and the same project copies as for full reads. The harness
+used JDK 21, the Android SDK and `BS_KEY=perf`. Send `{}` to
+`build/analysis index` from the repository root. While the JSON response
+has `pending` set, repeat that request with the same directories.
+Sum the wall times of **all** processes in a round, including startup
+and pipe I/O, then take the median across rounds. The candidate needed
+one request for AntennaPod and three for Thunderbird. The OS file cache
+was warm. The bundled [analysis harness](bench.cjs) uses a smaller fixture.
+
+### Kotlin edits
+
+On the two-CPU profile, a six-module fixture warmed up with one full
+build per worker. Six alternating pairs of edits to a method body in
+`MainActivity.kt` rebuilt just the app. Median wall time was 3,838.5 ms
+at `fd24374` and 3,853.5 ms at `f285298`. The largest observed sum of
+process RSS during those edits was 228 MiB and 336 MiB respectively.
+Sampling every 25 ms covered the builder and its tools, excluded Studio
+and could count shared pages more than once. The small time difference
+does not establish a consistent speedup.
+
+The run used JDK 17, platform 35, Build Tools 36.0.0, Kotlin 2.1.21 and
+R8 8.7.18. The paired runner was local to the test host. For a related
+reproducible workload, configure the [graph APK environment](../tests/README.md)
+and run the [graph harness](forge/graph.cjs) on its bundled fixture.
+It includes several edit types and uses a different project.
+
+```sh
+node perf/forge/graph.cjs "$(mktemp -d)" 6
+```
+
+### AntennaPod release build
+
+One traced session on four vCPUs with a 7 GiB limit built a signed
+`playRelease` APK, then an Android App Bundle using the same project
+state. **Each row is one observation.** The APK needed an R8 retry.
+Both outputs passed signature verification.
+
+| Output | Wall seconds | CPU seconds | Peak anon + shmem, MiB | Peak sampled PSS, MiB | Studio bytes | Gradle reference bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| APK | 311.7 | 482.4 | 1,380 | 1,547.5 | 9,739,673 | 9,752,555 |
+| AAB | 170.2 | 242.9 | 1,345 | 1,513.8 | 12,132,072 | 12,357,772 |
+
+Use the AntennaPod revision above without build outputs, JDK 21,
+platform 36 and Build Tools 36.0.0. Configure a disposable test key
+using the [signing guide](../docs/release-builds.md). Prepopulate
+Maven, AAR and manifest merger caches and allow network access. Select
+`playRelease`, then choose **Build** and **Build App Bundle** in sequence.
+Time each action through completion. The test sampled anonymous and
+shared memory for the entire Studio cgroup every 150 ms. It sampled
+proportional set size every second and at new memory peaks. File-backed
+pages contribute to PSS. Neither metric sets a hardware requirement.
+
+No Gradle launch was observed during the traced APK and bundle builds.
+Studio used Android build tools and skipped `lintVital`. This run did
+not test NDK compilation. The reference used a different SDK platform
+(37 versus 36). The bundle was 1.826% smaller than the reference,
+outside the [comparison tool's](forge/release-compare.cjs) default 1%
+tolerance. These results do not establish equivalent artifacts.
+
 
 ### Short requests and regressions
 

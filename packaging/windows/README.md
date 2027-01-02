@@ -59,6 +59,11 @@ The probe also starts a separate Electron process with the extracted app and ano
 
 ## Limits
 
-This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK or a standalone Android Platform Tools folder. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
+The probe produces an experimental unsigned portable ZIP. A hosted test
+artifact does not establish that a release is available. Check the
+[installation guide](../../docs/installer.md#windows) and release assets
+before downloading. There is no signed Windows installer.
+
+Use local drive paths. The Setup dialog can select an existing SDK and JDK or a standalone Android Platform Tools folder. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
 
 The test does not establish USB deployment, phone pairing, live profiler samples, emulator operation or physical desktop behavior. Git, debugging, Logcat streaming, screen streaming, the Linux virtual device and the warm build helper are unavailable. Other Windows architectures and UNC projects remain untested.

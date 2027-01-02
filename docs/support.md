@@ -22,9 +22,10 @@ package formats and upgrade paths exercised.
 | Windows x64 | [Experimental unsigned ZIP](installer.md#windows) | The [Windows Server 2025 checks](verification.md#experimental-windows-checks) cover selected Java and Kotlin builds. Use local SDK and JDK folders. Check the [Windows limits](../packaging/windows/README.md#limits) before choosing a project. |
 
 On Windows, use local module dependencies. External Maven downloads
-for projects, Git integration, debugging, Logcat and screen streaming,
+for projects, Android library manifest merging, Git integration, debugging, Logcat and screen streaming,
 the native tester and the warm build helper are unavailable. Phone
-pairing, USB deployment and emulators remain unverified there.
+pairing, USB deployment, emulators, SmartScreen and UNC paths remain
+unverified there.
 
 The [terminal](terminal.md) launches Bash on Linux and macOS and
 `cmd.exe` through ConPTY on Windows. The [Android-x86 guest](../guest/RUN.md)

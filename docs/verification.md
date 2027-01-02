@@ -6,6 +6,15 @@ See the [support matrix](support.md), [test prerequisites](../tests/README.md)
 and [reproducible measurements](../perf/README.md#v040). The package sizes,
 checksums and test counts below apply only to the releases named.
 
+### Linux integration checks
+
+[Integration #74](https://github.com/mohakchakraborty2004/bloodroid-studio/pull/74)
+records 19 workers built, 157 native tests passed and 414 distinct Node
+tests passed at `fd24374`, including one separate Gradle reference check.
+The only difference at `3dd2dc8` was the CI workflow. See the
+[release build measurements](../perf/README.md#antennapod-release-build)
+for the scope of the AntennaPod trace.
+
 ### Linux package checks
 
 At [`a4e4ff8`](https://github.com/mohakchakraborty2004/bloodroid-studio/actions/runs/53281103778),

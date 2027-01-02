@@ -166,7 +166,9 @@ To compare a native build with Gradle, build the same variant with the same
 test key and use `perf/forge/release-compare.cjs`. It compares the package,
 DEX files, class and method counts, and resources. ZIP alignment can make
 up a large fraction of a small APK that contains uncompressed native libraries.
-In bundles, Studio omits paths to the original resource files.
+In bundles, Studio omits paths to the original resource files. See the
+[measured AntennaPod APK and bundle differences](../perf/README.md#antennapod-release-build)
+for an example where the bundle size fell outside the default tolerance.
 
 ![AntennaPod's release build, made without Gradle, on Android 15](images/release-antennapod.png)
 
