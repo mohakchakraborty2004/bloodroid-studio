@@ -188,10 +188,16 @@ priv fn Plan.profiles(p: Plan, components: Option<std.json.DocNode>, mut lines: 
     for i in 0..p.paths.len() {
         if p.kind(i) > 1 { continue }
         for text in p.in_sets(i, "baseline-prof.txt") { add(mut lines, "profile", text) }
-        for dir in p.in_sets(i, "baselineProfiles") {
-            for name in sorted(dir) {
-                if name == "startup-prof.txt" { add(mut lines, "startup", bs.sys.join(dir, name)) }
-                else if name.ends_with(".txt") { add(mut lines, "profile", bs.sys.join(dir, name)) }
+        // The AndroidX baseline profile plugin places checked-in profiles
+        // under generated/ in the selected source set.
+        for folder in ["baselineProfiles", "generated/baselineProfiles"] {
+            for dir in p.in_sets(i, folder) {
+                if bs.sys.is_link(bs.sys.parent(dir)) { continue }
+                for name in sorted(dir) {
+                    let file = bs.sys.join(dir, name)
+                    if !name.ends_with(".txt") || bs.sys.is_link(file) || !bs.sys.is_file(file) { continue }
+                    add(mut lines, if name == "startup-prof.txt" { "startup" } else { "profile" }, file)
+                }
             }
         }
     }

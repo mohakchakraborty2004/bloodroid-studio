@@ -60,7 +60,9 @@ With `shrinkResources`, R8 also removes unused resources and honours
 `tools:keep`, `tools:discard` and `tools:shrinkMode` in `res/raw`. Resource
 paths are shortened as the plugin does. Baseline profiles of the app and its
 libraries follow the renamed classes into `assets/dexopt`, and
-`startup-prof.txt` orders the DEX files.
+`startup-prof.txt` orders the DEX files. For each active source set the
+builder reads `baselineProfiles/` and the AndroidX plugin's checked-in
+`generated/baselineProfiles/` directory.
 
 `mapping.txt`, `usage.txt`, `seeds.txt` and `configuration.txt` are in
 `app/build/outputs/mapping/<variant>`. Keep `mapping.txt` of every release:

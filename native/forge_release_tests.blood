@@ -53,6 +53,12 @@ priv fn staged(r: str, text: str) -> Plan needs { bs.sys.Host } fails { std.sys.
     std.sys.write_text("$r/p/app/src/paid/res/raw/keep.xml", "<resources xmlns:tools=\"http://schemas.android.com/tools\"/>")?
     std.sys.write_text("$r/p/app/src/paid/res/raw/other.xml", "<resources/>")?
     std.sys.write_text("$r/p/app/src/main/baselineProfiles/startup-prof.txt", "")?
+    for flavor in ["paid", "free"] {
+        let dir = "$r/p/app/src/$flavor/generated/baselineProfiles"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/startup-prof.txt", "Lcom/example/Start;")?
+        std.sys.write_text("$dir/baseline-prof.txt", "Lcom/example/Activity;")?
+    }
     std.sys.write_text("$r/v/deps/app.json", "{\"compile\":[\"$r/m/a.jar\",\"$r/m/only.jar\"],\"components\":[{\"id\":\"g:a:1\",\"runtime\":true,\"kind\":\"aar\",\"file\":\"$r/m/a.aar\",\"aar\":{\"jars\":[\"$r/a/classes.jar\"],\"proguard\":\"$r/a/proguard.txt\",\"res\":\"$r/a/res\",\"profile\":\"$r/a/p.txt\"}},{\"id\":\"g:j:1\",\"runtime\":true,\"kind\":\"jar\",\"file\":\"$r/m/j.jar\"},{\"id\":\"g:c:1\",\"runtime\":false,\"kind\":\"jar\",\"file\":\"$r/m/c.jar\"}]}")?
     Plan.read(text.replace("@", r), "$r/v")?
 }
@@ -91,6 +97,8 @@ profgen=/g.jar
 profgen=/k.jar
 profgen=/asm.jar
 startup=/p/app/src/main/baselineProfiles/startup-prof.txt
+profile=/p/app/src/paid/generated/baselineProfiles/baseline-prof.txt
+startup=/p/app/src/paid/generated/baselineProfiles/startup-prof.txt
 profile=/a/p.txt
 plugin=/g.jar
 default=proguard-android-optimize.txt
