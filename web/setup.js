@@ -1,4 +1,5 @@
 const mac = window.bloodroid?.platform==='darwin'
+const windows = window.bloodroid?.platform==='win32'
 const components = {
   java: ['J', 'Java & XML', 'Direct APK builds', 'Build Java apps locally. Studio reuses your installed JDK and Android tools.'],
   kotlin: ['K', 'Kotlin & XML', 'Direct APK builds', 'Build Kotlin apps locally. Studio shares the Java tools and adds the Kotlin compiler and runtime.'],
@@ -9,6 +10,13 @@ const components = {
 }
 
 if (mac) delete components.guest
+if (windows) {
+  for (const key of Object.keys(components)) {
+    if (!['java','kotlin'].includes(key)) delete components[key]
+  }
+  components.java[3] = 'Choose your trusted JDK 17 folder, then your Android SDK folder with platform 35 and stable Build Tools. Studio saves these locations for your account.'
+  components.kotlin[3] = 'Install the Kotlin compiler and runtime. Set up the JDK and Android SDK first.'
+}
 
 export function createSetup({$,api,node,button,onChange}) {
   const dialog = $('setup'), review = $('review'), list = $('components')
@@ -26,6 +34,11 @@ export function createSetup({$,api,node,button,onChange}) {
     const current = job.component===key
     if (job.active && current) {
       item.append(node('span','Installing…','state'))
+    } else if (windows && key==='java') {
+      if (ready) item.append(node('span','Ready','state ready'))
+      const choose = button(ready?'Change folders':'Set up',()=>short?open(key):confirm(key))
+      choose.dataset.setup = key
+      item.append(choose)
     } else if (!ready && !(key==='guest' && state.guest)) {
       const install = button(current && job.ok===false?'Retry':'Set up',()=>short?open(key):confirm(key))
       install.setAttribute('aria-label',install.textContent+' '+name)
@@ -100,7 +113,9 @@ export function createSetup({$,api,node,button,onChange}) {
     if (plan || key==='gradle') {
       actions.before(node('p','Studio verifies downloads from Google, Maven Central, GitHub or Gradle and saves them for your account.'))
     }
-    const request = {component:key,network:true}
+    const local = windows && key==='java'
+    if (local) next.textContent = 'Choose folders'
+    const request = local ? {component:key} : {component:key,network:true}
     async function proceed() {
       next.disabled = true
       error()
@@ -153,7 +168,7 @@ export function createSetup({$,api,node,button,onChange}) {
       showJob(progress)
       draw()
       if (job.active) poll()
-      else if (key && (key==='adb' || !state[key])) confirm(key)
+      else if (key && (key==='adb' || (windows && key==='java') || !state[key])) confirm(key)
     } catch (e) {
       list.replaceChildren(button('Retry',()=>open(key)))
       error(e.message)

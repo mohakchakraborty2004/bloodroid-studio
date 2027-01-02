@@ -33,8 +33,8 @@ app.on('will-quit', event => {
 })
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => app.quit())
 
-async function chooseDirectory(parent) {
-  const options = { title: 'Open Android project', properties: ['openDirectory'] }
+async function chooseDirectory(parent, title = 'Open Android project') {
+  const options = { title, properties: ['openDirectory'] }
   const result = await dialog.showOpenDialog(parent, options)
   return result.canceled ? null : result.filePaths[0] ?? null
 }
@@ -112,7 +112,24 @@ function restrictWindow(win) {
   web.on('did-start-navigation', disconnect)
   web.on('render-process-gone', disconnect)
   web.on('destroyed', disconnect)
-  bind('request', host.request)
+  bind('request', async (op, args) => {
+    if (process.platform !== 'win32' || op !== 'install' || args?.component !== 'java') {
+      return host.request(op, args)
+    }
+    // Compiler selection must come from the native dialogs. A renderer
+    // cannot provide its own executable directory in a setup request.
+    if (selecting || !visible()) throw new Error('Finish choosing a folder first')
+    selecting = true
+    try {
+      const jdk = await chooseDirectory(win, 'Choose a trusted JDK 17 installation')
+      if (!jdk) return {active:false}
+      const sdk = await chooseDirectory(win, 'Choose a trusted Android SDK with platform 35')
+      if (!sdk) return {active:false}
+      return host.request('install', {component:'java', jdk, sdk})
+    } finally {
+      selecting = false
+    }
+  })
   bind('mirror-start', args => {
     if (!visible()) throw new Error('Mirror unavailable')
     return host.mirrorStart(args)

@@ -47,7 +47,10 @@ async function test(root) {
     }
     console.log(tools.details)
     assert.deepEqual(await host.request('progress'), {active:false})
-    await assert.rejects(host.request('install', {component:'java'}), /unavailable on Windows/)
+    for (const [jdk, sdk, why] of [['C:fake',root,/local JDK/], [root,root,/javac/], [process.env.JAVA_HOME,root,/platform 35/]]) {
+      await assert.rejects(host.request('install', {component:'java',jdk,sdk}), why)
+    }
+    assert.equal((await host.request('tools')).java, true)
   } finally {
     await host.stop()
   }

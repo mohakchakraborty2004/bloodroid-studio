@@ -61,7 +61,7 @@ pub fn project(root: str, active: str, changes: str, all: bool) -> Snapshot need
     let prefix = "${bs.json.quote(root)}\n"
     // Entries of the last snapshot in project order: a line with path and
     // stamp, the declarations, and an empty line.
-    let old = if session.starts_with("/") { bs.sys.read(file, WEIGHT + 1) } else { "" }
+    let old = if bs.sys.absolute(session) { bs.sys.read(file, WEIGHT + 1) } else { "" }
     if old.len() > WEIGHT || !old.starts_with(prefix) || !old.ends_with("\n\n") { old = prefix.clone() }
     let pos = prefix.len()
     // The new snapshot, once it differs from the start of the old one.
@@ -125,7 +125,7 @@ pub fn project(root: str, active: str, changes: str, all: bool) -> Snapshot need
         docs.push(Source { path, text, stamp, edited: overlay })
     }
     if edits != keys.len() { fail refuse("Unknown project document in edits") }
-    if dirty && session.starts_with("/") && out.len() <= WEIGHT { bs.sys.atomic(file, out) }
+    if dirty && bs.sys.absolute(session) && out.len() <= WEIGHT { bs.sys.atomic(file, out) }
     Snapshot { docs, defs }
 }
 

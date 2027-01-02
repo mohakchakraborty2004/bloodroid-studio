@@ -1,5 +1,4 @@
-// Read-only Windows SDK discovery. An installed SDK alone does not imply
-// that Studio's APK builder or device workers are available.
+// Discover a local SDK or use the trusted folders selected during setup.
 namespace bs.tools
 
 fn installed(root: str, relative: str) -> str needs { bs.sys.Host } {
@@ -40,7 +39,7 @@ fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
         if version <= best { continue }
         let dir = bs.sys.join(base, name)
         let ok = true
-        for tool in ["aapt.exe","zipalign.exe","apksigner.bat","d8.bat","lib/apksigner.jar","lib/d8.jar"] {
+        for tool in ["aapt.exe","aapt2.exe","zipalign.exe","apksigner.bat","d8.bat","lib/apksigner.jar","lib/d8.jar"] {
             if installed(dir, tool) == "" { ok = false; break }
         }
         if ok { best = version; selected = dir.clone() }
@@ -48,16 +47,49 @@ fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
     selected
 }
 
-fn inspect(env: bool) -> str needs { bs.sys.Host } {
-    let sdk = ""
-    for root in [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT"), bs.sys.join(bs.sys.env("LOCALAPPDATA"), "Android\\Sdk")] {
-        if std.path.is_fully_qualified_win(root) && bs.sys.is_dir(root) {
-            sdk = root.clone()
-            break
+fn jdk_ready(root: str) -> bool needs { bs.sys.Host } {
+    for program in ["bin/java.exe", "bin/javac.exe", "bin/keytool.exe"] {
+        if installed(root, program).is_empty() { return false }
+    }
+    true
+}
+
+fn settings() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "windows-sdk.json") }
+
+fn choose(req: str) -> str needs { bs.sys.Host } {
+    let sdk = bs.json.get(req, "sdk")
+    let jdk = bs.json.get(req, "jdk")
+    for dir in [sdk.clone(), jdk.clone()] {
+        if !bs.sys.absolute(dir) || dir.len() < 3 || dir.byte(1) != ':' || dir.contains(";") || bs.sys.is_link(dir) {
+            return bs.json.error("Select trusted local JDK and SDK folders.")
         }
     }
-    let java = bs.sys.env("JAVA_HOME")
-    if installed(java, "bin\\java.exe") == "" || installed(java, "bin\\javac.exe") == "" || installed(java, "bin\\keytool.exe") == "" { java = "" }
+    if !jdk_ready(jdk) { return bs.json.error("Choose a JDK with java.exe, javac.exe and keytool.exe.") }
+    if installed(sdk, "platforms/android-35/android.jar").is_empty() || build_tools(sdk).is_empty() {
+        return bs.json.error("Choose an Android SDK with platform 35 and stable Android Build Tools.")
+    }
+    let data = bs.sys.env("BS_DATA")
+    if !bs.sys.absolute(data) || bs.sys.is_link(data) || !bs.sys.mkdirs(data) || bs.sys.is_link(settings()) ||
+       !bs.sys.atomic(settings(), "{\"jdk\":${bs.json.quote(jdk)},\"sdk\":${bs.json.quote(sdk)}}") {
+        return bs.json.error("Cannot save SDK locations")
+    }
+    "{\"component\":\"java\",\"active\":false,\"ok\":true,\"log\":\"Local JDK and SDK configured.\"}"
+}
+
+fn inspect(env: bool) -> str needs { bs.sys.Host } {
+    let config = bs.sys.read(settings(), 65536)
+    let sdk = bs.json.get(config, "sdk")
+    if sdk.is_empty() {
+        for root in [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT"), bs.sys.join(bs.sys.env("LOCALAPPDATA"), "Android\\Sdk")] {
+            if bs.sys.absolute(root) && bs.sys.is_dir(root) {
+                sdk = root.clone()
+                break
+            }
+        }
+    }
+    let java = bs.json.get(config, "jdk")
+    if java.is_empty() { java = bs.sys.env("JAVA_HOME") }
+    if !jdk_ready(java) { java = "" }
     let adb = installed(sdk, "platform-tools\\adb.exe")
     let emulator = installed(sdk, "emulator\\emulator.exe")
     let jar = installed(sdk, "platforms\\android-35\\android.jar")
@@ -88,7 +120,7 @@ pub fn main() -> u8 {
         let req = bs.json.read()
         if args.len() != 1 || !bs.json.request(req) { return 1 }
         let result = match args[0] {
-            "install" => install(req)
+            "install" => if bs.json.get(req, "component") == "java" { choose(req) } else { install(req) }
             "tools" => inspect(false)
             "env" => inspect(true)
             "progress" | "cancel" | "close" => "{\"active\":false}"

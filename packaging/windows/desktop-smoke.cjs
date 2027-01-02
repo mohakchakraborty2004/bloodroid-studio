@@ -6,6 +6,16 @@ const fs = require('node:fs')
 const root = process.env.STUDIO_SMOKE_ROOT
 const project = path.join(root, 'Orbit Project')
 const apk = path.join(project, 'app/build/outputs/apk/debug/app-debug.apk')
+// Start without the runner's JDK or SDK hints. Stand in for the human
+// directory choices, then exercise the real validation and persistence.
+const jdk = process.env.JAVA_HOME
+const sdk = process.env.ANDROID_HOME
+for (const key of ['JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'BS_WIN_BUILD_TOOLS', 'BS_ANDROID_JAR']) delete process.env[key]
+dialog.showOpenDialog = async (_win, {title}) => {
+  if (title.includes('trusted JDK')) return {filePaths:[jdk]}
+  if (title.includes('trusted Android SDK')) return {filePaths:[sdk]}
+  throw new Error('Unexpected dialog ' + title)
+}
 fs.unlinkSync(apk)
 fs.symlinkSync(path.join(root, 'profile'), path.join(project, 'linked'), 'junction')
 app.setPath('userData', path.join(root, 'profile'))
@@ -58,6 +68,13 @@ async function editAndBuild(project) {
       await new Promise(resolve => setTimeout(resolve, 50))
     }
   }
+  if ((await window.bloodroid.request('tools')).java) throw new Error('Expected missing JDK')
+  $('#homeList [data-setup=java]').click()
+  await until('choose folders', () => $('#review .primary')?.textContent === 'Choose folders')
+  $('#review .primary').click()
+  await until('Java ready', () => $('#components .java')?.parentElement.querySelector('.ready'))
+  if (!(await window.bloodroid.request('tools')).java) throw new Error('Missing JDK after selection')
+  $('#closeSetup').click()
   const start = performance.now()
   $('#welcomeOpen').click()
   $('#form [name=root]').value = project

@@ -126,10 +126,10 @@ pub fn save(mut s: Index) -> bool needs { bs.sys.Host } {
 
 pub fn open(root: str) -> Index needs { bs.sys.Host } {
     let shared = bs.sys.env("BS_DATA")
-    let data = if shared.starts_with("/") { shared } else { bs.sys.env("BS_SESSION") }
+    let data = if bs.sys.absolute(shared) { shared } else { bs.sys.env("BS_SESSION") }
     let s = Index { ok: false, root: "$root", base: "$data/index/${hash(root)}/", phase: 0, cursor: "",
         seen: 0, changed: 0, total: 0, listed: 0, valid: 0, folders: 0, done: bs.mem.new(4096), stored: "", failed: false }
-    if !data.starts_with("/") || root.is_empty() || !bs.sys.mkdirs(s.base) { return s }
+    if !bs.sys.absolute(data) || root.is_empty() || !bs.sys.mkdirs(s.base) { return s }
     bs.mem.mkdir(file(s, "d"))
     s.ok = true
     reload(mut s)
