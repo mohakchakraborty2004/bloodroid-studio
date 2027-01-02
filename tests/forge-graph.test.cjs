@@ -435,10 +435,13 @@ kotlin {
 `)
   write('shared/src/commonMain/kotlin/com/example/shared/Hello.kt', `package com.example.shared
 
+import com.example.shared.res.hello
+
 expect fun place(): String
 
 object Hello {
-    val words: String = place() + "MARK-ME" + com.example.shared.res.Res.string.hello.key
+    val greeting = com.example.shared.res.Res.string.hello
+    val words: String = place() + "MARK-ME" + greeting.toString()
 }
 `)
   write('shared/src/androidMain/kotlin/com/example/shared/Place.kt', 'package com.example.shared\n\nactual fun place(): String = "on Android " + R.raw.flag_list\n')
@@ -620,14 +623,19 @@ data class Packet(val message: String) : android.os.Parcelable
   assert.ok(dex.includes('MARKED') && !dex.includes('MARK-ME'), 'the compiler plugin ran')
   assert.ok(!dex.includes('Lcom/example/rules/'), 'the compiler plugin stays out of the app')
   assert.ok(!names.some(name => name.includes('org.jetbrains.kotlin.compiler.plugin')))
-  assert.ok(names.includes('assets/composeResources/com.example.shared.res/values/strings.commonMain.cvr'), names.join('\n'))
+  const strings = 'assets/composeResources/com.example.shared.res/values/strings.commonMain.cvr'
+  assert.ok(names.includes(strings), names.join('\n'))
+  const packedString = () => Buffer.from(run('unzip', '-p', apk, strings).split('string|hello|')[1].trim(), 'base64').toString()
+  assert.equal(packedString(), 'Hello %1$s')
   assert.match(run('aapt2', 'dump', 'resources', apk), /raw\/flag_list/)
   // A changed input runs the tasks again, and a changed plugin compiles its users again.
+  edit('shared/src/commonMain/composeResources/values/strings.xml', 'Hello %1$s', 'Welcome %1$s')
   write('flags.txt', 'first\nthird\n')
   edit('rules/src/main/kotlin/com/example/rules/Rules.kt', '"MARKED"', '"CHANGED"')
   const again = build()
   assert.equal(again.ok, true, again.log)
   assert.match(again.log, /Generated sources of :shared/)
+  assert.equal(packedString(), 'Welcome %1$s')
   const after = run('unzip', '-p', apk, 'classes*.dex')
   assert.ok(after.includes('THIRD') && !after.includes('SECOND'))
   assert.ok(after.includes('CHANGED') && !after.includes('MARKED'))
