@@ -69,6 +69,16 @@ test('variants come from build types, flavor dimensions and filters, and Gradle 
     assert.match(unknown.log, new RegExp(`no variant ${name}`))
   }
 
+  // No release file may escape through a link, including an unsigned APK
+  // selected after the signing configuration is read.
+  for (const item of ['mapping', 'apk/paidPlay/release/app-paid-play-release-unsigned.apk']) {
+    const link = path.join(root, 'app/build/outputs', item)
+    fs.mkdirSync(path.dirname(link), {recursive:true})
+    fs.symlinkSync(path.join(root, 'elsewhere'), link)
+    assert.match(build('paidPlayRelease').log, /Refusing symlink/)
+    fs.unlinkSync(link)
+  }
+
   // Options that would change the output are never left out in silence.
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
   for (const [after, line, reason] of [

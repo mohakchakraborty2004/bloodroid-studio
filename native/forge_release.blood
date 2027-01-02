@@ -579,7 +579,7 @@ priv fn Plan.stages(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets:
     p.code(work, report, shrink, site, bs.forge_tools.classes("ForgeShrink", p.r8), mut log)?
     let table = if shrink { bs.sys.join(work, "shrunk.proto.ap_") } else { bs.sys.join(p.dir, "res/resources.ap_") }
     let made = if p.bundle { p.bundled(key, work, table, assets, mut log)? } else { p.packaged(key, work, table, assets, mut log)? }
-    if !publish(made.file, p.output) { fail Failed { message: if p.bundle { "Cannot publish the App Bundle" } else { "Cannot publish the release APK" } } }
+    if bs.forge_graph.output_linked(p.output, p.root) || !publish(made.file, p.output) { fail Failed { message: if p.bundle { "Cannot publish the App Bundle" } else { "Cannot publish the release APK" } } }
     if !p.bundle {
         // The v4 signature is a file of its own. One of an earlier build would not fit.
         let signature = "${made.file}.idsig"
@@ -589,7 +589,8 @@ priv fn Plan.stages(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets:
     if p.minify {
         let into = bs.sys.join(p.dirs[0], "build/outputs/mapping/${p.variant}")
         for name in bs.sys.list(report) {
-            if !publish(bs.sys.join(report, name), bs.sys.join(into, name)) { fail Failed { message: "Cannot publish mapping.txt" } }
+            let dest = bs.sys.join(into, name)
+            if bs.forge_graph.output_linked(dest, p.root) || !publish(bs.sys.join(report, name), dest) { fail Failed { message: "Cannot publish mapping.txt" } }
         }
         log.push("Mapping: $into/mapping.txt\n")
     }
