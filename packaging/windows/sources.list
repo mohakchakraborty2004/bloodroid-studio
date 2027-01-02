@@ -2,6 +2,7 @@ analysis
 apk
 artifact_digest
 avd
+bloodforge
 build_cache
 builder
 code_actions

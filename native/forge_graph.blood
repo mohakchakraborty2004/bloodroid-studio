@@ -1501,6 +1501,10 @@ fn module_set(g: Graph, i: u64, mut out: str) needs { bs.sys.Host } {
     if i > 0 && transitive_r(g) { out.push(",\"uses\":${uses(g, i)}") }
     let values = bs.forge_variant.scoped(bs.json.field(android, "resValues"), g.types[i], g.flavors[i])
     if items(values).len() > 0 { out.push(",\"resValues\":$values") }
+    if android.contains("\"rawJson\":") {
+        let raw = bs.forge_variant.scoped(bs.json.field(android, "rawJson"), g.types[i], g.flavors[i])
+        out.push(",\"rawJson\":$raw")
+    }
     if bs.json.boolval(bs.json.field(android, "buildFeatures"), "buildConfig") {
         let flavor = bs.forge_variant.combined(g.flavors[i])
         out.push(",\"buildConfig\":{\"buildType\":${bs.json.quote(g.types[i])},\"flavor\":${bs.json.quote(flavor)},\"fields\":")

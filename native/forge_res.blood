@@ -633,7 +633,23 @@ fn collect(sets: [view str], dir: str, out: str, mut files: Vec<str>, mut order:
         let fixed = kind == "aar"
         if !fixed {
             let generated = bs.sys.join(out, "generated/${parts.len()}")
-            if write_values(generated, set)? { scan(generated, mut files)? }
+            let written = write_values(generated, set)?
+            if set.contains("\"rawJson\":") {
+                // The model carries a snapshot of the validated input. Never reopen
+                // project paths or interpret JSON as a resource or file name.
+                let dir = bs.sys.join(generated, "raw")
+                let entries = bs.json.field(set, "rawJson").to_owned()
+                for entry in bs.json.items(entries) {
+                    let name = bs.json.get(entry, "name")
+                    let json = bs.json.get(entry, "value")
+                    if !identifier(name) || !bs.json.valid(json) { fail bs.apk.Refused { why: "Invalid raw JSON resource '$name'" } }
+                    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) || !bs.sys.atomic(bs.sys.join(dir, "$name.json"), json) {
+                        fail bs.apk.Refused { why: "Cannot generate raw resource '$name'" }
+                    }
+                    written = true
+                }
+            }
+            if written { scan(generated, mut files)? }
         }
         for res in bs.json.strings(bs.json.field(set, "res")) {
             if !bs.sys.absolute(res) || !bs.scaffold.printable(res) { fail bs.apk.Refused { why: "Unsupported resource directory $res" } }

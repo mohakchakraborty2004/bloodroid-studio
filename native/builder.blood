@@ -303,6 +303,12 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     let bundle = bs.json.boolval(req, "bundle")
     let abi = if bundle { "" } else { abi_of(req) }
     if !variant.is_empty() && (!bs.scaffold.printable(variant) || variant.len() > 200) { return bs.apk.fail("Unknown build variant") }
+    if bs.bloodforge.present(root) {
+        let module = if app_module.is_empty() { ":app" } else { app_module.clone() }
+        let built = bs.forge_graph.build(root, "", module, variant, bundle, abi)
+        if !built.result.is_empty() { return built.result }
+        return bs.apk.fail("Cannot build $module. ${built.reason}")
+    }
     if !app_module.is_empty() && app_module != ":app" {
         return graph_build(root, "", app_module, variant, bundle, abi)
     }

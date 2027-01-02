@@ -570,6 +570,11 @@ pub fn load(root: str, live: bool) -> Project needs { bs.sys.Host } {
         exts: [], subs: [], home: [], far: [], shs: [], shn: [], shk: [], she: [], tpk: [], tps: [], live: live }
     let mods: Vec<bs.gradle_model.Mod> = []
     let rows: Vec<Row> = []
+    if bs.bloodforge.present(root) {
+        bs.bloodforge.load(mut e, mut mods)
+        for m in mods { rows.push(row(m, e)) }
+        return Project { env: e, mods: mods, rows: rows }
+    }
     properties(mut e)
     if live { user_properties(mut e) }
     bs.gradle_model.read(mut e, "gradle/wrapper/gradle-wrapper.properties")
@@ -999,6 +1004,10 @@ fn android(mut out: str, m: bs.gradle_model.Mod, e: bs.gradle_model.Env) {
     fields(mut out, m, "buildConfigField")
     out.push(",\"resValues\":")
     fields(mut out, m, "resValue")
+    if m.file == "bloodforge.toml" && bs.gradle_model.has(m.fkind, "rawJson") {
+        out.push(",\"rawJson\":")
+        fields(mut out, m, "rawJson")
+    }
     out.push(",\"buildFeatures\":{")
     let features: Vec<str> = []
     i = 0

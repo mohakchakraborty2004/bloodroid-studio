@@ -1,5 +1,7 @@
 # Project model: build files and build logic, read without Gradle
 
+For projects without build scripts, see [native bloodforge.toml projects](bloodforge.md).
+
 Studio reads `settings.gradle(.kts)`, every `build.gradle(.kts)`, the version
 catalogs and the project's own build logic (`buildSrc`, `build-logic` and
 other included builds) itself and keeps one model per Gradle project. The

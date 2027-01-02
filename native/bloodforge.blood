@@ -1,0 +1,323 @@
+/// Native project declarations. This reader only constructs model data.
+/// No project code, command line, class name or plugin entry point is evaluated.
+namespace bs.bloodforge
+
+const FILE: str = "bloodforge.toml"
+struct Invalid { reason: str }
+
+pub fn present(root: str) -> bool needs { bs.sys.Host } {
+    // Also catch a dangling symlink. A malformed config must never select another builder.
+    try { std.os.lstat_bytes(bs.sys.join(root, FILE))?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn bare(name: str) -> bool {
+    let bytes: [u8] = name
+    for c in bytes {
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '_' && c != '-' { return false }
+    }
+    !name.is_empty()
+}
+
+fn identifier(name: str) -> bool {
+    bare(name) && !name.contains("-") && !std.text.is_ascii_digit(name.byte(0)) &&
+        bs.scaffold.valid_id("x.$name", false)
+}
+
+// The quoted values in this subset use double quotes and only escape " and \.
+// Scan first so '#' in URLs and property references stays part of the value.
+fn uncomment(source: str) -> str fails { Invalid } {
+    let bytes: [u8] = source
+    let quoted = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if escaped {
+            if c != '"' && c != '\\' { fail Invalid { reason: "unsupported escape in quoted string" } }
+            escaped = false
+        } else if c == '"' { quoted = !quoted }
+        else if quoted && c == '\\' { escaped = true }
+        else if !quoted && c == '#' { return bs.text.trim(source[0..i]) }
+        else if (c < 32 && c != '\t') || c == 127 { fail Invalid { reason: "invalid control character" } }
+    }
+    if quoted { fail Invalid { reason: "unterminated quoted string" } }
+    bs.text.trim(source)
+}
+
+fn string(raw: str) -> str fails { Invalid } {
+    if !raw.starts_with("\"") || !bs.json.valid(raw) { fail Invalid { reason: "expected a double-quoted string" } }
+    bs.json.unquote(raw)
+}
+
+fn integer(raw: str) -> i32 fails { Invalid } {
+    let n = std.text.parse_i64(raw) catch { _ => fail Invalid { reason: "expected a decimal 32-bit integer" } }
+    if raw != "$n" || n < -2147483648 || n > 2147483647 { fail Invalid { reason: "expected a decimal 32-bit integer" } }
+    n.to_i32()
+}
+
+fn input(mut e: bs.gradle_model.Env, rel: str) -> str needs { bs.sys.Host } fails { Invalid } {
+    let path = e.root.clone()
+    if rel.starts_with("/") || rel.contains("//") { fail Invalid { reason: "expected a project-relative input path, got '$rel'" } }
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\\") {
+            fail Invalid { reason: "expected a project-relative input path, got '$rel'" }
+        }
+        path = bs.sys.join(path, part)
+        if bs.sys.is_link(path) { fail Invalid { reason: "refusing symlink in '$rel'" } }
+    }
+    if !bs.sys.is_file(path) { fail Invalid { reason: "'$rel' is missing or not a regular file" } }
+    let at = bs.gradle_model.index(e.inputs, rel)
+    if at < e.inputs.len() { return e.texts[at].clone() }
+    if at >= 64 { fail Invalid { reason: "more than 64 configuration inputs" } }
+    let data = bs.sys.read(path, 65537)
+    if data.is_empty() || data.len() > 65536 || data.contains("\u{fffd}") {
+        fail Invalid { reason: "'$rel' must contain 1–65536 bytes of readable UTF-8 text" }
+    }
+    e.inputs.push(rel.clone())
+    e.texts.push(data.clone())
+    data
+}
+
+// A deliberate subset of .properties. Ambiguous escapes, continuations,
+// duplicate definitions and absent keys are errors, never silent defaults.
+fn property(mut e: bs.gradle_model.Env, spec: str) -> str needs { bs.sys.Host } fails { Invalid } {
+    let parts = spec.split("#")
+    if parts.len() != 2 || !parts[0].ends_with(".properties") || !coordinate(parts[1]) {
+        fail Invalid { reason: "expected path.properties#key" }
+    }
+    let file = parts[0]
+    let key = parts[1]
+    let data = input(mut e, file)?
+    let value = ""
+    let found = false
+    let n: i32 = 0
+    for row in data.split("\n") {
+        n += 1
+        let line = bs.text.trim(row)
+        if line.is_empty() || line.starts_with("#") || line.starts_with("!") { continue }
+        let eq = bs.text.find(line, 0, "=")
+        if eq == line.len() || line.contains("\\") || !bs.scaffold.printable(line) {
+            fail Invalid { reason: "$file line $n: expected unescaped key=value" }
+        }
+        if bs.text.trim(line[0..eq]) != key { continue }
+        if found { fail Invalid { reason: "$file line $n: duplicate property '$key'" } }
+        found = true
+        value = bs.text.trim(line[eq + 1..])
+    }
+    if !found { fail Invalid { reason: "$file has no property '$key'" } }
+    value
+}
+
+fn generate(mut m: bs.gradle_model.Mod, mut e: bs.gradle_model.Env, table: str, scope: str, key: str, raw: str) needs { bs.sys.Host } fails { Invalid } {
+    let config = table.starts_with("buildConfig")
+    let kind = if config { "buildConfigField" } else if table == "rawJson" { "rawJson" } else { "resValue" }
+    if !identifier(key) { fail Invalid { reason: "invalid generated identifier '$key'" } }
+    if config && bs.scaffold.word(" DEBUG APPLICATION_ID LIBRARY_PACKAGE_NAME BUILD_TYPE FLAVOR VERSION_CODE VERSION_NAME ", key) {
+        fail Invalid { reason: "reserved BuildConfig field '$key'" }
+    }
+    for i in 0..m.fname.len() {
+        if m.fname[i] == key && m.fkind[i] == kind && m.fscope[i] == scope { fail Invalid { reason: "duplicate $kind '$key'" } }
+    }
+    let ty = if config { "String" } else { "string" }
+    let value = ""
+    if kind == "rawJson" {
+        let file = string(raw)?
+        if !file.ends_with(".json") { fail Invalid { reason: "expected a project-relative .json file" } }
+        for i in 0..key.len() {
+            if key.byte(i) >= 'A' && key.byte(i) <= 'Z' { fail Invalid { reason: "expected a lowercase raw resource name" } }
+        }
+        value = input(mut e, file)?
+        if !bs.json.valid(value) { fail Invalid { reason: "'$file' contains invalid JSON" } }
+        ty = "raw"
+    } else if table.ends_with("From") { value = property(mut e, string(raw)?)? }
+    else if !config || raw.starts_with("\"") { value = string(raw)? }
+    else if raw == "true" || raw == "false" { value = raw.clone(); ty = "boolean" }
+    else { integer(raw)?; value = raw.clone(); ty = "int" }
+    if config {
+        bs.gradle_model.set(mut m.keys, mut m.vals, "bf.buildConfig", "true")
+        if ty == "String" { value = bs.json.quote(value) }
+    } else if kind == "resValue" {
+        // Android consumes the outer quotes. The resource writer escapes XML.
+        value = "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    }
+    m.fkind.push(kind)
+    m.fscope.push(scope.clone())
+    m.fname.push(key.clone())
+    m.ftype.push(ty)
+    m.fvalue.push(value)
+}
+
+fn coordinate(part: str) -> bool {
+    if part.starts_with(".") || part.ends_with(".") || part.contains("..") { return false }
+    for word in part.split(".") { if !bare(word) { return false } }
+    !part.is_empty()
+}
+
+fn dependencies(mut m: bs.gradle_model.Mod, key: str, raw: str) fails { Invalid } {
+    if !raw.starts_with("[") || !bs.json.valid(raw) { fail Invalid { reason: "expected a single-line array of quoted dependencies" } }
+    for item in bs.json.items(raw) {
+        let id = string(item)?
+        let json = ""
+        if id.starts_with(":") && bare(id[1..]) && id != ":app" && id != m.path {
+            json = "\"kind\":\"project\",\"path\":\"$id\""
+        } else {
+            let parts = id.split(":")
+            if parts.len() != 3 || !coordinate(parts[0]) || !coordinate(parts[1]) || !coordinate(parts[2]) {
+                fail Invalid { reason: "expected :library or group:name:version, got '$id'" }
+            }
+            json = "\"kind\":\"module\",\"group\":\"${parts[0]}\",\"name\":\"${parts[1]}\",\"version\":\"${parts[2]}\""
+        }
+        if bs.gradle_model.has(m.djson, json) { fail Invalid { reason: "duplicate dependency '$id'" } }
+        m.dconf.push(key.clone())
+        m.djson.push(json)
+    }
+}
+
+fn setting(mut m: bs.gradle_model.Mod, key: str, raw: str) fails { Invalid } {
+    let app = m.path == ":app"
+    let name = key.clone()
+    let value = raw.clone()
+    if key == "implementation" || (key == "api" && !app) { dependencies(mut m, key, raw)?; return }
+    if key == "kotlin" {
+        if raw == "true" { m.plugins.push("org.jetbrains.kotlin.android") }
+        else if raw != "false" { fail Invalid { reason: "expected true or false" } }
+        return
+    }
+    if key == "namespace" || (app && key == "applicationId") {
+        value = string(raw)?
+        if !bs.scaffold.valid_id(value, false) { fail Invalid { reason: "invalid Android identifier '$value'" } }
+        if key == "applicationId" { name = "dc.applicationId" }
+    } else if key == "compileSdk" || key == "minSdk" || (app && key == "targetSdk") {
+        let level = integer(raw)?
+        if level < 21 || level > 99 { fail Invalid { reason: "expected an SDK level from 21 to 99" } }
+        if key != "compileSdk" { name = "dc.$key" }
+    } else if app && key == "versionCode" {
+        if integer(raw)? < 1 { fail Invalid { reason: "versionCode must be positive" } }
+        name = "dc.versionCode"
+    } else if app && key == "versionName" {
+        value = string(raw)?
+        name = "dc.versionName"
+    } else { fail Invalid { reason: "unsupported setting '$key' in ${m.path}" } }
+    bs.gradle_model.set(mut m.keys, mut m.vals, name, value)
+}
+
+fn unmixed(root: str, dir: str) needs { bs.sys.Host } fails { Invalid } {
+    let base = bs.sys.join(root, dir)
+    if bs.sys.is_link(base) { fail Invalid { reason: "refusing symlinked module '$dir'" } }
+    for name in ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"] {
+        let path = bs.sys.join(base, name)
+        if bs.sys.exists(path) || bs.sys.is_link(path) {
+            fail Invalid { reason: "cannot combine $FILE with ${bs.sys.join(dir, name)}. Native configuration cannot replace script behavior implicitly" }
+        }
+    }
+}
+
+fn validate(m: bs.gradle_model.Mod, paths: Vec<str>) fails { Invalid } {
+    for key in ["namespace", "compileSdk", "dc.minSdk", "dc.targetSdk"] {
+        if key == "dc.targetSdk" && m.path != ":app" { continue }
+        if !bs.gradle_model.has(m.keys, key) {
+            fail Invalid { reason: "${m.path} requires ${key.replace("dc.", "")}" }
+        }
+    }
+    let min = bs.text.num(bs.gradle_model.get(m.keys, m.vals, "dc.minSdk"))
+    let compile = bs.text.num(bs.gradle_model.get(m.keys, m.vals, "compileSdk"))
+    let target = if m.path == ":app" { bs.text.num(bs.gradle_model.get(m.keys, m.vals, "dc.targetSdk")) } else { compile }
+    if min > target || target > compile { fail Invalid { reason: "${m.path} requires minSdk <= targetSdk <= compileSdk" } }
+    for dep in m.djson {
+        let path = bs.json.get("{$dep}", "path")
+        if !path.is_empty() && !bs.gradle_model.has(paths, path) { fail Invalid { reason: "${m.path} depends on undeclared library '$path'" } }
+    }
+}
+
+fn parse(mut e: bs.gradle_model.Env, mut mods: Vec<bs.gradle_model.Mod>, mut line_no: i32) needs { bs.sys.Host } fails { Invalid } {
+    let data = input(mut e, FILE)?
+    unmixed(e.root, "")?
+    let tables: Vec<str> = []
+    let keys: Vec<str> = []
+    let at: u64 = 0
+    let table = ""
+    let section = ""
+    let scope = "defaultConfig"
+    for row in data.split("\n") {
+        line_no += 1
+        let line = uncomment(if row.ends_with("\r") { row[0..row.len() - 1] } else { row })?
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { fail Invalid { reason: "unterminated table header" } }
+            table = bs.text.trim(line[1..line.len() - 1])
+            if bs.gradle_model.has(tables, table) { fail Invalid { reason: "duplicate table [$table]" } }
+            tables.push(table.clone())
+            let parts = table.split(".")
+            for part in parts {
+                if !bare(part) { fail Invalid { reason: "invalid table [$table]" } }
+            }
+            if table.ends_with(".") { fail Invalid { reason: "invalid table [$table]" } }
+            let prefix: u64 = 1
+            let dir = "app"
+            if table.starts_with("library.") && parts.len() >= 2 && parts[1] != "app" {
+                prefix = 2
+                dir = parts[1].clone()
+            } else if table != "app" && !table.starts_with("app.") {
+                fail Invalid { reason: "unsupported table [$table]. Expected [app] or [library.name]" }
+            }
+            let path = ":$dir"
+            at = bs.gradle_model.index(e.paths, path)
+            section = ""
+            if parts.len() == prefix {
+                if mods.len() >= 128 { fail Invalid { reason: "more than 128 modules" } }
+                unmixed(e.root, dir)?
+                let m = bs.gradle_model.new_module(path, dir, FILE)
+                m.plugins.push(if dir == "app" { "com.android.application" } else { "com.android.library" })
+                mods.push(m)
+                e.paths.push(path)
+                e.dirs.push(dir)
+                e.files.push(FILE.clone())
+                e.home.push("")
+            } else {
+                scope = "defaultConfig"
+                if parts.len() == prefix + 2 && (parts[prefix] == "debug" || parts[prefix] == "release") {
+                    scope = "buildType:${parts[prefix]}"
+                    prefix += 1
+                }
+                if parts.len() != prefix + 1 || !bs.scaffold.word(" buildConfig buildConfigFrom strings stringsFrom rawJson ", parts[prefix]) {
+                    fail Invalid { reason: "unsupported generation table [$table]" }
+                }
+                if at == mods.len() { fail Invalid { reason: "declare module $path before [$table]" } }
+                section = parts[prefix].clone()
+            }
+            continue
+        }
+        let eq = bs.text.find(line, 0, "=")
+        if eq == line.len() { fail Invalid { reason: "expected key = value" } }
+        let key = bs.text.trim(line[0..eq])
+        if !bare(key) { fail Invalid { reason: "unsupported key '$key'" } }
+        let raw = bs.text.trim(line[eq + 1..])
+        if table.is_empty() { fail Invalid { reason: "unsupported top-level key '$key'. Start with [app]" } }
+        if bs.gradle_model.has(keys, "$table.$key") { fail Invalid { reason: "duplicate $table.$key" } }
+        keys.push("$table.$key")
+        if keys.len() > 1024 { fail Invalid { reason: "more than 1024 declarations" } }
+        try {
+            if section.is_empty() { setting(mut mods[at], key, raw)? }
+            else { generate(mut mods[at], mut e, section, scope, key, raw)? }
+        } catch { Invalid { reason } => fail Invalid { reason: "$table.$key: $reason" } }
+    }
+    if !bs.gradle_model.has(e.paths, ":app") { fail Invalid { reason: "missing [app] table" } }
+    for i in 0..mods.len() {
+        validate(mods[i], e.paths)?
+        if mods[i].path == ":app" && !bs.gradle_model.has(mods[i].keys, "dc.applicationId") {
+            let id = bs.gradle_model.get(mods[i].keys, mods[i].vals, "namespace")
+            bs.gradle_model.set(mut mods[i].keys, mut mods[i].vals, "dc.applicationId", id)
+        }
+    }
+}
+
+pub fn load(mut e: bs.gradle_model.Env, mut mods: Vec<bs.gradle_model.Mod>) needs { bs.sys.Host } {
+    let line = 0
+    parse(mut e, mut mods, mut line) catch {
+        Invalid { reason } => {
+            let location = if line > 0 { "$FILE line $line" } else { FILE }
+            e.global.push("$location: $reason")
+            mods.clear()
+            mods.push(bs.gradle_model.new_module(":", "", FILE))
+        }
+    }
+}

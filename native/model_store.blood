@@ -123,6 +123,9 @@ fn usable(dir: str) -> bool needs { bs.sys.Host } { bs.sys.absolute(dir) && !bs.
 
 // The cached record when every recorded input is unchanged, otherwise a new one.
 fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
+    // Read small native declarations directly. Recheck input path components
+    // and conflicting build scripts even when a previous model was cached.
+    if bs.bloodforge.present(root) { return fresh(root) }
     let file = record_path(root, ".json")
     let data = bs.sys.env("BS_DATA")
     if usable(data) {
