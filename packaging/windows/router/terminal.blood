@@ -107,7 +107,9 @@ fn packet(s: Session, data: [u8], resize: bool) -> bool needs { Host } {
         let cols = data[0].to_u32() * 256 + data[1].to_u32()
         let rows = data[2].to_u32() * 256 + data[3].to_u32()
         bs.sys.write_fd(2, "Resizing console $cols x $rows\n")
-        return cols >= 10 && cols <= 500 && rows >= 2 && rows <= 200 && Pty.resize(s.console, size(cols, rows)) == 0
+        let resized = cols >= 10 && cols <= 500 && rows >= 2 && rows <= 200 && Pty.resize(s.console, size(cols, rows)) == 0
+        bs.sys.write_fd(2, "Resize finished $resized\n")
+        return resized
     }
     let n: u32 = 0
     let ok = Pty.write(.Some(Ptr { addr: s.writer }), data, data.len().to_u32(), mut n, .None) != 0 && n.to_u64() == data.len()
@@ -123,6 +125,7 @@ fn relay(s: Session) -> bool needs { Host } {
     loop {
         let now = bs.sys.now_ms()
         if now >= next {
+            bs.sys.write_fd(2, "Check identity\n")
             if bs.sys.read(s.path, 65536) != s.identity { return true }
             next = now + 500
         }
@@ -130,9 +133,14 @@ fn relay(s: Session) -> bool needs { Host } {
         let b = available(s.reader)
         if a < 0 || b < 0 { return true }
         if b > 0 {
-            let n = receive(s.reader, mut output)
+            bs.sys.write_fd(2, "Reading $b console bytes\n")
+            let n = receive(s.reader, mut output.slice_mut(0, if b > 8192 { 8192 } else { b.to_u64() }))
             bs.sys.write_fd(2, "Received $n console bytes\n")
-            if n == 0 || !bs.sys.write_fd(1, output.view_of()[..n.to_u64()]) { return true }
+            if n == 0 { return true }
+            let .Some(out) = Pty.stdin(-11) else { return false }
+            let wrote: u32 = 0
+            if Pty.write(.Some(out), output.view_of()[..n.to_u64()], n, mut wrote, .None) == 0 || wrote != n { return false }
+            bs.sys.write_fd(2, "To host $wrote\n")
         }
         if a > 0 {
             let target = if used == 0 { 1u64 } else if frame[0] == 0 { 5u64 } else { frame[0].to_u64() + 1 }

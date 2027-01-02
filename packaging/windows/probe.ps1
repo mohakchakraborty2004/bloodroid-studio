@@ -73,6 +73,7 @@ try {
     Remove-Item Env:BS_WIN_BUILD_TOOLS,Env:BS_ANDROID_JAR
     $env:APPDATA = Join-Path $root 'roaming'
     New-Item -ItemType Directory -Path $env:APPDATA | Out-Null
+    & node "$PSScriptRoot/relay-smoke.cjs" $root
     & node "$PSScriptRoot/native-smoke.cjs" $root
     if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
     & npm ci
