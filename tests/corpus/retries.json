@@ -1,0 +1,159 @@
+{
+  "run": {
+    "revision": "6b973980e657e1e679bf32efc0f80bd5fa6b75d9",
+    "compiler": "40aa10632fa7fbcbbbd40fef9c830db6f9e4e7b67546ec5d76a7f82db5a077d4",
+    "workers": {
+      "model": "8147bfab6756c95b1f5b3d29aaccd300273a131d8b50736ae302b154e27b2fe8",
+      "builder": "87c6fcc5392acdc1a1ec3d653ad4bf807b5f8527e9dfa447259bcde4e8d2b8fc",
+      "deps": "5a4f401aa94718b6286bc5f2ea3284973c30fb1767b36b79413a991fb728121c"
+    },
+    "corpus": "0ad8dcd851175e55787327c826c4b64d0be96b041eba39a00ed5eadc332e56bb",
+    "transport": "restricted"
+  },
+  "results": [
+    {
+      "id": "ac.ella.peerpop",
+      "build": "unavailable",
+      "reason": "Cannot build this project. :app: com.github.XilinJia:NPEConnector:1.3.0 \u2013 not found in Google Maven, Maven Central or JitPack",
+      "statuses": {
+        "200": 951,
+        "404": 375,
+        "403": 12
+      },
+      "deniedOrigins": [
+        "jitpack.io"
+      ],
+      "requestsSha256": "54d1ac4338a6621601a331c6dad1ddb73b04d3c6c7dced2cfeb10d196757c2cc",
+      "outcome": "restricted"
+    },
+    {
+      "id": "ac.stresa.uturn",
+      "build": "unavailable",
+      "reason": "Cannot build this project. :app: com.github.TeamNewPipe:nanojson:e9d656ddb49a412a5a0a5d5ef20ca7ef09549996 \u2013 not found in Google Maven, Maven Central or JitPack",
+      "statuses": {
+        "404": 407,
+        "200": 973,
+        "403": 18
+      },
+      "deniedOrigins": [
+        "jitpack.io"
+      ],
+      "requestsSha256": "8778173131c8b779741d4a733eee7d46fdd15f2d8b3a6b1aeeb3563e11be1f73",
+      "outcome": "restricted"
+    },
+    {
+      "id": "com.cocode.battleship",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "200": 946,
+        "404": 325
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "2293a8dcf4f50c8132cf2ea99889df5ccbec05a8bb230f683b905409984525c8",
+      "outcome": "timeout"
+    },
+    {
+      "id": "com.drejo.androidvideoplayer.fdroid",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "200": 390,
+        "404": 234
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "a60b9ffc57d2e44978c04f37f19be8fb95995c6dd13692cd0461d9c97be1d929",
+      "outcome": "timeout"
+    },
+    {
+      "id": "com.fontstylr",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "200": 373,
+        "404": 298
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "fa887f6e34791f09a7465e167720119a638e0ae2fbc0094b434110af42b824f9",
+      "outcome": "timeout"
+    },
+    {
+      "id": "com.github.vgaj.proxy",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "200": 388,
+        "404": 336
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "332fff2447c18590b8b211192716165503b6b9e6a8ed62ddba1edd511fac1c71",
+      "outcome": "timeout"
+    },
+    {
+      "id": "com.nic.roam",
+      "build": "unavailable",
+      "reason": "Cannot build this project. Kotlin 1.9.22: download failed for org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.22/kotlin-compiler-embeddable-1.9.22.module with HTTP status 403",
+      "statuses": {
+        "200": 9,
+        "404": 7,
+        "403": 6
+      },
+      "deniedOrigins": [
+        "repo.maven.apache.org"
+      ],
+      "requestsSha256": "6c764b6f15d97539f0e3109d3213490ec1c7af6f010761beede10c249c5ee1e7",
+      "outcome": "restricted"
+    },
+    {
+      "id": "com.pdb82.flashlighttiramisu",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "200": 472,
+        "404": 316
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "3f1c01735e35f367bbf980c437c8a149052ba20445f1ee29d010c01f74ffd992",
+      "outcome": "timeout"
+    },
+    {
+      "id": "com.simonimal.minimalcurconv",
+      "build": "unavailable",
+      "reason": "Cannot build this project. :app: repository checksum unavailable for org/jetbrains/kotlin/kotlin-stdlib/1.9.20/kotlin-stdlib-1.9.20.module",
+      "statuses": {
+        "200": 18,
+        "404": 6
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "8aaae621e22b019fcbf950d5ffc47f8abc75df2d1dbbea21ec68dba87c283bc3",
+      "outcome": "unavailable"
+    },
+    {
+      "id": "com.wordgame.nian",
+      "build": "unavailable",
+      "reason": "Cannot build this project. Kotlin 1.9.24: download failed for org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.module with HTTP status 403",
+      "statuses": {
+        "200": 341,
+        "404": 274,
+        "403": 6
+      },
+      "deniedOrigins": [
+        "repo.maven.apache.org"
+      ],
+      "requestsSha256": "896a5b5c936bd24f137db68a6e2e73a3c330d4828e5364a540384ab3b63284fc",
+      "outcome": "restricted"
+    },
+    {
+      "id": "com.yeapguy.volumescroll",
+      "build": "timeout",
+      "reason": "Builder exceeded 90 seconds",
+      "statuses": {
+        "404": 361,
+        "200": 434
+      },
+      "deniedOrigins": [],
+      "requestsSha256": "3604c8d37aeac1c442f213c453f540604258088af571edc8169701425edea463",
+      "outcome": "timeout"
+    }
+  ]
+}

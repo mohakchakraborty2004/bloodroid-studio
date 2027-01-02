@@ -36,7 +36,7 @@ def receipts(studio):
     return hashes
 
 
-def sandbox(source, studio, sdk, kotlin):
+def sandbox(source, studio, sdk, kotlin, relay=None):
     # Each service gets its own empty root and bounded scratch space. Only
     # trusted host paths are mounted. No host home, project checkout or daemon.
     name = 'corpus-' + uuid.uuid4().hex
@@ -46,6 +46,10 @@ def sandbox(source, studio, sdk, kotlin):
               f'{kotlin}:/kotlin', f'{studio}/forge:/studio/forge', f'{source}:/source.tar.gz',
               f'{HERE}/sources.py:/suite/sources.py', f'{HERE}/probe.py:/suite/probe.py']
     mounts += [f'{studio}/build/{w}:/studio/build/{w}' for w in WORKERS]
+    if relay is not None:
+        if not re.fullmatch('/[a-zA-Z0-9/_.-]+', str(relay)):
+            raise ValueError('invalid socket path')
+        mounts += [f'{relay}:/suite/repository', f'{HERE}/relay.py:/usr/bin/curl']
     properties = [
         'RootDirectory=/run/' + name, 'RuntimeDirectory=' + name, 'MountAPIVFS=yes',
         'TemporaryFileSystem=/tmp:size=384M,noexec,mode=1777', 'ProtectSystem=strict',
@@ -64,8 +68,9 @@ def write(path, data):
     temp.replace(path)
 
 
-def run(args):
-    apps = corpus()
+def run(args, apps=None, relay=None):
+    if apps is None:
+        apps = corpus()
     studio, sdk, kotlin = args.studio, args.sdk, args.kotlin
     for p in (studio, sdk, kotlin, args.cache, HERE):
         if not re.fullmatch('/[a-zA-Z0-9/_.-]+', str(p)):
@@ -74,6 +79,8 @@ def run(args):
         raise ValueError('expected a full Studio commit')
     info = dict(revision=args.revision, compiler=DIGEST, workers=receipts(studio),
                 corpus=digest(HERE / 'apps.json'))
+    if relay is not None:
+        info['transport'] = 'restricted'
     args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
     meta = args.output / 'run.json'
     if meta.exists() and json.loads(meta.read_text()) != info:
@@ -89,7 +96,7 @@ def run(args):
         verify(a, source.read_bytes())
         if receipts(studio) != info['workers']:
             raise ValueError('workers changed during the run')
-        result = subprocess.run(sandbox(source, studio, sdk, kotlin), input=json.dumps(a).encode(),
+        result = subprocess.run(sandbox(source, studio, sdk, kotlin, relay), input=json.dumps(a).encode(),
                                 stdout=subprocess.PIPE, check=True, timeout=170)
         row = json.loads(result.stdout)
         if row['id'] != a['id']:
@@ -122,6 +129,8 @@ if __name__ == '__main__':
     if args.command == 'fetch':
         fetch(args.cache)
     else:
-        with open(LOCK, 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            run(args)
+        apps = corpus()
+        for index in range(0, len(apps), 50):
+            with open(LOCK, 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                run(args, apps[index:index + 50])

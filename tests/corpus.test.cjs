@@ -33,3 +33,22 @@ test('200 distinct pinned Android projects with ordered results and launch evide
     }
   }
 })
+
+test('follow-ups refer to baseline inputs and preserve original outcomes', () => {
+  const {run, results} = JSON.parse(read('results.json'))
+  const byId = new Map(results.map(row => [row.id, row]))
+  const alarm = JSON.parse(read('alarm.json'))
+  assert.equal(byId.get(alarm.id).runtime, 'timeout')
+  assert.equal(byId.get(alarm.id).apkSha256, alarm.apkSha256)
+  assert.equal(alarm.runtime, 'handoff')
+  assert.equal(alarm.screenshotSha256, sha(read('evidence/' + alarm.id + '.png')))
+  const retries = JSON.parse(read('retries.json'))
+  assert.deepEqual(retries.run, {...run, transport: 'restricted'})
+  assert.equal(new Set(retries.results.map(row => row.id)).size, retries.results.length)
+  for (const row of retries.results) {
+    assert.equal(byId.get(row.id).build, 'offline')
+    assert.match(row.requestsSha256, /^[a-f0-9]{64}$/)
+    if (row.outcome === 'restricted') assert.ok(row.deniedOrigins.length)
+    if (row.outcome !== 'signed') assert.ok(row.reason)
+  }
+})

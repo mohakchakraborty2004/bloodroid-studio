@@ -78,7 +78,7 @@ def check_launch(adb, out, row, fingerprint):
                     runtimeReason=f'ADB timeout after {error.timeout}s during {action}')
 
 
-def launch(out, sdk, home, rows):
+def launch(out, sdk, home, rows, check=check_launch):
     if {name for _, name in socket.if_nameindex()} != {'lo'} or os.getuid() == 0:
         raise RuntimeError('requires an unprivileged, loopback-only network namespace')
     avd = home / 'corpus.avd'
@@ -125,7 +125,7 @@ tag.id=default
             adb('shell', 'input', 'keyevent', '82')
             time.sleep(4)
             for row in rows:
-                evidence = check_launch(adb, out, row, fingerprint)
+                evidence = check(adb, out, row, fingerprint)
                 row.update(evidence)
                 write(out / (row['id'] + '.json'), row)
                 print(row['id'], evidence, flush=True)

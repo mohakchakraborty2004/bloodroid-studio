@@ -23,7 +23,7 @@ def validate(report, evidence):
                 or row['imported'] not in ('native', 'partial', 'unread', 'unresolved')
                 or (row['imported'] == 'native' and not row['module'])
                 or (row['imported'] != 'native' and not row['importReason'])
-                or row['build'] not in ('unsupported', 'offline', 'toolchain', 'failed', 'excluded', 'unverified', 'signed')
+                or row['build'] not in ('unsupported', 'offline', 'toolchain', 'failed', 'timeout', 'unavailable', 'excluded', 'unverified', 'signed')
                 or row['runtime'] not in ('untested', 'launched', 'handoff', 'timeout', 'inconclusive', 'failed')):
             raise ValueError('invalid result for ' + app['id'])
         if row['build'] == 'signed':

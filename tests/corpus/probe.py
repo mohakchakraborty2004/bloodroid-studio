@@ -68,6 +68,8 @@ def failure(log):
     reason = lines.removeprefix('Custom Android build requires Gradle. ')
     if re.search(r'offline|not cached|not in the cache', lines, re.I):
         return 'offline', reason[:260]
+    if re.search('download failed|not found in|checksum|not available|cannot get the manifest merger', lines, re.I):
+        return 'unavailable', reason[:360]
     if 'needs a newer JDK' in lines:
         return 'toolchain', reason[:260]
     if lines.startswith('Cannot build ') or re.search(r'(needs?|requires) Gradle', lines):
@@ -103,6 +105,8 @@ def measure(a):
     if not root.is_dir() or not any(root.rglob('AndroidManifest.xml')):
         raise ValueError('missing Android project')
     env = environment(root)
+    if Path('/suite/repository').is_socket():
+        del env['BS_DEPS_OFFLINE']
     for name in ('home', 'data', 'session'):
         (TMP / name).mkdir()
     if shutil.which('gradle', path=env['PATH']) or (root / 'gradlew').exists():
@@ -114,7 +118,10 @@ def measure(a):
     if blocked:
         return dict(row, build='excluded', reason=blocked)
     request = {'trust': True, 'action': 'build', 'module': row['module']}
-    result = worker(env, 'builder', 'build', request)
+    try:
+        result = worker(env, 'builder', 'build', request)
+    except subprocess.TimeoutExpired:
+        return dict(row, build='timeout', reason='Builder exceeded 90 seconds')
     if result.get('ok'):
         try:
             row.update(signed_apk(result, a['id'], env))

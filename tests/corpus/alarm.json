@@ -1,0 +1,17 @@
+{
+  "id": "com.angrydoughnuts.android.alarmclock",
+  "package": "com.angrydoughnuts.android.alarmclock",
+  "activity": "com.angrydoughnuts.android.alarmclock/.AlarmClockActivity",
+  "apkSha256": "909fac73ebaedcff785d6f2f32d3380b500f64536b29b36c9664b3edf4f77da5",
+  "runtime": "handoff",
+  "fingerprint": "Android/sdk_phone64_x86_64/emu64x:15/AE3A.240806.019/12368160:userdebug/test-keys",
+  "start": "Starting: Intent { cmp=com.angrydoughnuts.android.alarmclock/.AlarmClockActivity }",
+  "settingsStopped": true,
+  "foreground": "com.android.settings/.spa.SpaActivity",
+  "settingsActions": [
+    "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+  ],
+  "pid": "2073",
+  "crash": false,
+  "screenshotSha256": "86a80909a8ba87e6ee925325e6303905095a80f43dbb77932dd5b47d070f73d1"
+}

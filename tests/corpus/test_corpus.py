@@ -8,6 +8,9 @@ import unittest
 from unittest.mock import patch
 
 import emulator
+import refusals
+import relay
+import repositories
 import tracker
 import probe
 import run
@@ -148,7 +151,58 @@ class Outcomes(unittest.TestCase):
         self.assertEqual('failed', probe.failure('javac: missing symbol')[0])
 
 
+class Transport(unittest.TestCase):
+    def test_repository_policy(self):
+        base = 'https://repo.maven.apache.org/maven2/'
+        key = 'org/jetbrains/kotlin/kotlin-stdlib/2.1.21/kotlin-stdlib-2.1.21.jar'
+        self.assertEqual(('central', key), repositories.coordinate(base + key))
+        for url in [base + '../private.jar', base + 'a/b?c.jar', base + 'a/%2e%2e/c.jar',
+                    base + 'a/kotlin-compose-compiler-plugin-embeddable.jar',
+                    'http://repo.maven.apache.org/maven2/' + key, 'https://jitpack.io/' + key]:
+            with self.subTest(url=url):
+                self.assertIsNone(repositories.coordinate(url))
+        request = b'url = "https://repo.maven.apache.org/maven2/a/file.jar"\noutput = "f1"\n'
+        self.assertEqual(relay.parse(request)[0][1], b'f1')
+        with self.assertRaises(ValueError):
+            relay.parse(request.replace(b'f1', b'../file'))
+        with self.assertRaises(ValueError):
+            relay.parse(request + b'location = true')
+
+    def test_fixture_requires_pin_and_origin(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d).resolve()
+            artifact = base / 'a.jar'
+            artifact.write_bytes(b'library')
+            (base / 'a.jar.origin').write_text('central')
+            (base / 'a.jar.sha256').write_text(run.digest(artifact))
+            self.assertEqual((200, b'library'), repositories.fixture([base], 'central', 'a.jar'))
+            self.assertIsNone(repositories.fixture([base], 'google', 'a.jar'))
+            artifact.write_bytes(b'changed')
+            self.assertIsNone(repositories.fixture([base], 'central', 'a.jar'))
+
+
 class Tracker(unittest.TestCase):
+    def test_refusals(self):
+        rows = json.loads((sources.HERE / 'results.json').read_text())['results']
+        ids = [app for _, apps in refusals.group(rows) for app in apps]
+        self.assertCountEqual(ids, [r['id'] for r in rows if r['build'] == 'unsupported'])
+        self.assertEqual(refusals.render(rows), (sources.HERE / 'REFUSALS.md').read_text())
+
+
+    def test_alarm_handoff(self):
+        root = sources.HERE
+        baseline = json.loads((root / 'results.json').read_text())
+        retry = json.loads((root / 'alarm.json').read_text())
+        row = next(r for r in baseline['results'] if r['id'] == retry['id'])
+        self.assertEqual('timeout', row['runtime'])
+        self.assertEqual(row['apkSha256'], retry['apkSha256'])
+        self.assertEqual('handoff', retry['runtime'])
+        self.assertTrue(retry['settingsStopped'] and retry['settingsActions'] and retry['pid'])
+        self.assertTrue(retry['foreground'].startswith('com.android.settings/'))
+        self.assertFalse(retry['crash'])
+        shot = root / 'evidence' / (retry['id'] + '.png')
+        self.assertEqual(run.digest(shot), retry['screenshotSha256'])
+
     def test_committed_evidence(self):
         root = sources.HERE
         report = json.loads((root / 'results.json').read_text())

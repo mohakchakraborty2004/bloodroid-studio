@@ -1,6 +1,6 @@
 # Android app compatibility
 
-[Tracker](TRACKER.md) · [Source pins](apps.json) · [Worker receipts and results](results.json)
+[Tracker](TRACKER.md) · [Source pins](apps.json) · [Worker receipts and results](results.json) · [117 refusals by cause](REFUSALS.md)
 
 This suite measures the native Studio workers against 200 F-Droid source releases. The sample favors small apps and broad category coverage. Its success rates describe these releases under cold, offline conditions. They do not estimate compatibility across the Play Store. Large integration projects have their own tests and are excluded from these totals.
 
@@ -15,6 +15,10 @@ Four APKs stayed in the foreground with a live process and no matching crash aft
 - `com.documentsui.shortcut` handed off to Android Files. A shortcut can work as intended without keeping its own activity in the foreground.
 - `fir.tube` resumed its activity. Its manifest uses private processes including `:transaction`, so an exact package-name lookup could not confirm a PID. The result is inconclusive.
 - `com.angrydoughnuts.android.alarmclock` timed out during `am start -W`. Android Settings was in the foreground during the wait. The timeout stopped the first emulator run. We recorded the observation, added per-app timeout handling and resumed the remaining six on a fresh AVD. We classified the handoff and inconclusive result from the recorded ADB output.
+
+### Alarm follow-up
+
+A [separate check](alarm.json) with the same signed APK confirmed a permission handoff. On a fresh API 35 AVD we stopped Settings, verified that it had no process, and started the app without waiting for its own window. After eight seconds the app process was alive, the crash log had no matching entry, and [Settings showed Alarm Klock’s Alarms & reminders screen with access off](evidence/com.angrydoughnuts.android.alarmclock.png). The task history also contained a battery optimization permission request. No permissions were granted. The original timeout stays in the baseline.
 
 ## Inputs
 
@@ -49,7 +53,7 @@ python3 -B tests/corpus/run.py measure "$WORK/archives" "$STUDIO" "$SDK" "$KOTLI
   "$WORK/out" "$(git -C "$STUDIO" rev-parse HEAD)"
 ```
 
-For launch checks use KVM and a trusted SDK with emulator 37.3.10, platform-tools 37.0.3 and the default Android 35 x86_64 system image revision 2. The following creates a private network namespace and drops privileges before running the emulator. Only loopback is available. Both measurement commands take the shared benchmark lock. The launch command also takes the emulator lock.
+For launch checks use KVM and a trusted SDK with emulator 37.3.10, platform-tools 37.0.3 and the default Android 35 x86_64 system image revision 2. The following creates a private network namespace and drops privileges before running the emulator. Only loopback is available. Both measurement commands take the shared benchmark lock. The source runner now yields after every 50 apps. The launch command also takes the emulator lock.
 
 ```sh
 sudo -n unshare --net sh -ec '
@@ -60,4 +64,19 @@ sudo -n unshare --net sh -ec '
 python3 -B tests/corpus/tracker.py "$WORK/out" "$WORK/report"
 ```
 
+To reproduce the separate alarm check, put only the original verified APK in a fresh output directory, using its package ID as the filename stem. Invoke `alarm.py` in place of `emulator.py` in the same namespace, pointing to that directory. The check refuses a different APK digest. For an independent run with a new signing key, pass its generated results file via `--baseline`.
+
 Inspect the generated report and screenshots before committing. The commands resume completed rows in the same output directory. Debug keys, APK hashes, process IDs, screenshots and timing can change between runs. Compare stage outcomes and diagnostic reasons. Run the offline regression checks with `python3 -B -m unittest discover -s tests/corpus` and `node --test tests/corpus.test.cjs`.
+
+## Retrying unavailable dependencies
+
+An interrupted [follow-up](retries.json) saved 11 of 36 outcomes. Six builders exceeded the 90-second deadline. Two projects required JitPack and two requested alternate Kotlin compilers, both blocked by the transport policy. One repository checksum was unavailable. The other 25 have no saved retry result. None of these outcomes proves a native incompatibility. There is no measured comparison with earlier Studio releases.
+
+The opt-in command below selects only the 36 offline misses. It requires the original Studio workers and a fresh output directory. Optional `--fixture` arguments each point to a trusted native `maven-v2` directory. The measured run reused native artifacts from AntennaPod, Thunderbird and Now in Android.
+
+```sh
+python3 -B tests/corpus/retry.py "$WORK/archives" "$STUDIO" "$SDK" "$KOTLIN" \
+  "$WORK/resolved" --fixture "$AP" --fixture "$TB" --fixture "$NIA"
+```
+
+Each group of 12 projects releases the benchmark lock before the next group. The native resolver selects dependencies and verifies artifact checksums as usual. A Unix socket transport takes the place of curl inside each sandbox. It serves matching origin records with valid SHA-256 pins, or requests artifacts and sidecars from Google Maven and Maven Central over HTTPS. It rejects redirects, other repositories including JitPack, compiler plugin downloads and alternate Kotlin compilers. The run allows 1,800 outbound requests and reserves at most 128 MiB of payload with a 32 MiB per-file limit. Requests without an acceptable Content-Length are refused. The transport keeps per-app request receipts in the output directory. Repository availability and versions selected by dynamic dependency declarations may change.
