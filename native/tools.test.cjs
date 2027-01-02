@@ -64,7 +64,9 @@ test('fresh macOS setup and one-time consent fail closed before writing tools', 
   const s = call('tools')
   assert.equal(s.java, false)
   assert.equal(s.kotlin, false)
-  assert.equal(s.gradle, false)
+  assert.doesNotMatch(JSON.stringify(s), /gradle/i)
+  assert.match(call('license', {component:'gradle',network:true}).error, /Unknown license/)
+  assert.match(call('license', {network:true}).error, /Unknown license/)
   assert.equal(s.javaNeedsSDK, true)
   assert.match(s.javaPlan, /JDK 17, Android API 35, Build Tools 34/)
   assert.doesNotMatch(s.javaPlan, /Gradle|Platform Tools|Kotlin/)
@@ -98,8 +100,7 @@ test('standalone ADB, JDK and split Android SDK paths are discovered independent
   assert.equal(s.java, true)
   assert.equal(s.kotlin, false)
   assert.equal(s.kotlinNeedsSDK, false)
-  assert.equal(s.gradleNeedsSDK, false)
-  assert.equal(s.gradlePlan, 'Gradle 8.9')
+  assert.doesNotMatch(JSON.stringify(s), /gradle/i)
   const result = call('env')
   assert.equal(result.BS_ANDROID_JAR, jar)
   assert.equal(result.BS_ADB, adb)
@@ -111,6 +112,32 @@ test('standalone ADB, JDK and split Android SDK paths are discovered independent
   assert.equal(call('tools').adb, false)
   fs.unlinkSync(path.join(bt,'d8'))
   assert.equal(call('tools').java, false)
+})
+
+test('an upgrade ignores a verified Gradle install and preserves existing files', async t => {
+  const {call, home, data, write, java, platform, build, finish} = fixture(t)
+  java()
+  const sdk = path.join(home, 'Library/Android/sdk')
+  platform(sdk)
+  build(sdk)
+  const digest = 'd725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab'
+  const files = [
+    'gradle-8.9/.verified-' + digest, 'gradle-8.9/bin/gradle', 'gradle-8.9/lib/gradle-launcher-8.9.jar',
+    'gradle-home/.gradle-8.9-ready', 'gradle-home/gradle.properties', 'gradle-home/caches/user-data'
+  ].map(file => write(path.join(data, file), 'preserve'))
+  const state = call('tools')
+  assert.equal(state.java, true)
+  assert.doesNotMatch(JSON.stringify(state), /gradle/i)
+  const env = call('env')
+  assert.equal(env.BS_GRADLE, undefined)
+  assert.equal(env.GRADLE_USER_HOME, undefined)
+  assert.ok(!env.PATH.split(':').includes(path.join(data, 'gradle-8.9/bin')))
+  assert.match(call('install', {component:'gradle',network:true}).error, /supported download/)
+  assert.ok(!call('install', {component:'java',network:true}).error)
+  const job = await finish()
+  assert.equal(job.ok, true, job.log)
+  assert.doesNotMatch(job.log, /Gradle|Downloading/)
+  for (const file of files) assert.equal(fs.readFileSync(file, 'utf8'), 'preserve')
 })
 
 test('Java reuse needs no downloads and leaves an existing SDK and ADB alone', async t => {

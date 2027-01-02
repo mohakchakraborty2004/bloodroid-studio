@@ -28,11 +28,28 @@ test('offline status ignores system Gradle and partial managed distributions', t
   write('gradle-8.9/lib/gradle-launcher-8.9.jar', 'incomplete', env.BS_DATA)
   write('gradle-home/.gradle-8.9-ready', '8.9', env.BS_DATA)
   const state = call('tools')
-  assert.equal(state.gradle, false)
+  assert.equal(state.gradle, undefined)
   assert.equal(state.kotlin, false)
   assert.equal(fs.existsSync(marker), false)
   assert.equal(fs.existsSync(path.join(env.BS_DATA, '.setup-stage')), false)
   assert.equal(call('progress').active, false)
+})
+
+test('router ignores legacy setup overrides and preserves the user cache', t => {
+  const {call, env, tools, write} = session(t)
+  env.GRADLE_USER_HOME = path.join(env.HOME, 'my cache')
+  env.BS_BIN = tools
+  function worker(name, script) {
+    fs.chmodSync(write(name, '#!' + process.execPath + '\n' + script, tools), 0o700)
+  }
+  worker('tools', 'console.log(JSON.stringify({BS_GRADLE:"old", GRADLE_USER_HOME:"old", JAVA_HOME:"jdk"}))')
+  worker('guest', 'console.log("{}")')
+  worker('device', `console.log(JSON.stringify({devices:[], java:process.env.JAVA_HOME,
+    cache:process.env.GRADLE_USER_HOME, launcher:process.env.BS_GRADLE}))`)
+  const result = call('devices')
+  assert.equal(result.java, 'jdk')
+  assert.equal(result.cache, env.GRADLE_USER_HOME)
+  assert.equal(result.launcher, undefined)
 })
 
 const cache = process.env.BS_KOTLIN_CACHE

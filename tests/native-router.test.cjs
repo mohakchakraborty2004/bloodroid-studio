@@ -110,9 +110,11 @@ test('build, run and debug require explicit trust before project scripts', t => 
 test('offline setup status, no implicit download or ambiguous consent', t => {
   const {call, denied} = session(t)
   const state = call('tools')
-  for (const key of ['java','kotlin','gradle']) assert.equal(typeof state[key], 'boolean', key)
+  for (const key of ['java','kotlin']) assert.equal(typeof state[key], 'boolean', key)
   assert.equal(call('progress').active, false)
+  assert.equal(state.gradle, undefined)
   denied('license', {})
+  denied('license', {component:'gradle', network:true})
   denied('install', {component:'kotlin'})
   denied('install', {component:'shell', network:true})
   for (const component of ['gradle','adb']) {
