@@ -21,35 +21,64 @@ fn closing(t: [u8], start: u64) -> u64 {
     t.len() + 1
 }
 
-// Where a member's value starts, or the length. Members hold strings, numbers
-// and booleans only, so a value never contains a brace or a comma outside
-// quotes.
-fn member(t: [u8], key: str) -> u64 {
+// Offsets into one command, with the length denoting an absent member.
+// Read the line once, retaining the first occurrence of each key.
+pub struct Command {
+    pub op: u64
+    pub from: u64
+    pub count: u64
+    pub seen: u64
+    pub wait: u64
+    pub tail: u64
+    pub row: u64
+    pub query: u64
+    pub since: u64
+    pub on: u64
+    pub paused: u64
+    pub back: u64
+}
+
+pub fn parse(t: [u8]) -> Command {
     let n = t.len()
+    let cmd = Command {
+        op: n, from: n, count: n, seen: n, wait: n, tail: n,
+        row: n, query: n, since: n, on: n, paused: n, back: n,
+    }
     let i = spaces(t, 0)
-    if i >= n || t[i] != '{' { return n }
+    if i >= n || t[i] != '{' { return cmd }
     i = spaces(t, i + 1)
     while i < n && t[i] == '"' {
         let end = closing(t, i)
-        if end > n { return n }
-        let same = bs.mem.is(t[i + 1..end - 1], key)
+        if end > n { break }
+        let key = t[i + 1..end - 1]
         i = spaces(t, end)
-        if i >= n || t[i] != ':' { return n }
+        if i >= n || t[i] != ':' { break }
         i = spaces(t, i + 1)
-        if same { return i }
+        if cmd.op == n && bs.mem.is(key, "op") { cmd.op = i } else
+        if cmd.from == n && bs.mem.is(key, "from") { cmd.from = i } else
+        if cmd.count == n && bs.mem.is(key, "count") { cmd.count = i } else
+        if cmd.seen == n && bs.mem.is(key, "seen") { cmd.seen = i } else
+        if cmd.wait == n && bs.mem.is(key, "wait") { cmd.wait = i } else
+        if cmd.tail == n && bs.mem.is(key, "tail") { cmd.tail = i } else
+        if cmd.row == n && bs.mem.is(key, "row") { cmd.row = i } else
+        if cmd.query == n && bs.mem.is(key, "query") { cmd.query = i } else
+        if cmd.since == n && bs.mem.is(key, "since") { cmd.since = i } else
+        if cmd.on == n && bs.mem.is(key, "on") { cmd.on = i } else
+        if cmd.paused == n && bs.mem.is(key, "paused") { cmd.paused = i } else
+        if cmd.back == n && bs.mem.is(key, "back") { cmd.back = i }
         if i < n && t[i] == '"' {
             i = closing(t, i)
-            if i > n { return n }
+            if i > n { break }
         } else { while i < n && t[i] != ',' && t[i] != '}' { i += 1 } }
         i = spaces(t, i)
-        if i >= n || t[i] != ',' { return n }
+        if i >= n || t[i] != ',' { break }
         i = spaces(t, i + 1)
     }
-    n
+    cmd
 }
 
-pub fn integer(t: [u8], key: str, fallback: i64) -> i64 {
-    let i = member(t, key)
+pub fn integer(t: [u8], start_at: u64, fallback: i64) -> i64 {
+    let i = start_at
     let negative = i < t.len() && t[i] == '-'
     if negative { i += 1 }
     let start = i
@@ -62,10 +91,9 @@ pub fn integer(t: [u8], key: str, fallback: i64) -> i64 {
     if negative { -value } else { value }
 }
 
-pub fn truth(t: [u8], key: str) -> bool { bs.mem.starts(t[member(t, key)..], "true") }
+pub fn truth(t: [u8], i: u64) -> bool { bs.mem.starts(t[i..], "true") }
 
-pub fn word(t: [u8], key: str, name: str) -> bool {
-    let i = member(t, key)
+pub fn word(t: [u8], i: u64, name: str) -> bool {
     if i >= t.len() || t[i] != '"' { return false }
     let end = closing(t, i)
     end <= t.len() && bs.mem.is(t[i + 1..end - 1], name)
@@ -84,9 +112,8 @@ fn unit(t: [u8], start: u64) -> i64 {
 
 // Replaces dst with a decoded string member. False when the member is
 // missing, not a string, malformed or longer than cap.
-pub fn string(t: [u8], key: str, mut dst: std.bytes.Bytes, cap: u64) -> bool {
+pub fn string(t: [u8], start: u64, mut dst: std.bytes.Bytes, cap: u64) -> bool {
     dst.clear()
-    let start = member(t, key)
     if start >= t.len() || t[start] != '"' { return false }
     let i = start + 1
     while i < t.len() {
@@ -194,38 +221,36 @@ fn quote(mut out: std.bytes.Bytes, t: [u8], breaks: bool) {
     out.push_byte('"')
 }
 
-// The last digits of a value, at least that many.
-fn digits(mut out: std.bytes.Bytes, value: i64, count: u64) {
-    let unit: i64 = 1
-    for _ in 1..count { unit *= 10 }
-    while unit > 0 {
-        out.push_byte('0' + (value / unit % 10).to_u8())
-        unit /= 10
-    }
+// Clock fields have fixed widths. Emit their digits without a divisor loop.
+fn two(mut out: std.bytes.Bytes, field: u32) {
+    out.push_byte('0' + (field / 10).to_u8())
+    out.push_byte('0' + (field % 10).to_u8())
 }
 
 // "12-31 21:59:01.123" as the device printed it, without quotes.
 pub fn clock(mut out: std.bytes.Bytes, stamp: i64) {
+    let value = stamp
     if stamp >= bs.logcat_parse.COUNTER {
-        let value = stamp - bs.logcat_parse.COUNTER
+        value -= bs.logcat_parse.COUNTER
         out.push_i64(value / 1000)
-        out.push_byte('.')
-        digits(mut out, value, 3)
-        return
+    } else {
+        // Calendar stamps contain month and day only, so seconds fit in u32.
+        let seconds = (value / 1000).to_u32()
+        let date = seconds / 86400
+        two(mut out, date / 32)
+        out.push_byte('-')
+        two(mut out, date % 32)
+        out.push_byte(' ')
+        two(mut out, seconds / 3600 % 24)
+        out.push_byte(':')
+        two(mut out, seconds / 60 % 60)
+        out.push_byte(':')
+        two(mut out, seconds % 60)
     }
-    let seconds = stamp / 1000
-    let date = seconds / 86400
-    digits(mut out, date / 32, 2)
-    out.push_byte('-')
-    digits(mut out, date % 32, 2)
-    out.push_byte(' ')
-    digits(mut out, seconds / 3600 % 24, 2)
-    out.push_byte(':')
-    digits(mut out, seconds / 60 % 60, 2)
-    out.push_byte(':')
-    digits(mut out, seconds % 60, 2)
+    let ms = (value % 1000).to_u32()
     out.push_byte('.')
-    digits(mut out, stamp % 1000, 3)
+    out.push_byte('0' + (ms / 100).to_u8())
+    two(mut out, ms % 100)
 }
 
 // The reverse, for a time given back by the panel. -1 if it is not one.

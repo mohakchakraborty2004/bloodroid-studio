@@ -81,6 +81,27 @@ test('any split of the stream yields the same entries', async t => {
   for (const other of seen.slice(1)) assert.deepEqual(other, seen[0])
 })
 
+test('filtered-out arrivals still update the status on empty polls', async t => {
+  const {s, feed} = await opened(t)
+  const start = await s.send({op:'filter', query:'tag:Visible'})
+  for (const time of [1, 2]) {
+    feed.write(long({time, pid:10, level:'I', tag:'Hidden', text:'ignored'}))
+    const reply = await s.until(r => r.entries === time)
+    assert.equal(reply.last, stamp(time))
+    assert.equal(reply.hits, 0)
+    assert.deepEqual(reply.rows, [])
+  }
+  assert.equal((await s.poll()).e, start.e)
+})
+
+test('clock fields keep leading zeroes and long uptime counters', async t => {
+  const {s, feed} = await opened(t)
+  const times = ['01-02 03:04:05.006', '12-31 23:59:59.999', '0.007', '999999999999.080']
+  feed.write(times.map(time => time + '   321   654 I Clock   : tick\n').join(''))
+  const reply = await s.until(r => r.entries === times.length)
+  assert.deepEqual(reply.lines.map(line => line.time), times)
+})
+
 test('threadtime lines and a pause inside a message are read without loss', async t => {
   const {s, feed} = await opened(t)
   feed.write('12-31 00:00:00.001  1234  5678 W Old Tag : threadtime message: with colons\n' +
@@ -173,6 +194,10 @@ test('Android Studio filter syntax is evaluated in the worker', async t => {
   assert.deepEqual(await tags('tag~:^Orbit(Main|Net)$ level:debug'), ['OrbitNet', 'OrbitNet'])
   assert.deepEqual(await tags('message~:\\d{4}ms'), ['OrbitNet'])
   assert.deepEqual(await tags('message~:"^GET /\\w+ \\d+$"'), ['OrbitNet'])
+  assert.deepEqual(await tags('message~:1\\d{3}ms'), ['OrbitNet'])
+  for (const pattern of ['9?drop', '9*drop', '9{0,2}drop', '(9|drop)', '9|drop']) {
+    assert.deepEqual(await tags('message~:' + pattern), ['SurfaceFlinger'], pattern)
+  }
   assert.deepEqual(await tags('-message~:e'), ['two words'])
   assert.deepEqual(await tags('message:"token refresh"'), ['Push'])
   assert.deepEqual(await tags("tag:'two words'"), ['two words'])

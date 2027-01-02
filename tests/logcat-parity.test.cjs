@@ -157,6 +157,8 @@ test('mutated commands get the same answers', {skip, timeout:100000}, async t =>
   const {pair} = setup(t)
   const pick = random(5)
   const s = await pair(feed(pick, 40))
+  await s.same(Buffer.from('{"count":2,"from":3,"op":"poll","count":8,"from":5,"op":"clear"}'))
+  await s.same(Buffer.from('{"ignored":"x,y","tail":true,"count":2,"op":"poll","wait":false}'))
   const commands = [{op:'poll', from:0, count:3, tail:false}, {op:'poll', seen:-5, tail:true, count:2, wait:false}, {op:'filter', query:'tag:"é" \\ 😀'},
     {op:'filter', query:''}, {op:'crash', row:0, back:true}, {op:'entry', row:4}, {op:'wake'}, {op:'open', query:'', paused:true}, {op:'none'}]
   const parts = ['"', '\\', '\\u0000', '\\u0041', '\\ud83d\\ude00', '\\ud83d', '\\udc00', '\\x', '{', '}', ',', ':', ' ', '-', '9', '0', 'true', 'false', '\x01', '\xff', '\xc3\xa9',
