@@ -6,6 +6,10 @@ on:
       - '.github/workflows/windows.yml'
       - 'electron/**'
       - 'packaging/windows/**'
+      - 'package*.json'
+      - 'native/**'
+      - 'template/**'
+      - 'web/**'
       - 'tests/electron*.cjs'
       - 'tests/router-fixture.cjs'
       - 'tests/windows.test.cjs'
@@ -40,5 +44,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Verify official compiler and probe migrated router and builder (experimental)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Verify Blood, native welcome, process controls, ConPTY and direct APK stages
         run: ./packaging/windows/probe.ps1
