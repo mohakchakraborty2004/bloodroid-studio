@@ -162,9 +162,12 @@ test('every built worker comes from the pinned compiler', options, t => {
   const [stamp, ...lines] = fs.readFileSync(record, 'utf8').trim().split('\n')
   assert.equal(stamp + '\n', run(script, ['stamp']).out)
   const sums = new Map(lines.map(line => line.split(' ')))
+  let bytes = 0
   for (const worker of fs.readFileSync(path.join(root, 'packaging/native.list'), 'utf8').trim().split('\n')) {
     if (process.platform === 'darwin' && ['image', 'provision', 'runner'].includes(worker)) continue
     const data = fs.readFileSync(path.join(root, 'build', worker))
+    bytes += data.length
     assert.equal(crypto.createHash('sha256').update(data).digest('hex'), sums.get(worker), `build/${worker} was not built by build.sh`)
   }
+  t.diagnostic(`Native workers on ${process.platform}-${process.arch} total ${bytes} bytes`)
 })
