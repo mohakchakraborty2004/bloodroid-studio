@@ -20,7 +20,10 @@ const real = {skip:process.env.BS_RELEASE_APK !== '1' && 'Set BS_RELEASE_APK=1 w
 function project(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-release-'))
   t.after(() => fs.rmSync(home, {recursive:true, force:true}))
-  const root = path.join(home, 'project')
+  // A project on a second volume exercises the cross-device publish path.
+  // Leave the cache and the signing home on the default temporary volume.
+  const root = fs.mkdtempSync(path.join(process.env.BS_RELEASE_TEST_ROOT || home, 'project-'))
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}))
   for (const [name, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true})
     fs.writeFileSync(path.join(root, name), text)
@@ -164,7 +167,8 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   // Nothing that is published names a folder of this computer.
   for (const file of [apk, aab]) {
     for (const name of run('unzip', '-Z1', file).split('\n').filter(Boolean)) {
-      assert.ok(!run('unzip', '-p', file, name).includes(home), `${path.basename(file)}: ${name}`)
+      const data = run('unzip', '-p', file, name)
+      assert.ok(!data.includes(home) && !data.includes(root), `${path.basename(file)}: ${name}`)
     }
   }
 
