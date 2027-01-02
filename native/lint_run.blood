@@ -248,7 +248,9 @@ pub fn check(req: str, all: std.json.Cursor, m: std.json.Cursor, dir: str, java:
     let cache = std.path.join(bs.sys.env("BS_DATA"), "lint-cache")
     let _ = bs.sys.mkdirs(cache)
     let args: Vec<str> = []
-    for a in [java.clone(), "-Xmx1024m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:MaxMetaspaceSize=384m",
+    // Lint gets a fresh JVM per run. Start small and compile hot methods sooner.
+    for a in [java.clone(), "-Xms32m", "-Xmx1024m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+        "-XX:CompileThresholdScaling=0.5", "-XX:MaxMetaspaceSize=384m",
         "-Djava.awt.headless=true", "-cp", jars, "com.android.tools.lint.Main", "--project", descriptor,
         "--xml", report.clone(), "--cache-dir", cache, "--client-id", "bloodroid", "--client-name", "Bloodroid Studio",
         "--client-version", wanted, "--offline", "--fullpath"] { args.push(a.clone()) }

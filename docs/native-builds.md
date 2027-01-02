@@ -110,6 +110,24 @@ Its cells show the median time and maximum peak over those four edits.
 Both versions rebuilt one node per edit. The PR took 96 ms longer at the
 median and used 26 MiB more at peak on this workload.
 
+Six more alternating pairs narrowed the difference to 3.5 ms faster and
+3 MiB more at peak. The Kotlin compiler accounted for most of the memory
+at every peak. When Linux CPU affinity confirms one or two available CPUs,
+the Kotlin JVM starts with a 32 MiB heap, uses serial garbage collection
+and compiles hot methods sooner. The maximum heap stays at 512 MiB.
+If affinity is unavailable, Kotlin keeps its usual JVM settings.
+`BS_FORGE_JOBS` and the two-job fallback affect scheduling only.
+
+After warming each build separately, six alternating pairs of app edits
+gave these results on two cores with 4 GiB. Every edit rebuilt one of
+six nodes and the benchmark verified each APK's reported SHA-256 digest.
+
+| App method edit | Main | Updated PR |
+| --- | ---: | ---: |
+| Median wall time | 3,864 ms | 3,802 ms |
+| Median Kotlin compile | 2,597 ms | 2,533 ms |
+| Maximum process-tree RSS | 302 MiB | 227 MiB |
+
 ## Checks
 
 ```sh

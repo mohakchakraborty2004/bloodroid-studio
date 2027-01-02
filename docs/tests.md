@@ -132,8 +132,19 @@ the runs, both had zero worker processes left.
 | Lint, 4 cores | 3,115 ms, 356.6 MiB | 3,141 ms, 356.1 MiB |
 | Lint, 2 cores and 4 GiB | 3,184 ms, 251.6 MiB | 3,242 ms, 251.5 MiB |
 
-Lint took 26 ms and 58 ms longer at the median. The observed ranges overlap
-in each profile. Three samples cannot establish a consistent speed change.
+In the first comparison lint took 26 ms and 58 ms longer at the median.
+Six more alternating pairs showed a smaller difference of 11 ms faster
+on four cores and 0.5 ms slower on two.
+
+The lint JVM now starts with a 32 MiB heap and compiles hot methods sooner.
+The heap can still grow to 1 GiB. Four alternating pairs after a warm-up
+on the same module gave these medians and maximum process-tree RSS values.
+Every run reported zero findings, matching Gradle.
+
+| Lint | Earlier workers | Updated worker |
+| --- | ---: | ---: |
+| 4 cores | 3,115 ms, 356.9 MiB | 2,941 ms, 252.4 MiB |
+| 2 cores and 4 GiB | 3,201.5 ms, 251.7 MiB | 3,103.5 ms, 249.9 MiB |
 
 ## Limits
 
