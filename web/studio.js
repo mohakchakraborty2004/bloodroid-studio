@@ -614,6 +614,7 @@ function ask(title, submit, fields, action, message) {
     const input = node(name==='language'?'select':'input')
     if (name==='language') input.append(new Option('Java · XML','java'),new Option('Kotlin · XML','kotlin'))
     Object.assign(input,{name,value,required:true,spellcheck:false})
+    if (name==='apiKey') Object.assign(input,{type:'password',autocomplete:'off'})
     row.append(input)
     if (name === 'root' && window.bloodroid) row.append(button('Browse',async e => {
       e.preventDefault()
@@ -781,6 +782,51 @@ async function virtual(action) {
   await api('virtual',{action})
   await refreshDevices()
 }
+// A phone at InstaBox under the user's own account. One request at a time.
+let cloudTask = '', cloudNote = ''
+async function cloud(action,fields={}) {
+  if (cloudTask) return
+  const serial = inventory.cloud?.serial
+  if (action!=='start' && serial && screenSession?.serial===serial) endScreen()
+  cloudTask = action
+  cloudNote = ''
+  if (tool==='Devices') showTool(tool)
+  let result
+  try {
+    result = await api('cloud',{action,...fields})
+    if (!result.ok) cloudNote = result.log
+  } catch (error) { cloudNote = error.message }
+  cloudTask = ''
+  await refreshDevices().catch(warn)
+  if (tool==='Devices') showTool(tool)
+  if (cloudNote) return status('Cloud phone '+action+' failed')
+  status({start:'Cloud phone ready',stop:'Cloud phone paused',remove:'Cloud phone removed'}[action])
+  if (action==='start' && inventory.devices.some(d=>d.serial===result.serial && d.state==='device')) {
+    $('device').value = result.serial
+    $('device').dispatchEvent(new Event('change'))
+  }
+}
+function setupCloud() {
+  ask('Start a cloud phone','Start cloud phone',[['apiKey','InstaBox API key','']],({apiKey})=>{ cloud('start',{apiKey:apiKey.trim()}) },
+    'Android 14 runs at InstaBox, a separate company, under your own account and plan. Studio sends it the apps you run. Builds stay on this computer. Create a key at dashboard.instabox.sh/api-keys. Studio saves it in a file that only your user account can read.')
+}
+function cloudControls(actions,output) {
+  const state = inventory.cloud?.state || 'none'
+  if (cloudTask) {
+    output.append(hint({start:'Starting Android 14 in the cloud… The first start can take a minute.',
+      stop:'Pausing the cloud phone…',remove:'Removing the cloud phone…'}[cloudTask]))
+    return
+  }
+  if (state==='ready') {
+    actions.append(button('Stop cloud phone',()=>cloud('stop'),'secondary'))
+    output.append(hint('Android 14 · InstaBox. Stopping pauses it and keeps your apps. Google Play and apps with only ARM native code do not work.'))
+  } else {
+    actions.append(button('Start cloud phone',()=>state==='none'?setupCloud():cloud('start'),'secondary'))
+    if (state==='stopped') actions.append(button('Remove cloud phone',()=>ask('Remove cloud phone?','Remove cloud phone',[],
+      ()=>{ cloud('remove',{confirm:true}) },'This deletes the phone and its apps at InstaBox, and the API key saved on this computer.'),'secondary'))
+  }
+  if (cloudNote) output.append(node('pre',cloudNote,'red'))
+}
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && tool==='Devices') refreshDevices()
 })
@@ -796,6 +842,8 @@ async function refreshDevices() {
   clearTimeout(bootTimer)
   const next = await api('devices')
   if (id!==deviceQuery) return
+  const rented = next.cloud?.serial && next.devices.find(d=>d.serial===next.cloud.serial)
+  if (rented) rented.model = 'Android 14 · Cloud'
   const selected = $('device').value
   const starting = inventory.virtual?.state==='starting'
   const state = next.virtual?.state
@@ -906,6 +954,7 @@ function showTool(name) {
       actions.append(button('Start virtual device',()=>virtual('start'),'secondary'))
       if (vm?.ok===false) output.append(node('pre',vm.log,'red'))
     }
+    cloudControls(actions,output)
     if ($('device').value) actions.append(button('View screen',viewScreen,'secondary'))
     const runningAvds = inventory.devices.filter(d=>d.avd && d.state==='device')
     for (const name of inventory.avds) {

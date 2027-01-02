@@ -1,0 +1,461 @@
+// An optional Android phone that runs at InstaBox under the user's own
+// account. The system's curl talks to the service and the system's ssh carries
+// ADB. Nothing here runs or connects until the user starts the phone.
+mod sys;
+mod json;
+mod device_text;
+
+bridge "C" CloudOS {
+    fn usleep(micros: i32) -> i32;
+    fn getentropy(buf: *mut u8, size: usize) -> i32;
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    fn bind(fd: i32, address: *const u8, size: u32) -> i32;
+    fn getsockname(fd: i32, address: *mut u8, size: *mut u32) -> i32;
+}
+
+fn root() -> &str { sys.join(sys.env("BS_DATA"),"cloud") }
+fn file(name: &str) -> &str { sys.join(root(),name) }
+fn pause(ms: i32) { CloudOS.usleep(ms * 1000); }
+
+struct Reply {
+    status: i32,
+    body: &str,
+    error: &str,
+}
+
+fn plain(s: &str, more: &str, max: usize) -> bool {
+    let b = s.as_bytes();
+    let extra = more.as_bytes();
+    if b.len() == 0 || b.len() > max || b[0] == 45 { return false; }
+    for i in 0..b.len() {
+        let c = b[i];
+        let mut ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        for j in 0..extra.len() { if c == extra[j] { ok = true; } }
+        if !ok { return false; }
+    }
+    true
+}
+
+fn valid_key(s: &str) -> bool { str_len(s) >= 16 && plain(s,"_-.",256) }
+
+fn saved_key() -> &str {
+    let path = file("instabox.key");
+    if sys.is_link(path) { return ""; }
+    let key = sys.read(path,257);
+    if valid_key(key) { key } else { "" }
+}
+
+fn random() -> &str {
+    let mut bytes = [0u8; 16];
+    if CloudOS.getentropy(&mut bytes as *mut u8,16) != 0 { return ""; }
+    let hex = "0123456789abcdef".as_bytes();
+    let mut out = String.new();
+    for i in 0..16 {
+        let n = bytes[i] as usize;
+        out.push(hex[n / 16] as char);
+        out.push(hex[n % 16] as char);
+    }
+    out.as_str()
+}
+
+fn setting(name: &str, value: &str) -> &str { json.cat(name," = ",str_concat(json.quote(value),"\n")) }
+
+// What the service says is shown as one short line.
+fn brief(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut out = String.new();
+    let mut i: usize = 0;
+    while i < b.len() && i < 300 {
+        if b[i] >= 32 && b[i] < 127 { out.push(b[i] as char); } else { out.push(' '); }
+        i += 1;
+    }
+    out.as_str()
+}
+
+fn explain(status: i32, body: &str) -> &str {
+    let detail = json.field(body,"error");
+    let code = json.get(detail,"code");
+    if status == 401 { return "InstaBox did not accept the API key. Remove the cloud phone and enter a new key."; }
+    if code == "card_required" || code == "payment_method_required" {
+        return "InstaBox needs a card on your account first. Add it at dashboard.instabox.sh/billing.";
+    }
+    if code == "quota_exceeded" {
+        return "Your InstaBox plan has no room for another machine. Delete or stop one at dashboard.instabox.sh.";
+    }
+    let message = brief(json.get(detail,"message"));
+    if message.is_empty() { return str_concat("InstaBox answered with status ",int_to_string(status)); }
+    str_concat("InstaBox: ",message)
+}
+
+// The key and the body go through standard input. Arguments are visible to
+// every user of this computer.
+fn api(key: &str, method: &str, path: &str, body: &str, confirm: &str, seconds: i32) -> Reply {
+    let mut config = String.new();
+    config.push_str(setting("url",str_concat("https://api.instabox.sh/v1/",path)));
+    config.push_str(setting("request",method));
+    config.push_str(setting("header",str_concat("X-API-Key: ",key)));
+    if method != "GET" { config.push_str(setting("header",str_concat("Idempotency-Key: ",random()))); }
+    if !confirm.is_empty() { config.push_str(setting("header",str_concat("X-Confirm-Delete: ",confirm))); }
+    if !body.is_empty() {
+        config.push_str(setting("header","Content-Type: application/json"));
+        config.push_str(setting("data-raw",body));
+    }
+    config.push_str("write-out = \"\\n%{http_code}\"\n");
+    let mut args: Vec<&str> = Vec.new();
+    args.push(sys.which("curl"));
+    args.push("-q"); // Ignore ~/.curlrc.
+    args.push("--silent"); args.push("--show-error");
+    args.push("--proto"); args.push("=https");
+    args.push("--connect-timeout"); args.push("15");
+    args.push("--max-time"); args.push(int_to_string(seconds));
+    args.push("--config"); args.push("-");
+    let r = sys.run(&args,"",config.as_str(),(seconds + 2) * 1000,4194304);
+    if r.code != 0 || r.timed_out || r.truncated {
+        return Reply { status: 0, body: "", error: "Cannot reach InstaBox. Check your internet connection." };
+    }
+    let size = str_len(r.out) as usize;
+    if size < 4 { return Reply { status: 0, body: "", error: "Unexpected answer from InstaBox" }; }
+    let text = sys.slice(r.out,0,size - 4);
+    let b = r.out.as_bytes();
+    let mut status: i32 = 0;
+    for i in (size - 3)..size {
+        if b[i] < 48 || b[i] > 57 { return Reply { status: 0, body: "", error: "Unexpected answer from InstaBox" }; }
+        status = status * 10 + b[i] as i32 - 48;
+    }
+    if status < 200 || status > 299 {
+        let known = if json.valid(text) { text } else { "{}" };
+        return Reply { status: status, body: "", error: explain(status,known) };
+    }
+    if !text.is_empty() && !json.valid(text) { return Reply { status: 0, body: "", error: "Unexpected answer from InstaBox" }; }
+    Reply { status: status, body: text, error: "" }
+}
+
+fn valid_id(s: &str) -> bool { s.starts_with("m_") && plain(s,"_",64) }
+
+// The machine this computer made, and the session and address in use.
+fn record() -> &str {
+    let text = sys.read(file("phone.json"),4096);
+    if json.valid(text) { text } else { "{}" }
+}
+fn remember(id: &str, serial: &str) -> bool {
+    let first = json.cat("{\"id\":",json.quote(id),",\"serial\":");
+    let second = json.cat(json.quote(serial),",\"session\":",json.quote(sys.env("BS_SESSION")));
+    sys.atomic(file("phone.json"),json.cat(first,second,"}"))
+}
+
+fn option(args: &mut Vec<&str>, text: &str) { args.push("-o"); args.push(text); }
+
+// The connection answers on its own socket, so it is never looked up by a
+// process number that another program may have taken over. ssh runs inside the
+// cloud folder: a socket's full path is too long in some home folders.
+fn control(command: &str) -> bool {
+    if !sys.is_socket(file("ssh")) { return false; }
+    let mut args: Vec<&str> = Vec.new();
+    args.push(sys.which("ssh"));
+    args.push("-F"); args.push("/dev/null");
+    args.push("-S"); args.push("./ssh");
+    args.push("-O"); args.push(command);
+    args.push("phone");
+    let r = sys.run(&args,root(),"",5000,4096);
+    r.code == 0
+}
+
+fn forget_keys() {
+    sys.remove(file("id")); sys.remove(file("id.pub")); sys.remove(file("id-cert.pub")); sys.remove(file("known"));
+}
+
+fn adb(serial: &str, words: &Vec<&str>, timeout: i32) -> &str {
+    let mut args: Vec<&str> = Vec.new();
+    args.push(sys.env("BS_ADB"));
+    if !serial.is_empty() { args.push("-s"); args.push(serial); }
+    for i in 0..words.len() { args.push(words[i]); }
+    let r = sys.run(&args,"","",timeout,8192);
+    if r.code != 0 { return ""; }
+    device_text.trim(r.out)
+}
+fn attach(action: &str, serial: &str) -> &str {
+    let mut words: Vec<&str> = Vec.new();
+    words.push(action); words.push(serial);
+    adb("",&words,10000)
+}
+
+fn disconnect(serial: &str) {
+    if serial.starts_with("127.0.0.1:") && sys.env("BS_ADB").starts_with("/") { attach("disconnect",serial); }
+    control("exit");
+    sys.remove(file("ssh"));
+    forget_keys();
+}
+
+fn failed(message: &str) -> &str { json.cat("{\"ok\":false,\"log\":",json.quote(message),"}") }
+
+// A port nobody uses right now. 0 when there is none.
+fn free_port() -> i32 {
+    let fd = CloudOS.socket(2,1,0);
+    if fd < 0 { return 0; }
+    let mut a = [0u8; 16];
+    if sys.mac() { a[0] = 16; a[1] = 2; } else { a[0] = 2; }
+    a[4] = 127; a[7] = 1;
+    let mut size: u32 = 16;
+    let mut port = 0;
+    if CloudOS.bind(fd,&a as *const u8,16) == 0 && CloudOS.getsockname(fd,&mut a as *mut u8,&mut size as *mut u32) == 0 {
+        port = a[2] as i32 * 256 + a[3] as i32;
+    }
+    sys.close(fd);
+    port
+}
+
+fn tunnel(key: &str, id: &str, port: i32) -> &str {
+    forget_keys();
+    let mut make: Vec<&str> = Vec.new();
+    make.push(sys.which("ssh-keygen")); make.push("-q");
+    make.push("-t"); make.push("ed25519");
+    make.push("-N"); make.push("");
+    make.push("-C"); make.push("studio");
+    make.push("-f"); make.push(file("id"));
+    let made = sys.run(&make,"","",10000,4096);
+    let public = device_text.trim(sys.read(file("id.pub"),1024));
+    if made.code != 0 || !public.starts_with("ssh-ed25519 ") { return "Cannot create a key for the connection"; }
+    let body = json.cat("{\"publicKey\":",json.quote(public),",\"ttlSeconds\":600}");
+    let r = api(key,"POST",json.cat("machines/",id,"/connections"),body,"",30);
+    if !r.error.is_empty() { return r.error; }
+    let c = r.body;
+    let host = json.get(c,"host");
+    let gate = json.field(c,"port");
+    let user = json.get(c,"username");
+    let certificate = device_text.trim(json.get(c,"certificate"));
+    let trust = device_text.trim(json.get(json.field(c,"hostTrust"),"publicKey"));
+    if !plain(host,".-",253) || !device_text.number(gate,65535,false) || !plain(user,"_.-",128) ||
+       !plain(certificate," @+/=.-_:",16384) || !plain(trust," @+/=.-_:",8192) {
+        return "Unexpected connection details from InstaBox";
+    }
+    let place = json.cat(json.cat("@cert-authority [",host,"]:"),gate,json.cat(" ",trust,"\n"));
+    if !sys.atomic(file("id-cert.pub"),str_concat(certificate,"\n")) || !sys.atomic(file("known"),place) {
+        return "Cannot prepare the connection";
+    }
+    let mut args: Vec<&str> = Vec.new();
+    args.push(sys.which("ssh"));
+    args.push("-F"); args.push("/dev/null"); // Ignore the user's own settings.
+    args.push("-N"); args.push("-M");
+    args.push("-S"); args.push("./ssh");
+    args.push("-i"); args.push("./id");
+    option(&mut args,"CertificateFile=./id-cert.pub");
+    option(&mut args,"UserKnownHostsFile=./known");
+    option(&mut args,"GlobalKnownHostsFile=/dev/null");
+    option(&mut args,"StrictHostKeyChecking=yes");
+    option(&mut args,"IdentitiesOnly=yes");
+    option(&mut args,"IdentityAgent=none");
+    option(&mut args,"BatchMode=yes");
+    option(&mut args,"ExitOnForwardFailure=yes");
+    option(&mut args,"ConnectTimeout=20");
+    args.push("-L"); args.push(json.cat("127.0.0.1:",int_to_string(port),":127.0.0.1:5555"));
+    args.push("-p"); args.push(gate);
+    args.push(json.cat(user,"@",host));
+    let pid = sys.start(&args,root(),file("ssh.log"));
+    let deadline = sys.now_ms() + 25000;
+    // The forward is listening before this socket appears.
+    while !sys.is_socket(file("ssh")) {
+        if !sys.alive(pid) || sys.now_ms() > deadline {
+            sys.stop(pid);
+            forget_keys();
+            return str_concat("Cannot connect to the cloud phone. ",brief(sys.tail(file("ssh.log"),300)));
+        }
+        pause(100);
+    }
+    // ssh has read them. They cannot open another connection.
+    forget_keys();
+    ""
+}
+
+fn machine_state(key: &str, id: &str) -> Reply {
+    let r = api(key,"GET",str_concat("machines/",id),"","",20);
+    if !r.error.is_empty() { return r; }
+    Reply { status: r.status, body: json.get(r.body,"state"), error: "" }
+}
+
+// Our phone if it exists: the recorded one, or one whose creation was cut off.
+struct Found { id: &str, error: &str }
+fn find(key: &str) -> Found {
+    let known = json.get(record(),"id");
+    if valid_id(known) {
+        let r = machine_state(key,known);
+        if r.error.is_empty() && r.body != "deleted" && r.body != "deleting" { return Found { id: known, error: "" }; }
+        if !r.error.is_empty() && r.status != 404 { return Found { id: "", error: r.error }; }
+    }
+    let r = api(key,"GET","machines","","",20);
+    if !r.error.is_empty() { return Found { id: "", error: r.error }; }
+    let list = json.field(r.body,"machines");
+    let mut i: usize = 0;
+    loop {
+        let m = json.at(list,i);
+        if m.is_empty() { break; }
+        let state = json.get(m,"state");
+        let id = json.get(m,"id");
+        if json.get(m,"name") == "bloodroid-phone" && valid_id(id) && state != "deleted" && state != "deleting" {
+            return Found { id: id, error: "" };
+        }
+        i += 1;
+    }
+    Found { id: "", error: "" }
+}
+
+fn create(key: &str) -> Found {
+    let r = api(key,"POST","machines","{\"name\":\"bloodroid-phone\",\"templateId\":\"android\"}","",40);
+    if !r.error.is_empty() { return Found { id: "", error: r.error }; }
+    // The answer is the operation that makes the machine.
+    let id = json.get(r.body,"machineId");
+    if !valid_id(id) { return Found { id: "", error: "Unexpected answer from InstaBox" }; }
+    Found { id: id, error: "" }
+}
+
+fn wake(key: &str, id: &str, deadline: i64) -> &str {
+    let mut asked = false;
+    while sys.now_ms() < deadline {
+        let r = machine_state(key,id);
+        if !r.error.is_empty() { return r.error; }
+        if r.body == "running" { return ""; }
+        if !asked && (r.body == "suspended" || r.body == "stopped") {
+            let verb = if r.body == "suspended" { "/resume" } else { "/start" };
+            let sent = api(key,"POST",json.cat("machines/",id,verb),"{}","",30);
+            if !sent.error.is_empty() { return sent.error; }
+            asked = true;
+        }
+        pause(1000);
+    }
+    "The cloud phone is still starting. Try again in a moment."
+}
+
+fn boot(serial: &str, deadline: i64) -> bool {
+    let mut words: Vec<&str> = Vec.new();
+    words.push("shell"); words.push("getprop sys.boot_completed");
+    while sys.now_ms() < deadline {
+        let said = attach("connect",serial);
+        if said == str_concat("connected to ",serial) || said == str_concat("already connected to ",serial) {
+            if adb(serial,&words,6000) == "1" { return true; }
+            // The forward accepts before Android listens, and ADB then keeps
+            // a dead connection.
+            attach("disconnect",serial);
+        }
+        pause(1000);
+    }
+    false
+}
+
+fn start(req: &str) -> &str {
+    if !sys.env("BS_ADB").starts_with("/") { return json.error("Install Platform Tools in Studio setup first"); }
+    if sys.which("curl").is_empty() || sys.which("ssh").is_empty() || sys.which("ssh-keygen").is_empty() {
+        return json.error("A cloud phone needs curl and OpenSSH. Install them and try again.");
+    }
+    let given = json.get(req,"apiKey");
+    let fresh = !json.field(req,"apiKey").is_empty();
+    if fresh && !valid_key(given) { return json.error("Paste the whole InstaBox API key"); }
+    let key = if fresh { given } else { saved_key() };
+    if key.is_empty() { return json.error("Enter your InstaBox API key"); }
+    let deadline = sys.now_ms() + 85000;
+    disconnect(json.get(record(),"serial"));
+    let mut phone = find(key);
+    if !phone.error.is_empty() { return failed(phone.error); }
+    // Keep only a key that the service has accepted.
+    if fresh && !sys.atomic(file("instabox.key"),key) { return failed("Cannot save the API key"); }
+    if phone.id.is_empty() {
+        phone = create(key);
+        if !phone.error.is_empty() { return failed(phone.error); }
+    }
+    if !remember(phone.id,"") { return failed("Cannot save the cloud phone"); }
+    let problem = wake(key,phone.id,deadline);
+    if !problem.is_empty() { return failed(problem); }
+    let port = free_port();
+    if port == 0 { return failed("No free local port for the cloud phone"); }
+    let broken = tunnel(key,phone.id,port);
+    if !broken.is_empty() { return failed(broken); }
+    let serial = str_concat("127.0.0.1:",int_to_string(port));
+    if !remember(phone.id,serial) || !boot(serial,deadline) {
+        disconnect(serial);
+        return failed("Android is still starting in the cloud. Try again in a moment.");
+    }
+    json.cat("{\"ok\":true,\"serial\":",json.quote(serial),"}")
+}
+
+fn halt(key: &str, id: &str, seconds: i32) -> &str {
+    let r = api(key,"POST",json.cat("machines/",id,"/suspend"),"{}","",seconds);
+    if r.error.is_empty() || r.status == 404 { return ""; }
+    let now = machine_state(key,id);
+    if now.body == "suspended" || now.body == "suspending" || now.body == "stopped" { return ""; }
+    str_concat("Disconnected, but the phone may still be running at InstaBox. ",r.error)
+}
+
+fn stop(seconds: i32) -> &str {
+    let saved = record();
+    let id = json.get(saved,"id");
+    disconnect(json.get(saved,"serial"));
+    if !valid_id(id) { return "{\"ok\":true}"; }
+    remember(id,"");
+    let problem = halt(saved_key(),id,seconds);
+    if problem.is_empty() { "{\"ok\":true}" } else { failed(problem) }
+}
+
+// Deletes the phone at InstaBox, then everything kept here. A phone that
+// could not be deleted stays listed, so it is never left behind unnoticed.
+fn discard() -> &str {
+    let key = saved_key();
+    disconnect(json.get(record(),"serial"));
+    let id = json.get(record(),"id");
+    if valid_id(id) && !key.is_empty() {
+        let r = api(key,"DELETE",str_concat("machines/",id),"",id,40);
+        // Without a working key only the dashboard can delete it.
+        if r.status == 401 {
+            sys.remove(file("instabox.key")); sys.remove(file("phone.json"));
+            return failed("The API key no longer works, so Studio removed it from this computer. Delete bloodroid-phone at dashboard.instabox.sh if it is still there.");
+        }
+        if !r.error.is_empty() && r.status != 404 { return failed(r.error); }
+    }
+    sys.remove(file("instabox.key"));
+    sys.remove(file("phone.json"));
+    sys.remove(file("ssh.log"));
+    "{\"ok\":true}"
+}
+
+// Reads files and asks the local ssh. Never contacts the service.
+fn status() -> &str {
+    if saved_key().is_empty() { return "{\"state\":\"none\",\"serial\":\"\"}"; }
+    let serial = json.get(record(),"serial");
+    if !serial.is_empty() && control("check") {
+        return json.cat("{\"state\":\"ready\",\"serial\":",json.quote(serial),"}");
+    }
+    "{\"state\":\"stopped\",\"serial\":\"\"}"
+}
+
+fn handle(op: &str, req: &str) -> &str {
+    let data = sys.env("BS_DATA");
+    if !data.starts_with("/") || sys.is_link(root()) { return json.error("Studio session is not configured"); }
+    if op == "status" { return status(); }
+    if op != "close" && op != "cloud" { return json.error("Unknown cloud operation"); }
+    if !sys.mkdirs(root()) { return json.error("Cannot create the cloud phone folder"); }
+    if sys.lock(file("lock"),true,false) < 0 { return json.error("Another cloud phone request is running"); }
+    if op == "close" {
+        // Another Studio may be using the phone.
+        if json.get(record(),"session") != sys.env("BS_SESSION") { return "{\"ok\":true}"; }
+        return stop(8);
+    }
+    if str_len(req) > 1024 || !json.request(req) { return json.error("Invalid cloud phone request"); }
+    let names = json.keys(req);
+    for i in 0..names.len() {
+        if names[i] != "action" && names[i] != "apiKey" && names[i] != "confirm" && names[i] != "key" {
+            return json.error("Unexpected cloud phone field");
+        }
+    }
+    let action = json.get(req,"action");
+    if action == "start" { return start(req); }
+    if !json.field(req,"apiKey").is_empty() { return json.error("Only starting accepts an API key"); }
+    if action == "stop" { return stop(30); }
+    if action == "remove" {
+        if !json.boolval(req,"confirm") { return json.error("Explicit confirmation required"); }
+        return discard();
+    }
+    json.error("Unknown cloud phone action")
+}
+
+fn main() -> i32 {
+    let op = if args_count() >= 2 { args_get(1) } else { "" };
+    let req = if op == "cloud" { json.read() } else { "{}" };
+    if sys.write_fd(1,handle(op,req)) { 0 } else { 1 }
+}

@@ -25,7 +25,7 @@ function hostPath(inherited, platform = process.platform) {
 const operations = new Set([
   'info', 'open', 'create', 'refresh', 'list', 'read', 'save', 'analyze', 'index', 'search',
   'tools', 'install', 'license', 'progress', 'cancel', 'virtual', 'execute', 'screen',
-  'devices', 'debug', 'code', 'vcs', 'diagnostics', 'cancelDiagnostics', 'profileSample', 'wireless',
+  'devices', 'cloud', 'debug', 'code', 'vcs', 'diagnostics', 'cancelDiagnostics', 'profileSample', 'wireless',
   'model', 'importModel', 'logcatFilters'
 ])
 const long = new Set(['execute', 'importModel'])

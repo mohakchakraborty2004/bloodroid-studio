@@ -27,6 +27,8 @@ fn key() -> &str {
 
 fn state(file: &str) -> &str { sys.join(sys.env("BS_SESSION"), file) }
 
+fn cloud_file(name: &str) -> bool { sys.exists(sys.join(sys.join(sys.env("BS_DATA"), "cloud"), name)) }
+
 fn failed(response: &str) -> bool { str_len(json.field(response, "error")) > 0 }
 
 fn call(name: &str, operation: &str, req: &str) -> &str {
@@ -151,6 +153,12 @@ fn inventory() -> &str {
     let mut out = String.new();
     out.push_str(json.cat("{\"devices\":", devices, ",\"virtual\":"));
     out.push_str(guest);
+    // Without a saved key there is no cloud phone to ask about.
+    if cloud_file("instabox.key") {
+        let cloud = call("cloud", "status", "{}");
+        if failed(cloud) { return cloud; }
+        out.push_str(str_concat(",\"cloud\":", cloud));
+    }
     let names = json.keys(list);
     let mut i: usize = 0;
     while i < names.len() {
@@ -372,6 +380,8 @@ fn route(op: &str, req: &str) -> &str {
         close_debugger();
         call("tools", "close", "{}");
         call("guest", "close", "{}");
+        // A connection is open. Pause the phone rather than let it run unseen.
+        if cloud_file("ssh") { call("cloud", "close", "{}"); }
         return "{\"ok\":true}";
     }
     if str_eq(op, "tools") || str_eq(op, "license") || str_eq(op, "install") ||
@@ -381,10 +391,11 @@ fn route(op: &str, req: &str) -> &str {
         }
         return call("tools", op, req);
     }
-    if str_eq(op, "devices") || str_eq(op, "virtual") {
+    if str_eq(op, "devices") || str_eq(op, "virtual") || str_eq(op, "cloud") {
         let env = configure();
         if failed(env) { return env; }
         if str_eq(op, "devices") { return inventory(); }
+        if str_eq(op, "cloud") { return call("cloud", "cloud", req); }
         return call("guest", "virtual", req);
     }
     scoped(op, req)

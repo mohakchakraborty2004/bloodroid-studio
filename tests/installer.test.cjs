@@ -13,7 +13,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
   const payload = path.join(app, 'resources/app')
   const files = [
     'build/diagnostics', 'build/profiler', 'build/terminal', 'build/vcs',
-    'build/analysis', 'build/device', 'build/model', 'template/model.init.gradle', 'build/logcat', 'build/debugger',
+    'build/analysis', 'build/device', 'build/model', 'template/model.init.gradle', 'build/logcat', 'build/cloud', 'build/debugger',
     'build/guest', 'build/tools', 'build/workspace', 'build/builder', 'build/deps', 'build/router',
     'build/runner', 'build/provision', 'build/image',
     'web/index.html', 'web/studio.css', 'web/studio.js', 'web/setup.js', 'web/editor.js',
@@ -60,7 +60,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
   const mac = path.join(root, 'mac')
   require('../electron/package-app.cjs').stageApp(root, mac, path.join(root, 'build'), 'darwin')
   assert.deepEqual(fs.readdirSync(path.join(mac, 'build')).sort(),
-    ['analysis','builder','debugger','deps','device','diagnostics','guest','logcat','model','profiler','router','terminal','tools','vcs','workspace'])
+    ['analysis','builder','cloud','debugger','deps','device','diagnostics','guest','logcat','model','profiler','router','terminal','tools','vcs','workspace'])
   const entry = fs.readFileSync(path.join(target, 'usr/share/applications/bloodroid-studio.desktop'), 'utf8')
   const executable = fs.readlinkSync(path.join(target, 'usr/bin/bloodroid-studio'))
   assert.ok(entry.includes('Exec=' + executable + '\n'))

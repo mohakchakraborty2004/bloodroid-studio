@@ -16,6 +16,7 @@ Build the Blood workers from the repository root first. Run `npm test` for the N
 | Dependency graphs: versions, platforms, exclusions, module metadata, catalogs, Android libraries, pre-dexing | `deps-graph.test.cjs`, `../native/deps_tests.blood` |
 | Module builds: fallback reasons, parallel nodes, ABI-based skipping, per-module DEX, memory bound | `forge-graph.test.cjs` |
 | Device selection, screen input, PID filtering, AVDs and cleanup | `native-device.test.cjs`, `native-deploy.test.cjs` |
+| Cloud phone: account requests, private key handling, SSH connection, pause, removal and the Devices controls | `cloud.test.cjs`, `cloud-ui.test.cjs` |
 | Debugger: JDWP client on a live JVM, breakpoints, conditions, exceptions, stepping, variables, evaluation | `native-debugger.test.cjs` (set `BS_TEST_ANDROID_JAR` and `BS_TEST_R8` to include compiled expressions) |
 | Debug panel: gutter breakpoints, waiting instead of polling, lazy trees | `p3-debug.test.cjs` |
 | Deployment records across restarts, device verification, single regular install, failed installs and launches | `p23-deploy.test.cjs` |

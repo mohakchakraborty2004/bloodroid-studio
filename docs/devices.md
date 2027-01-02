@@ -4,7 +4,7 @@ The Ubuntu package supplies ADB and QEMU. Use **Devices → Start virtual device
 
 Choose **View screen** from Devices or Build for the selected target. Studio displays [live H.264 video](mirror-ui.md) when supported and falls back to periodic screenshots. Click the image to tap or drag to swipe. Back, Home and Wake send Android key events. Close the panel to end capture. No screenshots are written to disk by this feature. Use **Stop virtual device** to discard guest changes. Use disposable data on a trusted computer because other local processes can reach the loopback device port.
 
-See [Test an app on Android](device-workflow.md) for wireless pairing, personal AVDs, Apply and the app profiler.
+See [Test an app on Android](device-workflow.md) for wireless pairing, personal AVDs, Apply and the app profiler. An optional [cloud phone](cloud-phone.md) runs Android 14 under your own InstaBox account.
 
 ## Connect a phone over USB
 
@@ -58,7 +58,7 @@ For live video the router hands off to `build/device mirror SERIAL`, which emits
 
 | Operation | Request and response |
 |---|---|
-| `devices` | Returns `devices` with serial, state and model, plus `avds`, `adbPath`, optional `adbError`, and `errors`. The router adds guest state. |
+| `devices` | Returns `devices` with serial, state and model, plus `avds`, `adbPath`, optional `adbError`, and `errors`. The router adds guest state, and `cloud` when a [cloud phone](cloud-phone.md) is set up. |
 | `execute` | Takes `action` and `serial` for run, apply, stop, logcat, debug and attach. The worker reads APK metadata from the router's `artifact.json`. Emulator startup takes `action` equal to `emulator` and an `avd` name. Results include `ok` and `log`. |
 | `screen` | Takes a serial and `capture`, `tap` with integer x and y, `swipe` with endpoints and duration, `key` with an allowed `keyCode`, `back`, `home` or `wakeup` as the action. Capture returns a base64 PNG in `image`. |
 | `wireless` | Requires explicit trust. `pair`, `connect` and `disconnect` take one private IPv4 endpoint, and `pair` also takes a six-digit code. `qr` takes a one-time `service` name and `secret` and returns the QR code as `rows` of 0 and 1. `scan` takes the same two values, pairs only with a phone advertising that name, and returns its `serial` or the reason `waiting`. |
