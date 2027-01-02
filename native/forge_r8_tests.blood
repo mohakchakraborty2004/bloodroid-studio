@@ -40,6 +40,8 @@ test "automatic heap retries stop within the Studio budget" {
 test "the JVM of a release tool stays small beside its heap" {
     let a = java(1200, "/r8.jar", "ForgeShrink")
     assert a[3] == "-Xmx1200m" && a[6] == "-XX:MaxNewSize=96m" && a[12] == "/r8.jar" && a[13] == "ForgeShrink" && a.len() == 14
+    assert java(1088, "x", "y")[6] == "-XX:MaxNewSize=96m"
+    assert java(AUTO_LIMIT, "x", "y")[6] == "-XX:MaxNewSize=32m"
     assert java(512, "x", "y")[6] == "-XX:MaxNewSize=85m"
 }
 
