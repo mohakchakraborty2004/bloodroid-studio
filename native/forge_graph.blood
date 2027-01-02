@@ -1726,15 +1726,6 @@ fn app_output(g: Graph) -> str {
     bs.sys.join(dir, "build/outputs/apk/debug/${bs.sys.slice(dir, bs.sys.parent(dir).len() + 1, dir.len())}-debug.apk")
 }
 
-fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
-    let at = output.clone()
-    while at.len() > root.len() {
-        if bs.sys.is_link(at) { return true }
-        at = bs.sys.parent(at).to_owned()
-    }
-    false
-}
-
 fn state_dir(root: str) -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
     if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
