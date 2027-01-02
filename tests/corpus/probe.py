@@ -68,7 +68,9 @@ def failure(log):
     reason = lines.removeprefix('Custom Android build requires Gradle. ')
     if re.search(r'offline|not cached|not in the cache', lines, re.I):
         return 'offline', reason[:260]
-    if 'needs Gradle' in lines or 'requires Gradle' in lines or 'need Gradle' in lines:
+    if 'needs a newer JDK' in lines:
+        return 'toolchain', reason[:260]
+    if lines.startswith('Cannot build ') or re.search(r'(needs?|requires) Gradle', lines):
         return 'unsupported', reason[:260]
     return 'failed', reason[-260:] or 'No diagnostic'
 

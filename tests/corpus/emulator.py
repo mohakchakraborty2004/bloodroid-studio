@@ -25,21 +25,25 @@ def smoke(adb, out, row, fingerprint):
     if 'Success' not in install:
         return dict(evidence, runtimeReason=install[-200:])
     try:
-        activity = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief',
-                       '-c', 'android.intent.category.LAUNCHER', package).splitlines()[-1]
+        resolved = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief',
+                       '-c', 'android.intent.category.LAUNCHER', package).splitlines()
+        activity = resolved[-1] if resolved else ''
         if not re.fullmatch(re.escape(package) + r'/[A-Za-z_.0-9]+', activity):
             return dict(evidence, runtimeReason='No launcher activity')
         adb('logcat', '-c')
         start = adb('shell', 'am', 'start', '-W', '-n', activity)
         time.sleep(6)
         pid = adb('shell', 'pidof', package)
-        resumed = any('ResumedActivity' in line and package + '/' in line
-                      for line in adb('shell', 'dumpsys', 'activity', 'activities').splitlines())
+        activities = adb('shell', 'dumpsys', 'activity', 'activities')
+        focused = re.search(r'ResumedActivity[=:].*? u[0-9]+ ([A-Za-z0-9_.]+)/', activities)
+        foreground = focused.group(1) if focused else ''
+        resumed = foreground == package
         crash = adb('logcat', '-b', 'crash', '-d')
         evidence.update(activity=activity, pid=pid, resumed=resumed, start=start,
                         crash=package in crash)
-        if 'Status: ok' not in start or not pid or not resumed or package in crash:
-            return dict(evidence, runtimeReason='Launch, process, foreground or crash check failed')
+        problem = assess(evidence, foreground)
+        if problem:
+            return problem
         png = adb('exec-out', 'screencap', '-p', binary=True)
         if not png.startswith(b'\x89PNG\r\n\x1a\n') or len(png) > 8 << 20:
             raise RuntimeError('invalid screenshot')
@@ -48,6 +52,30 @@ def smoke(adb, out, row, fingerprint):
         return dict(evidence, runtime='launched', screenshotSha256=digest(shot))
     finally:
         adb('uninstall', package)
+
+
+def assess(evidence, foreground):
+    if evidence['crash']:
+        return dict(evidence, runtimeReason='Package appeared in crash log')
+    if 'Status: ok' not in evidence['start'] or 'LaunchState: COLD' not in evidence['start']:
+        return dict(evidence, runtimeReason='am start did not confirm a cold launch')
+    if not evidence['resumed']:
+        state = 'handoff' if foreground and f'Activity: {foreground}/' in evidence['start'] else 'inconclusive'
+        return dict(evidence, runtime=state,
+                    runtimeReason='Foreground package was ' + (foreground or 'unknown'))
+    if not re.fullmatch(r'[0-9]+(?: [0-9]+)*', evidence['pid']):
+        return dict(evidence, runtime='inconclusive',
+                    runtimeReason='Activity resumed but pidof could not confirm a process named after the package')
+    return None
+
+
+def check_launch(adb, out, row, fingerprint):
+    try:
+        return smoke(adb, out, row, fingerprint)
+    except subprocess.TimeoutExpired as error:
+        action = ' '.join(map(str, error.cmd[3:6]))
+        return dict(runtime='timeout', fingerprint=fingerprint,
+                    runtimeReason=f'ADB timeout after {error.timeout}s during {action}')
 
 
 def launch(out, sdk, home, rows):
@@ -97,7 +125,7 @@ tag.id=default
             adb('shell', 'input', 'keyevent', '82')
             time.sleep(4)
             for row in rows:
-                evidence = smoke(adb, out, row, fingerprint)
+                evidence = check_launch(adb, out, row, fingerprint)
                 row.update(evidence)
                 write(out / (row['id'] + '.json'), row)
                 print(row['id'], evidence, flush=True)

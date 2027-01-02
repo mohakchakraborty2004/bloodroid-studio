@@ -51,3 +51,7 @@ BS_APK=1 node --test tests/acceptance.cjs
 ```
 
 For a development run, omit `BLOODROID_APP`. Use `BLOODROID_ELECTRON` for an external Electron executable and `BS_APP` to target a separate built checkout. Omit `BS_APK` to stop after checking the cancelled trust prompt. On headless Linux, prepend `xvfb-run -a` to the Node command. The test uses a local ADB fixture, requires no connected phone and never accepts SDK agreements. It exercises the actual preload, IPC, Blood workers, file system and rendered UI. Host-specific installer behavior, real USB access and booting a virtual device need separate platform checks.
+
+## Open-source Android compatibility
+
+The [200-app tracker](corpus/TRACKER.md) separates native imports, offline debug builds and emulator launches. Run `node --test tests/corpus.test.cjs` to check the committed data offline. The [corpus guide](corpus/README.md) covers the pinned source archives, isolated measurements and runtime checks.

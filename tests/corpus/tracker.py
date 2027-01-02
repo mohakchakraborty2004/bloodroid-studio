@@ -23,8 +23,8 @@ def validate(report, evidence):
                 or row['imported'] not in ('native', 'partial', 'unread', 'unresolved')
                 or (row['imported'] == 'native' and not row['module'])
                 or (row['imported'] != 'native' and not row['importReason'])
-                or row['build'] not in ('unsupported', 'offline', 'failed', 'excluded', 'unverified', 'signed')
-                or row['runtime'] not in ('untested', 'launched', 'failed')):
+                or row['build'] not in ('unsupported', 'offline', 'toolchain', 'failed', 'excluded', 'unverified', 'signed')
+                or row['runtime'] not in ('untested', 'launched', 'handoff', 'timeout', 'inconclusive', 'failed')):
             raise ValueError('invalid result for ' + app['id'])
         if row['build'] == 'signed':
             if (not re.fullmatch('[a-f0-9]{64}', row['apkSha256'])
@@ -35,10 +35,10 @@ def validate(report, evidence):
         if row['runtime'] == 'launched':
             if (not row['resumed'] or not row['pid'] or row['crash'] or not row['fingerprint']
                     or not row['activity'].startswith(row['package'] + '/')
-                    or 'Status: ok' not in row['start']
+                    or 'Status: ok' not in row['start'] or 'LaunchState: COLD' not in row['start']
                     or digest(evidence / (row['id'] + '.png')) != row['screenshotSha256']):
                 raise ValueError('incomplete launch evidence')
-        if row['runtime'] == 'failed' and not row['runtimeReason']:
+        if row['runtime'] not in ('untested', 'launched') and not row.get('runtimeReason'):
             raise ValueError('missing runtime diagnostic')
 
 
@@ -61,9 +61,11 @@ def render(report):
         runtime = row['runtime']
         if runtime == 'launched':
             runtime = f"[launched](evidence/{row['id']}.png)"
-        reasons = [label + ' ' + text(row[key]) for label, key in
-                   [('Import', 'importReason'), ('Build', 'reason'), ('Launch', 'runtimeReason')]
-                   if row.get(key)]
+        reasons = []
+        for label, key in [('Import', 'importReason'), ('Build', 'reason'), ('Launch', 'runtimeReason')]:
+            if row.get(key):
+                detail = row[key].removeprefix('Cannot build this project. ')
+                reasons.append('**' + label + '** ' + text(detail))
         lines.append(' | '.join(['', link, row['imported'], row['build'], runtime, ' • '.join(reasons), '']).strip())
     return '\n'.join(lines) + '\n'
 

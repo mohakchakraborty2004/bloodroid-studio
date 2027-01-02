@@ -1,10 +1,16 @@
 import io
+import json
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import emulator
+import tracker
 import probe
+import run
 import sources
 
 
@@ -35,6 +41,15 @@ class Sources(unittest.TestCase):
                 sources.check([dict(apps[0], **change)], 1)
         with self.assertRaisesRegex(ValueError, 'integrity'):
             sources.verify(apps[0], b'x' * apps[0]['bytes'])
+
+    def test_wrong_toolchain_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            build = Path(d) / 'build'
+            build.mkdir()
+            stamp = f'anomaly-blood 0.0.30 linux-x86_64 {run.DIGEST} '
+            (build / 'toolchain.txt').write_text(stamp + '0' * 64)
+            with self.assertRaisesRegex(ValueError, 'unverified toolchain'):
+                run.receipts(Path(d))
 
     def test_archive_boundary(self):
         for path in ('x/../escape', '/abs', 'x/a\\b', 'y/file', 'x/.', 'x/ordinary'):
@@ -77,12 +92,82 @@ class Outcomes(unittest.TestCase):
                        dict(android={'settings': [{'key': 'cmake.path'}]})]:
             self.assertTrue(probe.unsafe(dict(modules=[module])))
 
+    def test_launch_timeout_is_local_to_app(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            apk = out / 'a.b.apk'
+            apk.write_bytes(b'test')
+            row = dict(id='a.b', package='a.b', apkSha256=tracker.digest(apk))
+            called = []
+
+            def adb(*args):
+                called.append(args[0])
+                if args[:3] == ('shell', 'am', 'start'):
+                    raise subprocess.TimeoutExpired(['adb', '-s', 'device', *args], 45)
+                return 'a.b/.Main' if args[0] == 'shell' else 'Success'
+
+            evidence = emulator.check_launch(adb, out, row, 'device')
+            self.assertEqual('timeout', evidence['runtime'])
+            self.assertIn('shell am start', evidence['runtimeReason'])
+            self.assertEqual('uninstall', called[-1])
+            apk.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'mismatch'):
+                emulator.check_launch(adb, out, row, 'device')
+
+    @patch('emulator.time.sleep')
+    def test_system_redirect_is_not_a_launch(self, _sleep):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            apk = out / 'a.b.apk'
+            apk.write_bytes(b'test')
+            row = dict(id='a.b', package='a.b', apkSha256=tracker.digest(apk))
+
+            def adb(*args):
+                if args[0] != 'shell':
+                    return 'Success'
+                return {'cmd': 'a.b/.Main', 'pidof': '1234', 'am': 'Status: ok\nLaunchState: COLD\nActivity: com.android.settings/.Main',
+                        'dumpsys': 'topResumedActivity=ActivityRecord{42 u0 com.android.settings/.Main t8}'}[args[1]]
+
+            evidence = emulator.check_launch(adb, out, row, 'device')
+            self.assertEqual('handoff', evidence['runtime'])
+            self.assertIn('com.android.settings', evidence['runtimeReason'])
+            self.assertFalse(evidence['crash'])
+
+    def test_missing_default_process_is_inconclusive(self):
+        record = dict(crash=False, start='Status: ok\nLaunchState: COLD', pid='', resumed=True)
+        evidence = emulator.assess(record, 'a.b')
+        self.assertEqual('inconclusive', evidence['runtime'])
+
     def test_diagnostics(self):
         self.assertEqual(('unsupported', 'unknown plugin.'),
                          probe.failure('Custom Android build requires Gradle. unknown plugin.\n'
                                        'Provide gradlew or install Gradle in Studio.'))
-        self.assertEqual('offline', probe.failure('offline dependency resolution')[0])
+        self.assertEqual('unsupported', probe.failure('Cannot build this project. No namespace')[0])
+        self.assertEqual('offline', probe.failure('Cannot build this project. offline cache miss for a:b')[0])
+        self.assertEqual('toolchain', probe.failure('Cannot build this project. Java 21 needs a newer JDK')[0])
         self.assertEqual('failed', probe.failure('javac: missing symbol')[0])
+
+
+class Tracker(unittest.TestCase):
+    def test_committed_evidence(self):
+        root = sources.HERE
+        report = json.loads((root / 'results.json').read_text())
+        tracker.validate(report, root / 'evidence')
+        self.assertEqual((root / 'TRACKER.md').read_text(), tracker.render(report))
+        shot = next(r for r in report['results'] if r['runtime'] == 'launched')
+        original = shot['screenshotSha256']
+        shot['screenshotSha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'launch evidence'):
+            tracker.validate(report, root / 'evidence')
+        shot['screenshotSha256'] = original
+        row = next(r for r in report['results'] if r['runtime'] == 'untested')
+        row['runtime'] = 'launched'
+        with self.assertRaises(ValueError):
+            tracker.validate(report, root / 'evidence')
+        row['runtime'] = 'untested'
+        report['results'].pop()
+        with self.assertRaises(ValueError):
+            tracker.validate(report, root / 'evidence')
 
 
 if __name__ == '__main__':

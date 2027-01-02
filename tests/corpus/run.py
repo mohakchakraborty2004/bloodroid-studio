@@ -14,6 +14,7 @@ from sources import HERE, MIB, corpus, fetch, filename, verify
 
 COMPILER = Path('/workspace/ab-pin/0.0.30/blood')
 DIGEST = '40aa10632fa7fbcbbbd40fef9c830db6f9e4e7b67546ec5d76a7f82db5a077d4'
+TREE = '4f9c408f3f5928c2316d885f9a979ff98dedb921135589da4ea1698018a0467b'
 WORKERS = ('model', 'builder', 'deps')
 LOCK = '/tmp/bloodroid-bench.lock'
 
@@ -25,7 +26,7 @@ def digest(path):
 
 def receipts(studio):
     lines = (studio / 'build/toolchain.txt').read_text().splitlines()
-    if (not lines[0].startswith(f'anomaly-blood 0.0.30 linux-x86_64 {DIGEST} ')
+    if (not lines or lines[0] != f'anomaly-blood 0.0.30 linux-x86_64 {DIGEST} {TREE}'
             or COMPILER.is_symlink() or digest(COMPILER) != DIGEST):
         raise ValueError('unverified toolchain')
     hashes = {name: digest(studio / 'build' / name) for name in WORKERS}
