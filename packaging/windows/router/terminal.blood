@@ -36,7 +36,7 @@ fn shell(root: str, list: Ptr, job: u64) -> u64 needs { Host } {
     let system = bs.sys.env("SystemRoot")
     if !bs.sys.absolute(system) { return 0 }
     let app = bs.sys.join(system, "System32/cmd.exe")
-    let cmd = std.sys.utf8_to_utf16_nul("cmd.exe /d /q")
+    let cmd = std.sys.utf8_to_utf16_nul("cmd.exe /d")
     let env: Vec<u16> = []
     for name in ["ANDROID_HOME","ANDROID_SDK_ROOT","APPDATA","COMSPEC","HOME","JAVA_HOME","LOCALAPPDATA","PATH","PATHEXT","SystemRoot","TEMP","TMP","USERPROFILE","windir"] {
         let value = if name == "COMSPEC" { app.clone() } else { bs.sys.env(name) }
@@ -106,10 +106,13 @@ fn packet(s: Session, data: [u8], resize: bool) -> bool needs { Host } {
     if resize {
         let cols = data[0].to_u32() * 256 + data[1].to_u32()
         let rows = data[2].to_u32() * 256 + data[3].to_u32()
+        bs.sys.write_fd(2, "Resizing console $cols x $rows\n")
         return cols >= 10 && cols <= 500 && rows >= 2 && rows <= 200 && Pty.resize(s.console, size(cols, rows)) == 0
     }
     let n: u32 = 0
-    Pty.write(.Some(Ptr { addr: s.writer }), data, data.len().to_u32(), mut n, .None) != 0 && n.to_u64() == data.len()
+    let ok = Pty.write(.Some(Ptr { addr: s.writer }), data, data.len().to_u32(), mut n, .None) != 0 && n.to_u64() == data.len()
+    bs.sys.write_fd(2, "Forwarded $n console bytes ($ok)\n")
+    ok
 }
 
 fn relay(s: Session) -> bool needs { Host } {
@@ -128,11 +131,13 @@ fn relay(s: Session) -> bool needs { Host } {
         if a < 0 || b < 0 { return true }
         if b > 0 {
             let n = receive(s.reader, mut output)
+            bs.sys.write_fd(2, "Received $n console bytes\n")
             if n == 0 || !bs.sys.write_fd(1, output.view_of()[..n.to_u64()]) { return true }
         }
         if a > 0 {
             let target = if used == 0 { 1u64 } else if frame[0] == 0 { 5u64 } else { frame[0].to_u64() + 1 }
             let n = receive(s.stdin, mut frame.slice_mut(used, target))
+            bs.sys.write_fd(2, "Read $n from host ($used to $target)\n")
             if n == 0 || frame[0] > 32 { return false }
             used += n.to_u64()
             if used == target && used > 1 {
@@ -173,7 +178,7 @@ fn run() -> u8 needs { Host } {
     let reader: u64 = 0
     let console: u64 = 0
     let job = Pty.job(.None, .None)
-    if job == 0 || Pty.pipe(mut src, mut writer, 0, 0) == 0 || Pty.pipe(mut reader, mut dst, 0, 0) == 0 { return 7 }
+    if job == 0 || Pty.pipe(mut src, mut writer, 0, 0) == 0 || Pty.pipe(mut reader, mut dst, 0, 1048576) == 0 { return 7 }
     if Pty.create(size(80, 24), src, dst, 0, mut console) != 0 { return 8 }
     bs.sys.Win.close(src)
     bs.sys.Win.close(dst)

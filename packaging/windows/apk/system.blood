@@ -1,5 +1,4 @@
-// Additional Windows adapters used by the direct APK probe in a private,
-// disposable directory. No changes to the Unix builder or its process path.
+// Windows adapters for direct SDK builds. The builder never executes a batch file.
 namespace bs.sys
 
 pub fn now_ms() -> i64 { (std.perf.now_ns() / 1000000).to_i64() }

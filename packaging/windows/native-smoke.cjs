@@ -4,7 +4,25 @@ const path = require('node:path')
 const fs = require('node:fs')
 const { startHost } = require('../../electron/host.cjs')
 
+function rejectUntrustedShell(root) {
+  const session = fs.mkdtempSync(path.join(root, 'terminal-'))
+  const key = 'a'.repeat(32)
+  const env = {...process.env, BS_SESSION:session}
+  fs.writeFileSync(path.join(session, 'project.json'), JSON.stringify({key, root:fs.realpathSync(root)}))
+  for (const payload of [{key}, {key,trust:false}, {key,trust:'true'},
+    {key:'b'.repeat(32),trust:true}, {key,trust:true,command:'echo forbidden'}]) {
+    const result = require('node:child_process').spawnSync(path.join(root, 'build', 'terminal.exe'), [], {
+      env, input:JSON.stringify(payload) + '\n', timeout:3000, encoding:'utf8'
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, payload.key === key ? 4 : 6)
+    assert.equal(result.stdout, '')
+  }
+  console.log('ConPTY rejected missing consent, stale project and injected command')
+}
+
 async function test(root) {
+  rejectUntrustedShell(root)
   const host = startHost(root, null)
   try {
     const started = performance.now()

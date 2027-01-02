@@ -35,7 +35,14 @@ app.once('browser-window-created', async (_event, window) => {
       apkBytes: fs.statSync(apk).size,
       workingSetKiB: app.getAppMetrics().reduce((sum, proc) => sum + proc.memory.workingSetSize, 0)
     })
-    await web.executeJavaScript(`(${terminalSmoke})()`)
+    try {
+      await web.executeJavaScript(`(${terminalSmoke})()`)
+    } catch (error) {
+      console.error(error)
+      fs.writeFileSync(path.join(root, 'terminal-failed'), String(error))
+      app.quit()
+      return
+    }
     console.log('ConPTY trusted shell, resize, project working directory, arithmetic and stop passed')
     app.quit()
   } catch (error) {
@@ -115,7 +122,8 @@ async function terminalSmoke() {
       }
     }
     await readUntil('Orbit Project>')
-    await api.terminalWrite(id, 'set /a 481*7\r')
+    await api.terminalWrite(id, 'set /a 481*7')
+    await api.terminalWrite(id, '\r')
     await readUntil('3367')
   } finally {
     await api.terminalStop(id)

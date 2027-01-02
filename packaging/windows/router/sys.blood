@@ -1,5 +1,4 @@
-// Windows system layer for the one-shot Studio router only. This package
-// shares native/router.blood, json.blood and device_text.blood with Unix.
+// Windows system layer for the shared Studio router, workspace and builder.
 namespace bs.sys
 
 @repr(transparent)

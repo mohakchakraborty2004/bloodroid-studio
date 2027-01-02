@@ -69,7 +69,10 @@ try {
         Pop-Location
     }
     & "$PSScriptRoot/apk.ps1" -Root $root
+    $sdkTools = $env:BS_WIN_BUILD_TOOLS
     Remove-Item Env:BS_WIN_BUILD_TOOLS,Env:BS_ANDROID_JAR
+    $env:APPDATA = Join-Path $root 'roaming'
+    New-Item -ItemType Directory -Path $env:APPDATA | Out-Null
     & node "$PSScriptRoot/native-smoke.cjs" $root
     if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
     & npm ci
@@ -77,7 +80,13 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot/../../web" -Destination "$root/web" -Recurse
     $env:STUDIO_SMOKE_ROOT = $root
     & node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
-    if ($LASTEXITCODE -ne 0) { throw 'Desktop startup failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke failed' }
+    $apk = Join-Path $env:BS_PROJECT 'app/build/outputs/apk/debug/app-debug.apk'
+    & "$sdkTools/zipalign.exe" -c 4 $apk
+    if ($LASTEXITCODE -ne 0) { throw 'Misaligned IDE APK' }
+    & "$env:JAVA_HOME/bin/java.exe" -jar "$sdkTools/lib/apksigner.jar" verify --verbose $apk
+    if ($LASTEXITCODE -ne 0) { throw 'IDE APK signature check failed' }
+    Write-Host "Verified IDE debug APK $((Get-FileHash -LiteralPath $apk).Hash)"
 
     Push-Location "$work/src"
     try {
@@ -102,6 +111,7 @@ try {
     }
 
     & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root
+    if (Test-Path "$root/terminal-failed") { throw 'ConPTY relay failed' }
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

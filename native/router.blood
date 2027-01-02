@@ -21,6 +21,9 @@ fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
         _ => 110
     }
     let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), name), "$operation"]
+    if std.os.target() is .Windows && !bs.sys.is_file("${args[0]}.exe") {
+        return bs.json.error("The $name worker is unavailable in this experimental Windows build.")
+    }
     let result = bs.sys.run_group(args, bs.sys.env("BS_APP"), req, seconds * 1000, 33554432)
     if result.timed_out { return bs.json.error("$name timed out") }
     if result.truncated { return bs.json.error("$name response too large") }
