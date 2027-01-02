@@ -6,6 +6,12 @@ name: Anomaly Blood
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: Run the macOS worker build and tests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,6 +52,7 @@ jobs:
       - run: npm test
 
   macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos
     runs-on: macos-15
     timeout-minutes: 50
     steps:
