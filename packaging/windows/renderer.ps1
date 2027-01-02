@@ -36,7 +36,26 @@ foreach ($label in $revisions.Keys) {
 
 $web = Join-Path $Current 'resources/app/web'
 $manifest = @(Get-HostManifest)
-$labels = @('current','reference','base','tests','variants','combined')
+# Separate the two changes exercised while opening a project. The Tests
+# module itself loads on demand. These copies never enter the original ZIP.
+foreach ($name in 'toolbar','diagnostics') {
+    Copy-Item -LiteralPath "$copies/base" -Destination "$copies/$name" -Recurse
+}
+foreach ($file in 'index.html','icons.js') {
+    Copy-Item -LiteralPath "$copies/tests/$file" -Destination "$copies/toolbar"
+}
+Copy-Item -LiteralPath "$copies/tests/intelligence.js" -Destination "$copies/diagnostics"
+
+# Evaluate the no-op redraw guard against the complete Windows renderer.
+# setText and edits both clear the previous diagnostics before changed().
+Copy-Item -LiteralPath $web -Destination "$copies/guard" -Recurse
+$file = "$copies/guard/intelligence.js"
+$code = [IO.File]::ReadAllText($file)
+$pattern = '        refresh\(\)(?=\r?\n        if \(!supported\(file\.path\)\))'
+if ([regex]::Matches($code, $pattern).Count -ne 1) { throw 'Unexpected diagnostics source' }
+$change = "        const initial = lint(file.path)`n        if (initial.length) editor.setDiagnostics(initial)"
+[IO.File]::WriteAllText($file, [regex]::Replace($code, $pattern, $change))
+$labels = @('current','reference','base','toolbar','diagnostics','guard')
 $results = @()
 [IO.Directory]::Move($web, "$copies/current")
 try {

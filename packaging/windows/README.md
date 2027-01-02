@@ -43,7 +43,7 @@ Every 50 ms the probe samples the combined working set of processes named Bloodr
 
 Run `./packaging/windows/probe.ps1 -CompareRenderer` on the same type of host. The experimental Windows PR runs this mode on Server 2025. The probe moves only the extracted `resources/app/web` directory between launches. All six renderers use the same executable path, Electron installation, host code, optimized worker files and project. It checks the non-renderer files before and after the experiment and restores the original web directory. Historical renderers are diagnostic inputs only and are never distributed.
 
-Alongside the earlier and current Windows renderers it compares the common shared base, the Tests and lint branch, the variants branch and their merge. Each renderer gets one primer followed by 12 matched rounds with balanced order. The probe logs renderer private working set at the end of each launch alongside the same memory and startup counters used above. The functional suite uses the full current application.
+Alongside the earlier and current Windows renderers it compares the shared base, the base with only the Tests toolbar assets, the base with only the editor diagnostics change and a disposable copy of the current renderer with an empty lint redraw guard. Each renderer gets one primer followed by 12 matched rounds with balanced order. The probe logs renderer private working set at the end of each launch alongside the same memory and startup counters used above. The functional suite uses the full current application.
 
 ## Limits
 
