@@ -43,7 +43,7 @@ pub fn lambda_stubs() -> str needs { bs.sys.Host } {
 
 pub fn boot() -> str needs { bs.sys.Host } {
     let stubs = lambda_stubs()
-    if stubs.is_empty() { platform() } else { "${platform()}:$stubs" }
+    if stubs.is_empty() { platform() } else { "${platform()}${bs.sys.list_sep()}$stubs" }
 }
 
 pub fn java(classpath: str, entry: str) -> Vec<str> {
