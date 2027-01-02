@@ -323,7 +323,7 @@ pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -
 pub fn Plan.identity(p: Plan, key: Option<bs.forge_sign.Key>, site: Site) -> str
     needs { bs.sys.Host } fails { Failed }
 {
-    let out = "release-1\n"
+    let out = "release-2\n"
     if key is .Some(k) {
         out.push(bs.forge_helper.stat_id(k.store))
         out.push("${k.alias}${k.v1}${k.v2}${k.v3}${k.v4}\n")
@@ -544,8 +544,13 @@ priv fn Plan.packaged(p: Plan, key: Option<bs.forge_sign.Key>, work: str, table:
     let code = bs.sys.join(work, "dex.zip")
     let inputs: Vec<str> = []
     let dex: Vec<bool> = []
-    let all: Vec<str> = [small, code.clone(), bs.sys.join(work, "profile.zip"), bs.sys.join(work, "jres.zip")]
+    // Match Android's DEX, native libraries, then resources order. On small
+    // apps the DEX can fill most of the first 16 KiB page before the first .so.
+    let all: Vec<str> = [code.clone()]
     for zip in p.native { all.push(zip.clone()) }
+    all.push(small)
+    all.push(bs.sys.join(work, "profile.zip"))
+    all.push(bs.sys.join(work, "jres.zip"))
     for zip in assets { all.push(zip.clone()) }
     for zip in all {
         if !bs.sys.is_file(zip) { continue }
