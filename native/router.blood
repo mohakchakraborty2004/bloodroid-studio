@@ -110,7 +110,7 @@ fn guest_ready(status: str) -> bool { bs.json.get(status, "state") == "ready" }
 
 fn inventory() -> str needs { bs.sys.Host } {
     let list = call("device", "devices", "{}")
-    if failed(list) { return list }
+    if failed(list) || std.os.target() is .Windows { return list }
     let guest = call("guest", "status", "{}")
     if failed(guest) { return guest }
     let devices = bs.json.field(list, "devices")

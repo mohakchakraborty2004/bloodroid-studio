@@ -1,6 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol } = require('electron')
 const { existsSync } = require('node:fs')
-const { readFile } = require('node:fs/promises')
+const { readFile, realpath } = require('node:fs/promises')
 const path = require('node:path')
 const { projectPath, startHost } = require('./host.cjs')
 
@@ -125,7 +125,7 @@ function restrictWindow(win) {
       if (!jdk) return {active:false}
       const sdk = await chooseDirectory(win, 'Choose a trusted Android SDK with platform 35')
       if (!sdk) return {active:false}
-      return host.request('install', {component:'java', jdk, sdk})
+      return host.request('install', {component:'java', jdk:await realpath(jdk), sdk:await realpath(sdk)})
     } finally {
       selecting = false
     }

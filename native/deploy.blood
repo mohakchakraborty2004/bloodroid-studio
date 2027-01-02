@@ -174,7 +174,7 @@ fn record_key(t: Phone, file: str, component: str) -> str needs { std.sys.Env } 
 // directory in the record's place means deploying without a record.
 fn record_path(t: Phone) -> str needs { bs.sys.Host } {
     let root = bs.sys.env("BS_DATA")
-    if !root.starts_with("/") || !bs.device_text.serial(t.serial) || !bs.device_text.java_name(t.package, true) { return "" }
+    if !bs.sys.absolute(root) || !bs.device_text.serial(t.serial) || !bs.device_text.java_name(t.package, true) { return "" }
     let name = "${if t.cwd.len() == 0 { "" } else { "~" }}${t.serial}~${t.package}.json"
     if name.len() > 200 { return "" }
     let dir = bs.sys.join(root, "deploy")

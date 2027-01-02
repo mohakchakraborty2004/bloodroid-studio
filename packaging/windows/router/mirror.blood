@@ -1,0 +1,14 @@
+// The Unix screen recorder needs poll on multiple descriptors. Reject
+// streaming explicitly. The device worker still supports single captures.
+namespace bs.mirror
+
+pub fn active(id: str) -> bool { false }
+
+pub fn refuse(reason: str) -> u8 needs { bs.sys.C } {
+    bs.sys.write_fd(2, "$reason\n")
+    1
+}
+
+pub fn run(target: bs.device_target.Target) -> u8 needs { bs.sys.Host } {
+    refuse("Screen streaming is unavailable on Windows.")
+}

@@ -42,9 +42,12 @@ async function test(root) {
     assert.equal(tools.java, true, tools.details)
     assert.match(tools.details, /Experimental Windows/)
     const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
-    if (sdk && fs.existsSync(path.join(sdk, 'platform-tools', 'adb.exe'))) {
-      assert.ok(tools.details.includes(path.join(sdk, 'platform-tools', 'adb.exe')))
-    }
+    assert.equal(tools.adb, true, tools.details)
+    const devices = await host.request('devices')
+    assert.equal(devices.adbPath, path.join(sdk, 'platform-tools', 'adb.exe'))
+    assert.equal(devices.adbError, undefined)
+    assert.ok(Array.isArray(devices.devices) && Array.isArray(devices.avds))
+    console.log('Installed ADB inventory passed', devices.devices.length)
     console.log(tools.details)
     assert.deepEqual(await host.request('progress'), {active:false})
     for (const [jdk, sdk, why] of [['C:fake',root,/local JDK/], [root,root,/javac/], [process.env.JAVA_HOME,root,/platform 35/]]) {

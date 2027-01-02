@@ -108,10 +108,10 @@ fn inspect(env: bool) -> str needs { bs.sys.Host } {
     }
     let ready = java != "" && jar != "" && tools != ""
     let details = "Experimental Windows Java and Kotlin builds. JDK 17 and Android SDK 35 must be installed."
-    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("Build Tools", tools), ("Kotlin", if cp.is_empty() { "" } else { "2.1.21" }), ("ADB", adb), ("Emulator", emulator)] {
+    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("Build Tools", tools), ("Kotlin", if cp.is_empty() { "" } else { "2.1.21" }), ("ADB", adb.clone()), ("Emulator", emulator)] {
         details.push("\n$name: ${if value.len() == 0 { "missing" } else { value }}")
     }
-    "{\"java\":$ready,\"kotlin\":${ready && !cp.is_empty()},\"kotlinPlan\":\"Kotlin 2.1.21 and R8 8.7.18\",\"kotlinMB\":84,\"gradle\":false,\"adb\":false,\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
+    "{\"java\":$ready,\"kotlin\":${ready && !cp.is_empty()},\"kotlinPlan\":\"Kotlin 2.1.21 and R8 8.7.18\",\"kotlinMB\":84,\"gradle\":false,\"adb\":${!adb.is_empty()},\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
 }
 
 pub fn main() -> u8 {

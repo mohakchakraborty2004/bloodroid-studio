@@ -12,6 +12,7 @@ const jdk = process.env.JAVA_HOME
 const sdk = process.env.ANDROID_HOME
 for (const key of ['JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'BS_WIN_BUILD_TOOLS', 'BS_ANDROID_JAR']) delete process.env[key]
 dialog.showOpenDialog = async (_win, {title}) => {
+  console.log('Native dialog', title)
   if (title.includes('trusted JDK')) return {filePaths:[jdk]}
   if (title.includes('trusted Android SDK')) return {filePaths:[sdk]}
   throw new Error('Unexpected dialog ' + title)
@@ -63,7 +64,7 @@ async function editAndBuild(project) {
     const deadline = performance.now() + timeout
     while (!test()) {
       if (performance.now() > deadline) {
-        throw new Error([step, ...['#status','#error','#toast','#tabs'].map(s => $(s)?.textContent)].join(' | '))
+        throw new Error([step, ...['#setupError','#jobLog','#components','#status','#error','#toast','#tabs'].map(s => $(s)?.textContent)].join(' | '))
       }
       await new Promise(resolve => setTimeout(resolve, 50))
     }

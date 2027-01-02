@@ -50,6 +50,7 @@ pub fn link(from: str, to: str) -> bool needs { Host } {
 }
 
 pub fn which(name: str) -> str needs { Host } {
+    if absolute(name) && name.ends_with(".exe") && is_file(name) { return name.clone() }
     let dir = match name {
         "javac" | "java" | "keytool" => join(env("JAVA_HOME"), "bin")
         "aapt" | "aapt2" | "zipalign" | "d8" | "apksigner" => env("BS_WIN_BUILD_TOOLS")

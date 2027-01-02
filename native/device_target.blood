@@ -3,7 +3,7 @@ namespace bs.device_target
 
 pub fn tool(name: str) -> str needs { bs.sys.Host } {
     let configured = bs.sys.env(if name == "adb" { "BS_ADB" } else { "BS_EMULATOR" })
-    if configured.starts_with("/") && bs.sys.which(configured).len() > 0 { return configured }
+    if bs.sys.absolute(configured) && bs.sys.which(configured).len() > 0 { return configured }
     // tools env also prepends its selected platform tools and separate emulator.
     bs.sys.which(name)
 }

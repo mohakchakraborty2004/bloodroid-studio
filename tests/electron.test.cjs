@@ -45,7 +45,8 @@ else if (data.mode === 'wait') {
   const host = startHost(root, '/tmp/My Project; $HOME')
   t.after(async () => {
     await host.stop()
-    fs.rmSync(root, { recursive: true })
+    // Windows may retain an executable mapping briefly after the close event.
+    fs.rmSync(root, { recursive: true, maxRetries: 5, retryDelay: 100 })
   })
   return { root, host }
 }
