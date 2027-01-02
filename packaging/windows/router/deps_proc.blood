@@ -1,0 +1,23 @@
+// Windows dependency jobs use the same deadline as the resolver. Run serially
+// so the process abstraction owns the child and enforces timeout and size caps.
+namespace bs.deps_proc
+
+pub struct Jobs { priv codes: Vec<i32>, priv deadline: i64 }
+pub fn jobs(limit: u64, deadline: i64) -> Jobs { Jobs { codes: [], deadline } }
+
+fn launch(mut j: Jobs, args: [str], dir: str, out: str, messages: bool) -> u64 needs { bs.sys.Host } {
+    let result = bs.sys.run_bytes(args, dir, "", j.deadline - bs.sys.now_ms(), 16777216)
+    let data = result.out
+    if messages { data.append_cloned(result.err) }
+    j.codes.push(if bs.sys.write(out, data) { result.code } else { -1 })
+    j.codes.len() - 1
+}
+
+pub fn start(mut j: Jobs, args: [str], dir: str, out: str) -> u64 needs { bs.sys.Host } { launch(mut j, args, dir, out, true) }
+pub fn stream(mut j: Jobs, args: [str], dir: str, out: str) -> u64 needs { bs.sys.Host } { launch(mut j, args, dir, out, false) }
+pub fn finish(mut j: Jobs) {}
+pub fn code(j: Jobs, index: u64) -> i32 { if index < j.codes.len() { j.codes[index] } else { -1 } }
+pub fn temp(parent: str) -> str needs { bs.sys.Host } { bs.sys.mkdtemp(bs.sys.join(parent, ".tmp-XXXXXX")) }
+pub fn remove_tree(path: str) needs { bs.sys.Host } {
+    if bs.sys.absolute(path) && !bs.sys.volume_root(path) { std.os.remove_all(path) catch { std.os.Errno { .. } => () } }
+}

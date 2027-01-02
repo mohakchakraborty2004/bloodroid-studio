@@ -53,12 +53,12 @@ try {
     New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/apk/system.blood" -Destination "$work/src"
-    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path','tree','workspace_worker','kotlin_jars') {
+    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path','tree','workspace_worker','kotlin_jars','deps','deps_aar','deps_catalog','deps_data','deps_dex','deps_fetch','deps_graph','deps_model','deps_module','deps_pom','deps_pool','deps_sig','deps_version','model') {
         Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
     }
     Push-Location "$work/src"
     try {
-        foreach ($worker in 'router','tools','builder','workspace','terminal') {
+        foreach ($worker in 'router','tools','builder','workspace','terminal','model','deps') {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
             if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }
@@ -117,6 +117,8 @@ try {
     $env:APPDATA = $roaming
     & node "$PSScriptRoot/kotlin-smoke.cjs" $root $sdkTools
     if ($LASTEXITCODE -ne 0) { throw "Kotlin setup or APK failed" }
+    & node "$PSScriptRoot/graph-smoke.cjs" $root $sdkTools
+    if ($LASTEXITCODE -ne 0) { throw "Windows module graph failed" }
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

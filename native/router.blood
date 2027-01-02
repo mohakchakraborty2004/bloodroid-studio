@@ -48,6 +48,7 @@ fn configure() -> str needs { bs.sys.Host } {
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
     if std.os.target() is .Windows {
+        if !bs.sys.setenv("BS_R8", "") { return bs.json.error("Cannot reset R8") }
         bs.sys.setenv("BS_WIN_BUILD_TOOLS", bs.json.get(env, "BS_WIN_BUILD_TOOLS"))
     }
     // Never apply arbitrary environment keys returned by a subprocess.

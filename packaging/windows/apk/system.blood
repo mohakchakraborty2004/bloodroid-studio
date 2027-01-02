@@ -52,7 +52,7 @@ pub fn link(from: str, to: str) -> bool needs { Host } {
 pub fn which(name: str) -> str needs { Host } {
     let dir = match name {
         "javac" | "java" | "keytool" => join(env("JAVA_HOME"), "bin")
-        "aapt" | "zipalign" | "d8" | "apksigner" => env("BS_WIN_BUILD_TOOLS")
+        "aapt" | "aapt2" | "zipalign" | "d8" | "apksigner" => env("BS_WIN_BUILD_TOOLS")
         _ => return ""
     }
     if !std.path.is_fully_qualified_win(dir) { return "" }
@@ -98,4 +98,11 @@ pub fn run(args: [str], dir: view str, input: str, timeout_ms: i64, limit: u64) 
 // The direct test treats exceeding the capture cap as failure.
 pub fn run_tail(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
     run(args, dir, input, timeout_ms, limit)
+}
+
+// The resolver requests traversal (1) or directory listing (5).
+pub fn access(path: str, mode: i32) -> bool needs { Host } {
+    if mode == 1 { return is_dir(path) }
+    if mode != 5 { return false }
+    try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
 }

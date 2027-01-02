@@ -46,7 +46,7 @@ fn access_word() -> u64 {
 // Everything except the access time, which changes whenever a JVM reads a jar.
 pub fn stat_id(path: str) -> str needs { bs.sys.Host } {
     let .Some(info) = bs.sys.lstat(path) else { return "" }
-    let access = access_word()
+    let access = if std.os.target() is .Windows { 16 } else { access_word() }
     let result = "$path"
     for i in 0..15 {
         if i != access && i != access + 1 { result.push(":${info[i].to_i32()}/${(info[i] >> 32).to_i32()}") }

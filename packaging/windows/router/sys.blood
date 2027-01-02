@@ -79,8 +79,8 @@ pub fn real(path: str) -> str needs { Host } {
     std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => "" }
 }
 
-fn kind(path: str) -> u16 needs { std.os.Libc } {
-    try { std.sys.stat_mode(std.os.stat_bytes(path)?) & 0xf000 } catch { std.os.Errno { .. } => 0 }
+fn kind(path: str, follow: bool = true) -> u16 needs { std.os.Libc } {
+    try { std.sys.stat_mode(if follow { std.os.stat_bytes(path)? } else { std.os.lstat_bytes(path)? }) & 0xf000 } catch { std.os.Errno { .. } => 0 }
 }
 pub fn exists(path: str) -> bool needs { Host } { kind(path) != 0 }
 pub fn is_file(path: str) -> bool needs { Host } { kind(path) == 0x8000 }
@@ -135,7 +135,7 @@ fn failure(timeout: bool) -> Output {
 // its process handle. Keep only the router protocol stream, bounded by limit.
 pub fn run_group(argv: [str], dir: str, input: [u8], timeout_ms: i64, limit: u64) -> Output needs { Host } {
     if argv.len() != 2 || timeout_ms <= 0 || !std.path.is_fully_qualified_win(argv[0]) { return failure(false) }
-    let cmd = std.sys.command("${argv[0]}.exe")
+    let cmd = std.sys.command(if argv[0].ends_with(".exe") { argv[0].clone() } else { "${argv[0]}.exe" })
     std.sys.arg(mut cmd, argv[1])
     std.sys.in_dir(mut cmd, dir)
     std.sys.timeout(mut cmd, timeout_ms.to_u64() * 1000000)

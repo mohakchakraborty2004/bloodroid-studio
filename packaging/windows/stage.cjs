@@ -1,4 +1,4 @@
-// Disposable x64 staging from the five freshly built, tested workers.
+// Disposable x64 staging from the freshly built, tested workers.
 // Never substitute host binaries, package the compiler, or publish output.
 const fs = require('node:fs')
 const path = require('node:path')
