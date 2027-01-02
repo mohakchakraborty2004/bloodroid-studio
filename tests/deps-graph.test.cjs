@@ -602,6 +602,30 @@ test('real Google Maven and Maven Central graph, then offline and byte-identical
     assert.equal(offline.stats.downloaded, 0)
   })
 
+test('public JitPack graph, then warm and offline without a download',
+  { skip: process.env.BS_DEPS_JITPACK_NETWORK !== '1' }, t => {
+    const { graph, impl, env } = fixture(t)
+    env.BS_DEPS_OFFLINE = '0'
+    // Published official JitPack example; no private repositories or build setup.
+    const modules = { ':app': [impl('com.github.jitpack:maven-simple:1.0')] }
+    const online = graph(modules, { jitpack: true })
+    assert.equal(online.ok, true, online.error)
+    assert.equal(online.components.length, 1)
+    const lib = online.components[0]
+    assert.deepEqual([lib.id, lib.kind, lib.repository],
+      ['com.github.jitpack:maven-simple:1.0', 'jar', 'jitpack'])
+    assert.equal(sha(fs.readFileSync(lib.file)), lib.sha256)
+    assert.match(online.log, /JitPack/)
+    assert.ok(online.stats.downloaded >= 2)
+    const warm = graph(modules, { jitpack: true })
+    assert.deepEqual(warm.components, online.components)
+    assert.equal(warm.stats.downloaded, 0)
+    env.BS_DEPS_OFFLINE = '1'
+    const offline = graph(modules, { jitpack: true })
+    assert.deepEqual(offline.components, online.components)
+    assert.equal(offline.stats.downloaded, 0)
+  })
+
 test('release dependency metadata uses selected runtime artifacts, hashes and edges', t => {
   const { pom, graph, impl } = fixture(t)
   pom('t:a:1', ['t:b:1', 't:c:1'])
