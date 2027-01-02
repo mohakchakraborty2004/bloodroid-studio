@@ -75,13 +75,39 @@ test "what cannot be read is refused with the place" {
 test "a key is complete and its store exists" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/k.jks", "store")?
-        let k = checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "" })?
-        assert k.key_pass == "p"
-        let gone = try { let _ = checked(Key { store: "/gone.jks", pass: "p", alias: "a", key_pass: "" })?; "" } catch { Refused { message } => message }
+        let k = checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "" }, 23)?
+        assert k.key_pass == "p" && k.v1 == ""
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "" }, 24)?.v1 == "false"
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "", v2: "false" }, 24)?.v1 == ""
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "", v1: "true" }, 28)?.v1 == "true"
+        let gone = try { let _ = checked(Key { store: "/gone.jks", pass: "p", alias: "a", key_pass: "" }, 23)?; "" } catch { Refused { message } => message }
         assert gone == "The keystore /gone.jks does not exist."
-        let part = try { let _ = checked(Key { store: "/k.jks", pass: "", alias: "a", key_pass: "x" })?; "" } catch { Refused { message } => message }
+        let part = try { let _ = checked(Key { store: "/k.jks", pass: "", alias: "a", key_pass: "x" }, 23)?; "" } catch { Refused { message } => message }
         assert part == "The signing configuration needs a store file, a store password and a key alias."
-        let lines = try { let _ = checked(Key { store: "/k.jks", pass: "a\nb", alias: "a", key_pass: "" })?; "" } catch { Refused { message } => message }
+        let lines = try { let _ = checked(Key { store: "/k.jks", pass: "a\nb", alias: "a", key_pass: "" }, 23)?; "" } catch { Refused { message } => message }
         assert lines == "Unsupported character in the signing configuration."
+    }
+}
+
+test "legacy signing switches and injected switches are explicit choices" {
+    let .Some(k) = configured(OPTIONS.replace("enableV3Signing", "v3SigningEnabled"), variant("release", ""))? else {
+        assert false
+        return
+    }
+    assert k.v3 == "true"
+    let set = Given { store: "/test", pass: "p", alias: "a", key_pass: "" }
+    let .Some(injected) = given("/p", "/h", "android.injected.signing.v3-enabled=false\nandroid.injected.signing.v4-enabled=true", set) else {
+        assert false
+        return
+    }
+    assert injected.v3 == "false" && injected.v4 == "true"
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/test", "store")?
+        let older = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v2: "false", v3: "true" }, 27)?
+        assert older.v1.is_empty()
+        let modern = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v2: "false", v3: "true" }, 28)?
+        assert modern.v1 == "false" && modern.v2 == "false" && modern.v3 == "true"
+        let bad = try { let _ = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v1: "?unreadable" }, 23)?; "" } catch { Refused { message } => message }
+        assert bad.contains("Cannot read the APK signing scheme")
     }
 }

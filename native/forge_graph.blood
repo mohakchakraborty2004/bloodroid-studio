@@ -34,10 +34,15 @@ pub struct Graph {
     pub flavors: Vec<str>
     pub types: Vec<str>
     pub variant: str
+    pub variant_excludes: Vec<str> = []
+    pub revision: str = ""
     // A variant that cannot be debugged is built for release. `minify` runs
     // R8 over the whole app instead of D8 over each module.
     pub release: bool
     pub minify: bool
+    pub firebase_perf: bool = false
+    // Keep field references visible to R8's optimized resource shrinker.
+    pub trace_r: bool = false
     // Whether the linked resources are protocol buffers, for R8 and bundles.
     pub proto: bool
     pub jvm: Vec<str>
@@ -420,8 +425,7 @@ fn plugin_ok(id: str) -> bool {
     // These add resources to the app: see plugin_res.
     id == "com.google.gms.google-services" || id == "com.google.firebase.crashlytics" ||
     id == "com.google.android.gms.oss-licenses-plugin" ||
-    // These shape no debug build, except that Firebase Performance times the
-    // network calls it rewrites. The build log says that this is left out.
+    // The release step instruments OkHttp calls before R8 or D8.
     id == "com.google.firebase.firebase-perf" ||
     id == "com.android.lint" || id == "androidx.baselineprofile"
 }
@@ -546,6 +550,13 @@ fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
             let of = bs.forge_variant.Android.parse(android).type_of(pick.build_type)
             g.release = !bs.json.boolval(of, "debuggable")
             g.minify = bs.json.boolval(of, "minifyEnabled")
+            for item in bs.forge_variant.Android.parse(android).options {
+                if item.scope != "variant:${g.variant}" || item.name != "packaging.resources.excludes" { continue }
+                if item.op != "+" || item.value.contains("\n") || item.value.contains("\r") || item.value.starts_with("-") {
+                    return "${who}cannot apply packaging.resources.excludes for ${g.variant}"
+                }
+                if !item.value.is_empty() { g.variant_excludes.push(item.value.clone()) }
+            }
         } else {
             pick = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android")).matching(g.types[0], g.flavors[0], bs.forge_variant.Android.parse(android))
             if pick.flavors.starts_with("!") { return "$who${bs.sys.slice(pick.flavors, 1, pick.flavors.len())}" }
@@ -1047,6 +1058,13 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
             req.push(",\"kotlin\":$kotlin")
             req.push(others)
             if !dexed && g.kinds[0] == 2 { req.push(",\"jvm\":true") }
+            // The same resolver answer is reused by APKs and bundles.
+            if i == 0 && g.release {
+                let settings = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+                if bs.forge_release.include_report(settings, g.variant, false) || bs.forge_release.include_report(settings, g.variant, true) {
+                    req.push(",\"dependencyReport\":true")
+                }
+            }
             if i == 0 && licensed(g) { req.push(",\"licenses\":true") }
             if i == 0 && dexed && !whole(g) {
                 req.push(",\"predex\":true,\"minSdk\":${g.min}")
@@ -1204,6 +1222,12 @@ fn snapshot(mut g: Graph) -> str needs { bs.sys.Host } {
         while at < res_end[i] { res.push(lines[at].clone()); at += 1 }
         g.code[i] = joined(code, "\n")
         i += 1
+    }
+    if g.minify {
+        let android = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+        let shrink = bs.json.boolval(android.type_of(g.types[0]), "shrinkResources")
+        g.trace_r = bs.forge_r8.traced(shrink, val(android.raw, "agp"), bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576))
+        if g.trace_r { res.push("R references") }
     }
     g.res = joined(res, "\n")
     bs.mem.release(mut out)
@@ -1881,7 +1905,10 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     if !failed.is_empty() { return failed }
     let made: Vec<str> = []
     if !bs.apk.gather(source, ".java", mut made, 0) { return "Invalid generated files" }
-    let own = "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/"
+    // Normally the app compiles its own R.java. When R8 traces resources,
+    // stage the app alongside libraries so neither javac nor Kotlin inlines
+    // IDs before R8 can associate their uses with the linked table.
+    let own = if g.trace_r { "" } else { "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/" }
     let hashed: Vec<str> = []
     let i: u64 = 0
     while i < made.len() {
@@ -2387,6 +2414,7 @@ fn class_key(g: Graph, i: u64) -> str needs { bs.sys.Host } {
         out.push("\n")
         out.push(joined(g.predex, "\n"))
         out.push("\nexcludes ${bs.json.field(bs.json.field(g.models[0], "android"), "excludes")}")
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
     out.push("jvm ${g.jvm[i]}\n")
@@ -2417,8 +2445,12 @@ fn class_key(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     }
     push_lines(mut out, "given", g.extra)
     if kind == 0 {
-        lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
-        lines_under(g, generated(g, i, "R.java"), mut out)
+        if g.trace_r {
+            lines_under(g, "${bs.sys.join(g.dir, "rstub")}/", mut out)
+        } else {
+            lines_under(g, "${bs.sys.join(g.dir, "rfinal")}/", mut out)
+            lines_under(g, generated(g, i, "R.java"), mut out)
+        }
         lines_under(g, generated(g, i, "BuildConfig.java"), mut out)
         lines_under(g, generated(g, i, "databinding/"), mut out)
     } else if kind == 1 {
@@ -2581,6 +2613,7 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
         push_lines(mut out, "dex", g.predex)
         // The app decides which library files stay out of the APK.
         push_lines(mut out, "exclude", strings(bs.json.field(bs.json.field(g.models[0], "android"), "excludes")))
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
     push_lines(mut out, "resources", java_resources(g, i))
@@ -2601,11 +2634,11 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
     out.push("jvm=${g.jvm[i]}\n")
     push_lines(mut out, "kt", split(g.kt[i], "\n"))
     push_lines(mut out, "java", split(g.java[i], "\n"))
-    if kind == 0 {
+    if kind == 0 && !g.trace_r {
         if bs.sys.is_file(generated(g, i, "R.java")) { out.push("java=${generated(g, i, "R.java")}\n") }
         if bs.sys.is_dir(bs.sys.join(g.dir, "rfinal")) { out.push("root=${bs.sys.join(g.dir, "rfinal")}\n") }
     }
-    if kind == 1 && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
+    if (kind == 1 || (kind == 0 && g.trace_r)) && bs.sys.is_dir(bs.sys.join(g.dir, "rstub")) { out.push("root=${bs.sys.join(g.dir, "rstub")}\n") }
     if kind != 2 && bs.sys.is_file(generated(g, i, "BuildConfig.java")) {
         out.push("java=${generated(g, i, "BuildConfig.java")}\n")
     }
@@ -2991,7 +3024,16 @@ fn make(mut g: Graph, signed: str, plain: str, bundle: bool, hash: str, start: i
     log.push("Module graph of ${digits(g.paths.len())} ${if g.paths.len() == 1 { "module" } else { "modules" }} from the project model.\n")
     let plugins = strings(bs.json.field(g.models[0], "plugins"))
     if has(plugins, "com.google.firebase.firebase-perf") {
-        log.push("Not in this build: the network and @AddTrace timing that Firebase Performance's Gradle plugin adds to classes. The app runs the same.\n")
+        let properties = bs.sys.read(bs.sys.join(g.root, "gradle.properties"), 1048576)
+        let enabled = bs.forge_release.firebase_enabled(bs.forge_variant.Android.parse(android), g.types[0], g.flavors[0], properties) catch {
+            bs.forge_release.Failed { message } => { bs.sys.unlock(lock); return done(bs.apk.fail(message), "") }
+        }
+        g.firebase_perf = at_end && enabled
+        if g.firebase_perf {
+            log.push("Firebase Performance: instrumenting okhttp3.Call execute and enqueue. URLConnection, Apache HTTP and @AddTrace are unsupported.\n")
+        } else if enabled {
+            log.push("Not in this build: Firebase Performance instrumentation needs a whole-app build.\n")
+        }
     }
     if g.minify && has(plugins, "com.google.firebase.crashlytics") {
         log.push("Not uploaded: the mapping file, which Crashlytics needs to read the stack traces of this build.\n")
@@ -3001,7 +3043,10 @@ fn make(mut g: Graph, signed: str, plain: str, bundle: bool, hash: str, start: i
         log.push("Not run: lintVital, the lint checks Gradle adds to a release.\n")
         let symbols = bs.forge_variant.Android.parse(android).option(g.types[0], g.flavors[0], "ndk.debugSymbolLevel")
         if bundle && symbols.len() > 0 { log.push("Not added: native debug symbols (ndk.debugSymbolLevel).\n") }
-        if bundle { log.push("Not added: the dependency list for the Play Console.\n") }
+    }
+    if at_end {
+        let options = bs.forge_variant.Android.parse(android)
+        g.revision = bs.forge_release.revision(options, g.root, g.release)
     }
     let failed = resolve(mut g, hash, mut log)
     if !failed.is_empty() { bs.sys.unlock(lock); return done("", failed) }
@@ -4363,7 +4408,7 @@ fn plan(g: Graph, kit: bs.forge_tools.Kit, bundle: bool) -> bs.forge_release.Pla
     for kind in g.kinds { kinds.push("$kind") }
     let libs = g.native.clone()
     bs.forge_release.Plan {
-        bundle, release: g.release, minify: g.minify, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
+        bundle, revision: g.revision.clone(), release: g.release, minify: g.minify, firebase_perf: g.firebase_perf, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
         r8: kit.r8.clone(), plugin: kit.plugin.clone(), kotlin: kit.kotlin.clone(), asm: kit.asm.clone(), bundletool: kit.bundletool.clone(),
         kjars: g.kjars.clone(),
         side: g.side.clone(), kinds, paths: g.paths.clone(), dirs: g.dirs.clone(), names: g.names.clone(), types: g.types.clone(),

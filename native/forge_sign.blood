@@ -65,6 +65,8 @@ pub fn given(root: str, home: str, local: str, env: Given) -> Option<Key> {
         key_pass: either(local, "key.password", env.key_pass),
         v1: property(local, "android.injected.signing.v1-enabled"),
         v2: property(local, "android.injected.signing.v2-enabled"),
+        v3: property(local, "android.injected.signing.v3-enabled"),
+        v4: property(local, "android.injected.signing.v4-enabled"),
     })
 }
 
@@ -72,8 +74,11 @@ pub fn given(root: str, home: str, local: str, env: Given) -> Option<Key> {
 // read starts with "?".
 priv fn value(options: Vec<bs.forge_variant.Entry>, scope: str, name: str) -> str {
     let found = ""
+    // Older DSLs expose isV1SigningEnabled and its v2-v4 counterparts.
+    let legacy = if name.starts_with("enableV") { "v${name[7..]}Enabled" } else { name.clone() }
     for item in options {
-        if item.scope != scope || item.name != name { continue }
+        if item.scope != scope { continue }
+        if item.name != name && item.name != legacy { continue }
         found = if item.op == "?" { "?${item.value}" } else { item.value.clone() }
     }
     found
@@ -136,7 +141,15 @@ pub fn configured(options: str, v: Variant) -> Option<Key> fails { Refused } {
 
 /// A key that can be handed to the signer: complete, on one line each, and
 /// with a store that exists.
-pub fn checked(move k: Key) -> Key needs { std.sys.Fs } fails { Refused } {
+pub fn checked(move k: Key, min_sdk: u64) -> Key needs { std.sys.Fs } fails { Refused } {
+    // The signer writes a JAR signature by default even when every
+    // supported device can verify v2. Keep explicit choices and v1-only keys.
+    for setting in [k.v1.clone(), k.v2.clone(), k.v3.clone(), k.v4.clone()] {
+        if !setting.is_empty() && setting != "true" && setting != "false" {
+            fail Refused { message: "Cannot read the APK signing scheme. Use true or false." }
+        }
+    }
+    if k.v1.is_empty() && ((min_sdk >= 24 && k.v2 != "false") || (min_sdk >= 28 && k.v3 == "true")) { k.v1 = "false" }
     if k.key_pass.is_empty() { k.key_pass = k.pass.clone() }
     if k.store.is_empty() || k.pass.is_empty() || k.alias.is_empty() {
         fail Refused { message: "The signing configuration needs a store file, a store password and a key alias." }

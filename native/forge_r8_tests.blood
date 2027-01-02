@@ -9,23 +9,32 @@ test "only plain plugin releases choose an R8" {
 
 test "the heap follows the size of the code within what is free" {
     // A small app, the largest, and a computer with little memory.
-    assert heap(3 * 1048576, 0, 8000, false) == 512
-    assert heap(30 * 1048576, 0, 8000, false) == 894
-    assert heap(90 * 1048576, 0, 8000, false) == 1000
-    assert heap(90 * 1048576, 0, 1300, false) == 1000
-    assert heap(90 * 1048576, 0, 1200, false) == 944
-    assert heap(90 * 1048576, 0, 600, false) == 512
-    assert heap(90 * 1048576, 1500, 600, false) == 1500
-    assert heap(90 * 1048576, 100, 8000, false) == 1000
+    assert heap(3 * 1048576, 0, 8000, true, false) == 512
+    assert heap(30 * 1048576, 0, 8000, true, false) == 894
+    assert heap(90 * 1048576, 0, 8000, true, false) == 1000
+    assert heap(90 * 1048576, 0, 1300, true, false) == 1000
+    assert heap(90 * 1048576, 0, 1200, true, false) == 944
+    assert heap(90 * 1048576, 0, 600, true, false) == 512
+    assert heap(90 * 1048576, 1500, 600, true, false) == 1500
+    assert heap(90 * 1048576, 100, 8000, true, false) == 1000
 }
 
 test "large bundles get headroom without changing small builds or explicit heaps" {
-    assert heap(3 * 1048576, 0, 8000, true) == 512
-    assert heap(30 * 1048576, 0, 8000, true) == 894
-    assert heap(50 * 1048576, 0, 8000, true) == 1088
-    assert heap(50 * 1048576, 0, 1300, true) == 1044
-    assert heap(50 * 1048576, 0, 128, true) == 512
-    assert heap(50 * 1048576, 1500, 8000, true) == 1500
+    assert heap(3 * 1048576, 0, 8000, true, true) == 512
+    assert heap(30 * 1048576, 0, 8000, true, true) == 894
+    assert heap(50 * 1048576, 0, 8000, true, true) == 1088
+    assert heap(50 * 1048576, 0, 1300, true, true) == 1044
+    assert heap(50 * 1048576, 0, 128, true, true) == 512
+    assert heap(50 * 1048576, 1500, 8000, true, true) == 1500
+}
+
+test "very large minified builds avoid a failed first pass within available memory" {
+    let bytes: u64 = 96 * 1048576
+    assert heap(bytes, 0, 8000, true, false) == AUTO_LIMIT
+    assert heap(bytes, 0, 8000, true, true) == AUTO_LIMIT
+    assert heap(bytes, 0, 1300, true, false) == 1044
+    assert heap(bytes, 0, 8000, false, true) == 1000
+    assert heap(bytes, 900, 8000, true, true) == 900
 }
 
 test "automatic heap retries stop within the Studio budget" {
@@ -40,6 +49,8 @@ test "automatic heap retries stop within the Studio budget" {
 test "the JVM of a release tool stays small beside its heap" {
     let a = java(1200, "/r8.jar", "ForgeShrink")
     assert a[3] == "-Xmx1200m" && a[6] == "-XX:MaxNewSize=96m" && a[12] == "/r8.jar" && a[13] == "ForgeShrink" && a.len() == 14
+    assert java(1088, "x", "y")[6] == "-XX:MaxNewSize=96m"
+    assert java(AUTO_LIMIT, "x", "y")[6] == "-XX:MaxNewSize=32m"
     assert java(512, "x", "y")[6] == "-XX:MaxNewSize=85m"
 }
 

@@ -152,3 +152,14 @@ pub fn merger() -> str needs { bs.sys.Host } {
 pub fn desugar(dependencies: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
     runtime(fetch(dependencies)?)
 }
+
+/// The APK dependency report is encrypted in a JVM without signing keys.
+pub fn encrypt(report: str, work: str) needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    let tools = runtime(fetch("${alone("com.google.crypto.tink:tink:1.7.0")},${alone("com.google.protobuf:protobuf-java:3.22.3")},${alone("com.google.code.gson:gson:2.11.0")}")?)
+    let helper = classes("ForgeSdk", tools)
+    if helper.is_empty() { fail bs.forge_release.Failed { message: "Cannot prepare the SDK dependency report." } }
+    let child = bs.sys.run(["java", "-Xmx64m", "-XX:TieredStopAtLevel=1", "-cp", "$helper:$tools", "ForgeSdk"], work, report, 60000, 8192)
+    if child.code != 0 || !bs.sys.is_file("$work/sdk.pb") {
+        fail bs.forge_release.Failed { message: "Cannot encrypt the SDK dependency report." }
+    }
+}

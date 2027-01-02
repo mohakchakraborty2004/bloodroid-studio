@@ -1,0 +1,103 @@
+/// AppDependencies, the Android plugin's libraries/metadata protobuf. Emit it
+/// while the resolver still has the selected runtime edges and exclusions.
+namespace bs.deps_report
+
+fn varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 { out.push_byte(((n & 127) | 128).to_u8()); n = n >> 7 }
+    out.push_byte(n.to_u8())
+}
+
+fn field(mut out: std.bytes.Bytes, number: u64, data: [u8]) {
+    varint(mut out, number * 8 + 2)
+    varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+fn index(mut out: std.bytes.Bytes, i: u64) {
+    if i != 0 { out.push_byte(8); varint(mut out, i) }
+}
+
+fn edges(mut out: std.bytes.Bytes, ids: Vec<u64>) {
+    if ids.is_empty() { return }
+    let packed = bs.mem.new(ids.len() * 2)
+    for i in ids { varint(mut packed, i) }
+    field(mut out, 2, packed)
+}
+
+fn library(mut w: bs.deps_data.World, c: u64, artifact: bool, wrapper: str, mut repos: Vec<str>, mut out: std.bytes.Bytes) needs { bs.sys.Host } {
+    let item = w.components[c]
+    let maven = bs.mem.new(128)
+    field(mut maven, 1, bs.deps_data.text(w, item.group))
+    field(mut maven, 2, bs.deps_data.text(w, item.name))
+    field(mut maven, 5, bs.deps_data.text(w, item.version))
+    let lib = bs.mem.new(192)
+    field(mut lib, 1, maven)
+    let path = ""
+    if artifact && (item.kind != .None || !wrapper.is_empty()) {
+        path = if wrapper.is_empty() { bs.deps_fetch.local(w, item.dir, item.file, "") } else { wrapper.clone() }
+        let hex = bs.sys.read("$path.sha256", 65)
+        if hex.len() == 64 && bs.deps_pool.hex(hex, 0, 64) {
+            let digest = bs.mem.new(34)
+            digest.push_byte(10)
+            digest.push_byte(32)
+            for i in 0..32 {
+                let a = hex.byte(i * 2)
+                let b = hex.byte(i * 2 + 1)
+                digest.push_byte((if a >= 'a' { a - 87 } else { a - 48 }) * 16 + (if b >= 'a' { b - 87 } else { b - 48 }))
+            }
+            field(mut lib, 2, digest)
+        }
+    } else {
+        let dir = bs.deps_fetch.rel_dir(mut w, item.group, item.name, item.version)
+        let file = bs.deps_fetch.file_name(mut w, item.name, item.version, if item.module { ".module" } else { ".pom" })
+        path = bs.deps_fetch.local(w, dir, file, "")
+    }
+    let url = bs.deps_fetch.repository(bs.sys.read("$path.origin", 16))
+    if !url.is_empty() {
+        let i: u64 = 0
+        while i < repos.len() && repos[i] != url { i += 1 }
+        if i == repos.len() { repos.push(url) }
+        let ref = bs.mem.new(8)
+        index(mut ref, i)
+        field(mut lib, 3, ref)
+    }
+    field(mut out, 1, lib)
+}
+
+pub fn encoded(mut w: bs.deps_data.World, g: bs.deps_graph.Graph, wrappers: Map<u64, str>) -> str needs { bs.sys.Host } {
+    let ids = Map.new<u64, u64>()
+    let repos: Vec<str> = []
+    let out = bs.mem.new(16384)
+    for i in 0..g.order.len() {
+        let .Some(c) = bs.deps_graph.selected(w, g, i) else { continue }
+        ids.insert(g.order[i], ids.len())
+        library(mut w, c, bs.deps_graph.library(w, g, i) is .Some(_), wrappers.lookup(c) ?? "", mut repos, mut out)
+    }
+    let direct: Vec<u64> = []
+    for i in 0..g.order.len() {
+        if g.order[i] < g.projects {
+            bs.deps_graph.dependencies(w, g, i, ids, mut direct)
+            continue
+        }
+        let deps: Vec<u64> = []
+        bs.deps_graph.dependencies(w, g, i, ids, mut deps)
+        if deps.is_empty() { continue }
+        let row = bs.mem.new(64)
+        index(mut row, ids.lookup(g.order[i]) ?? 0)
+        edges(mut row, deps)
+        field(mut out, 2, row)
+    }
+    let base = bs.mem.new(128)
+    field(mut base, 1, "base")
+    edges(mut base, direct)
+    field(mut out, 3, base)
+    for url in repos {
+        let maven = bs.mem.new(64)
+        field(mut maven, 1, url)
+        let repo = bs.mem.new(64)
+        field(mut repo, 1, maven)
+        field(mut out, 4, repo)
+    }
+    std.enc.base64_str(out, .Standard)
+}

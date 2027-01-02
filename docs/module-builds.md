@@ -298,10 +298,17 @@ here and 2.4 s for Gradle's.
 - D8 runs per module without a merge. A class that D8 synthesizes for the
   whole program, such as a `java.lang.Record` stub below API 34, can appear
   in two DEX files.
-- Two plugins change classes in Gradle's debug build and do nothing here:
-  Firebase Performance (automatic network and `@AddTrace` timing; the build
-  log says so) and test coverage (the JaCoCo agent of
-  `enableAndroidTestCoverage`).
+- When the app applies `com.google.firebase.firebase-perf`, whole-app
+  builds (release, minified or bundled) route direct `okhttp3.Call.execute()`
+  and `enqueue(Callback)` interface calls in app and library classes through
+  the Firebase Performance SDK. The SDK must be on the runtime classpath.
+  Set `firebasePerformanceInstrumentationEnabled=false` in the project's
+  `gradle.properties` to disable this across variants. The project flag
+  overrides `FirebasePerformance.instrumentationEnabled` on build types
+  and flavors. The builder leaves SDK collection settings unchanged.
+  Per-module debug builds skip the transform. Calls on concrete subtypes,
+  URLConnection, Apache HTTP and `@AddTrace` are unsupported.
+- Debug builds skip the JaCoCo agent of `enableAndroidTestCoverage`.
 - The Room plugin's schema files are not written to the project.
 - `allWarningsAsErrors` is not applied: warnings never stop a build here.
 - The graph supports at most 400 modules.

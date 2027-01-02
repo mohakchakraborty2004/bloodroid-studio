@@ -1394,7 +1394,7 @@ fn option_name(given: str) -> str {
 // Settings of a variant that do not change what is read today but decide what
 // a release build does.
 fn is_option(n: str) -> bool {
-    word(" proguardFiles consumerProguardFiles manifestPlaceholders resourceConfigurations missingDimensionStrategy vectorDrawables isDefault matchingFallbacks ndk crunchPngs pseudoLocalesEnabled optimization ", n)
+    word(" proguardFiles consumerProguardFiles manifestPlaceholders resourceConfigurations missingDimensionStrategy vectorDrawables isDefault matchingFallbacks ndk crunchPngs pseudoLocalesEnabled optimization FirebasePerformance ", n)
 }
 
 fn option(mut m: Mod, scope: str, name: str, op: str, key: str, value: str) {
@@ -2185,7 +2185,7 @@ fn components(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: E
     }
     if !word(" onVariants beforeVariants ", h) || inner == 0 { return }
     let t = sub(sc.s, sc.nodes[inner].a, extent(sc, inner))
-    if h == "beforeVariants" && t.contains("enable") { queue_filter(sc, inner, arg(sc, st, 0), mut m) }
+    if h == "beforeVariants" && (t.contains("enable") || t.contains("dependenciesInfo")) { queue_filter(sc, inner, arg(sc, st, 0), mut m) }
     if t.contains("addGeneratedSourceDirectory") && h == "onVariants" && arg(sc, st, 0) == 0 {
         let item = recv(46, "")
         enter(sc, inner, item, h, 46, "", mut m, mut e)
@@ -2201,7 +2201,11 @@ fn components(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: E
         }
         start = end + 1
     }
-    // What is left can only add BuildConfig fields, for every variant.
+    // Resolve packaging additions with the same selectors as beforeVariants.
+    if h == "onVariants" && t.contains("packaging.resources.excludes") {
+        queue_filter(sc, inner, arg(sc, st, 0), mut m)
+    }
+    // BuildConfig fields for every variant.
     if h == "onVariants" && t.contains("buildConfigFields") {
         if arg(sc, st, 0) != 0 { why(mut m, sc, st, cat("a variant callback adds BuildConfig fields to some variants only: ", quoted(sc, st), "")); return }
         let item = recv(46, "")
@@ -4036,6 +4040,7 @@ fn scope_member(scope: i32, sname: str, name: str, mut m: Mod, mut e: Env) -> Va
     if scope == 61 { return if name == "name" { val(1, sname) } else { val(0, "") } }
     if scope == 65 { return recv(65, if sname.ends_with("|") { bs.text.cat2(sname, name) } else { cat(sname, ".", name) }) }
     if scope == 64 {
+        if name == "packaging" || name == "dependenciesInfo" { return recv(65, cat("variant:", part(sname, 0), bs.text.cat2("|", name))) }
         if name == "name" { return val(1, part(sname, 0)) }
         if name == "buildType" { return val(1, part(sname, 1)) }
         if name == "flavorName" { return val(1, part(sname, 2)) }
@@ -4941,7 +4946,7 @@ fn option_root(name: str) -> str {
 }
 
 @overflow(wrap)
-fn option_block(name: str) -> bool { word(" packaging packagingOptions androidResources aaptOptions bundle splits dynamicFeatures assetPacks ", name) }
+fn option_block(name: str) -> bool { word(" packaging packagingOptions androidResources aaptOptions bundle dependenciesInfo vcsInfo splits dynamicFeatures assetPacks ", name) }
 
 fn method(sc: bs.gradle_syntax.Script, n: u64, base: Val, name: str, mut m: Mod, mut e: Env) -> Val needs { bs.sys.Host } {
     let a0 = arg(sc, n, 0)
@@ -5657,6 +5662,9 @@ fn general(sc: bs.gradle_syntax.Script, st: u64, h: str, scope: i32, name: str, 
         // `properties.apply { file.reader().use { load(it) } }`
         if cname == "load" && arg(sc, st, 0) != 0 && load_into(sc, "this", arg(sc, st, 0), mut m, mut e) { return true }
         if reserved(cname) { return false }
+        // A helper for test modules in the build logic can have this name
+        // too. In an application script the Android DSL owns the callback.
+        if scope == 0 && m.frames == 0 && cname == "androidComponents" && has(m.plugins, "com.android.application") { return false }
         let f = find_fn(e, cname, count(sc, st) - 1, false, true)
         if f < e.fnn.len() {
             invoke_fn(sc, st, f, val(0, ""), mut m, mut e, false)
@@ -5798,6 +5806,14 @@ fn statement(sc: bs.gradle_syntax.Script, st: u64, scope: i32, name: str, mut m:
         return
     }
     let h = head(sc, st)
+    // The typed Kotlin extension and the Groovy FirebasePerformance block
+    // both belong to the current build type or flavor.
+    if (scope == 4 || scope == 6) && (h == "configure" || h == "extensions.configure") &&
+       body(sc, st) != 0 && tail(type_name(sc, arg(sc, st, 0))) == "FirebasePerfExtension" {
+        let where = if scope == 4 { "buildType:" } else { "flavor:" }
+        run(sc, body(sc, st), 65, cat(where, name, "|FirebasePerformance"), mut m, mut e)
+        return
+    }
     if task_rooted(sc, st, m) { tasks(sc, st, mut m, mut e); return }
     if general(sc, st, h, scope, name, mut m, mut e) { return }
     let before = m.reasons.len()

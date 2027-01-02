@@ -20,6 +20,13 @@ fn origin(repo: Repo) -> str {
     }
 }
 
+pub fn repository(name: str) -> str {
+    for repo in [Repo.Google, Repo.Central, Repo.JitPack, Repo.Mozilla] {
+        if name == origin_name(repo) { return origin(repo) }
+    }
+    ""
+}
+
 fn origin_name(repo: Repo) -> str {
     match repo {
         .Google => "google"

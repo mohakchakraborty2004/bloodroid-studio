@@ -84,6 +84,8 @@ pub fn sign_lines(work: str, key: bs.forge_sign.Key) -> Vec<str> {
 pub fn sign_with(work: str, key: bs.forge_sign.Key, mut log: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
     let start = bs.sys.now_ms()
     let lines = sign_lines(work, key)
+    let sdk = bs.sys.join(work, "sdk.pb")
+    if bs.sys.is_file(sdk) { lines.push("sdk=$sdk") }
     let id = bs.forge_helper.id()
     let end = start + 60000
     let begun = false
