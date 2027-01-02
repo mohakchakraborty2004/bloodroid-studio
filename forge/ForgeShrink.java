@@ -522,6 +522,12 @@ public final class ForgeShrink {
             Profile profile = new Profile(startup, text);
             builder.addArtProfileForRewriting(profile, profile);
         }
+        if (on("r8metadata")) {
+            builder.setBuildMetadataConsumer(metadata -> {
+                try { Files.writeString(work.resolve("r8.json"), metadata.toJson()); }
+                catch (IOException e) { throw new UncheckedIOException(e); }
+            });
+        }
         // Classes used while the app starts go first in the DEX files.
         for (String file : all("startup")) builder.addStartupProfileProviders(new Startup(Path.of(file)));
         for (String file : all("desugar")) builder.addDesugaredLibraryConfiguration(Files.readString(Path.of(file)));
@@ -887,6 +893,7 @@ public final class ForgeShrink {
         Output output = new Output(Files.createDirectories(work.resolve("dex")));
         D8Command.Builder builder = D8Command.builder(notes).setMode(CompilationMode.RELEASE)
             .setMinApiLevel(Integer.parseInt(one("min"))).setEnableExperimentalMissingLibraryApiModeling(true).setProgramConsumer(output);
+        for (String file : all("startup")) builder.addStartupProfileProviders(new Startup(Path.of(file)));
         for (String jar : all("lib")) builder.addLibraryFiles(Path.of(jar));
         for (String jar : all("cp")) builder.addClasspathFiles(Path.of(jar));
         for (String input : all("program")) {

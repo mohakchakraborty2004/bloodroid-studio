@@ -7,6 +7,7 @@
 const assert = require('node:assert/strict')
 const {execFileSync, spawnSync} = require('node:child_process')
 const {createHash} = require('node:crypto')
+const {crc32, inflateSync} = require('node:zlib')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -16,6 +17,48 @@ const {files} = require('./variant-fixture.cjs')
 const app = path.resolve(__dirname, '..')
 const bin = process.env.BS_BIN || path.join(app, 'build')
 const real = {skip:process.env.BS_RELEASE_APK !== '1' && 'Set BS_RELEASE_APK=1 with Android tools'}
+
+// SDK dependencies belong in the signing block, outside the ZIP entries.
+// Walk length-prefixed records so a coincidental string is never enough.
+function sdkBlock(apk) {
+  const data = fs.readFileSync(apk)
+  const end = data.lastIndexOf(Buffer.from('504b0506', 'hex'))
+  const directory = data.readUInt32LE(end + 16)
+  if (data.toString('ascii', directory - 16, directory) !== 'APK Sig Block 42') return null
+  const size = Number(data.readBigUInt64LE(directory - 24))
+  let offset = directory - size
+  assert.equal(Number(data.readBigUInt64LE(offset - 8)), size)
+  while (offset < directory - 24) {
+    const length = Number(data.readBigUInt64LE(offset))
+    assert.ok(length >= 4 && offset + 8 + length <= directory - 24)
+    if (data.readUInt32LE(offset + 8) === 0x504b4453) return data.subarray(offset + 12, offset + 8 + length)
+    offset += length + 8
+  }
+  return null
+}
+
+// The profile must describe the DEX in this archive. R8 can produce
+// different DEX files for APK and bundle builds of the same variant.
+function checkProfile(run, archive, profile, prefix) {
+  const read = name => Buffer.from(run('unzip', '-p', archive, name), 'latin1')
+  const data = read(profile + 'baseline.prof')
+  assert.equal(data.toString('ascii', 0, 8), 'pro\x00010\x00')
+  assert.equal(read(profile + 'baseline.profm').toString('ascii', 0, 8), 'prm\x00002\x00')
+  assert.ok(data[8] > 0)
+  const header = inflateSync(data.subarray(17))
+  let offset = 0, classes = 0
+  for (let i = 0; i < data[8]; ++i) {
+    const size = header.readUInt16LE(offset)
+    const name = header.toString('utf8', offset + 16, offset + 16 + size).split('!').at(-1)
+    assert.match(name, /^classes[0-9]*\.dex$/)
+    const code = read(prefix + name)
+    assert.equal(header.readUInt32LE(offset + 8), crc32(code))
+    assert.equal(header.readUInt32LE(offset + 12), code.readUInt32LE(88))
+    classes += header.readUInt16LE(offset + 2)
+    offset += size + 16
+  }
+  assert.ok(classes > 0)
+}
 
 function project(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-release-'))
@@ -129,6 +172,14 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const local = path.join(root, 'local.properties')
   fs.writeFileSync(local, `upload.store=upload.p12\nupload.password=${secret}\nupload.alias=upload\nupload.keyPassword=${secret}\n`)
   const out = (...parts) => path.join(root, 'app/build/outputs', ...parts)
+  const git = (...args) => run('git', '-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', ...args).trim()
+  git('init', '-q')
+  git('commit', '-q', '--allow-empty', '-m', 'fixture')
+  const revision = git('rev-parse', 'HEAD')
+  const generated = path.join(root, 'app/src/paidPlayRelease/generated/baselineProfiles')
+  fs.mkdirSync(generated, {recursive:true})
+  fs.writeFileSync(path.join(generated, 'startup-prof.txt'), 'Lcom/example/variants/MainActivity;\n')
+  fs.writeFileSync(path.join(generated, 'baseline-prof.txt'), 'Lcom/example/variants/MainActivity;\n')
   const signature = apk => run('apksigner', 'verify', '-v', '--min-sdk-version', '23', '--print-certs', apk)
 
   edit('app/build.gradle', 'androidComponents {', `androidComponents {
@@ -156,7 +207,16 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   assert.ok(names.includes('com/example/note.properties'))
   assert.ok(!names.some(n => /^META-INF\/[^/]+\.version$/.test(n)))
   assert.ok(names.includes('assets/dexopt/baseline.prof'))
-  const dex = run('unzip', '-p', apk, 'classes.dex')
+  const properties = 'META-INF/com/android/build/gradle/app-metadata.properties'
+  const vcs = 'META-INF/version-control-info.textproto'
+  assert.equal(run('unzip', '-p', apk, properties), 'appMetadataVersion=1.1\nandroidGradlePluginVersion=8.7.3\n')
+  assert.equal(run('unzip', '-p', apk, vcs), `repositories {\n  system: GIT\n  local_root_path: "$PROJECT_DIR"\n  revision: "${revision}"\n}\n`)
+  assert.ok(sdkBlock(apk)?.length > 100)
+  assert.ok(!names.some(n => n.endsWith('dependencies.pb')))
+  checkProfile(run, apk, 'assets/dexopt/', '')
+  run('zipalign', '-c', '-P', '16', '4', apk)
+  assert.ok(run('unzip', '-p', apk, 'classes.dex').includes('com/example/variants/MainActivity'))
+  const dex = run('unzip', '-p', apk, 'classes*.dex')
   for (const text of ['paid paidPlay 100 https://release.example.com ', 'com/example/variants/MainActivity', 'com/example/kit/Reflected']) {
     assert.ok(dex.includes(text), text)
   }
@@ -188,12 +248,24 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const again = build('paidPlayRelease')
   assert.match(again.log, /cache hit/)
   assert.equal(again.sha256, paid.sha256)
+  git('commit', '-q', '--allow-empty', '-m', 'next revision')
+  const moved = build('paidPlayRelease')
+  assert.equal(moved.ok, true, moved.log)
+  assert.ok(run('unzip', '-p', moved.apk, vcs).includes(git('rev-parse', 'HEAD')))
 
   const bundle = build('paidPlayRelease', {bundle:true})
   assert.equal(bundle.ok, true, bundle.log)
   const aab = out('bundle/paidPlayRelease/app-paid-play-release.aab')
   assert.equal(bundle.apk, aab)
   const packed = run('unzip', '-Z1', aab).split('\n')
+  const metadata = 'BUNDLE-METADATA/com.android.tools'
+  const dependencies = run('unzip', '-p', aab, metadata + '.build.libraries/dependencies.pb')
+  assert.ok(dependencies.includes('startup-runtime') && dependencies.includes('graphics-path'))
+  assert.ok(dependencies.includes('base') && dependencies.includes('https://dl.google.com/dl/android/maven2/'))
+  assert.ok(JSON.parse(run('unzip', '-p', aab, metadata + '/r8.json')).version)
+  assert.equal(run('unzip', '-p', aab, metadata + '.build.gradle/app-metadata.properties'), run('unzip', '-p', apk, properties))
+  assert.equal(run('unzip', '-p', aab, 'base/root/' + vcs), run('unzip', '-p', apk, vcs))
+  checkProfile(run, aab, metadata + '.build.profiles/', 'base/dex/')
   for (const name of ['BundleConfig.pb', 'base/manifest/AndroidManifest.xml', 'base/resources.pb', 'base/dex/classes.dex',
     'base/assets/channel.txt', 'base/root/com/example/note.properties', 'BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map']) {
     assert.ok(packed.includes(name), name)
@@ -209,9 +281,21 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   }
 
   // A release that does not minify keeps every class and falls back to the library's release.
+  edit('app/build.gradle', 'android {', 'android {\n    vcsInfo { include = false }\n    dependenciesInfo { includeInBundle = false }')
+  edit('app/build.gradle', 'androidComponents {', `androidComponents {
+    beforeVariants(selector().withBuildType('staging')) { variant ->
+        variant.dependenciesInfo.includedInApk = false
+    }`)
+
   const staging = build('freePlayStaging')
   assert.equal(staging.ok, true, staging.log)
   assert.equal(staging.package, 'com.example.variants.free.staging')
+  assert.equal(sdkBlock(staging.apk), null)
+  assert.ok(!run('unzip', '-Z1', staging.apk).includes(vcs))
+  const optedOut = build('freePlayStaging', {bundle:true})
+  assert.equal(optedOut.ok, true, optedOut.log)
+  const excluded = run('unzip', '-Z1', optedOut.apk)
+  assert.ok(!excluded.includes('dependencies.pb') && !excluded.includes(vcs))
   assert.match(run('unzip', '-Z1', staging.apk), /^META-INF\/androidx.startup_startup-runtime\.version$/m)
   const plain = run('unzip', '-p', staging.apk, 'classes.dex')
   assert.ok(plain.includes('dead code'))
@@ -244,6 +328,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const fourth = build('paidDirectRelease')
   assert.equal(fourth.ok, true, fourth.log)
   assert.ok(fs.statSync(fourth.apk + '.idsig').size > 0)
+  assert.ok(sdkBlock(fourth.apk)?.length > 100)
   assert.match(run('unzip', '-Z1', fourth.apk), /^META-INF\/[^/\n]+\.SF$/mi)
 
   const map = out('mapping/paidDirectRelease/mapping.txt')
@@ -259,6 +344,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const bare = build('paidDirectRelease')
   assert.equal(bare.ok, true, bare.log)
   assert.equal(bare.apk, out('apk/paidDirect/release/app-paid-direct-release-unsigned.apk'))
+  assert.equal(sdkBlock(bare.apk), null)
 
   // Passwords never reach the disk.
   const leaks = fs.readdirSync(path.join(home, 'data'), {recursive:true, withFileTypes:true}).filter(f => f.isFile())

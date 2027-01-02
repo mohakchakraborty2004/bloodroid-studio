@@ -56,6 +56,11 @@ build. It runs in full mode unless `gradle.properties` has
   With optimized resource shrinking, the default since plugin 9.0, R8 reads
   both itself
 
+With optimized resource shrinking, both the app and its libraries compile
+against nonfinal `R` fields. This keeps Java and Kotlin from inlining numeric
+resource IDs before R8 traces their uses. The builder compiles the linked
+values separately and passes them to R8 with the app classes.
+
 With `shrinkResources`, R8 also removes unused resources and honours
 `tools:keep`, `tools:discard` and `tools:shrinkMode` in `res/raw`. Resource
 paths are shortened as the plugin does. Baseline profiles of the app and its
@@ -89,13 +94,45 @@ Keep `local.properties` and keystores out of version control. Passwords go
 from the reader to the signer through pipes. Studio never writes them to its
 data directory, the log or a command line.
 
-An APK gets the v1 scheme when the minimum SDK is below 24, and v2. The
-`enableV1Signing` to `enableV4Signing` options change that. With v4 the
-signature is beside the APK as `.apk.idsig`. Every signature is checked
-before the APK replaces the last one. A bundle has a JAR signature.
+An APK gets v2 and, below minimum SDK 24, v1. The build file can override
+these defaults with `enableV1Signing` through `enableV4Signing`. For injected
+keys, set `android.injected.signing.v1-enabled` through
+`android.injected.signing.v4-enabled` in `local.properties`. If v2 is disabled,
+the builder keeps v1 by default unless v3 covers all supported devices
+(minimum SDK 28 or newer). With v4 the signature is beside the APK as
+`.apk.idsig`. Every signature is checked before the APK replaces the last
+one. A bundle has a JAR signature.
 
 Without a signing configuration the APK is complete but unsigned and named
 `app-release-unsigned.apk`, as in Gradle. Android does not install it.
+
+## Package metadata
+
+Releases include app metadata and, for a project with its own Git checkout,
+the current revision. The path in the revision record is the literal
+`$PROJECT_DIR`. Set `android { vcsInfo { include = false } }` to omit it.
+Changing HEAD invalidates the cached package when the revision is included.
+
+The resolver records Maven coordinates, artifact digests, repositories and
+edges of the selected runtime graph. A release bundle carries the report in
+`BUNDLE-METADATA/com.android.tools.build.libraries/dependencies.pb`. A release
+APK signed with v2 or v3 carries a compressed copy encrypted for Google Play
+using Tink in the APK signing block. Studio does not upload the report.
+Unsigned and v1-only APKs omit the block. To omit either report, set the
+corresponding switch in the app's Android configuration.
+
+```kotlin
+android {
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+}
+```
+
+The builder also applies `beforeVariants` dependency switches and
+`onVariants` resource exclude additions for the selected variant. A minified
+bundle includes R8's own `r8.json` next to the other bundle metadata.
 
 ## Java library desugaring and licences
 
@@ -139,13 +176,8 @@ Compose, KSP, kapt, Hilt, data binding and Kotlin
 Multiplatform modules need Gradle. Studio then runs `assemble<Variant>` or
 `bundle<Variant>` and the log starts with the reason.
 
-Left out of the outputs, without effect on the app:
-
-- `META-INF/com/android/build/gradle/app-metadata.properties` and
-  `META-INF/version-control-info.textproto`
-- the dependency list for the Play Console and `r8.json` in a bundle
-- lint. Gradle's `assembleRelease` runs `lintVital`, Studio does not. The
-  build log says so.
+Gradle's `assembleRelease` runs `lintVital`. Studio skips this lint check
+and mentions it in the build log.
 
 `splits`, dynamic feature modules, asset packs, `generateLocaleConfig`,
 pseudo locales and the `optimization { }` block also go to Gradle, with the

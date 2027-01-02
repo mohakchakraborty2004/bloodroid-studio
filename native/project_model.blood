@@ -698,7 +698,7 @@ pub fn fingerprint(root: str, inputs: Vec<str>) -> str needs { bs.sys.Host } {
         out.push(data)
         i += 1
     }
-    out.push("variant-packaging-1\n")
+    out.push("variant-packaging-2\n")
     bs.artifact_digest.hash(out)
 }
 

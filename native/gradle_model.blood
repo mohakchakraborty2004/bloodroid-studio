@@ -1746,7 +1746,7 @@ fn components(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: E
     }
     if !word(" onVariants beforeVariants ", h) || inner == 0 { return }
     let t = sub(sc.s, sc.nodes[inner].a, extent(sc, inner))
-    if h == "beforeVariants" && t.contains("enable") { queue_filter(sc, inner, arg(sc, st, 0), mut m) }
+    if h == "beforeVariants" && (t.contains("enable") || t.contains("dependenciesInfo")) { queue_filter(sc, inner, arg(sc, st, 0), mut m) }
     let apis = " addGeneratedSourceDirectory addStaticSourceDirectory registerJavaGeneratingTask registerResGeneratingTask registerGeneratedResFolders transformClassesWith toTransform resValues manifestPlaceholders versionCode.set versionName.set "
     let start: u64 = 1
     while start < len(apis) {
@@ -3199,7 +3199,7 @@ fn scope_member(scope: i32, sname: str, name: str, mut m: Mod, mut e: Env) -> Va
     if scope == 61 { return if name == "name" { val(1, sname) } else { val(0, "") } }
     if scope == 65 { return recv(65, if sname.ends_with("|") { bs.text.cat2(sname, name) } else { cat(sname, ".", name) }) }
     if scope == 64 {
-        if name == "packaging" { return recv(65, cat("variant:", part(sname, 0), "|packaging")) }
+        if name == "packaging" || name == "dependenciesInfo" { return recv(65, cat("variant:", part(sname, 0), bs.text.cat2("|", name))) }
         if name == "name" { return val(1, part(sname, 0)) }
         if name == "buildType" { return val(1, part(sname, 1)) }
         if name == "flavorName" { return val(1, part(sname, 2)) }
@@ -4074,7 +4074,7 @@ fn option_root(name: str) -> str {
 }
 
 @overflow(wrap)
-fn option_block(name: str) -> bool { word(" packaging packagingOptions androidResources aaptOptions bundle splits dynamicFeatures assetPacks ", name) }
+fn option_block(name: str) -> bool { word(" packaging packagingOptions androidResources aaptOptions bundle dependenciesInfo vcsInfo splits dynamicFeatures assetPacks ", name) }
 
 fn method(sc: bs.gradle_syntax.Script, n: u64, base: Val, name: str, mut m: Mod, mut e: Env) -> Val needs { bs.sys.Host } {
     let a0 = arg(sc, n, 0)

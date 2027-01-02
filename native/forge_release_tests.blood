@@ -170,3 +170,19 @@ test "Firebase Performance project, build type and flavor settings override the 
     let error = try { let _ = firebase_enabled(android, "qa", "", "")?; "" } catch { Failed { message } => message }
     assert error.contains("unknown")
 }
+
+test "package metadata follows project and per-variant dependency switches" {
+    let options = """
+{"scope":"android","name":"dependenciesInfo.includeInApk","op":"+","value":"false"},
+{"scope":"variant:paidPlayRelease","name":"dependenciesInfo.includedInBundle","op":"+","value":"false"},
+{"scope":"variant:unknown","name":"dependenciesInfo.includedInBundle","op":"?","value":"build.gradle line 5"},
+{"scope":"variant:paidPlayRelease","name":"dependenciesInfo.includedInApk","op":"+","value":"true"}
+"""
+    let p = Plan.read(stage_of(options, ""), "/d")?
+    let a = p.android(0)
+    assert !include_report(a, "freePlayRelease", false)
+    assert include_report(a, "freePlayRelease", true)
+    assert !include_report(a, "paidPlayRelease", true)
+    assert include_report(a, "paidPlayRelease", false)
+    assert !include_report(a, "unknown", true)
+}

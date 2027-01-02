@@ -217,6 +217,14 @@ test('module metadata: Android variants, redirects, sibling files, digests and f
   const picked = r.components.find(c => c.id === 't:multi-android:1')
   assert.deepEqual([picked.kind, picked.file, picked.sha256, picked.variant], ['aar', aar, sha('aar bytes'), 'androidRuntimeElements-published'])
   assert.equal(r.components.find(c => c.id === 't:multi:1').kind, 'none')
+  // An explicitly requested wrapper has a digest in the report, but
+  // only the selected implementation belongs on the runtime classpath.
+  pom('t:consumer:1', [{ id: 't:multi:1', type: 'aar' }])
+  const wrapper = put('t:multi:1', '.aar', 'wrapper')
+  const reported = graph({ ':app': [impl('t:consumer:1')] }, { unpack: false, dependencyReport: true })
+  assert.equal(reported.ok, true, reported.error)
+  assert.ok(Buffer.from(reported.dependencyReport, 'base64').includes(Buffer.from(sha('wrapper'), 'hex')))
+  assert.ok(!reported.runtime.includes(wrapper))
   // Without the Kotlin plugin nothing asks for a Kotlin platform. With no
   // JVM environment either, Gradle's preference for a plain JAR decides.
   const plainAndroid = { 'org.jetbrains.kotlin.platform.type': 'androidJvm' }
@@ -593,3 +601,27 @@ test('real Google Maven and Maven Central graph, then offline and byte-identical
     assert.deepEqual(offline.components, online.components)
     assert.equal(offline.stats.downloaded, 0)
   })
+
+test('release dependency metadata uses selected runtime artifacts, hashes and edges', t => {
+  const { pom, graph, impl } = fixture(t)
+  pom('t:a:1', ['t:b:1', 't:c:1'])
+  pom('t:b:1')
+  pom('t:b:2')
+  pom('t:c:1')
+  const modules = { ':app': [impl('t:a:1', { exclude: [{ group:'t', module:'c' }] }),
+    { scope:'compileOnly', module:'t:c:1' }] }
+  const opts = { force:['t:b:2'] }
+  assert.equal(graph(modules, opts).dependencyReport, undefined)
+  const result = graph(modules, { ...opts, dependencyReport:true })
+  assert.deepEqual(result.ids('runtime'), ['t:a:1', 't:b:2'])
+  // AppDependencies with two Maven libraries, one edge (0 -> 1) and
+  // one dependency of the base module (0). The fixture has no origin URL.
+  const library = (name, version) => Buffer.concat([
+    Buffer.from([10,47, 10,9, 10,1,116, 18,1,name.charCodeAt(0), 42,1,version.charCodeAt(0), 18,34,10,32]),
+    Buffer.from(sha('jar t:' + name + ':' + version), 'hex')
+  ])
+  assert.deepEqual(Buffer.from(result.dependencyReport, 'base64'), Buffer.concat([
+    library('a', '1'), library('b', '2'),
+    Buffer.from([18,3,18,1,1, 26,9,10,4,98,97,115,101,18,1,0])
+  ]))
+})

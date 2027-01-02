@@ -40,6 +40,7 @@ pub struct Graph {
     pub types: Vec<str>
     pub variant: str
     pub variant_excludes: Vec<str> = []
+    pub revision: str = ""
     // A variant that cannot be debugged is built for release. `minify` runs
     // R8 over the whole app instead of D8 over each module.
     pub release: bool
@@ -707,6 +708,13 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
             let req = ""
             req.push("{\"schema\":1,\"root\":${bs.json.quote(g.paths[i])}${if g.release { ",\"variant\":{\"buildType\":\"release\",\"flavors\":[]}" } else { ",\"variant\":{\"buildType\":\"debug\",\"flavors\":[]}" }}")
             req.push(",\"kotlin\":$kotlin")
+            // The same resolver answer is reused by APKs and bundles.
+            if i == 0 && g.release {
+                let settings = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android"))
+                if bs.forge_release.include_report(settings, g.variant, false) || bs.forge_release.include_report(settings, g.variant, true) {
+                    req.push(",\"dependencyReport\":true")
+                }
+            }
             if i == 0 && licensed(g) { req.push(",\"licenses\":true") }
             if i == 0 && !whole(g) { req.push(",\"predex\":true,\"minSdk\":${g.min}") }
             req.push(",\"modules\":{$modules}}")
@@ -1719,7 +1727,10 @@ fn variant_build(root: str, signed: str, plain: str, variant: str, bundle: bool,
         log.push("Not run: lintVital, the lint checks Gradle adds to a release.\n")
         let symbols = settings.option(g.types[0], g.flavors[0], "ndk.debugSymbolLevel")
         if bundle && symbols.len() > 0 { log.push("Not added: native debug symbols (ndk.debugSymbolLevel).\n") }
-        if bundle { log.push("Not added: the dependency list for the Play Console.\n") }
+    }
+    if at_end {
+        let options = bs.forge_variant.Android.parse(android)
+        g.revision = bs.forge_release.revision(options, g.root, g.release)
     }
     let failed = resolve(mut g, val(rec, "hash"), mut log)
     if !failed.is_empty() { bs.sys.unlock(lock); return done("", failed) }
@@ -2285,7 +2296,7 @@ fn plan(g: Graph, kit: bs.forge_tools.Kit, bundle: bool) -> bs.forge_release.Pla
     let zip = bs.sys.join(g.dir, "jni/jni.zip")
     if bs.sys.is_file(zip) { libs.push(zip) }
     bs.forge_release.Plan {
-        bundle, release: g.release, minify: g.minify, firebase_perf: g.firebase_perf, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
+        bundle, revision: g.revision.clone(), release: g.release, minify: g.minify, firebase_perf: g.firebase_perf, dir: g.dir.clone(), root: g.root.clone(), min: g.min.clone(), variant: g.variant.clone(),
         r8: kit.r8.clone(), plugin: kit.plugin.clone(), kotlin: kit.kotlin.clone(), asm: kit.asm.clone(), bundletool: kit.bundletool.clone(),
         kjars: if g.desugar.is_empty() { "" } else { "desugar=${g.desugar}\n" },
         kinds, paths: g.paths.clone(), dirs: g.dirs.clone(), names: g.names.clone(), types: g.types.clone(),

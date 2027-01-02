@@ -7,6 +7,7 @@ namespace bs.forge_release
 @derive(std.Json)
 pub struct Plan {
     pub bundle: bool = false
+    pub revision: str = ""
     /// Whether the build type is not debuggable.
     pub release: bool = false
     pub minify: bool = false
@@ -276,6 +277,7 @@ pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -
     add(mut lines, "min", p.min)
     if p.firebase_perf { add(mut lines, "firebasePerf", "1") }
     add(mut lines, "agp", p.agp())
+    if p.bundle && p.minify { add(mut lines, "r8metadata", "1") }
     add(mut lines, "lib", site.platform)
     // Libraries refer to parts of Android that an app has to ask for, such as
     // the old HTTP client, and the plugin shows R8 all of them.
@@ -364,10 +366,10 @@ pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -
 pub fn Plan.identity(p: Plan, key: Option<bs.forge_sign.Key>, site: Site) -> str
     needs { bs.sys.Host } fails { Failed }
 {
-    let out = "release-2\n"
+    let out = "release-3\n${p.revision}\n"
     if key is .Some(k) {
         out.push(bs.forge_helper.stat_id(k.store))
-        out.push("${k.alias}${k.v1}${k.v2}${k.v3}${k.v4}\n")
+        out.push("${k.alias}|${k.v1}|${k.v2}|${k.v3}|${k.v4}\n")
     }
     out.push("${p.r8}${p.plugin}${p.bundletool}\n${p.tool("desugar=")}\n")
     let source = bs.sys.join(bs.sys.env("BS_APP"), "forge")
@@ -377,6 +379,8 @@ pub fn Plan.identity(p: Plan, key: Option<bs.forge_sign.Key>, site: Site) -> str
     }
     out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeShrink.java")))
     out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeBundle.java")))
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeSign.java")))
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeSdk.java")))
     // Rule files are inputs like sources.
     for line in p.request("", "", false, site)?.split("\n") {
         let at = std.bytes.find_byte_opt(line, '=') ?? 0
@@ -509,9 +513,13 @@ pub fn Plan.bundle_request(p: Plan, key: Option<bs.forge_sign.Key>, work: str, o
     add(mut lines, "res", table)
     add(mut lines, "dex", bs.sys.join(work, "dex.zip"))
     for lib in p.native { add(mut lines, "lib", lib) }
+    if bs.sys.is_file("$work/metadata.zip") { add(mut lines, "root", "$work/metadata.zip") }
+    if bs.sys.is_file("$work/app-metadata.properties") { add(mut lines, "appmetadata", "$work/app-metadata.properties") }
+    if bs.sys.is_file("$work/dependencies.b64") { add(mut lines, "dependencies", bs.sys.read("$work/dependencies.b64", 33554432)) }
     if bs.sys.is_file(bs.sys.join(work, "jres.zip")) { add(mut lines, "root", bs.sys.join(work, "jres.zip")) }
     if bs.sys.is_file(bs.sys.join(work, "profile.zip")) { add(mut lines, "profile", bs.sys.join(work, "profile.zip")) }
     if p.minify { add(mut lines, "mapping", bs.sys.join(work, "report/mapping.txt")) }
+    if p.minify && bs.sys.is_file("$work/r8.json") { add(mut lines, "r8metadata", "$work/r8.json") }
     for zip in assets {
         if bs.sys.is_file(zip) { add(mut lines, "assets", zip) }
     }
@@ -597,6 +605,7 @@ priv fn Plan.packaged(p: Plan, key: Option<bs.forge_sign.Key>, work: str, table:
     for zip in p.native { all.push(zip.clone()) }
     all.push(small)
     all.push(bs.sys.join(work, "profile.zip"))
+    all.push(bs.sys.join(work, "metadata.zip"))
     all.push(bs.sys.join(work, "jres.zip"))
     for zip in assets { all.push(zip.clone()) }
     for zip in all {
@@ -628,6 +637,7 @@ priv fn Plan.stages(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets:
 {
     let report = bs.sys.join(work, "report")
     let shrink = p.shrinks()
+    p.metadata(key, work)?
     p.code(work, report, shrink, site, bs.forge_tools.classes("ForgeShrink", p.r8), mut log)?
     let table = if shrink { bs.sys.join(work, "shrunk.proto.ap_") } else { bs.sys.join(p.dir, "res/resources.ap_") }
     let made = if p.bundle { p.bundled(key, work, table, assets, mut log)? } else { p.packaged(key, work, table, assets, mut log)? }
@@ -690,4 +700,60 @@ pub fn conclude(result: str) -> str needs { bs.sys.Host } {
     log.push(bs.json.get(made, "log"))
     if !bs.json.boolval(made, "ok") { return bs.apk.fail(log) }
     bs.apk.success(log, p.output, bs.json.get(made, "package"), bs.json.get(made, "activity"), bs.json.get(made, "sha256"))
+}
+
+/// Only a project with its own Git checkout contributes a revision. Never
+/// include absolute paths, remote names, or a surrounding repository.
+pub fn revision(android: bs.forge_variant.Android, root: str, release: bool) -> str needs { bs.sys.Host } {
+    let include = last(android.overall("vcsInfo.include"))
+    if !(include == "true" || (include.is_empty() && release)) || !bs.sys.exists("$root/.git") || bs.sys.is_link("$root/.git") { return "" }
+    let git = bs.sys.which("git")
+    if git.is_empty() { return "" }
+    let head = bs.sys.run([git, "--git-dir=.git", "rev-parse", "--verify", "HEAD"], root, "", 5000, 256)
+    let id = head.out.trim()
+    if head.code == 0 && (id.len() == 40 || id.len() == 64) && bs.deps_pool.hex(id, 0, id.len()) { return id.clone() }
+    ""
+}
+
+/// Unknown expressions are treated as opt-outs, like explicit false.
+pub fn include_report(android: bs.forge_variant.Android, variant: str, bundle: bool) -> bool {
+    let kind = if bundle { "Bundle" } else { "Apk" }
+    let flag = last(android.overall("dependenciesInfo.includeIn$kind"))
+    for item in android.options {
+        if item.scope != "variant:$variant" { continue }
+        if item.name == "dependenciesInfo.includedIn$kind" || item.name == "dependenciesInfo.includeIn$kind" {
+            flag = item.value.clone()
+        }
+    }
+    flag.is_empty() || flag == "true"
+}
+
+priv fn Plan.metadata(p: Plan, key: Option<bs.forge_sign.Key>, work: str) needs { bs.sys.Host } fails { Failed } {
+    let names: Vec<str> = []
+    let parts: Vec<Vec<u8>> = []
+    if bs.forge_r8.release_version(p.agp()) {
+        let properties = "appMetadataVersion=1.1\nandroidGradlePluginVersion=${p.agp()}\n"
+        names.push("META-INF/com/android/build/gradle/app-metadata.properties")
+        parts.push(std.slice.to_vec(properties))
+        if p.bundle && !bs.sys.write("$work/app-metadata.properties", properties) { fail Failed { message: "Cannot stage app metadata" } }
+    }
+    if !p.revision.is_empty() {
+        let text = "repositories {\n  system: GIT\n  local_root_path: \"$$PROJECT_DIR\"\n  revision: \"${p.revision}\"\n}\n"
+        names.push("META-INF/version-control-info.textproto")
+        parts.push(std.slice.to_vec(text))
+    }
+    if !names.is_empty() {
+        let bad = bs.forge_zip.store(names, parts, "$work/metadata.zip")
+        if !bad.is_empty() { fail Failed { message: bad } }
+    }
+    if !p.release || !include_report(p.android(0), p.variant, p.bundle) { return }
+    if !p.bundle {
+        let .Some(k) = key else { return }
+        if k.v2 == "false" && k.v3 != "true" { return }
+    }
+    let report = bs.json.get(bs.sys.read(p.answer(0), 33554432), "dependencyReport")
+    if report.is_empty() { fail Failed { message: "Missing SDK dependency report." } }
+    if p.bundle {
+        if !bs.sys.write("$work/dependencies.b64", report) { fail Failed { message: "Cannot stage SDK dependency report." } }
+    } else { bs.forge_tools.encrypt(report, work)? }
 }

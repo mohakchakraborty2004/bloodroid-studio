@@ -144,6 +144,15 @@ public final class ForgeBundle {
             Path plain = work.resolve("unsigned.aab");
             var command = BuildBundleCommand.builder().setModulesPaths(ImmutableList.of(module)).setBundleConfig(config).setOutputPath(plain);
             if (or("mapping", null) != null) command.addMetadataFile("com.android.tools.build.obfuscation", "proguard.map", Path.of(one("mapping")));
+            if (or("r8metadata", null) != null) command.addMetadataFile("com.android.tools", "r8.json", Path.of(one("r8metadata")));
+            if (or("appmetadata", null) != null) {
+                command.addMetadataFile("com.android.tools.build.gradle", "app-metadata.properties", Path.of(one("appmetadata")));
+            }
+            if (or("dependencies", null) != null) {
+                Path report = work.resolve("dependencies.pb");
+                Files.write(report, java.util.Base64.getDecoder().decode(one("dependencies")));
+                command.addMetadataFile("com.android.tools.build.libraries", "dependencies.pb", report);
+            }
             for (String profile : all("profile")) {
                 Path dir = Files.createDirectories(work.resolve("profiles"));
                 try (ZipFile zip = new ZipFile(profile)) {

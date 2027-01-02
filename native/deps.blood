@@ -514,7 +514,10 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
             return refused(mut w)
         }
     }
-    if fetch && options.licenses && !bs.deps_graph.poms(mut w, runtime) { return refused(mut w) }
+    let wrappers = if fetch && (options.report || options.licenses) {
+        bs.deps_graph.supplements(mut w, runtime, options.licenses, options.report)
+    } else { Map.new<u64, str>() }
+    if bs.deps_data.failed(w) { return refused(mut w) }
     if !bs.deps_fetch.verify(mut w) { return refused(mut w) }
     let verified = bs.sys.now_ms()
     let unpacked = bs.deps_aar.aars()
@@ -542,6 +545,10 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
     bs.mem.put(mut a.out,"],\n\"compile\":[")
     bs.mem.copy(mut a.out, a.compile)
     bs.mem.put(mut a.out,"]")
+    if fetch && options.report {
+        bs.mem.put(mut a.out,",\n\"dependencyReport\":")
+        text(mut a.out,bs.deps_report.encoded(mut w, runtime, wrappers))
+    }
     let dexing: i64 = 0
     if options.predex && fetch {
         if !bs.deps_dex.run(mut w,mut dexed,options.min_sdk) { return refused(mut w) }
