@@ -192,20 +192,30 @@ fn kernel(path: str) -> str needs { bs.sys.Host } {
     text
 }
 
-// Cores this process may use, which honours taskset and container limits.
-pub fn cores() -> u64 needs { bs.sys.Host } {
-    let forced = number(bs.sys.env("BS_FORGE_JOBS"))
-    if forced > 0 { return forced }
-    let mask = after(kernel("/proc/self/status"), "Cpus_allowed:")
+// A missing affinity mask gives no evidence about CPU capacity.
+fn affinity_cores(status: str) -> u64 {
+    let mask = after(status, "Cpus_allowed:")
     let b: [u8] = mask
     let count: u64 = 0
     for i in 0..b.len() {
         let c = b[i].to_u64()
-        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 0 }
+        if c == 44 { continue } // Linux separates 32-bit groups with commas.
+        let v = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return 0 }
         count += (v & 1) + ((v >> 1) & 1) + ((v >> 2) & 1) + ((v >> 3) & 1)
     }
+    count
+}
+
+fn scheduling_cores(status: str, jobs: str) -> u64 {
+    let forced = number(jobs)
+    if forced > 0 { return forced }
+    let count = affinity_cores(status)
     if count == 0 { return 2 }
     count
+}
+
+pub fn cores() -> u64 needs { bs.sys.Host } {
+    scheduling_cores(kernel("/proc/self/status"), bs.sys.env("BS_FORGE_JOBS"))
 }
 
 // MiB the compile jobs of this build may use together: what is free now,
@@ -2523,6 +2533,14 @@ fn tool(cp: str, entry: str, flags: [str]) -> Vec<str> {
     a
 }
 
+// Job limits and the scheduler's fallback do not describe the CPU affinity.
+fn tune_kotlin(mut flags: Vec<str>, status: str) {
+    let count = affinity_cores(status)
+    if count == 1 || count == 2 {
+        bs.apk.extend(mut flags, ["-Xms32m", "-XX:+UseSerialGC", "-XX:CompileThresholdScaling=0.5"])
+    }
+}
+
 // Kotlin reads the Java sources, then javac reads the Kotlin classes. Stage 5
 // replaces these two launches with the warm compiler.
 fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
@@ -2554,8 +2572,7 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         if !bs.sys.write(bs.sys.join(tmp, "kotlin.args"), a) { return "Cannot stage Kotlin arguments" }
         let cp = bs.sys.env("BS_KOTLIN_CP")
         let flags = share("kotlinc", cp, "")
-        // A small initial heap and serial collection limit peak RSS on two cores.
-        if cores() <= 2 { bs.apk.extend(mut flags, ["-Xms32m", "-XX:+UseSerialGC", "-XX:CompileThresholdScaling=0.5"]) }
+        tune_kotlin(mut flags, kernel("/proc/self/status"))
         let kotlin = tool(cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", flags)
         kotlin.push("@kotlin.args")
         let error = run(kotlin, tmp, 900000)

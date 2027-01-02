@@ -112,9 +112,11 @@ median and used 26 MiB more at peak on this workload.
 
 Six more alternating pairs narrowed the difference to 3.5 ms faster and
 3 MiB more at peak. The Kotlin compiler accounted for most of the memory
-at every peak. With a builder core count of two or less, its JVM now
-starts with a 32 MiB heap, uses serial garbage collection and compiles
-hot methods sooner. The maximum heap stays at 512 MiB.
+at every peak. When Linux CPU affinity confirms one or two available CPUs,
+the Kotlin JVM starts with a 32 MiB heap, uses serial garbage collection
+and compiles hot methods sooner. The maximum heap stays at 512 MiB.
+If affinity is unavailable, Kotlin keeps its usual JVM settings.
+`BS_FORGE_JOBS` and the two-job fallback affect scheduling only.
 
 After warming each build separately, six alternating pairs of app edits
 gave these results on two cores with 4 GiB. Every edit rebuilt one of

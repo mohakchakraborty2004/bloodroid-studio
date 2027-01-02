@@ -25,3 +25,30 @@ test "walk through newly admitted modules and stop at an existing node" {
         assert g.paths.len() == 3 && g.paths[2] == ":c"
     }
 }
+
+test "Kotlin tuning requires a known affinity of one or two CPUs" {
+    for status in ["", "Name: builder", "Cpus_allowed: 0000", "Cpus_allowed: n/a", "Cpus_allowed: 07", "Cpus_allowed: ff"] {
+        let flags: Vec<str> = ["-Xshare:auto"]
+        tune_kotlin(mut flags, status)
+        assert flags.len() == 1 && flags[0] == "-Xshare:auto"
+    }
+    for status in ["Cpus_allowed: 8", "Name: builder\nCpus_allowed:\t00000001,00000002\nCpus_allowed_list: 1,32"] {
+        let flags: Vec<str> = ["-Xshare:auto"]
+        tune_kotlin(mut flags, status)
+        assert flags.len() == 4 && flags[0] == "-Xshare:auto"
+        assert flags[1] == "-Xms32m" && flags[2] == "-XX:+UseSerialGC" && flags[3] == "-XX:CompileThresholdScaling=0.5"
+    }
+}
+
+test "job overrides and the two-job fallback only affect scheduling" {
+    assert scheduling_cores("", "") == 2 && scheduling_cores("", "1") == 1
+    assert scheduling_cores("Cpus_allowed: 1", "") == 1
+    assert scheduling_cores("Cpus_allowed: 03", "8") == 8
+    assert scheduling_cores("Cpus_allowed: 0f", "0") == 4
+    assert scheduling_cores("Cpus_allowed: 0f", "2") == 2
+    let flags: Vec<str> = []
+    tune_kotlin(mut flags, "Cpus_allowed: 0f")
+    assert flags.is_empty()
+    tune_kotlin(mut flags, "Cpus_allowed: 03")
+    assert flags.len() == 3
+}
