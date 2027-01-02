@@ -40,4 +40,4 @@ Extract each archive into a separate empty directory. From the repository root, 
 node tests/installer-mac.cjs "/path/to/Bloodroid Studio.app" arm64
 ```
 
-The Node check examines Mach-O architectures, ad-hoc CodeDirectory page hashes, sealed resource hashes, helper names, links and worker presence. On macOS, also run `codesign --verify --deep --strict --verbose=2 "Bloodroid Studio.app"`, launch from Finder and exercise the Android tool setup and USB flow. Linux cross-build checks cannot establish Gatekeeper acceptance or native macOS runtime behavior.
+The Node check examines Mach-O architectures, ad-hoc CodeDirectory page hashes, sealed resource hashes, helper names, links and worker presence. For every signed Intel worker it checks TLS alignment using awk and either otool on macOS or llvm-objdump-18 on Linux. On macOS, also run `codesign --verify --deep --strict --verbose=2 "Bloodroid Studio.app"`, launch from Finder and exercise the Android tool setup and USB flow. Linux cross-build checks cannot establish Gatekeeper acceptance or native macOS runtime behavior.

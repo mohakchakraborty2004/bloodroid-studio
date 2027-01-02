@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { hash } = require('node:crypto')
+const { execFileSync, spawnSync } = require('node:child_process')
 const { productName, version } = require('../package.json')
 const [folder, arch] = process.argv.slice(2)
 const cpu = {x64: 0x1000007, arm64: 0x100000c}[arch]
@@ -108,6 +109,15 @@ for (const file of fs.readdirSync(bin)) {
   const data = fs.readFileSync(path.join(bin, file))
   assert.equal(data.readUInt32LE(0), 0xfeedfacf, file)
   assert.ok(fs.statSync(path.join(bin, file)).mode & 0o111)
+  if (arch === 'x64') {
+    const worker = path.join(bin, file)
+    const headers = process.platform === 'darwin'
+      ? execFileSync('otool', ['-l', worker])
+      : execFileSync('llvm-objdump-18', ['--macho', '--private-headers', worker])
+    const layout = spawnSync('awk', ['-f', path.join(__dirname, '../packaging/macos/tls.awk')], {input:headers})
+    assert.ifError(layout.error)
+    assert.equal(layout.status, 0, 'Missing or misaligned Intel TLS sections in ' + file)
+  }
 }
 const notices = path.join(app, 'Contents/Resources/Notices')
 assert.deepEqual(fs.readdirSync(notices).sort(), ['Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt', 'Bloodroid-Studio-LICENSE',
