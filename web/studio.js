@@ -1028,7 +1028,7 @@ function applyHeld() {
 async function missingTools() {
   const tools = await api('tools')
   const kotlin = project.partial || project.files.some(p => p.endsWith('.kt'))
-  if (!tools.gradle && (!tools.java || (kotlin && !tools.kotlin))) return kotlin ? 'kotlin' : 'java'
+  if (!tools.java || (kotlin && !tools.kotlin)) return kotlin ? 'kotlin' : 'java'
 }
 async function execute(action,avd,emulatorSerial,auto) {
   if (running) return
