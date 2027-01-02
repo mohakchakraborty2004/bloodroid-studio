@@ -54,10 +54,14 @@ for arch do
         else
             zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$binary"
             # Drop private symbols before package.cjs signs the bundle.
-            if [ "$arch" = arm64 ]; then llvm-strip-18 -x "$binary"; fi
+            llvm-strip-18 -x "$binary"
             llvm-objdump-18 --macho --private-headers "$binary" > "$ir/headers"
         fi
         "$nm" -u "$binary" > "$ir/imports"
+        if [ "$arch" = x64 ] && ! awk -f packaging/macos/tls.awk "$ir/headers"; then
+            echo "native.sh: $binary requires 16-byte aligned thread-local storage" >&2
+            exit 1
+        fi
         if ! grep -Eq 'minos +13[.]0([.]0)?$' "$ir/headers" || grep -q os_sync_ "$ir/imports"; then
             echo "native.sh: $binary failed macOS 13 deployment checks" >&2
             exit 1
