@@ -38,7 +38,7 @@ if (data.mode === 'invalid') console.log('invalid')
 else if (data.mode === 'fail') process.exit(2)
 else if (data.mode === 'error') console.log('{"error":"Native failure"}')
 else if (data.mode === 'wait') {
-  fs.writeFileSync('pid', String(process.pid))
+  fs.writeFileSync('pid-' + process.pid, '')
   setTimeout(() => {}, 60000)
 } else console.log(JSON.stringify({args,data,BS_SESSION,BS_APP,BS_BIN,BS_DATA,BS_OS,BS_ARCH}))
 `, ['info', 'read', 'tools', 'index', 'execute', 'shutdown'])
@@ -87,11 +87,15 @@ test('close reaps active router calls and rejects queued requests', { timeout: 1
   const { root, host } = fixture(t)
   const requests = Array.from({length: 14}, () =>
     assert.rejects(host.request('execute', { mode: 'wait' }), /closing/))
-  const marker = path.join(root, 'pid')
-  while (!fs.existsSync(marker)) await new Promise(resolve => setTimeout(resolve, 10))
+  // Concurrent children can be killed between truncating and writing a shared
+  // marker. Put each PID in its own filename so shutdown cannot erase it.
+  const markers = () => fs.readdirSync(root).filter(file => /^pid-[1-9][0-9]*$/.test(file))
+  while (!markers().length) await new Promise(resolve => setTimeout(resolve, 10))
   await Promise.all([host.stop(), host.stop(), ...requests])
-  const pid = Number(fs.readFileSync(marker))
-  assert.throws(() => process.kill(pid, 0), {code:'ESRCH'})
+  for (const marker of markers()) {
+    const pid = Number(marker.slice(4))
+    assert.throws(() => process.kill(pid, 0), {code:'ESRCH'})
+  }
 })
 
 test('missing router fails before opening an empty editor', t => {
