@@ -2,121 +2,100 @@
 // the project and reports progress, so the caller repeats it until the
 // response carries no "pending" member. Small projects finish in one call.
 // With "progress" a pending response carries the progress alone.
-fn progress(out: &mut mem.Buf, s: &mut index_store.Index, busy: bool) {
-    mem.put(out, "\"pending\":{\"phase\":");
-    mem.put(out, if s.phase == 2 { "\"link\"" } else { "\"scan\"" });
-    mem.put(out, ",\"files\":");
-    mem.number(out, s.seen);
-    mem.put(out, ",\"total\":");
-    mem.number(out, s.total);
+namespace bs.project_index
+
+fn progress(mut out: std.bytes.Bytes, mut s: bs.index_store.Index, busy: bool) {
+    bs.mem.put(mut out, "\"pending\":{\"phase\":")
+    bs.mem.put(mut out, if s.phase == 2 { "\"link\"" } else { "\"scan\"" })
+    bs.mem.put(mut out, ",\"files\":")
+    bs.mem.number(mut out, s.seen)
+    bs.mem.put(mut out, ",\"total\":")
+    bs.mem.number(mut out, s.total)
     // Another window holds the pass. The caller should wait before asking again.
-    if busy { mem.put(out, ",\"busy\":true"); }
-    mem.put(out, "}}");
+    if busy { bs.mem.put(mut out, ",\"busy\":true") }
+    bs.mem.put(mut out, "}}")
 }
 
 // Keep the last complete result visible while a new pass runs.
-fn pending(s: &mut index_store.Index, brief: bool, busy: bool) -> &str {
-    let mut out = mem.new(4096);
+fn pending(mut s: bs.index_store.Index, brief: bool, busy: bool) -> str needs { bs.sys.Host } {
+    let out = bs.mem.new(4096)
     if brief {
-        mem.push(&mut out, 123);
-    } else if s.valid == 1 && mem.load(&mut out, index_store.file(s, "result"), 16777216) && out.len > 2 {
-        out.len -= 1;
-        mem.push(&mut out, 44);
+        bs.mem.push(mut out, 123)
+    } else if s.valid == 1 && bs.mem.load(mut out, bs.index_store.file(s, "result"), 16777216) && out.len() > 2 {
+        out.truncate(out.len()-1)
+        bs.mem.push(mut out, 44)
     } else {
-        out.len = 0;
-        mem.put(&mut out, "{\"symbols\":[],\"diagnostics\":[],");
+        out.clear()
+        bs.mem.put(mut out, "{\"symbols\":[],\"diagnostics\":[],")
     }
-    progress(&mut out, s, busy);
-    mem.text(&mut out)
+    progress(mut out, mut s, busy)
+    bs.mem.text(out)
 }
 
 // One bounded step. True once the index is complete and current.
-pub fn advance(s: &mut index_store.Index, b: &mut index_store.Budget) -> bool {
-    if s.phase == 0 { index_store.begin(s); } else { index_store.recover(s); }
+pub fn advance(mut s: bs.index_store.Index, mut b: bs.index_store.Budget) -> bool needs { bs.sys.Host } {
+    if s.phase == 0 { bs.index_store.begin(mut s) } else { bs.index_store.recover(s) }
     if s.phase == 1 {
-        if index_store.scan(s, b) {
-            if !index_store.flush(s) { return false; }
-            if index_store.finish(s) { s.changed = 2; }
-            s.phase = if s.changed != 0 || s.valid == 0 { 2 } else { 0 };
-            if s.phase == 0 { s.total = s.seen; }
+        if bs.index_store.scan(mut s, mut b) {
+            if !bs.index_store.flush(mut s) { return false }
+            if bs.index_store.finish(s) { s.changed = 2 }
+            s.phase = if s.changed != 0 || s.valid == 0 { 2 } else { 0 }
+            if s.phase == 0 { s.total = s.seen }
         }
-        if !index_store.save(s) { return false; }
+        if !bs.index_store.save(mut s) { return false }
     }
-    if s.phase == 2 && (b.scanned < 64 || sys.now_ms() < b.deadline) {
-        let ok = index_link.link(s, s.changed == 2);
-        s.phase = 0;
-        s.changed = 0;
-        s.valid = if ok { 1 } else { 0 };
-        s.total = s.seen;
-        if !index_store.save(s) { return false; }
+    if s.phase == 2 && (b.scanned < 64 || bs.sys.now_ms() < b.deadline) {
+        let ok = bs.index_link.link(s, s.changed == 2)
+        s.phase = 0
+        s.changed = 0
+        s.valid = if ok { 1 } else { 0 }
+        s.total = s.seen
+        if !bs.index_store.save(mut s) { return false }
     }
     s.phase == 0 && s.valid == 1
 }
 
-fn lower(c: u8) -> u8 {
-    if c >= 65 && c <= 90 { return c + 32; }
-    c
-}
-
-fn matches(text: *mut u8, n: usize, word: *mut u8, m: usize) -> bool {
-    if m == 0 { return true; }
-    let mut i: usize = 0;
-    while i + m <= n {
-        let mut k: usize = 0;
-        while k < m && lower(mem.byte(text, i + k)) == mem.byte(word, k) { k += 1; }
-        if k == m { return true; }
-        i += 1;
-    }
-    false
-}
-
 // Resource symbols whose name contains the query, for projects whose full
 // symbol list is too large to return.
-fn query(s: &mut index_store.Index, text: &str) -> &str {
-    let mut word = mem.new(64);
-    let mut i: usize = 0;
-    while i < str_len(text) as usize {
-        mem.push(&mut word, lower(mem.byte(mem.ptr(text), i)));
-        i += 1;
+fn query(mut s: bs.index_store.Index, text: str) -> str needs { bs.sys.Host } {
+    let out = bs.mem.new(4096)
+    bs.mem.put(mut out, "{\"symbols\":[")
+    let l = bs.mem.lines(bs.index_store.file(s, "symbols"))
+    let count: u64 = 0
+    while count < 300 && bs.mem.line(mut l) {
+        let p = l.buf.view_range(l.start,l.end)
+        let n = l.end - l.start
+        let name = bs.mem.find(p, 0, ",\"name\":\"")
+        let kind = bs.mem.find(p, name, "\",\"kind\":")
+        if name >= n || kind >= n || kind < name+9 || !bs.mem.has_fold(p[name+9..kind],text) { continue }
+        if count > 0 { bs.mem.push(mut out, 44) }
+        bs.mem.copy(mut out, p)
+        count += 1
     }
-    let mut out = mem.new(4096);
-    mem.put(&mut out, "{\"symbols\":[");
-    let mut l = mem.lines(index_store.file(s, "symbols"));
-    let mut count: usize = 0;
-    while count < 300 && mem.line(&mut l) {
-        let p = mem.at(l.buf.p, l.start);
-        let n = l.end - l.start;
-        let name = mem.seek(p, n, 0, ",\"name\":\"");
-        let kind = mem.seek(p, n, name, "\",\"kind\":");
-        if name >= n || kind >= n || !matches(mem.at(p, name + 9), kind - name - 9, word.p, word.len) { continue; }
-        if count > 0 { mem.push(&mut out, 44); }
-        mem.copy(&mut out, p, n);
-        count += 1;
-    }
-    mem.done(&mut l);
-    mem.put(&mut out, "]}");
-    mem.text(&mut out)
+    bs.mem.done(mut l)
+    bs.mem.put(mut out, "]}")
+    bs.mem.text(out)
 }
 
-pub fn index(root: &str, request: &str) -> &str {
-    let mut s = index_store.open(root);
-    if !s.ok { return json.error("Cannot open the project index"); }
-    let filter = json.field(request, "query");
-    if filter.starts_with("\"") { return query(&mut s, json.unquote(filter)); }
-    let fd = index_store.lock(&mut s, false);
+pub fn index(root: str, request: str) -> str needs { bs.sys.Host } {
+    let s = bs.index_store.open(root)
+    if !s.ok { return bs.json.error("Cannot open the project index") }
+    let filter = bs.json.field(request, "query")
+    if filter.starts_with("\"") { return query(mut s, bs.json.unquote(filter)) }
+    let fd = bs.index_store.lock(mut s, false)
     // Another window is indexing this project. Report its progress.
-    let brief = str_eq(json.field(request, "progress"), "true");
-    if s.failed { return json.error("Cannot write the project index. Check free disk space."); }
-    if fd < 0 { return pending(&mut s, brief, true); }
-    index_store.reload(&mut s);
-    let mut b = index_store.budget();
-    let ready = advance(&mut s, &mut b);
-    sys.unlock(fd);
-    if s.failed { return json.error("Cannot write the project index. Check free disk space."); }
-    let mut out = mem.new(4096);
-    if !ready || !mem.load(&mut out, index_store.file(&mut s, "result"), 16777216) {
-        if s.phase == 0 { return json.error("Cannot update the project index"); }
-        return pending(&mut s, brief, false);
+    let brief = bs.json.field(request, "progress") == "true"
+    if s.failed { return bs.json.error("Cannot write the project index. Check free disk space.") }
+    if fd < 0 { return pending(mut s, brief, true) }
+    bs.index_store.reload(mut s)
+    let b = bs.index_store.budget()
+    let ready = advance(mut s, mut b)
+    bs.sys.unlock(fd)
+    if s.failed { return bs.json.error("Cannot write the project index. Check free disk space.") }
+    let out = bs.mem.new(4096)
+    if !ready || !bs.mem.load(mut out, bs.index_store.file(s, "result"), 16777216) {
+        if s.phase == 0 { return bs.json.error("Cannot update the project index") }
+        return pending(mut s, brief, false)
     }
-    mem.text(&mut out)
+    bs.mem.text(out)
 }

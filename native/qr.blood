@@ -1,145 +1,130 @@
 // One fixed QR size: version 3, error correction L, byte mode, mask 0.
 // Its 53 byte limit holds the pairing text and needs a single data block.
+namespace bs.qr
 
 fn gf_multiply(a: i32, b: i32) -> i32 {
-    let mut z: i32 = 0;
-    let mut i: i32 = 7;
-    while i >= 0 {
-        z = (z << 1) ^ ((z >> 7) * 285);
-        if ((b >> i) & 1) != 0 { z = z ^ a; }
-        i -= 1;
+    let z: i32 = 0
+    for k in 0i32..8 {
+        z = (z << 1) ^ ((z >> 7) * 285)
+        if (b >> (7 - k)) & 1 != 0 { z ^= a }
     }
     z
 }
 
-fn zeros(count: usize) -> Vec<i32> {
-    let mut list: Vec<i32> = Vec.new();
-    for i in 0..count { list.push(0); }
-    list
-}
-
 // 55 data codewords followed by their 15 Reed-Solomon codewords.
-fn codewords(text: &str) -> Vec<i32> {
-    let b = text.as_bytes();
-    let mut all: Vec<i32> = Vec.new();
+fn codewords(text: [u8]) -> [i32; 70] {
+    let all: [i32; 70] = [0; 70]
     // Mode 0100, an 8 bit length and the text all straddle byte boundaries.
-    let mut carry: i32 = 4;
-    let length = b.len() as i32;
-    all.push((carry << 4) | (length >> 4));
-    carry = length & 15;
-    for i in 0..b.len() {
-        let c = b[i] as i32;
-        all.push((carry << 4) | (c >> 4));
-        carry = c & 15;
+    let length = text.len().to_i32()
+    all[0] = (4 << 4) | (length >> 4)
+    let carry = length & 15
+    let n: u64 = 1
+    for byte in text {
+        let c = byte.to_i32()
+        all[n] = (carry << 4) | (c >> 4)
+        carry = c & 15
+        n += 1
     }
-    all.push(carry << 4);
-    let mut pad: i32 = 236;
-    while all.len() < 55 {
-        all.push(pad);
-        pad = pad ^ 253;
+    all[n] = carry << 4
+    let pad: i32 = 236
+    for i in n + 1..55 {
+        all[i] = pad
+        pad ^= 253
     }
 
-    let mut divisor = zeros(15);
-    divisor[14] = 1;
-    let mut root: i32 = 1;
-    for i in 0..15 {
+    let divisor: [i32; 15] = [0; 15]
+    divisor[14] = 1
+    let root: i32 = 1
+    for _ in 0..15 {
         for j in 0..15 {
-            let next = if j < 14 { divisor[j + 1] } else { 0 };
-            divisor[j] = gf_multiply(divisor[j], root) ^ next;
+            divisor[j] = gf_multiply(divisor[j], root) ^ if j < 14 { divisor[j + 1] } else { 0 }
         }
-        root = gf_multiply(root, 2);
+        root = gf_multiply(root, 2)
     }
-    let mut rest = zeros(15);
+    let rest: [i32; 15] = [0; 15]
     for i in 0..55 {
-        let factor = all[i] ^ rest[0];
+        let factor = all[i] ^ rest[0]
         for j in 0..15 {
-            let next = if j < 14 { rest[j + 1] } else { 0 };
-            rest[j] = next ^ gf_multiply(divisor[j], factor);
+            rest[j] = gf_multiply(divisor[j], factor) ^ if j < 14 { rest[j + 1] } else { 0 }
         }
     }
-    for i in 0..15 { all.push(rest[i]); }
+    for i in 0..15 { all[55 + i] = rest[i] }
     all
 }
 
 // Cells hold 0 or 1 for data and 2 or 3 for fixed patterns.
-fn fixed(cells: &mut Vec<i32>, x: i32, y: i32, dark: bool) {
-    if x < 0 || y < 0 || x > 28 || y > 28 { return; }
-    cells[(y * 29 + x) as usize] = if dark { 3 } else { 2 };
+fn fixed(mut cells: [i32], x: i32, y: i32, dark: bool) {
+    if x < 0 || y < 0 || x > 28 || y > 28 { return }
+    cells[(y * 29 + x).to_u64()] = if dark { 3 } else { 2 }
 }
 
 fn distance(x: i32, y: i32) -> i32 {
-    let a = if x < 0 { 0 - x } else { x };
-    let b = if y < 0 { 0 - y } else { y };
+    let a = if x < 0 { -x } else { x }
+    let b = if y < 0 { -y } else { y }
     if a > b { a } else { b }
 }
 
-fn finder(cells: &mut Vec<i32>, cx: i32, cy: i32) {
-    for y in -4..5 {
-        for x in -4..5 {
-            let ring = distance(x, y);
-            fixed(cells, cx + x, cy + y, ring != 2 && ring != 4);
+fn finder(mut cells: [i32], cx: i32, cy: i32) {
+    for y in -4i32..5 {
+        for x in -4i32..5 {
+            let ring = distance(x, y)
+            fixed(mut cells, cx + x, cy + y, ring != 2 && ring != 4)
         }
     }
 }
 
 // Returns 29 strings of 0 and 1, or an empty string if the text is too long.
-pub fn rows(text: &str) -> &str {
-    if text.as_bytes().len() > 53 { return ""; }
-    let mut cells = zeros(841);
-    for i in 0..29 {
-        fixed(&mut cells, i, 6, i % 2 == 0);
-        fixed(&mut cells, 6, i, i % 2 == 0);
+pub fn rows(text: [u8]) -> str {
+    if text.len() > 53 { return "" }
+    let cells: [i32; 841] = [0; 841]
+    for i in 0i32..29 {
+        fixed(mut cells, i, 6, i % 2 == 0)
+        fixed(mut cells, 6, i, i % 2 == 0)
     }
-    finder(&mut cells, 3, 3);
-    finder(&mut cells, 25, 3);
-    finder(&mut cells, 3, 25);
-    for y in -2..3 {
-        for x in -2..3 { fixed(&mut cells, 22 + x, 22 + y, distance(x, y) != 1); }
+    finder(mut cells, 3, 3)
+    finder(mut cells, 25, 3)
+    finder(mut cells, 3, 25)
+    for y in -2i32..3 {
+        for x in -2i32..3 { fixed(mut cells, 22 + x, 22 + y, distance(x, y) != 1) }
     }
     // Level L with mask 0 has the constant format value 0x77c4.
-    for i in 0..15 {
-        let dark = ((30660 >> i) & 1) != 0;
-        if i < 6 { fixed(&mut cells, 8, i, dark); }
-        else if i < 8 { fixed(&mut cells, 8, i + 1, dark); }
-        else if i == 8 { fixed(&mut cells, 7, 8, dark); }
-        else { fixed(&mut cells, 14 - i, 8, dark); }
-        if i < 8 { fixed(&mut cells, 28 - i, 8, dark); }
-        else { fixed(&mut cells, 8, 14 + i, dark); }
+    for i in 0i32..15 {
+        let dark = (0x77c4 >> i) & 1 != 0
+        if i < 6 { fixed(mut cells, 8, i, dark) }
+        else if i < 8 { fixed(mut cells, 8, i + 1, dark) }
+        else if i == 8 { fixed(mut cells, 7, 8, dark) }
+        else { fixed(mut cells, 14 - i, 8, dark) }
+        if i < 8 { fixed(mut cells, 28 - i, 8, dark) } else { fixed(mut cells, 8, 14 + i, dark) }
     }
-    fixed(&mut cells, 8, 21, true);
+    fixed(mut cells, 8, 21, true)
 
-    let data = codewords(text);
-    let mut bit: usize = 0;
-    let mut right: i32 = 28;
-    let mut up = true;
+    let data = codewords(text)
+    let bit: u64 = 0
+    let right: i32 = 28
+    let up = true
     while right > 0 {
-        if right == 6 { right = 5; }
-        for step in 0..29 {
-            let y: i32 = if up { 28 - step } else { step };
-            for side in 0..2 {
-                let x: i32 = right - side;
-                let at = (y * 29 + x) as usize;
+        if right == 6 { right = 5 }
+        for step in 0i32..29 {
+            let y = if up { 28 - step } else { step }
+            for x in [right, right - 1] {
+                let at = (y * 29 + x).to_u64()
                 if cells[at] < 2 {
                     // Seven remainder cells after the last codeword stay light.
-                    let mut dark: i32 = 0;
-                    if bit < 560 { dark = (data[bit / 8] >> (7 - (bit % 8) as i32)) & 1; }
-                    if (x + y) % 2 == 0 { dark = dark ^ 1; }
-                    cells[at] = dark;
-                    bit += 1;
+                    let dark = if bit < 560 { (data[bit / 8] >> (7 - bit % 8).to_i32()) & 1 } else { 0 }
+                    cells[at] = if (x + y) % 2 == 0 { dark ^ 1 } else { dark }
+                    bit += 1
                 }
             }
         }
-        up = !up;
-        right -= 2;
+        up = !up
+        right -= 2
     }
 
-    let mut out = String.new();
-    out.push_str("[");
-    for y in 0..29 {
-        out.push_str(if y == 0 { "\"" } else { ",\"" });
-        for x in 0..29 { out.push_str(if cells[y * 29 + x] % 2 == 1 { "1" } else { "0" }); }
-        out.push_str("\"");
+    let out = "["
+    for i in 0..cells.len() {
+        if i % 29 == 0 { out.push(if i == 0 { "\"" } else { "\",\"" }) }
+        out.push(if cells[i] % 2 == 1 { "1" } else { "0" })
     }
-    out.push_str("]");
-    out.as_str()
+    out.push("\"]")
+    out
 }

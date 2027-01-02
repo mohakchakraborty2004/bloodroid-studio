@@ -1,534 +1,435 @@
-// Verified artifact cache with two fixed HTTPS repositories. Nothing here
+// Verified artifact cache with fixed HTTPS repositories. Nothing here
 // takes a repository URL, a redirect or a path from project or POM data:
 // every URL is a fixed origin followed by validated coordinate segments.
 //
 // $BS_DATA/maven-v2/<group path>/<name>/<version>/<file>          content
 //                                            .../<file>.sha256   local pin
-//                                            .../<file>.origin   google or central
+//                                            .../<file>.origin   repository name
 //                                            .../<file>.absent   known missing
-pub fn origin(repo: usize) -> &str {
-    if repo == 0 { return "https://dl.google.com/dl/android/maven2/"; }
-    "https://repo.maven.apache.org/maven2/"
+namespace bs.deps_fetch
+
+@derive(Copy, Eq)
+enum Repo { Google, Central, JitPack, Mozilla }
+
+fn origin(repo: Repo) -> str {
+    match repo {
+        .Google => "https://dl.google.com/dl/android/maven2/"
+        .Central => "https://repo.maven.apache.org/maven2/"
+        .JitPack => "https://jitpack.io/"
+        .Mozilla => "https://maven.mozilla.org/maven2/"
+    }
 }
 
-pub fn origin_name(repo: usize) -> &str {
-    if repo == 0 { return "google"; }
-    "central"
+pub fn repository(name: str) -> str {
+    for repo in [Repo.Google, Repo.Central, Repo.JitPack, Repo.Mozilla] {
+        if name == origin_name(repo) { return origin(repo) }
+    }
+    ""
+}
+
+fn origin_name(repo: Repo) -> str {
+    match repo {
+        .Google => "google"
+        .Central => "central"
+        .JitPack => "jitpack"
+        .Mozilla => "mozilla"
+    }
 }
 
 // Libraries that Google publishes itself are asked for there first. Any
 // other group starts at Maven Central. A 404 always tries the other one.
-fn google_first(group: usize) -> bool {
-    let p = deps_pool.ptr(group);
-    let n = deps_pool.len(group);
-    mem.starts(p, n, "androidx.") || mem.starts(p, n, "com.android.") || mem.is(p, n, "com.android") ||
-    mem.starts(p, n, "com.google.android.") || mem.starts(p, n, "com.google.firebase") ||
-    mem.starts(p, n, "com.google.gms") || mem.starts(p, n, "com.google.mlkit") ||
-    mem.starts(p, n, "com.google.ads") || mem.starts(p, n, "com.google.ar") ||
-    mem.starts(p, n, "com.google.testing.platform") || mem.starts(p, n, "android.arch.") ||
-    mem.starts(p, n, "com.google.assistant") || mem.starts(p, n, "com.google.oboe") ||
-    mem.starts(p, n, "org.chromium.net") || mem.is(p, n, "androidx")
+fn google_first(group: str) -> bool {
+    if group == "com.android" || group == "androidx" { return true }
+    for prefix in ["androidx.", "com.android.", "com.google.android.", "com.google.firebase", "com.google.gms", "com.google.mlkit",
+        "com.google.ads", "com.google.ar", "com.google.testing.platform", "android.arch.", "com.google.assistant", "com.google.oboe",
+        "org.chromium.net"] {
+        if group.starts_with(prefix) { return true }
+    }
+    false
 }
 
-fn repo_for(group: usize, attempt: usize) -> usize {
-    let first: usize = if google_first(group) { 0 } else { 1 };
-    if attempt == 0 { return first; }
-    1 - first
+fn repo_for(group: str, attempt: u64) -> Repo {
+    if attempt == 2 { return .JitPack }
+    if attempt == 3 { return .Mozilla }
+    if google_first(group) == (attempt == 0) { .Google } else { .Central }
+}
+
+// A miss with one set of repositories says nothing about a different set.
+fn absent(jitpack: bool, mozilla: bool) -> str {
+    if jitpack { return if mozilla { ".absent-3" } else { ".absent-1" } }
+    if mozilla { ".absent-2" } else { ".absent" }
+}
+
+pub fn repositories(w: bs.deps_data.World) -> str {
+    if w.jitpack && w.mozilla { return "Google Maven, Maven Central, JitPack or Mozilla Maven" }
+    if w.jitpack { return "Google Maven, Maven Central or JitPack" }
+    if w.mozilla { return "Google Maven, Maven Central or Mozilla Maven" }
+    "Google Maven or Maven Central"
 }
 
 // Directory identifier group/with/slashes/name/version. version 0 names the
 // directory of the library itself.
-pub fn rel_dir(w: &mut deps_data.World, group: usize, name: usize, version: usize) -> usize {
-    w.tmp.len = 0;
-    let p = deps_pool.ptr(group);
-    let n = deps_pool.len(group);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(p, i);
-        mem.push(&mut w.tmp, if c == 46 { 47 } else { c });
-        i += 1;
-    }
-    mem.push(&mut w.tmp, 47);
-    mem.copy(&mut w.tmp, deps_pool.ptr(name), deps_pool.len(name));
-    if version != 0 {
-        mem.push(&mut w.tmp, 47);
-        mem.copy(&mut w.tmp, deps_pool.ptr(version), deps_pool.len(version));
-    }
-    let src = w.tmp.p;
-    let size = w.tmp.len;
-    deps_pool.intern(&mut w.pool, src, size)
+pub fn rel_dir(mut w: bs.deps_data.World, group: u64, name: u64, version: u64) -> u64 {
+    let path = std.text.replace_ascii_byte("${bs.deps_data.text(w, group)}", '.', '/')
+    let dir = "$path/${bs.deps_data.text(w, name)}"
+    if version != 0 { dir.push("/${bs.deps_data.text(w, version)}") }
+    bs.deps_data.id(mut w, dir)
 }
 
 // name-version.ext
-pub fn file_name(w: &mut deps_data.World, name: usize, version: usize, ext: &str) -> usize {
-    w.tmp.len = 0;
-    mem.copy(&mut w.tmp, deps_pool.ptr(name), deps_pool.len(name));
-    mem.push(&mut w.tmp, 45);
-    mem.copy(&mut w.tmp, deps_pool.ptr(version), deps_pool.len(version));
-    mem.put(&mut w.tmp, ext);
-    let src = w.tmp.p;
-    let size = w.tmp.len;
-    deps_pool.intern(&mut w.pool, src, size)
+pub fn file_name(mut w: bs.deps_data.World, name: u64, version: u64, ext: str) -> u64 {
+    let file = "${bs.deps_data.text(w, name)}-${bs.deps_data.text(w, version)}$ext"
+    bs.deps_data.id(mut w, file)
 }
 
 // Escape upper case so a case-insensitive file system cannot alias two
 // coordinates. '!' never occurs in a validated segment.
-fn escaped(w: &mut deps_data.World, id: usize) {
-    let p = deps_pool.ptr(id);
-    let n = deps_pool.len(id);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(p, i);
-        if c >= 65 && c <= 90 { mem.push(&mut w.tmp, 33); }
-        mem.push(&mut w.tmp, c);
-        i += 1;
-    }
-}
-
-pub fn local(w: &mut deps_data.World, dir: usize, file: usize, suffix: &str) -> &str {
-    w.tmp.len = 0;
-    mem.put(&mut w.tmp, w.dir);
-    mem.push(&mut w.tmp, 47);
-    escaped(w, dir);
-    mem.push(&mut w.tmp, 47);
-    escaped(w, file);
-    mem.put(&mut w.tmp, suffix);
-    mem.keep(w.tmp.p, w.tmp.len)
-}
-
-fn key(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
-    deps_pool.pair(&mut w.pool, dir, 47, file)
-}
-
-// 1 cached, 0 not cached, 2 known to be missing from both repositories.
-pub fn have(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
-    let path = local(w, dir, file, "");
-    let pin = local(w, dir, file, ".sha256");
-    if sys.is_link(path) || sys.is_link(pin) || (sys.exists(pin) && !sys.is_file(pin)) ||
-       (sys.exists(path) && !sys.is_file(path)) {
-        deps_data.fail(w, "unsafe dependency cache entry ", path);
-        return 0;
-    }
-    if sys.exists(path) {
-        if !sys.exists(pin) {
-            deps_data.fail(w, "cache integrity failure (remove damaged entry and retry): no pin for ", path);
-            return 0;
+fn escape(mut out: str, s: str) {
+    let b: [u8] = s
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if bs.deps_pool.upper(b[i]) {
+            out.push(s[start..i])
+            out.push("!")
+            start = i
         }
-        return 1;
     }
-    if sys.exists(local(w, dir, file, ".absent")) { return 2; }
-    0
+    out.push(s[start..])
 }
 
-pub fn used(w: &mut deps_data.World, dir: usize, file: usize) {
-    let k = key(w, dir, file);
-    if deps_pool.get(&w.used, k) != 0 { return; }
-    deps_pool.put(&mut w.used, k, 1);
-    w.ud.push(dir);
-    w.uf.push(file);
+pub fn local(w: bs.deps_data.World, dir: u64, file: u64, suffix: str) -> str {
+    let out = "${w.dir}/"
+    escape(mut out, bs.deps_data.text(w, dir))
+    out.push("/")
+    escape(mut out, bs.deps_data.text(w, file))
+    out.push(suffix)
+    out
 }
 
-// Read a cached metadata file into w.buf.
-pub fn load(w: &mut deps_data.World, dir: usize, file: usize) -> bool {
-    let path = local(w, dir, file, "");
-    if !mem.load(&mut w.buf, sys.c(path), 8388608) || w.buf.len == 0 {
-        deps_data.fail(w, "cache integrity failure (remove damaged entry and retry): cannot read ", path);
-        return false;
+fn regular(path: str) -> Option<bool> needs { bs.sys.Host } {
+    match bs.sys.kind(path, false) {
+        0 => .None
+        k => .Some(k == 0x8000)
     }
-    used(w, dir, file);
-    w.hits += 1;
-    true
+}
+
+@derive(Copy, Eq)
+pub enum Cached { Yes, No, Absent }
+
+// Absent is known to be missing from all selected repositories.
+pub fn have(mut w: bs.deps_data.World, dir: u64, file: u64) -> Cached needs { bs.sys.Host } {
+    let path = local(w, dir, file, "")
+    let content = regular(path)
+    let pin = regular("$path.sha256")
+    if content == .Some(false) || pin == .Some(false) {
+        bs.deps_data.fail(mut w, "unsafe dependency cache entry $path")
+        return .No
+    }
+    if content is .Some(_) {
+        if pin is .Some(_) { return .Yes }
+        bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): no pin for $path")
+        return .No
+    }
+    if bs.sys.exists("$path${absent(w.jitpack, w.mozilla)}") { .Absent } else { .No }
+}
+
+pub fn used(mut w: bs.deps_data.World, dir: u64, file: u64) { let _ = w.used.ensure((dir, file), ()) }
+
+// The text of a cached metadata file, or "" after a failure.
+pub fn load(mut w: bs.deps_data.World, dir: u64, file: u64) -> str needs { bs.sys.Host } {
+    let path = local(w, dir, file, "")
+    let data = std.bytes.Bytes.new()
+    if !bs.mem.load(mut data, path, 8388608) || data.len() == 0 {
+        bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): cannot read $path")
+        return ""
+    }
+    used(mut w, dir, file)
+    w.hits += 1
+    data.into_str_lossy()
 }
 
 // Ask for a file in the next wave. sha is its expected SHA-256 when the
 // library's own verified metadata names one, or 0 to use the repository's
 // checksum file.
-pub fn want(w: &mut deps_data.World, dir: usize, file: usize, group: usize, sha: usize) {
-    let k = key(w, dir, file);
-    if deps_pool.get(&w.queued, k) != 0 { return; }
-    deps_pool.put(&mut w.queued, k, w.qdir.len() + 1);
-    w.qdir.push(dir);
-    w.qfile.push(file);
-    w.qgroup.push(group);
-    w.qsha.push(sha);
-    w.qstate.push(0);
+pub fn want(mut w: bs.deps_data.World, dir: u64, file: u64, group: u64, sha: u64) {
+    if w.queued.contains((dir, file)) { return }
+    w.queued.insert((dir, file), w.queue.len())
+    w.queue.push(bs.deps_data.Wanted { dir, file, group, sha })
 }
 
-// 0 never asked for in this run, 1 queued for the next wave, 2 answered.
-pub fn asked(w: &mut deps_data.World, dir: usize, file: usize) -> usize {
-    let k = key(w, dir, file);
-    let found = deps_pool.get(&w.queued, k);
-    if found == 0 { return 0; }
-    if w.qstate[found - 1] == 0 { return 1; }
-    2
-}
+@derive(Copy, Eq)
+pub enum Asked { Never, Queued, Answered }
 
-pub fn pending(w: &mut deps_data.World) -> usize {
-    let mut count: usize = 0;
-    let mut i: usize = 0;
-    while i < w.qstate.len() {
-        if w.qstate[i] == 0 { count += 1; }
-        i += 1;
+pub fn asked(w: bs.deps_data.World, dir: u64, file: u64) -> Asked {
+    match w.queued.lookup((dir, file)) {
+        .Some(q) => if w.queue[q].done { .Answered } else { .Queued }
+        .None => .Never
     }
-    count
 }
 
-pub fn checksum(legacy: bool) -> Vec<&str> {
-    let mut argv: Vec<&str> = Vec.new();
-    if sys.mac() {
-        argv.push("/usr/bin/shasum");
-        argv.push("-a");
-        argv.push(if legacy { "1" } else { "256" });
-    } else if legacy { argv.push("/usr/bin/sha1sum"); }
-    else { argv.push("/usr/bin/sha256sum"); }
-    argv
+pub fn pending(w: bs.deps_data.World) -> bool {
+    for q in w.queue { if !q.done { return true } }
+    false
 }
 
-fn hex(p: *mut u8, n: usize, start: usize, size: usize) -> bool {
-    if start + size > n { return false; }
-    let mut i = start;
-    while i < start + size {
-        let c = mem.byte(p, i) as i32;
-        if !deps_pool.digit(c) && (c < 97 || c > 102) { return false; }
-        i += 1;
-    }
-    true
+fn checksum(legacy: bool) -> Vec<str> {
+    if bs.sys.mac() { return ["/usr/bin/shasum", "-a", if legacy { "1" } else { "256" }] }
+    [if legacy { "/usr/bin/sha1sum" } else { "/usr/bin/sha256sum" }]
 }
 
-// Digests of files in argument order, 0 for one that could not be hashed.
+// Digests of files in argument order, "" for one that could not be hashed.
 // Runs up to four checksum processes over equal shares of the list.
-pub fn digests(w: &mut deps_data.World, work: &str, dir: &str, files: &Vec<&str>, legacy: bool, out: &mut Vec<usize>) {
-    let total = files.len();
-    if total == 0 { return; }
-    let mut share = (total + 3) / 4;
-    if share > 96 { share = 96; }
-    if share < 4 { share = 4; }
-    let mut jobs = deps_proc.jobs(4, w.deadline);
-    let mut outputs: Vec<&str> = Vec.new();
-    let mut start: usize = 0;
-    while start < total {
-        let mut args = checksum(legacy);
-        let mut i = start;
-        while i < total && i < start + share {
-            args.push(files[i]);
-            i += 1;
-        }
-        let name = sys.join(work, json.cat("digest-", int_to_string(outputs.len() as i32), if legacy { ".1" } else { ".256" }));
-        outputs.push(name);
-        deps_proc.start(&mut jobs, &args, dir, name);
-        start = i;
+pub fn digests(deadline: i64, work: str, files: [str], legacy: bool) -> Vec<str> needs { bs.sys.Host } {
+    let share = (files.len() + 3) / 4
+    if share > 96 { share = 96 }
+    if share < 4 { share = 4 }
+    let jobs = bs.deps_proc.jobs(4, deadline)
+    let outputs: Vec<str> = []
+    let start: u64 = 0
+    while start < files.len() {
+        let args = checksum(legacy)
+        for file in bs.deps_fetch.share(files, start, share) { args.push(file.clone()) }
+        let output = bs.sys.join(work, "digest-${outputs.len()}.${if legacy { "1" } else { "256" }}")
+        bs.deps_proc.start(mut jobs, args, work, output)
+        outputs.push(move output)
+        start += share
     }
-    deps_proc.finish(&mut jobs);
-    let size: usize = if legacy { 40 } else { 64 };
-    let mut text = mem.new(8192);
-    let mut k: usize = 0;
-    start = 0;
-    while k < outputs.len() {
-        let mut expected = total - start;
-        if expected > share { expected = share; }
-        let ok = deps_proc.code(&jobs, k) == 0 && mem.load(&mut text, sys.c(outputs[k]), 4194304);
-        let mut pos: usize = 0;
-        let mut line: usize = 0;
-        while line < expected {
-            let mut found: usize = 0;
-            if ok && pos < text.len {
-                // GNU tools prefix a line with a backslash when they escape the name.
-                if mem.byte(text.p, pos) == 92 { pos += 1; }
-                if hex(text.p, text.len, pos, size) { found = deps_pool.intern(&mut w.pool, mem.at(text.p, pos), size); }
-                pos = mem.until(text.p, text.len, pos, 10) + 1;
-            }
-            out.push(found);
-            line += 1;
+    bs.deps_proc.finish(mut jobs)
+    let size: u64 = if legacy { 40 } else { 64 }
+    let found: Vec<str> = []
+    let data = std.bytes.Bytes.new()
+    for k in 0..outputs.len() {
+        let ok = bs.deps_proc.code(jobs, k) == 0 && bs.mem.load(mut data, outputs[k], 4194304)
+        let text: [u8] = data
+        let pos: u64 = 0
+        for _ in bs.deps_fetch.share(files, k * share, share) {
+            // GNU tools prefix a line with a backslash when they escape the name.
+            if ok && bs.mem.byte(text, pos) == '\\' { pos += 1 }
+            found.push(if ok && bs.deps_pool.hex(text, pos, size) { bs.mem.text(text[pos..pos + size]) } else { "" })
+            pos = bs.mem.until(text, pos, '\n') + 1
         }
-        sys.remove(outputs[k]);
-        start += expected;
-        k += 1;
+        bs.sys.remove(outputs[k])
     }
-    mem.release(&mut text);
+    found
 }
 
-fn number(p: *mut u8, n: usize, start: usize) -> usize {
-    let mut value: usize = 0;
-    let mut i = start;
-    while i < n && deps_pool.digit(mem.byte(p, i) as i32) {
-        value = value * 10 + (mem.byte(p, i) as usize) - 48;
-        i += 1;
-    }
-    value
+fn share(files: [str], start: u64, count: u64) -> [str] {
+    files[start..if start + count < files.len() { start + count } else { files.len() }]
 }
 
-fn url(config: &mut mem.Buf, repo: usize, dir: usize, file: usize, suffix: &str, kind: u8, index: usize) {
-    mem.put(config, "url = \"");
-    mem.put(config, origin(repo));
-    mem.copy(config, deps_pool.ptr(dir), deps_pool.len(dir));
-    mem.push(config, 47);
-    mem.copy(config, deps_pool.ptr(file), deps_pool.len(file));
-    mem.put(config, suffix);
-    mem.put(config, "\"\noutput = \"");
-    mem.push(config, kind);
-    mem.number(config, index);
-    mem.put(config, "\"\n");
+// HTTP status of a file and of its SHA-256 and SHA-1 checksum files.
+@derive(Copy)
+struct Status { file: u64 = 0, sum: u64 = 0, old: u64 = 0 }
+
+fn may_follow(status: Status, pinned: bool) -> bool {
+    (status.file is 301 | 302 | 307 | 308) && (pinned || status.sum == 200 || status.old == 200)
 }
 
 // One curl process transfers a whole wave in parallel over reused HTTP/2
-// connections. It never follows a redirect or reads a curl configuration
-// file, and it reports the final status of every transfer.
-fn transfer(w: &mut deps_data.World, work: &str, config: &mut mem.Buf, files: &mut Vec<usize>, sums: &mut Vec<usize>, olds: &mut Vec<usize>) -> bool {
-    let mut args: Vec<&str> = Vec.new();
-    args.push("/usr/bin/curl");
-    args.push("-q");
-    args.push("--silent");
-    args.push("--globoff");
-    args.push("--proto");
-    args.push("=https");
-    args.push("--parallel");
-    args.push("--parallel-max");
-    args.push("48");
-    args.push("--connect-timeout");
-    args.push("10");
-    args.push("--max-time");
-    args.push("240");
-    args.push("--max-filesize");
-    args.push("268435456");
-    args.push("--retry");
-    args.push("2");
-    args.push("--write-out");
-    args.push("%{http_code} %{filename_effective}\\n");
-    args.push("--config");
-    args.push("-");
-    let left = w.deadline - sys.now_ms();
-    if left <= 0 { deps_data.fail(w, "resolution time limit reached", ""); return false; }
-    let limit: i64 = if left > 600000 { 600000 } else { left };
-    let r = sys.run(&args, work, mem.text(config), limit as i32, 4194304);
-    if r.timed_out { deps_data.fail(w, "download timed out", ""); return false; }
-    let p = mem.ptr(r.out);
-    let n = str_len(r.out) as usize;
-    let mut pos: usize = 0;
-    while pos + 5 < n {
-        let end = mem.until(p, n, pos, 10);
-        let status = number(p, n, pos);
-        let kind = mem.byte(p, pos + 4);
-        let index = number(p, n, pos + 5);
-        if index < files.len() {
-            if kind == 102 { files[index] = status; }
-            if kind == 115 { sums[index] = status; }
-            if kind == 104 { olds[index] = status; }
+// connections. Follow redirects only for artifacts with a checksum from
+// the original repository. Never follow a redirect for a checksum itself.
+fn transfer(mut w: bs.deps_data.World, work: str, config: str, mut statuses: Vec<Status>, follow: bool) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--proto", "=https", "--parallel", "--parallel-max", "48",
+        "--connect-timeout", "10", "--max-time", "240", "--max-filesize", "268435456", "--retry", "2",
+        "--write-out", "%{http_code} %{filename_effective}\\n", "--config", "-"]
+    if follow {
+        for arg in ["--location", "--proto-redir", "=https", "--max-redirs", "3"] { args.push(arg.clone()) }
+    }
+    let left = w.deadline - bs.sys.now_ms()
+    if left <= 0 {
+        bs.deps_data.fail(mut w, "resolution time limit reached")
+        return false
+    }
+    let r = bs.sys.run(args, work, config, if left > 600000 { 600000 } else { left }, 4194304)
+    if r.timed_out {
+        bs.deps_data.fail(mut w, "download timed out")
+        return false
+    }
+    // Lines such as "200 f12".
+    let out: [u8] = r.out
+    let pos: u64 = 0
+    while pos + 5 < out.len() {
+        let end = bs.mem.until(out, pos, '\n')
+        let status = bs.mem.decimal(out, pos, end)
+        let index = bs.mem.decimal(out, pos + 5, end)
+        if index < statuses.len() {
+            match out[pos + 4] {
+                'f' => statuses[index].file = status
+                's' => statuses[index].sum = status
+                'h' => statuses[index].old = status
+                _ => ()
+            }
         }
-        pos = end + 1;
+        pos = end + 1
     }
     true
 }
 
-// First token of a checksum file as an interned lower-case digest, or 0.
-fn sidecar(w: &mut deps_data.World, path: &str, size: usize) -> usize {
-    let data = sys.read(path, 256);
-    let p = mem.ptr(data);
-    let n = str_len(data) as usize;
-    let mut start: usize = 0;
-    while start < n && deps_pool.space(mem.byte(p, start) as i32) { start += 1; }
-    if start + size > n { return 0; }
-    w.tmp.len = 0;
-    let mut i = start;
-    while i < start + size {
-        let c = mem.byte(p, i);
-        mem.push(&mut w.tmp, if c >= 65 && c <= 70 { c + 32 } else { c });
-        i += 1;
-    }
-    if !hex(w.tmp.p, w.tmp.len, 0, size) { return 0; }
-    if start + size < n && !deps_pool.space(mem.byte(p, start + size) as i32) { return 0; }
-    let src = w.tmp.p;
-    deps_pool.intern(&mut w.pool, src, size)
+// The lower-case digest at the start of a checksum file, or "".
+fn sidecar(path: str, size: u64) -> str needs { bs.sys.Host } {
+    let data = std.text.ascii_lower_str(bs.sys.read(path, 256))
+    let b: [u8] = data
+    let start: u64 = 0
+    while bs.deps_pool.space(bs.mem.byte(b, start)) { start += 1 }
+    if !bs.deps_pool.hex(b, start, size) { return "" }
+    let end = start + size
+    if end < b.len() && !bs.deps_pool.space(b[end]) { return "" }
+    data[start..end].clone()
 }
 
-fn publish(w: &mut deps_data.World, q: usize, source: &str, sha: usize, repo: usize) -> bool {
-    let dir = w.qdir[q];
-    let file = w.qfile[q];
-    let path = local(w, dir, file, "");
-    let pin = local(w, dir, file, ".sha256");
-    let digest = deps_pool.text(sha);
-    if !sys.mkdirs(sys.parent(path)) { deps_data.fail(w, "cannot write dependency cache ", path); return false; }
+fn publish(mut w: bs.deps_data.World, q: u64, source: str, digest: str, repo: Repo) -> bool needs { bs.sys.Host } {
+    let item = w.queue[q]
+    let path = local(w, item.dir, item.file, "")
+    let pin = "$path.sha256"
+    if !bs.sys.mkdirs(bs.sys.parent(path)) {
+        bs.deps_data.fail(mut w, "cannot write dependency cache $path")
+        return false
+    }
     // An existing pin outlives a removed file and must match its replacement.
-    if !sys.create(pin, digest) && !str_eq(sys.read(pin, 65), digest) {
-        deps_data.fail(w, "pinned SHA-256 mismatch for ", path);
-        return false;
+    if !bs.sys.create(pin, digest) && bs.sys.read(pin, 65) != digest {
+        bs.deps_data.fail(mut w, "pinned SHA-256 mismatch for $path")
+        return false
     }
-    if !sys.rename(source, path) { deps_data.fail(w, "cannot write dependency cache ", path); return false; }
-    sys.write(local(w, dir, file, ".origin"), origin_name(repo));
-    used(w, dir, file);
-    w.downloads += 1;
+    if !bs.sys.rename(source, path) {
+        bs.deps_data.fail(mut w, "cannot write dependency cache $path")
+        return false
+    }
+    bs.sys.write("$path.origin", origin_name(repo))
+    used(mut w, item.dir, item.file)
+    w.downloads += 1
     true
 }
 
-fn describe(w: &mut deps_data.World, q: usize) -> &str {
-    json.cat(deps_pool.text(w.qdir[q]), "/", deps_pool.text(w.qfile[q]))
+fn mark_absent(mut w: bs.deps_data.World, q: u64) needs { bs.sys.Host } {
+    w.queue[q].done = true
+    let marker = local(w, w.queue[q].dir, w.queue[q].file, absent(w.jitpack, w.mozilla))
+    if bs.sys.mkdirs(bs.sys.parent(marker)) { let _ = bs.sys.write(marker, "") }
 }
 
-// Download every queued file. A file missing from both repositories is not
+fn describe(w: bs.deps_data.World, q: u64) -> str {
+    "${bs.deps_data.text(w, w.queue[q].dir)}/${bs.deps_data.text(w, w.queue[q].file)}"
+}
+
+// Ask one repository of each library for the files that are still missing.
+fn attempt(mut w: bs.deps_data.World, work: str, todo: [u64], number: u64) needs { bs.sys.Host } {
+    let config = ""
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        if item.done { continue }
+        let url = "url = \"${origin(repo_for(bs.deps_data.text(w, item.group), number))}${describe(w, todo[i])}"
+        config.push("$url\"\noutput = \"f$i\"\n")
+        // Older uploads only have a SHA-1 file. Ask for both at once.
+        if item.sha == 0 { config.push("$url.sha256\"\noutput = \"s$i\"\n$url.sha1\"\noutput = \"h$i\"\n") }
+    }
+    if config.len() == 0 { return }
+    let statuses = Vec.filled<Status>(todo.len(), Status {})
+    if !transfer(mut w, work, config, mut statuses, false) { return }
+    let redirected = ""
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        let got = statuses[i]
+        if !item.done && may_follow(got, item.sha != 0) {
+            let repo = repo_for(bs.deps_data.text(w, item.group), number)
+            redirected.push("url = \"${origin(repo)}${describe(w, todo[i])}\"\noutput = \"f$i\"\n")
+        }
+    }
+    if !redirected.is_empty() && !transfer(mut w, work, redirected, mut statuses, true) { return }
+    let names: Vec<str> = []
+    let owners: Vec<u64> = []
+    let legacy: Vec<str> = []
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        let got = statuses[i]
+        if item.done { continue }
+        if got.file == 200 {
+            names.push("f$i")
+            owners.push(i)
+            if item.sha == 0 && got.sum != 200 {
+                if got.old == 200 { legacy.push("f$i") } else { bs.deps_data.fail(mut w, "repository checksum unavailable for ${describe(w, todo[i])}") }
+            }
+        } else if got.file != 404 && !(number > 1 && (got.file == 401 || got.file == 403)) {
+            bs.deps_data.fail(mut w, "download failed for ${describe(w, todo[i])} with HTTP status ${got.file}")
+        }
+    }
+    if bs.deps_data.failed(w) { return }
+    let modern = digests(w.deadline, work, names, false)
+    let old = digests(w.deadline, work, legacy, true)
+    let next_old: u64 = 0
+    for k in 0..owners.len() {
+        let i = owners[k]
+        let item = w.queue[todo[i]]
+        let expected = bs.deps_data.text(w, item.sha).to_owned()
+        let actual = modern[k].clone()
+        if item.sha == 0 && statuses[i].sum == 200 {
+            expected = sidecar(bs.sys.join(work, "s$i"), 64)
+        } else if item.sha == 0 {
+            expected = sidecar(bs.sys.join(work, "h$i"), 40)
+            actual = old[next_old].clone()
+            next_old += 1
+        }
+        if modern[k] == "" || expected == "" || actual != expected {
+            bs.deps_data.fail(mut w, "repository checksum mismatch for ${describe(w, todo[i])}")
+            return
+        }
+        let repo = repo_for(bs.deps_data.text(w, item.group), number)
+        if !publish(mut w, todo[i], bs.sys.join(work, names[k]), modern[k], repo) { return }
+        w.queue[todo[i]].done = true
+    }
+    // Module metadata lives next to the POM. Once a repository has the
+    // POM, the other one is not asked for the module file.
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        let name = bs.deps_data.text(w, item.file)
+        if item.done || statuses[i].file != 404 || !name.ends_with(".module") { continue }
+        let pom = "${name[..name.len() - 7]}.pom"
+        let beside = bs.deps_data.id(mut w, pom)
+        if bs.sys.exists(local(w, item.dir, beside, "")) { mark_absent(mut w, todo[i]) }
+    }
+}
+
+// Download every queued file. A file missing from all selected repositories is not
 // an error here: the caller decides whether it was optional.
-pub fn wave(w: &mut deps_data.World) -> bool {
-    if deps_data.failed(w) { return false; }
-    let mut todo: Vec<usize> = Vec.new();
-    let mut q: usize = 0;
-    while q < w.qstate.len() {
-        if w.qstate[q] == 0 { todo.push(q); }
-        q += 1;
-    }
-    if todo.len() == 0 { return true; }
+pub fn wave(mut w: bs.deps_data.World) -> bool needs { bs.sys.Host } {
+    if bs.deps_data.failed(w) { return false }
+    let todo = [q for q in 0..w.queue.len() if !w.queue[q].done]
+    if todo.len() == 0 { return true }
     if w.offline {
-        deps_data.fail(w, "offline cache miss for ", describe(w, todo[0]));
-        return false;
+        bs.deps_data.fail(mut w, "offline cache miss for ${describe(w, todo[0])}")
+        return false
     }
-    if !sys.mkdirs(w.dir) { deps_data.fail(w, "unsafe or unavailable dependency cache", ""); return false; }
-    let work = deps_proc.temp(w.dir);
-    if str_len(work) == 0 { deps_data.fail(w, "unsafe or unavailable dependency cache", ""); return false; }
-    let mut config = mem.new(65536);
-    let mut attempt: usize = 0;
-    while attempt < 2 && !deps_data.failed(w) {
-        let mut files: Vec<usize> = Vec.new();
-        let mut sums: Vec<usize> = Vec.new();
-        let mut olds: Vec<usize> = Vec.new();
-        config.len = 0;
-        let mut i: usize = 0;
-        let mut count: usize = 0;
-        while i < todo.len() {
-            files.push(0);
-            sums.push(0);
-            olds.push(0);
-            let item = todo[i];
-            if w.qstate[item] == 0 {
-                let repo = repo_for(w.qgroup[item], attempt);
-                url(&mut config, repo, w.qdir[item], w.qfile[item], "", 102, i);
-                if w.qsha[item] == 0 {
-                    // Older uploads only have a SHA-1 file. Ask for both at once.
-                    url(&mut config, repo, w.qdir[item], w.qfile[item], ".sha256", 115, i);
-                    url(&mut config, repo, w.qdir[item], w.qfile[item], ".sha1", 104, i);
-                }
-                count += 1;
-            }
-            i += 1;
-        }
-        if count == 0 { break; }
-        if !transfer(w, work, &mut config, &mut files, &mut sums, &mut olds) { break; }
-        let mut names: Vec<&str> = Vec.new();
-        let mut legacy: Vec<&str> = Vec.new();
-        let mut owners: Vec<usize> = Vec.new();
-        let mut legacy_owners: Vec<usize> = Vec.new();
-        i = 0;
-        while i < todo.len() {
-            let item = todo[i];
-            if w.qstate[item] == 0 {
-                if files[i] == 200 {
-                    let name = str_concat("f", int_to_string(i as i32));
-                    names.push(name);
-                    owners.push(i);
-                    if w.qsha[item] == 0 && sums[i] != 200 {
-                        if olds[i] == 200 { legacy.push(name); legacy_owners.push(i); }
-                        else {
-                            deps_data.fail(w, "repository checksum unavailable for ", describe(w, item));
-                        }
-                    }
-                } else if files[i] != 404 {
-                    deps_data.fail(w, "download failed for ", json.cat(describe(w, item), " with HTTP status ", int_to_string(files[i] as i32)));
-                }
-            }
-            i += 1;
-        }
-        if deps_data.failed(w) { break; }
-        let mut modern: Vec<usize> = Vec.new();
-        let mut old: Vec<usize> = Vec.new();
-        digests(w, work, work, &names, false, &mut modern);
-        digests(w, work, work, &legacy, true, &mut old);
-        let mut k: usize = 0;
-        while k < owners.len() && !deps_data.failed(w) {
-            let slot = owners[k];
-            let item = todo[slot];
-            let sha = modern[k];
-            let mut expected = w.qsha[item];
-            let mut actual = sha;
-            if expected == 0 && sums[slot] == 200 {
-                expected = sidecar(w, sys.join(work, str_concat("s", int_to_string(slot as i32))), 64);
-            } else if expected == 0 {
-                expected = sidecar(w, sys.join(work, str_concat("h", int_to_string(slot as i32))), 40);
-                actual = 0;
-                let mut j: usize = 0;
-                while j < legacy_owners.len() {
-                    if legacy_owners[j] == slot { actual = old[j]; }
-                    j += 1;
-                }
-            }
-            if sha == 0 || expected == 0 || actual != expected {
-                deps_data.fail(w, "repository checksum mismatch for ", describe(w, item));
-            } else if publish(w, item, sys.join(work, names[k]), sha, repo_for(w.qgroup[item], attempt)) {
-                w.qstate[item] = 1;
-            }
-            k += 1;
-        }
-        // Module metadata lives next to the POM. Once a repository has the
-        // POM, the other one is not asked for the module file.
-        i = 0;
-        while i < todo.len() && !deps_data.failed(w) {
-            let item = todo[i];
-            let name = w.qfile[item];
-            let np = deps_pool.ptr(name);
-            let nn = deps_pool.len(name);
-            if w.qstate[item] == 0 && files[i] == 404 && mem.ends(np, nn, ".module") {
-                w.tmp.len = 0;
-                mem.copy(&mut w.tmp, np, nn - 7);
-                mem.put(&mut w.tmp, ".pom");
-                let src = w.tmp.p;
-                let size = w.tmp.len;
-                let pom = deps_pool.intern(&mut w.pool, src, size);
-                if sys.exists(local(w, w.qdir[item], pom, "")) {
-                    w.qstate[item] = 2;
-                    let marker = local(w, w.qdir[item], name, ".absent");
-                    if sys.mkdirs(sys.parent(marker)) { sys.write(marker, ""); }
-                }
-            }
-            i += 1;
-        }
-        attempt += 1;
+    let work = if bs.sys.mkdirs(w.dir) { bs.deps_proc.temp(w.dir) } else { "" }
+    if work == "" {
+        bs.deps_data.fail(mut w, "unsafe or unavailable dependency cache")
+        return false
     }
-    // Remember what neither repository has, so a warm run stays offline.
-    q = 0;
-    while q < todo.len() && !deps_data.failed(w) {
-        let item = todo[q];
-        if w.qstate[item] == 0 {
-            w.qstate[item] = 2;
-            let marker = local(w, w.qdir[item], w.qfile[item], ".absent");
-            if sys.mkdirs(sys.parent(marker)) { sys.write(marker, ""); }
-        }
-        q += 1;
-    }
-    mem.release(&mut config);
-    deps_proc.remove_tree(work);
-    !deps_data.failed(w)
+    attempt(mut w, work, todo, 0)
+    if !bs.deps_data.failed(w) { attempt(mut w, work, todo, 1) }
+    if w.jitpack && !bs.deps_data.failed(w) { attempt(mut w, work, todo, 2) }
+    if w.mozilla && !bs.deps_data.failed(w) { attempt(mut w, work, todo, 3) }
+    // Remember what no selected repository has so warm runs stay offline.
+    for q in todo { if !bs.deps_data.failed(w) && !w.queue[q].done { mark_absent(mut w, q) } }
+    bs.deps_proc.remove_tree(work)
+    !bs.deps_data.failed(w)
 }
 
 // Check every file this run read or returns against its pin. A changed or
 // truncated file fails the whole resolution instead of reaching a build.
-pub fn verify(w: &mut deps_data.World) -> bool {
-    if deps_data.failed(w) { return false; }
-    let total = w.ud.len();
-    if total == 0 { return true; }
-    let work = deps_proc.temp(w.dir);
-    if str_len(work) == 0 { deps_data.fail(w, "unsafe or unavailable dependency cache", ""); return false; }
-    let mut paths: Vec<&str> = Vec.new();
-    let mut i: usize = 0;
-    while i < total {
-        paths.push(local(w, w.ud[i], w.uf[i], ""));
-        i += 1;
+pub fn verify(mut w: bs.deps_data.World) -> bool needs { bs.sys.Host } {
+    if bs.deps_data.failed(w) { return false }
+    if w.used.len() == 0 { return true }
+    let work = bs.deps_proc.temp(w.dir)
+    if work == "" {
+        bs.deps_data.fail(mut w, "unsafe or unavailable dependency cache")
+        return false
     }
-    let mut found: Vec<usize> = Vec.new();
-    digests(w, work, work, &paths, false, &mut found);
-    deps_proc.remove_tree(work);
-    i = 0;
-    while i < total {
-        let pin = sys.read(local(w, w.ud[i], w.uf[i], ".sha256"), 65);
-        if found[i] == 0 || !str_eq(pin, deps_pool.text(found[i])) {
-            deps_data.fail(w, "cache integrity failure (remove damaged entry and retry): ", paths[i]);
-            return false;
+    let paths = [local(w, dir, file, "") for (dir, file) in w.used.keys_view()]
+    let found = digests(w.deadline, work, paths, false)
+    bs.deps_proc.remove_tree(work)
+    for i in 0..paths.len() {
+        if found[i] == "" || bs.sys.read("${paths[i]}.sha256", 65) != found[i] {
+            bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): ${paths[i]}")
+            return false
         }
-        i += 1;
     }
     true
 }

@@ -9,891 +9,744 @@
 // poll() whenever the device is quiet. A "poll" command that has already
 // seen the current version is held until something changes, so an idle
 // stream costs no CPU on either side of the pipe.
-mod sys;
-mod json;
-mod mem;
-mod device_text;
-mod avd;
-mod device_target;
-mod logcat_ring;
-mod logcat_procs;
-mod logcat_parse;
-mod logcat_filter;
-mod logcat_wire;
-mod logcat_store;
+namespace bs.logcat
 
-bridge "C" OS {
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn pipe(fds: *mut u8) -> i32;
-    fn fork() -> i32;
-    fn dup2(fd: i32, dst: i32) -> i32;
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn close(fd: i32) -> i32;
-    fn chdir(path: *const u8) -> i32;
-    fn execv(path: *const u8, args: *mut u8) -> i32;
-    fn _exit(code: i32);
-    fn read(fd: i32, dst: *mut u8, n: i64) -> i64;
-    fn poll(fds: *mut u8, n: i32, ms: i32) -> i32;
-    fn waitpid(pid: i32, status: *mut u8, flags: i32) -> i32;
-    fn kill(pid: i32, signal: i32) -> i32;
-    fn signal(number: i32, handler: i64) -> i64;
-    fn clock_gettime(clock: i32, data: *mut u8) -> i32;
-    fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64;
-    fn memmove(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
+priv const MAX_COMMAND: u64 = 8192
+priv const MAX_QUERY: u64 = 1000
+priv const MAX_ERRORS: u64 = 511
+priv const MAX_LISTING: u64 = 258048
+// Visible lines in one reply, and bytes of one line.
+priv const MAX_ROWS: i64 = 128
+priv const MAX_LINE: u64 = 2048
+
+extern service Os {
+    fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64 = "syscall"
 }
 
-// 0 not opened, 1 streaming, 2 paused, 3 waiting for the device, 4 ended.
+layer Host = { bs.sys.Host, bs.logcat_filter.Regex, Os }
+
+@derive(Copy, Eq)
+enum State { New, Live, Paused, Waiting, Ended }
+
+// An adb process and the pipe its output is read from.
+@derive(Copy)
+struct Child { pid: i32 = -1, fd: i32 = -1 }
+
+// What a "poll" command asked for.
+@derive(Copy)
+struct Window { seen: i64 = 0, from: i64 = 0, count: i64 = 0, tail: bool = false }
+
 struct App {
-    // Borrowed from main(). Taking the address of a member of a borrowed
-    // struct, or reading through two levels of one, makes the compiler
-    // allocate a cell that is never released, and turning a raw pointer into
-    // a reference registers one. A stream would grow with every entry.
-    ring_at: &mut logcat_ring.Ring,
-    procs_at: &mut logcat_procs.Procs,
-    filter_at: &mut logcat_filter.Filter,
-    parser_at: &mut logcat_parse.Parser,
-    project_at: &mut logcat_store.Project,
-    out_at: &mut mem.Buf,
-    scratch: *mut u8,
-    fds: *mut u8,
-    cmd: *mut u8,
-    cmd_n: usize,
-    query: *mut u8,
-    query_n: usize,
-    draft: *mut u8,
-    errors: *mut u8,
-    errors_n: usize,
-    listing: *mut u8,
-    listing_n: usize,
-    since: *mut u8,
-    mine: *mut u8,
-    adb: *const u8,
-    null_device: *const u8,
-    run_all: *mut u8,
-    run_since: *mut u8,
-    run_list: *mut u8,
-    run_wait: *mut u8,
-    serial: &str,
-    guest: bool,
-    mac: bool,
-    guard: bool,
-    state: i32,
-    log_pid: i32,
-    log_fd: i32,
-    err_fd: i32,
-    list_pid: i32,
-    list_fd: i32,
-    wait_pid: i32,
-    wait_fd: i32,
-    version: i64,
-    epoch: i64,
-    parked: bool,
-    p_seen: i64,
-    p_from: i64,
-    p_count: i64,
-    p_tail: bool,
+    ring: bs.logcat_ring.Ring
+    procs: bs.logcat_procs.Procs
+    filter: bs.logcat_filter.Filter
+    parser: bs.logcat_parse.Parser
+    out: std.bytes.Bytes
+    status_len: u64 = 0
+    status_version: i64 = 0
+    status_next: u64 = 0
+    draft: std.bytes.Bytes
+    errors: std.bytes.Bytes
+    listing: std.bytes.Bytes
+    serial: str
+    // "adb -s serial", before the command.
+    adb: Vec<str> = []
+    guest: bool = false
+    guard: bool
+    state: State = .New
+    log: Child = Child {}
+    err_fd: i32 = -1
+    list: Child = Child {}
+    wait: Child = Child {}
+    version: i64 = 1
+    epoch: i64 = 1
+    parked: bool = false
+    window: Window = Window {}
     // The newest stored time, and how many entries carry exactly that time.
-    last: i64,
-    same: i64,
+    last: i64 = -1
+    same: i64 = 0
     // After a restart: drop what was already read.
-    resume: i64,
-    skip: i64,
-    timed: bool,
-    plain: bool,
-    started: i64,
-    parsed: i64,
-    failures: i32,
-    asked: i64,
-    ask: bool,
-    settle: i64,
+    resume: i64 = -1
+    skip: i64 = 0
+    timed: bool = false
+    plain: bool = false
+    started: i64 = 0
+    parsed: u64 = 0
+    failures: u64 = 0
+    asked: i64 = 0
+    ask: bool = false
+    settle: i64 = 0
     // Counts every change to the pipes being read.
-    pipes: i64,
+    pipes: u64 = 0
 }
 
-fn setting(name: &str, fallback: i64, low: i64, high: i64) -> i64 {
-    let value = sys.env(name);
-    if str_len(value) == 0 { return fallback; }
-    let n = mem.decimal(mem.ptr(value), 0, str_len(value) as usize) as i64;
-    if n < low { return low; }
-    if n > high { return high; }
-    n
+fn setting(name: str, fallback: u64, low: u64, high: u64) -> u64 needs { Host } {
+    let value = bs.sys.env(name)
+    if value.is_empty() { return fallback }
+    std.num.clamp(bs.mem.decimal(value, 0, value.len()), low, high)
 }
 
-fn ring(app: &mut App) -> &mut logcat_ring.Ring { app.ring_at }
-fn procs(app: &mut App) -> &mut logcat_procs.Procs { app.procs_at }
-fn filter(app: &mut App) -> &mut logcat_filter.Filter { app.filter_at }
-fn parser(app: &mut App) -> &mut logcat_parse.Parser { app.parser_at }
-fn project(app: &mut App) -> &mut logcat_store.Project { app.project_at }
-fn out(app: &mut App) -> &mut mem.Buf { app.out_at }
-
-fn create(serial: &str, ring: &mut logcat_ring.Ring, procs: &mut logcat_procs.Procs,
-          filter: &mut logcat_filter.Filter, parser: &mut logcat_parse.Parser,
-          project: &mut logcat_store.Project, out: &mut mem.Buf) -> App {
-    let mac = sys.mac();
-    App {
-        ring_at: ring, procs_at: procs, filter_at: filter, parser_at: parser, project_at: project, out_at: out,
-        scratch: OS.calloc(1, 64), fds: OS.calloc(5, 8), cmd: OS.calloc(1, 8192), cmd_n: 0,
-        query: OS.calloc(1, 1024), query_n: 0, draft: OS.calloc(1, 1024),
-        errors: OS.calloc(1, 512), errors_n: 0, listing: OS.calloc(1, 262144), listing_n: 0,
-        since: OS.calloc(1, 32), mine: OS.calloc(1, 256), adb: sys.c(""), null_device: sys.c("/dev/null"),
-        run_all: OS.calloc(1, 8), run_since: OS.calloc(1, 8), run_list: OS.calloc(1, 8), run_wait: OS.calloc(1, 8),
-        serial: serial, guest: false, mac: mac,
-        // PR_SET_PDEATHSIG is system call 157 on Linux x86-64 only.
-        guard: !mac && sys.env("BS_ARCH") == "x64",
-        state: 0, log_pid: -1, log_fd: -1, err_fd: -1, list_pid: -1, list_fd: -1, wait_pid: -1, wait_fd: -1,
-        version: 1, epoch: 1, parked: false, p_seen: 0, p_from: 0, p_count: 0, p_tail: false,
-        last: -1, same: 0, resume: -1, skip: 0, timed: false, plain: false, started: 0, parsed: 0,
-        failures: 0, asked: 0, ask: false, settle: 0, pipes: 0 }
+// Append up to limit bytes of what a descriptor has. False at its end.
+fn take(mut into: std.bytes.Bytes, fd: i32, limit: u64) -> bool needs { Host } {
+    let at = into.len()
+    into.resize(at + limit, 0)
+    let n = bs.sys.C.read(fd, mut into.slice_mut(at, at + limit))
+    into.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+    n > 0
 }
 
-fn ready(app: &mut App) -> bool {
-    logcat_ring.ready(ring(app)) && logcat_procs.ready(procs(app)) && logcat_filter.ready(filter(app)) &&
-    logcat_parse.ready(parser(app)) && !mem.null(app.scratch) && !mem.null(app.fds) && !mem.null(app.cmd) &&
-    !mem.null(app.query) && !mem.null(app.draft) && !mem.null(app.errors) && !mem.null(app.listing) &&
-    !mem.null(app.since) && !mem.null(app.mine)
-}
-
-fn now(app: &mut App) -> i64 {
-    OS.clock_gettime(if app.mac { 6 } else { 1 }, app.scratch);
-    logcat_ring.g64(app.scratch, 0) * 1000 + logcat_ring.g64(app.scratch, 8) / 1000000
-}
-
-fn vector(args: &Vec<&str>, extra: *mut u8) -> *mut u8 {
-    let list = OS.calloc((args.len() as i64) + 2, 8);
-    if mem.null(list) { return list; }
-    let mut i: usize = 0;
-    while i < args.len() {
-        logcat_ring.s64(list, i * 8, @unsafe { (sys.c(args[i]) as usize) as i64 });
-        i += 1;
+// Start adb with its output on a pipe, and its errors on another if wanted.
+// Without it the process ID is -1.
+fn App.launch(mut app: App, command: [str], errors: bool) -> Child needs { Host } {
+    app.pipes += 1
+    let out: [i32; 2] = [-1, -1]
+    let err: [i32; 2] = [-1, -1]
+    if bs.sys.C.pipe(mut out) != 0 { return Child {} }
+    if errors && bs.sys.C.pipe(mut err) != 0 {
+        bs.sys.close(out[0])
+        bs.sys.close(out[1])
+        return Child {}
     }
-    if !mem.null(extra) { logcat_ring.s64(list, i * 8, @unsafe { (extra as usize) as i64 }); }
-    list
-}
-
-// Start adb with its output on a pipe. The read ends are left at scratch
-// offsets 16 (output) and 24 (errors). Nothing here may allocate after fork.
-fn launch(app: &mut App, argv: *mut u8, errors: bool) -> i32 {
-    app.pipes += 1;
-    let out = mem.at(app.scratch, 16);
-    let err = mem.at(app.scratch, 24);
-    logcat_ring.s32(err, 0, -1);
-    if OS.pipe(out) != 0 { return -1; }
-    if errors && OS.pipe(err) != 0 {
-        OS.close(logcat_ring.g32(out, 0));
-        OS.close(logcat_ring.g32(out, 4));
-        return -1;
-    }
-    let pid = OS.fork();
-    if pid == 0 {
-        // The child must not outlive a worker that is killed outright.
-        if app.guard { OS.syscall(157, 1, 9, 0); }
-        let none = OS.open(app.null_device, 2, 0);
-        let second = if errors { logcat_ring.g32(err, 4) } else { none };
-        if none < 0 || OS.dup2(none, 0) < 0 || OS.dup2(logcat_ring.g32(out, 4), 1) < 0 ||
-           OS.dup2(second, 2) < 0 { OS._exit(126); }
-        let mut fd = 3;
-        while fd < 64 { OS.close(fd); fd += 1; }
-        OS.execv(app.adb, argv);
-        OS._exit(127);
-    }
-    OS.close(logcat_ring.g32(out, 4));
-    if errors { OS.close(logcat_ring.g32(err, 4)); }
+    let pid = app.spawn(command, out[1], err[1])
+    bs.sys.close(out[1])
+    bs.mem.close(err[1])
     if pid < 0 {
-        OS.close(logcat_ring.g32(out, 0));
-        if errors { OS.close(logcat_ring.g32(err, 0)); }
-        return -1;
+        bs.sys.close(out[0])
+        bs.mem.close(err[0])
+        return Child {}
     }
-    pid
+    if errors { app.err_fd = err[0] }
+    Child { pid, fd: out[0] }
+}
+
+fn App.spawn(app: App, command: [str], out: i32, err: i32) -> i32 needs { Host } {
+    provide { std.mem.Arena } {
+        // Everything the child uses is built before the fork.
+        let argv = Vec.with_capacity<u64>(app.adb.len() + command.len() + 1)
+        for arg in app.adb { argv.push((std.ffi.CStr.from_str(arg) catch { std.Malformed { .. } => return -1 }).as_ptr()) }
+        for arg in command { argv.push((std.ffi.CStr.from_str(arg) catch { std.Malformed { .. } => return -1 }).as_ptr()) }
+        argv.push(0)
+        let program = terminated(app.adb[0])
+        let none = bs.sys.open("/dev/null", std.os.O_RDWR)
+        if none < 0 { return -1 }
+        let second = if err >= 0 { err } else { none }
+        let pid = bs.sys.C.fork()
+        if pid == 0 {
+            // The child must not outlive a worker that is killed outright:
+            // prctl(PR_SET_PDEATHSIG, SIGKILL).
+            if app.guard { Os.syscall(157, 1, 9, 0) }
+            if bs.sys.C.dup2(none, 0) < 0 || bs.sys.C.dup2(out, 1) < 0 || bs.sys.C.dup2(second, 2) < 0 { bs.sys.C.exit(126) }
+            for fd: i32 in 3..64 { bs.sys.C.close(fd) }
+            bs.sys.C.execv(program, argv)
+            bs.sys.C.exit(127)
+        }
+        bs.sys.close(none)
+        pid
+    }
+}
+
+fn terminated(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(0)
+    out
 }
 
 // Exit status of our own child, or -1 if it was killed by a signal.
-fn reap(app: &mut App, pid: i32) -> i32 {
-    if pid < 1 { return -1; }
-    logcat_ring.s32(app.scratch, 32, 0);
-    if OS.waitpid(pid, mem.at(app.scratch, 32), 0) != pid { return -1; }
-    let status = logcat_ring.g32(app.scratch, 32);
-    if (status & 127) != 0 { return -1; }
-    (status / 256) & 255
+fn reap(pid: i32) -> i32 needs { Host } {
+    let status: i32 = 0
+    if pid < 1 || bs.sys.C.waitpid(pid, mut status, 0) != pid || (status & 127) != 0 { return -1 }
+    (status >> 8) & 255
 }
 
-fn end(app: &mut App, pid: i32, fd: i32) {
-    if fd >= 0 { OS.close(fd); }
-    if pid > 0 {
-        OS.kill(pid, 9);
-        reap(app, pid);
+fn end(mut child: Child) needs { Host } {
+    bs.mem.close(child.fd)
+    if child.pid > 0 {
+        bs.sys.C.kill(child.pid, 9)
+        reap(child.pid)
     }
+    child = Child {}
 }
 
-fn stop_children(app: &mut App) {
-    app.pipes += 1;
-    end(app, app.log_pid, app.log_fd);
-    if app.err_fd >= 0 { OS.close(app.err_fd); }
-    end(app, app.list_pid, app.list_fd);
-    end(app, app.wait_pid, app.wait_fd);
-    app.log_pid = -1; app.log_fd = -1; app.err_fd = -1;
-    app.list_pid = -1; app.list_fd = -1;
-    app.wait_pid = -1; app.wait_fd = -1;
+fn App.stop_children(mut app: App) needs { Host } {
+    app.pipes += 1
+    end(mut app.log)
+    bs.mem.close(app.err_fd)
+    app.err_fd = -1
+    end(mut app.list)
+    end(mut app.wait)
 }
 
 // Rebuild the list of matching entries for the current filter.
-fn refilter(app: &mut App, fresh: bool) {
-    logcat_ring.reset_hits(ring(app));
-    let mut seq = ring(app).first;
-    while seq < ring(app).next {
-        let e = logcat_ring.slot(ring(app), seq);
-        if logcat_filter.matches(filter(app), ring(app), procs(app), e, app.last) {
-            logcat_ring.add_hit(ring(app), seq, logcat_ring.lines(e));
-        }
-        seq += 1;
+fn App.refilter(mut app: App) needs { Host } {
+    app.ring.reset_hits()
+    for seq in app.ring.first..app.ring.next {
+        let e = app.ring.entry(seq)
+        if app.filter.matches(app.ring, app.procs, e, app.last) { app.ring.add_hit(seq, e.lines) }
     }
-    if fresh { app.epoch += 1; }
-    app.version += 1;
+    app.version += 1
 }
 
 // Give entries that arrived before their process was known its name.
-fn backfill(app: &mut App) {
-    let mut changed = false;
-    let mut seq = ring(app).first;
-    while seq < ring(app).next {
-        let e = logcat_ring.slot(ring(app), seq);
-        if logcat_ring.process(e) == 0 {
-            let index = logcat_procs.lookup(procs(app), logcat_ring.pid(e));
-            if index > 0 {
-                logcat_ring.set_process(e, index);
-                if index > 1 { changed = true; }
-            }
-        }
-        seq += 1;
+fn App.backfill(mut app: App) needs { Host } {
+    let changed = false
+    for seq in app.ring.first..app.ring.next {
+        let e = app.ring.entry(seq)
+        if e.process != 0 { continue }
+        let index = app.procs.lookup(e.pid)
+        if index == 0 { continue }
+        app.ring.set_process(seq, index)
+        if index > 1 { changed = true }
     }
-    if changed {
-        if filter(app).by_process { refilter(app, false); } else { app.version += 1; }
-    }
+    if changed { if app.filter.by_process { app.refilter() } else { app.version += 1 } }
 }
 
-fn starts(text: *mut u8, n: usize, word: &str) -> bool { mem.starts(text, n, word) }
+// By content, not by the "beginning of crash" divider: older devices print
+// it once and never say when the stream is back in the main buffer.
+fn is_crash(level: u8, tag: [u8], text: [u8]) -> bool {
+    if level < 6 { return false }
+    if bs.mem.is(tag, "AndroidRuntime") { return bs.mem.starts(text, "FATAL EXCEPTION") }
+    if bs.mem.is(tag, "ActivityManager") { return bs.mem.starts(text, "ANR in ") }
+    level >= 7 && bs.mem.is(tag, "libc") && bs.mem.starts(text, "Fatal signal")
+}
+
+// A line of a stack trace, such as "\tat package.Class.method(File.java:12)".
+fn is_frame(line: [u8]) -> bool {
+    let i: u64 = 0
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    (i > 0 && bs.mem.starts(line[i..], "at ")) || bs.mem.starts(line[i..], "Caused by: ")
+}
 
 // One finished entry from the parser goes into the ring.
-fn store(app: &mut App) {
-    app.parsed += 1;
-    let stamp = parser(app).r_stamp;
+fn App.store(mut app: App) needs { Host } {
+    let new = app.parser.entry()
+    app.parsed += 1
     if app.resume >= 0 {
-        let gap = logcat_filter.elapsed(stamp, app.resume);
-        if gap > 0 { return; }
+        let gap = bs.logcat_filter.elapsed(new.stamp, app.resume)
+        if gap > 0 { return }
         if gap == 0 && app.skip > 0 {
-            app.skip -= 1;
-            return;
+            app.skip -= 1
+            return
         }
-        app.resume = -1;
+        app.resume = -1
     }
-    let tag = parser(app).r_tag;
-    let tag_n = parser(app).r_tag_n;
-    let text = parser(app).r_text;
-    let n = parser(app).r_text_n;
-    let level = parser(app).r_level;
-    let pid = parser(app).r_pid;
-    let mut flags: usize = 0;
-    if parser(app).r_cut { flags += logcat_ring.cut(); }
-    // By content, not by the "beginning of crash" divider: older devices print
-    // it once and never say when the stream is back in the main buffer.
-    if (level >= 6 && mem.is(tag, tag_n, "AndroidRuntime") && starts(text, n, "FATAL EXCEPTION")) ||
-       (level >= 7 && mem.is(tag, tag_n, "libc") && starts(text, n, "Fatal signal")) ||
-       (level >= 6 && mem.is(tag, tag_n, "ActivityManager") && starts(text, n, "ANR in ")) {
-        flags += logcat_ring.crash();
+    let tag: [u8] = new.tag
+    let text: [u8] = new.text
+    let flags = if new.cut { bs.logcat_ring.CUT } else { 0 }
+    if is_crash(new.level, tag, text) { flags |= bs.logcat_ring.CRASH }
+    let lines: u32 = 0
+    let start: u64 = 0
+    while start <= text.len() {
+        let stop = bs.mem.until(text, start, '\n')
+        if (flags & bs.logcat_ring.STACK) == 0 && is_frame(text[start..stop]) { flags |= bs.logcat_ring.STACK }
+        lines += 1
+        start = stop + 1
     }
-    // Count lines, and look for "\tat package.Class.method(File.java:12)".
-    let mut lines: i64 = 1;
-    let mut trace = false;
-    let mut i: usize = 0;
-    let mut head = true;
-    let mut indented = false;
-    while i < n {
-        let c = mem.byte(text, i);
-        if c == 10 { lines += 1; head = true; indented = false; }
-        else if head && (c == 32 || c == 9) { indented = true; }
-        else if head {
-            head = false;
-            if !trace && ((indented && starts(mem.at(text, i), n - i, "at ")) ||
-               starts(mem.at(text, i), n - i, "Caused by: ")) { trace = true; }
-        }
-        i += 1;
-    }
-    if trace { flags += logcat_ring.stack(); }
-    if mem.is(tag, tag_n, "ActivityManager") { logcat_procs.started(procs(app), text, n); }
-    let process = logcat_procs.lookup(procs(app), pid);
-    if process == 0 && logcat_procs.note(procs(app), pid) { app.ask = true; }
-    let first = ring(app).hit_first;
-    let seq = logcat_ring.push(ring(app), stamp, pid, parser(app).r_tid, level, flags,
-        parser(app).r_buffer, process, tag, tag_n, text, n, lines);
-    if stamp == app.last { app.same += 1; } else { app.last = stamp; app.same = 1; }
-    if logcat_filter.matches(filter(app), ring(app), procs(app), logcat_ring.slot(ring(app), seq), stamp) {
-        logcat_ring.add_hit(ring(app), seq, lines);
-        app.version += 1;
-    } else if ring(app).hit_first != first {
-        app.version += 1;
-    }
+    if bs.mem.is(tag, "ActivityManager") { app.procs.started(text) }
+    let process = app.procs.lookup(new.pid)
+    if process == 0 && app.procs.note(new.pid) { app.ask = true }
+    let first = app.ring.hit_first
+    let entry = bs.logcat_ring.Entry { time: new.stamp, pid: new.pid, tid: new.tid, lines, process, level: new.level, flags }
+    let seq = app.ring.push(entry, tag, text)
+    app.same = if new.stamp == app.last { app.same + 1 } else { 1 }
+    app.last = new.stamp
+    let matches = app.filter.unfiltered() || app.filter.matches(app.ring, app.procs, app.ring.entry(seq), new.stamp)
+    if matches { app.ring.add_hit(seq, lines) }
+    if matches || app.ring.hit_first != first { app.version += 1 }
 }
 
-fn start_logcat(app: &mut App) -> bool {
-    logcat_parse.reset(parser(app));
-    app.errors_n = 0;
-    app.settle = 0;
+fn App.start_logcat(mut app: App) -> bool needs { Host } {
+    app.parser.reset()
+    app.errors.clear()
+    app.settle = 0
     if app.last >= 0 {
-        app.resume = app.last;
-        app.skip = app.same;
+        app.resume = app.last
+        app.skip = app.same
     }
     // Ask the device for what is new. Older ones ignore the option, and then
     // everything they repeat is dropped by store().
-    app.timed = app.resume >= 0 && app.resume < logcat_parse.counter() && !app.plain;
+    app.timed = app.resume >= 0 && app.resume < bs.logcat_parse.COUNTER && !app.plain
+    let command: Vec<str> = ["logcat", "-v", "long"]
     if app.timed {
-        let o = out(app);
-        o.len = 0;
-        logcat_wire.clock(o, app.resume);
-        OS.memmove(app.since, o.p as *const u8, 18);
-        mem.set(app.since, 18, 0);
+        let since = bs.mem.new(18)
+        bs.logcat_wire.clock(mut since, app.resume)
+        command.push("-T")
+        command.push(bs.mem.text(since))
     }
-    let pid = launch(app, if app.timed { app.run_since } else { app.run_all }, true);
-    if pid < 1 { return false; }
-    app.log_pid = pid;
-    app.log_fd = logcat_ring.g32(app.scratch, 16);
-    app.err_fd = logcat_ring.g32(app.scratch, 24);
-    app.started = now(app);
-    app.parsed = 0;
-    app.state = 1;
-    app.asked = 0;
-    app.ask = true;
+    let child = app.launch(command, true)
+    if child.pid < 1 { return false }
+    app.log = child
+    app.started = bs.sys.now_ms()
+    app.parsed = 0
+    app.state = .Live
+    app.asked = 0
+    app.ask = true
     true
 }
 
-fn stopped(app: &mut App, state: i32) {
-    app.state = state;
-    app.version += 1;
+fn App.stopped(mut app: App, state: State) {
+    app.state = state
+    app.version += 1
 }
 
-fn drain(app: &mut App) {
-    while logcat_parse.next(parser(app)) { store(app); }
-    app.settle = if logcat_parse.pending(parser(app)) { now(app) + 40 } else { 0 };
+fn App.drain(mut app: App) needs { Host } {
+    while app.parser.next() { app.store() }
+    app.settle = if app.parser.pending() { bs.sys.now_ms() + 40 } else { 0 }
+}
+
+// Release the last entry of a burst.
+fn App.flush(mut app: App) needs { Host } {
+    if app.parser.flush() { app.store() }
+    app.settle = 0
 }
 
 // adb logcat ended: the device went away, or it refused the command.
-fn log_ended(app: &mut App) {
-    if logcat_parse.flush(parser(app)) { store(app); }
-    app.settle = 0;
-    app.pipes += 1;
-    OS.close(app.log_fd);
-    reap(app, app.log_pid);
-    app.log_pid = -1;
-    app.log_fd = -1;
+fn App.log_ended(mut app: App) needs { Host } {
+    app.flush()
+    app.pipes += 1
+    bs.sys.close(app.log.fd)
+    reap(app.log.pid)
+    app.log = Child {}
     // Take what adb said on the way out before closing its error pipe.
     if app.err_fd >= 0 {
         // Only what is already there: something may still hold the pipe open.
-        let one = mem.at(app.scratch, 56);
-        logcat_ring.s32(one, 0, app.err_fd);
-        logcat_ring.s32(one, 4, 1);
-        if app.errors_n < 511 && OS.poll(one, 1, 50) > 0 {
-            let n = OS.read(app.err_fd, mem.at(app.errors, app.errors_n), (511 - app.errors_n) as i64);
-            if n > 0 { app.errors_n += n as usize; }
+        let one: [i32; 2] = [app.err_fd, 1]
+        if app.errors.len() < MAX_ERRORS && bs.sys.C.poll(mut one, 1, 50) > 0 {
+            take(mut app.errors, app.err_fd, MAX_ERRORS - app.errors.len())
         }
-        OS.close(app.err_fd);
-        app.err_fd = -1;
+        bs.sys.close(app.err_fd)
+        app.err_fd = -1
     }
-    let quick = app.parsed == 0 && now(app) - app.started < 1500;
+    let quick = app.parsed == 0 && bs.sys.now_ms() - app.started < 1500
     if quick && app.timed && !app.plain {
-        app.plain = true;
-        if start_logcat(app) { return; }
+        app.plain = true
+        if app.start_logcat() { return }
     }
-    if quick { app.failures += 1; } else { app.failures = 0; }
+    app.failures = if quick { app.failures + 1 } else { 0 }
     if app.guest || app.failures >= 3 {
-        stopped(app, 4);
-        return;
+        app.stopped(.Ended)
+        return
     }
     // Sleep until adb sees the device again. No timer and no retry loop.
-    let pid = launch(app, app.run_wait, false);
-    if pid < 1 {
-        stopped(app, 4);
-        return;
-    }
-    app.wait_pid = pid;
-    app.wait_fd = logcat_ring.g32(app.scratch, 16);
-    stopped(app, 3);
+    app.wait = app.launch(["wait-for-device"], false)
+    app.stopped(if app.wait.pid < 1 { .Ended } else { .Waiting })
 }
 
-fn wait_ended(app: &mut App) {
-    app.pipes += 1;
-    OS.close(app.wait_fd);
-    let code = reap(app, app.wait_pid);
-    app.wait_pid = -1;
-    app.wait_fd = -1;
-    if code == 0 && start_logcat(app) { app.version += 1; } else { stopped(app, 4); }
+fn App.wait_ended(mut app: App) needs { Host } {
+    app.pipes += 1
+    bs.sys.close(app.wait.fd)
+    let code = reap(app.wait.pid)
+    app.wait = Child {}
+    if code == 0 && app.start_logcat() { app.version += 1 } else { app.stopped(.Ended) }
 }
 
-fn list_ended(app: &mut App) {
-    app.pipes += 1;
-    OS.close(app.list_fd);
-    let code = reap(app, app.list_pid);
-    app.list_pid = -1;
-    app.list_fd = -1;
+fn App.list_ended(mut app: App) needs { Host } {
+    app.pipes += 1
+    bs.sys.close(app.list.fd)
+    let code = reap(app.list.pid)
+    app.list = Child {}
     if code == 0 {
-        logcat_procs.snapshot(procs(app), app.listing, app.listing_n);
-        backfill(app);
+        app.procs.snapshot(app.listing)
+        app.backfill()
     }
+    bs.mem.release(mut app.listing)
 }
 
-fn put(app: &mut App, s: &str) { mem.put(out(app), s); }
-fn num(app: &mut App, value: i64) {
-    if value < 0 {
-        mem.push(out(app), 45);
-        mem.number(out(app), (0 - value) as usize);
-    } else { mem.number(out(app), value as usize); }
+// Every reply starts with room for its length.
+fn App.begin(mut app: App, text: str) {
+    app.status_len = 0
+    app.out.clear()
+    app.out.push_u32_be(0)
+    app.out.push_str(text)
 }
 
-fn begin(app: &mut App) {
-    let o = out(app);
-    o.len = 0;
-    mem.put(o, "0000");
+fn App.send(mut app: App) -> bool needs { Host } {
+    app.out.put_u32_be(0, (app.out.len() - 4).to_u32())
+    bs.sys.write_fd(1, app.out)
 }
 
-fn send(app: &mut App) -> bool {
-    let o = out(app);
-    let n = o.len - 4;
-    mem.set(o.p, 0, ((n / 16777216) % 256) as u8);
-    mem.set(o.p, 1, ((n / 65536) % 256) as u8);
-    mem.set(o.p, 2, ((n / 256) % 256) as u8);
-    mem.set(o.p, 3, (n % 256) as u8);
-    mem.flush(1, o.p, o.len)
+fn App.member(mut app: App, name: str, value: i64) {
+    app.out.push_str(name)
+    app.out.push_i64(value)
 }
 
-fn letter(level: usize) -> u8 {
-    if level == 2 { return 86; }
-    if level == 3 { return 68; }
-    if level == 4 { return 73; }
-    if level == 5 { return 87; }
-    if level == 6 { return 69; }
-    if level == 7 { return 70; }
-    63
-}
+fn letter(level: u8) -> u8 { if level >= 2 && level <= 7 { "VDIWEF".byte(level.to_u64() - 2) } else { '?' } }
 
 // Everything but the closing brace, so a reply can add its own members.
-fn status(app: &mut App) {
-    begin(app);
-    put(app, "{\"v\":"); num(app, app.version);
-    put(app, ",\"e\":"); num(app, app.epoch);
-    put(app, ",\"state\":");
-    put(app, if app.state == 1 { "\"live\"" } else if app.state == 2 { "\"paused\"" }
-        else if app.state == 3 { "\"waiting\"" } else if app.state == 4 { "\"ended\"" } else { "\"new\"" });
-    put(app, ",\"base\":"); num(app, ring(app).row_base);
-    put(app, ",\"end\":"); num(app, ring(app).row_end);
-    put(app, ",\"entries\":"); num(app, logcat_ring.count(ring(app)));
-    put(app, ",\"hits\":"); num(app, logcat_ring.matched(ring(app)));
-    put(app, ",\"dropped\":"); num(app, ring(app).dropped);
-    put(app, ",\"crashes\":"); num(app, ring(app).crashes);
+fn App.status(mut app: App) {
+    // Scrolling changes the rows but often leaves the status prefix intact.
+    // A filtered-out entry updates counts and time without changing version.
+    if app.status_len > 0 && app.status_version == app.version && app.status_next == app.ring.next {
+        app.out.truncate(app.status_len)
+        return
+    }
+    app.begin("{")
+    app.member("\"v\":", app.version)
+    app.member(",\"e\":", app.epoch)
+    app.out.push_str(match app.state {
+        .New => ",\"state\":\"new\""
+        .Live => ",\"state\":\"live\""
+        .Paused => ",\"state\":\"paused\""
+        .Waiting => ",\"state\":\"waiting\""
+        .Ended => ",\"state\":\"ended\""
+    })
+    app.member(",\"base\":", app.ring.row_base)
+    app.member(",\"end\":", app.ring.row_end)
+    app.member(",\"entries\":", (app.ring.next - app.ring.first).to_i64())
+    app.member(",\"hits\":", (app.ring.hit_next - app.ring.hit_first).to_i64())
+    app.member(",\"dropped\":", app.ring.dropped.to_i64())
+    app.member(",\"crashes\":", app.ring.crashes.to_i64())
     if app.last >= 0 {
-        put(app, ",\"last\":\"");
-        logcat_wire.clock(out(app), app.last);
-        put(app, "\"");
+        app.out.push_str(",\"last\":\"")
+        bs.logcat_wire.clock(mut app.out, app.last)
+        app.out.push_byte('"')
     }
-    if filter(app).by_mine {
-        put(app, ",\"mine\":");
-        logcat_wire.text(out(app), filter(app).mine, filter(app).n_mine);
+    if app.filter.by_mine {
+        app.out.push_str(",\"mine\":")
+        bs.logcat_wire.text(mut app.out, app.filter.mine)
     }
-    if app.state >= 3 {
-        let mut n = app.errors_n;
-        while n > 0 && mem.byte(app.errors, n - 1) <= 32 { n -= 1; }
-        put(app, ",\"note\":");
-        if n > 0 { logcat_wire.lines(out(app), app.errors, n); }
-        else if app.state == 3 { put(app, "\"Device disconnected\""); }
-        else { put(app, "\"Logcat stopped\""); }
+    if app.state == .Waiting || app.state == .Ended {
+        let silent = if app.state == .Waiting { "Device disconnected" } else { "Logcat stopped" }
+        let note: [u8] = app.errors
+        while note.len() > 0 && note[note.len() - 1] <= ' ' { note = note[..note.len() - 1] }
+        app.out.push_str(",\"note\":")
+        bs.logcat_wire.lines(mut app.out, if note.len() > 0 { note } else { silent })
     }
+    app.status_len = app.out.len()
+    app.status_version = app.version
+    app.status_next = app.ring.next
 }
 
-fn head(app: &mut App, e: *mut u8) {
-    put(app, "\"");
-    logcat_wire.clock(out(app), logcat_ring.time(e));
-    put(app, "\",");
-    num(app, logcat_ring.pid(e) as i64);
-    put(app, ",");
-    num(app, logcat_ring.tid(e) as i64);
-    put(app, ",");
-    logcat_wire.text(out(app), logcat_ring.tag(ring(app), e), logcat_ring.tag_length(e));
-    put(app, ",");
-    let index = logcat_ring.process(e);
-    logcat_wire.text(out(app), logcat_procs.name(procs(app), index), logcat_procs.name_length(procs(app), index));
+// Time, process, thread, tag and process name of an entry.
+fn App.head(mut app: App, e: bs.logcat_ring.Entry) {
+    app.out.push_byte('"')
+    bs.logcat_wire.clock(mut app.out, e.time)
+    app.member("\",", e.pid.to_i64())
+    app.member(",", e.tid.to_i64())
+    app.out.push_byte(',')
+    bs.logcat_wire.text(mut app.out, app.ring.tag(e))
+    app.out.push_byte(',')
+    bs.logcat_wire.text(mut app.out, app.procs.name(e.process))
 }
 
 // One array per visible line: [line in entry, flags, level, time, pid, tid,
 // tag, process, text] for the first line of an entry and [line, flags,
 // level, text] for the others. Flag 8 marks a shortened line, 16 the last.
-fn rows(app: &mut App, wanted: i64, limit: i64, tail: bool) {
-    let mut count = limit;
-    if count < 0 { count = 0; }
-    if count > 128 { count = 128; }
-    let mut from = if tail { ring(app).row_end - count } else { wanted };
-    if from > ring(app).row_end { from = ring(app).row_end; }
-    if from < ring(app).row_base { from = ring(app).row_base; }
-    put(app, ",\"from\":"); num(app, from);
-    put(app, ",\"rows\":[");
-    let mut i = logcat_ring.find(ring(app), from);
-    let mut row = from;
-    let mut sent: i64 = 0;
-    while sent < count && i < ring(app).hit_next {
-        let e = logcat_ring.slot(ring(app), logcat_ring.hit_seq(ring(app), i));
-        let text = logcat_ring.message(ring(app), e);
-        let n = logcat_ring.length(e);
-        let total = logcat_ring.lines(e);
-        let mut line = row - logcat_ring.hit_start(ring(app), i);
-        let mut pos: usize = 0;
-        let mut k: i64 = 0;
-        while k < line {
-            pos = mem.until(text, n, pos, 10) + 1;
-            k += 1;
-        }
-        while sent < count && line < total {
-            let stop = mem.until(text, n, pos, 10);
-            let mut size = if stop > pos { stop - pos } else { 0 };
-            if size > 0 && mem.byte(text, pos + size - 1) == 13 { size -= 1; }
-            let mut flags = logcat_ring.flags(e);
-            if size > 2048 { size = 2048; flags += 8; }
-            if line + 1 == total { flags += 16; }
-            if sent > 0 { put(app, ","); }
-            put(app, "[");
-            num(app, line);
-            put(app, ",");
-            num(app, flags as i64);
-            put(app, ",\"");
-            mem.push(out(app), letter(logcat_ring.level(e)));
-            put(app, "\",");
-            if line == 0 {
-                head(app, e);
-                put(app, ",");
+fn App.rows(mut app: App, want: Window) {
+    let count = std.num.clamp(want.count, 0, MAX_ROWS)
+    let from = if want.tail { app.ring.row_end - count } else { want.from }
+    from = std.num.clamp(from, app.ring.row_base, app.ring.row_end)
+    app.member(",\"from\":", from)
+    app.out.push_str(",\"rows\":[")
+    if count == 0 || from == app.ring.row_end {
+        app.out.push_byte(']')
+        return
+    }
+    let i = app.ring.find(from)
+    let row = from
+    let sent: i64 = 0
+    while sent < count && i < app.ring.hit_next {
+        let e = app.ring.hit(i)
+        let text = app.ring.message(e)
+        let line = row - app.ring.hit_start(i)
+        let pos: u64 = 0
+        for _ in 0..line { pos = bs.mem.until(text, pos, '\n') + 1 }
+        while sent < count && line < e.lines.to_i64() {
+            let stop = bs.mem.until(text, pos, '\n')
+            let end = if stop > pos && text[stop - 1] == '\r' { stop - 1 } else { stop }
+            let flags = e.flags
+            if end - pos > MAX_LINE {
+                end = pos + MAX_LINE
+                flags += 8
             }
-            logcat_wire.text(out(app), mem.at(text, if pos > n { n } else { pos }), size);
-            put(app, "]");
-            pos = stop + 1;
-            line += 1;
-            row += 1;
-            sent += 1;
+            if line + 1 == e.lines.to_i64() { flags += 16 }
+            app.member(if sent > 0 { ",[" } else { "[" }, line)
+            app.member(",", flags.to_i64())
+            app.out.push_str(",\"")
+            app.out.push_byte(letter(e.level))
+            app.out.push_str("\",")
+            if line == 0 {
+                app.head(e)
+                app.out.push_byte(',')
+            }
+            bs.logcat_wire.text(mut app.out, text[pos..end])
+            app.out.push_byte(']')
+            pos = stop + 1
+            line += 1
+            row += 1
+            sent += 1
         }
-        i += 1;
+        i += 1
     }
-    put(app, "]");
+    app.out.push_byte(']')
 }
 
-fn answer(app: &mut App) -> bool {
-    app.parked = false;
-    status(app);
-    rows(app, app.p_from, app.p_count, app.p_tail);
-    put(app, "}");
-    send(app)
+fn App.answer(mut app: App) -> bool needs { Host } {
+    app.parked = false
+    app.status()
+    app.rows(app.window)
+    app.out.push_byte('}')
+    app.send()
 }
 
-fn reply(app: &mut App) -> bool {
-    status(app);
-    put(app, "}");
-    send(app)
+fn App.reply(mut app: App) -> bool needs { Host } {
+    app.status()
+    app.out.push_byte('}')
+    app.send()
 }
 
-fn refuse(app: &mut App, message: &str, fatal: bool) -> bool {
-    begin(app);
-    put(app, "{\"error\":");
-    logcat_wire.text(out(app), mem.ptr(message), str_len(message) as usize);
-    if fatal { put(app, ",\"fatal\":true"); }
-    put(app, "}");
-    send(app)
+fn App.refuse(mut app: App, message: str) -> bool needs { Host } {
+    app.begin("{\"error\":")
+    bs.logcat_wire.text(mut app.out, message)
+    app.out.push_byte('}')
+    app.send()
 }
 
-// Compile the draft. A broken query leaves the previous filter in place.
-fn apply(app: &mut App, n: usize) -> bool {
-    if logcat_filter.compile(filter(app), app.draft, n) {
-        let swap = app.query;
-        app.query = app.draft;
-        app.draft = swap;
-        app.query_n = n;
-        if filter(app).by_mine {
-            let size = logcat_store.mine(project(app), app.mine);
-            logcat_filter.set_mine(filter(app), app.mine, size);
-        }
-        // The filter keeps pointers into its source text.
-        let f = filter(app);
-        f.src = app.query;
-        return true;
-    }
-    let code = filter(app).error;
-    let at = filter(app).error_at;
-    logcat_filter.compile(filter(app), app.query, app.query_n);
-    if filter(app).by_mine { logcat_filter.set_mine(filter(app), app.mine, filter(app).n_mine); }
-    let f = filter(app);
-    f.error = code;
-    f.error_at = at;
+// Refuse and end the worker.
+fn App.give_up(mut app: App, message: str) -> bool needs { Host } {
+    app.begin("{\"error\":")
+    bs.logcat_wire.text(mut app.out, message)
+    app.out.push_str(",\"fatal\":true}")
+    app.send()
     false
 }
 
-fn rejected(app: &mut App) -> bool {
-    begin(app);
-    put(app, "{\"error\":");
-    let message = logcat_filter.problem(filter(app).error);
-    logcat_wire.text(out(app), mem.ptr(message), str_len(message) as usize);
-    put(app, ",\"at\":");
-    num(app, filter(app).error_at as i64);
-    put(app, "}");
-    send(app)
+// Use the query in the draft. A broken one leaves the filter as it was.
+fn App.apply(mut app: App) needs { Host } fails { bs.logcat_filter.Problem } {
+    let next = bs.logcat_filter.compile(app.draft)?
+    if next.by_mine { next.mine = bs.logcat_store.mine() }
+    app.filter.release()
+    app.filter = move next
 }
 
-fn open(app: &mut App, t: *mut u8, n: usize) -> bool {
-    if app.state != 0 { return refuse(app, "Logcat is already open", false); }
-    let target = device_target.resolve(app.serial, true);
-    if !target.error.is_empty() { refuse(app, target.error, true); return false; }
+fn App.rejected(mut app: App, problem: bs.logcat_filter.Problem) -> bool needs { Host } {
+    app.begin("{\"error\":")
+    bs.logcat_wire.text(mut app.out, problem.message)
+    app.member(",\"at\":", problem.at.to_i64())
+    app.out.push_byte('}')
+    app.send()
+}
+
+fn App.open(mut app: App, line: [u8], cmd: bs.logcat_wire.Command) -> bool needs { Host } {
+    if app.state != .New { return app.refuse("Logcat is already open") }
+    let target = bs.device_target.resolve(app.serial, true)
+    if !target.error.is_empty() { return app.give_up(target.error) }
     if !target.cwd.is_empty() {
-        if OS.chdir(sys.c(target.cwd)) != 0 { refuse(app, "Virtual device disconnected", true); return false; }
-        app.guest = true;
+        if bs.sys.C.chdir(terminated(target.cwd)) != 0 { return app.give_up("Virtual device disconnected") }
+        app.guest = true
     }
-    app.adb = sys.c(target.adb);
-    let mut base = device_target.argv(target.adb, target.serial);
-    let mut all = device_target.argv(target.adb, target.serial);
-    all.push("logcat"); all.push("-v"); all.push("long");
-    app.run_all = vector(&all, @unsafe { 0 as *mut u8 });
-    all.push("-T");
-    app.run_since = vector(&all, app.since);
-    let mut list = device_target.argv(target.adb, target.serial);
-    list.push("shell"); list.push("ps -A -o PID,NAME 2>/dev/null || ps");
-    app.run_list = vector(&list, @unsafe { 0 as *mut u8 });
-    base.push("wait-for-device");
-    app.run_wait = vector(&base, @unsafe { 0 as *mut u8 });
-    if mem.null(app.run_all) || mem.null(app.run_since) || mem.null(app.run_list) || mem.null(app.run_wait) {
-        refuse(app, "Insufficient memory for Logcat", true);
-        return false;
+    app.adb = bs.device_target.argv(target.adb, target.serial)
+    let problem: Option<bs.logcat_filter.Problem> = .None
+    if bs.logcat_wire.string(line, cmd.query, mut app.draft, MAX_QUERY) {
+        app.apply() catch { bs.logcat_filter.Problem { message, at } => { problem = .Some(bs.logcat_filter.Problem { message, at }) } }
     }
-    let size = logcat_wire.string(t, n, "query", app.draft, 1000);
-    let valid = size < 0 || apply(app, size as usize);
-    let since = logcat_wire.string(t, n, "since", app.scratch, 24);
-    if since == 18 {
-        app.resume = logcat_wire.stamp(app.scratch, 18);
-        app.skip = 9223372036854775807;
+    if bs.logcat_wire.string(line, cmd.since, mut app.draft, 24) && app.draft.len() == 18 {
+        app.resume = bs.logcat_wire.stamp(app.draft)
+        app.skip = std.i64.MAX
     }
-    if logcat_wire.truth(t, n, "paused") { app.state = 2; }
-    else if !start_logcat(app) { refuse(app, "Could not start adb logcat", true); return false; }
-    if !valid { return rejected(app); }
-    reply(app)
+    if bs.logcat_wire.truth(line, cmd.paused) { app.state = .Paused } else if !app.start_logcat() { return app.give_up("Could not start adb logcat") }
+    if problem is .Some(p) { return app.rejected(p) }
+    app.reply()
 }
 
-fn pause(app: &mut App, on: bool) {
-    if on && (app.state == 1 || app.state == 3) {
-        if logcat_parse.flush(parser(app)) { store(app); }
-        stop_children(app);
-        app.settle = 0;
-        stopped(app, 2);
-    } else if !on && (app.state == 2 || app.state == 4) {
-        app.failures = 0;
-        if start_logcat(app) { app.version += 1; } else { stopped(app, 4); }
+fn App.pause(mut app: App, on: bool) needs { Host } {
+    if on && (app.state == .Live || app.state == .Waiting) {
+        app.flush()
+        app.stop_children()
+        app.stopped(.Paused)
+    } else if !on && (app.state == .Paused || app.state == .Ended) {
+        app.failures = 0
+        if app.start_logcat() { app.version += 1 } else { app.stopped(.Ended) }
     }
 }
 
 // The first row of the nearest crash before or after a row, or -1.
-fn crash(app: &mut App, row: i64, back: bool) -> i64 {
-    let mut i = logcat_ring.find(ring(app), row);
-    loop {
-        if back { i -= 1; } else { i += 1; }
-        if i < ring(app).hit_first || i >= ring(app).hit_next { return -1; }
-        let e = logcat_ring.slot(ring(app), logcat_ring.hit_seq(ring(app), i));
-        if (logcat_ring.flags(e) & 1) != 0 { return logcat_ring.hit_start(ring(app), i); }
+fn App.crash(app: App, row: i64, back: bool) -> i64 {
+    let i = app.ring.find(row)
+    while true {
+        if back {
+            if i == app.ring.hit_first { break }
+            i -= 1
+        } else {
+            i += 1
+            if i >= app.ring.hit_next { break }
+        }
+        if (app.ring.hit(i).flags & bs.logcat_ring.CRASH) != 0 { return app.ring.hit_start(i) }
     }
     -1
 }
 
-fn entry(app: &mut App, row: i64) -> bool {
-    let i = logcat_ring.find(ring(app), row);
-    if row < ring(app).row_base || i >= ring(app).hit_next { return refuse(app, "That entry is no longer stored", false); }
-    let e = logcat_ring.slot(ring(app), logcat_ring.hit_seq(ring(app), i));
-    begin(app);
-    put(app, "{\"row\":"); num(app, logcat_ring.hit_start(ring(app), i));
-    put(app, ",\"lines\":"); num(app, logcat_ring.lines(e));
-    put(app, ",\"flags\":"); num(app, logcat_ring.flags(e) as i64);
-    put(app, ",\"level\":\"");
-    mem.push(out(app), letter(logcat_ring.level(e)));
-    put(app, "\",\"head\":[");
-    head(app, e);
-    put(app, "],\"text\":");
-    logcat_wire.lines(out(app), logcat_ring.message(ring(app), e), logcat_ring.length(e));
-    put(app, "}");
-    send(app)
+fn App.entry(mut app: App, row: i64) -> bool needs { Host } {
+    let i = app.ring.find(row)
+    if row < app.ring.row_base || i >= app.ring.hit_next { return app.refuse("That entry is no longer stored") }
+    let e = app.ring.hit(i)
+    app.begin("{")
+    app.member("\"row\":", app.ring.hit_start(i))
+    app.member(",\"lines\":", e.lines.to_i64())
+    app.member(",\"flags\":", e.flags.to_i64())
+    app.out.push_str(",\"level\":\"")
+    app.out.push_byte(letter(e.level))
+    app.out.push_str("\",\"head\":[")
+    app.head(e)
+    app.out.push_str("],\"text\":")
+    bs.logcat_wire.lines(mut app.out, app.ring.message(e))
+    app.out.push_byte('}')
+    app.send()
 }
 
 // False ends the worker.
-fn command(app: &mut App, t: *mut u8, n: usize) -> bool {
+fn App.command(mut app: App, line: [u8]) -> bool needs { Host } {
     // A held poll is answered first, so replies keep the order of commands.
-    if app.parked && !answer(app) { return false; }
-    if logcat_wire.word(t, n, "op", "open") { return open(app, t, n); }
-    if app.state == 0 { return refuse(app, "Open Logcat first", false); }
-    if logcat_wire.word(t, n, "op", "poll") {
-        app.p_seen = logcat_wire.integer(t, n, "seen", -1);
-        app.p_from = logcat_wire.integer(t, n, "from", 0);
-        app.p_count = logcat_wire.integer(t, n, "count", 0);
-        app.p_tail = logcat_wire.truth(t, n, "tail");
-        if logcat_wire.truth(t, n, "wait") && app.p_seen == app.version {
-            app.parked = true;
-            return true;
+    if app.parked && !app.answer() { return false }
+    let cmd = bs.logcat_wire.parse(line)
+    if bs.logcat_wire.word(line, cmd.op, "open") { return app.open(line, cmd) }
+    if app.state == .New { return app.refuse("Open Logcat first") }
+    if bs.logcat_wire.word(line, cmd.op, "poll") {
+        app.window = Window {
+            seen: bs.logcat_wire.integer(line, cmd.seen, -1),
+            from: bs.logcat_wire.integer(line, cmd.from, 0),
+            count: bs.logcat_wire.integer(line, cmd.count, 0),
+            tail: bs.logcat_wire.truth(line, cmd.tail),
         }
-        return answer(app);
+        app.parked = bs.logcat_wire.truth(line, cmd.wait) && app.window.seen == app.version
+        return app.parked || app.answer()
     }
-    if logcat_wire.word(t, n, "op", "filter") {
-        let size = logcat_wire.string(t, n, "query", app.draft, 1000);
-        if size < 0 { return refuse(app, "Filter is too long", false); }
-        if !apply(app, size as usize) { return rejected(app); }
-        refilter(app, true);
-        return reply(app);
+    if bs.logcat_wire.word(line, cmd.op, "filter") {
+        if !bs.logcat_wire.string(line, cmd.query, mut app.draft, MAX_QUERY) { return app.refuse("Filter is too long") }
+        app.apply() catch { bs.logcat_filter.Problem { message, at } => return app.rejected(bs.logcat_filter.Problem { message, at }) }
+        app.refilter()
+        app.epoch += 1
+        return app.reply()
     }
-    if logcat_wire.word(t, n, "op", "pause") {
-        pause(app, logcat_wire.truth(t, n, "on"));
-        return reply(app);
+    if bs.logcat_wire.word(line, cmd.op, "pause") {
+        app.pause(bs.logcat_wire.truth(line, cmd.on))
+        return app.reply()
     }
-    if logcat_wire.word(t, n, "op", "clear") {
-        logcat_ring.clear(ring(app));
-        app.epoch += 1;
-        app.version += 1;
-        return reply(app);
+    if bs.logcat_wire.word(line, cmd.op, "clear") {
+        app.ring.clear()
+        app.epoch += 1
+        app.version += 1
+        return app.reply()
     }
-    if logcat_wire.word(t, n, "op", "crash") {
-        let row = crash(app, logcat_wire.integer(t, n, "row", 0), logcat_wire.truth(t, n, "back"));
-        status(app);
-        put(app, ",\"row\":"); num(app, row);
-        put(app, "}");
-        return send(app);
+    if bs.logcat_wire.word(line, cmd.op, "crash") {
+        let row = app.crash(bs.logcat_wire.integer(line, cmd.row, 0), bs.logcat_wire.truth(line, cmd.back))
+        app.status()
+        app.member(",\"row\":", row)
+        app.out.push_byte('}')
+        return app.send()
     }
-    if logcat_wire.word(t, n, "op", "entry") { return entry(app, logcat_wire.integer(t, n, "row", -1)); }
-    if logcat_wire.word(t, n, "op", "wake") { return reply(app); }
-    refuse(app, "Unknown Logcat command", false)
+    if bs.logcat_wire.word(line, cmd.op, "entry") { return app.entry(bs.logcat_wire.integer(line, cmd.row, -1)) }
+    if bs.logcat_wire.word(line, cmd.op, "wake") { return app.reply() }
+    app.refuse("Unknown Logcat command")
 }
 
 // Read what is there and run every complete line. False ends the worker.
-fn commands(app: &mut App) -> bool {
-    let n = OS.read(0, mem.at(app.cmd, app.cmd_n), (8192 - app.cmd_n) as i64);
-    if n <= 0 { return false; }
-    app.cmd_n += n as usize;
-    let mut start: usize = 0;
-    loop {
-        let end = mem.until(app.cmd, app.cmd_n, start, 10);
-        if end >= app.cmd_n { break; }
-        if end > start && !command(app, mem.at(app.cmd, start), end - start) { return false; }
-        start = end + 1;
+fn App.commands(mut app: App, mut input: Vec<u8>, mut used: u64) -> bool needs { Host } {
+    let n = bs.sys.C.read(0, mut input.slice_mut(used, MAX_COMMAND))
+    if n <= 0 { return false }
+    used += n.to_u64()
+    let start: u64 = 0
+    while start < used {
+        let end = bs.mem.until(input.view_of()[..used], start, '\n')
+        if end >= used { break }
+        if end > start && !app.command(input.view_of()[start..end]) { return false }
+        start = end + 1
     }
-    if start > 0 {
-        if app.cmd_n > start { OS.memmove(app.cmd, mem.at(app.cmd, start) as *const u8, (app.cmd_n - start) as i64); }
-        app.cmd_n -= start;
-    }
-    app.cmd_n < 8192
+    // Only an incomplete line needs to survive the next read.
+    used -= start
+    if used > 0 && start > 0 { input.copy_within(0, start, used) }
+    used < MAX_COMMAND
 }
 
-fn watch(app: &mut App, index: usize, fd: i32) {
-    logcat_ring.s32(app.fds, index * 8, fd);
-    logcat_ring.s32(app.fds, index * 8 + 4, 1);
+// How long poll() may sleep: until an entry settles or a process list is due.
+fn App.timeout(app: App) -> i32 {
+    let due = if app.settle > 0 { app.settle } else if app.ask && app.state == .Live && app.list.pid < 0 { app.asked + 2000 } else { return -1 }
+    std.num.clamp(due - bs.sys.now_ms(), 0, 2000).to_i32()
 }
-fn woke(app: &mut App, index: usize) -> bool { logcat_ring.g16(app.fds, index * 8 + 6) != 0 }
 
-fn run(app: &mut App) -> i32 {
-    let mut faults = 0;
-    loop {
-        let mut timeout: i32 = -1;
-        if app.settle > 0 || (app.ask && app.state == 1 && app.list_pid < 0) {
-            let due = if app.settle > 0 { app.settle } else { app.asked + 2000 };
-            let left = due - now(app);
-            timeout = if left < 0 { 0 } else if left > 2000 { 2000 } else { left as i32 };
-        }
-        watch(app, 0, 0);
-        watch(app, 1, app.log_fd);
-        watch(app, 2, app.err_fd);
-        watch(app, 3, app.list_fd);
-        watch(app, 4, app.wait_fd);
-        if OS.poll(app.fds, 5, timeout) < 0 {
+fn App.run(mut app: App) needs { Host } {
+    let input = Vec.filled<u8>(MAX_COMMAND, 0)
+    let used: u64 = 0
+    let faults: u64 = 0
+    while true {
+        // struct pollfd { int fd; short events, revents; } each, POLLIN.
+        let fds: [i32; 10] = [0, 1, app.log.fd, 1, app.err_fd, 1, app.list.fd, 1, app.wait.fd, 1]
+        if bs.sys.C.poll(mut fds, 5, app.timeout()) < 0 {
             // A stop and continue interrupts poll. Anything lasting ends the stream.
-            faults += 1;
-            if faults > 64 { break; }
-            continue;
+            faults += 1
+            if faults > 64 { break }
+            continue
         }
-        faults = 0;
+        faults = 0
         // What poll reported describes the pipes as they were. Once a
         // handler has closed or opened one, the rest wait for the next turn:
         // a new pipe may have the number of an old one, and reading it on
         // the old report would block.
-        let seen = app.pipes;
-        if woke(app, 0) && !commands(app) { break; }
-        if app.pipes == seen && app.log_fd >= 0 && woke(app, 1) {
-            let free = logcat_parse.room(parser(app));
-            let n = OS.read(app.log_fd, logcat_parse.space(parser(app)), free as i64);
-            if n > 0 {
-                let p = parser(app);
-                p.used += n as usize;
-                drain(app);
-            } else { log_ended(app); }
+        let seen = app.pipes
+        if fds[1] != 1 && !app.commands(mut input, mut used) { break }
+        if app.pipes == seen && app.log.fd >= 0 && fds[3] != 1 {
+            if app.parser.fill(app.log.fd) { app.drain() } else { app.log_ended() }
         }
-        if app.pipes == seen && app.err_fd >= 0 && woke(app, 2) {
+        if app.pipes == seen && app.err_fd >= 0 && fds[5] != 1 {
             // Keep the first lines adb prints. They name the problem.
-            if app.errors_n < 511 {
-                let n = OS.read(app.err_fd, mem.at(app.errors, app.errors_n), (511 - app.errors_n) as i64);
-                if n > 0 { app.errors_n += n as usize; } else { OS.close(app.err_fd); app.err_fd = -1; }
-            } else if OS.read(app.err_fd, mem.at(app.scratch, 40), 16) <= 0 {
-                OS.close(app.err_fd);
-                app.err_fd = -1;
+            let kept = app.errors.len()
+            let more = take(mut app.errors, app.err_fd, if kept < MAX_ERRORS { MAX_ERRORS - kept } else { 16 })
+            if kept >= MAX_ERRORS { app.errors.truncate(MAX_ERRORS) }
+            if !more {
+                bs.sys.close(app.err_fd)
+                app.err_fd = -1
             }
         }
-        if app.pipes == seen && app.list_fd >= 0 && woke(app, 3) {
-            let at = if app.listing_n < 258048 { app.listing_n } else { 258048 };
-            let n = OS.read(app.list_fd, mem.at(app.listing, at), 4096);
-            if n > 0 {
-                if app.listing_n < 258048 { app.listing_n += n as usize; }
-            } else { list_ended(app); }
+        if app.pipes == seen && app.list.fd >= 0 && fds[7] != 1 {
+            let kept = app.listing.len()
+            if !take(mut app.listing, app.list.fd, 4096) { app.list_ended() } else if kept >= MAX_LISTING { app.listing.truncate(kept) }
         }
-        if app.pipes == seen && app.wait_fd >= 0 && woke(app, 4) {
-            if OS.read(app.wait_fd, mem.at(app.scratch, 40), 16) <= 0 { wait_ended(app); }
+        if app.pipes == seen && app.wait.fd >= 0 && fds[9] != 1 {
+            let ignored = bs.mem.new(16)
+            if !take(mut ignored, app.wait.fd, 16) { app.wait_ended() }
         }
-        if app.settle > 0 && now(app) >= app.settle {
-            if logcat_parse.flush(parser(app)) { store(app); }
-            app.settle = 0;
-        }
+        if app.settle > 0 && bs.sys.now_ms() >= app.settle { app.flush() }
         // An unknown PID asks for one process list, at most every two seconds.
-        if app.ask && app.state == 1 && app.list_pid < 0 && now(app) - app.asked >= 2000 {
-            app.ask = false;
-            app.asked = now(app);
-            let pid = launch(app, app.run_list, false);
-            if pid > 0 {
-                app.list_pid = pid;
-                app.list_fd = logcat_ring.g32(app.scratch, 16);
-                app.listing_n = 0;
-            }
+        if app.ask && app.state == .Live && app.list.pid < 0 && bs.sys.now_ms() - app.asked >= 2000 {
+            app.ask = false
+            app.asked = bs.sys.now_ms()
+            app.listing.clear()
+            app.list = app.launch(["shell", "ps -A -o PID,NAME 2>/dev/null || ps"], false)
         }
-        if app.parked && app.version != app.p_seen && !answer(app) { break; }
+        if app.parked && app.version != app.window.seen && !app.answer() { break }
     }
-    stop_children(app);
-    0
+    app.stop_children()
 }
 
-fn main() -> i32 {
-    if args_count() == 2 && args_get(1) == "filters" {
-        let req = json.read();
-        if !json.request(req) { println_str(json.error("Invalid Logcat request")); }
-        else { println_str(logcat_store.filters(req)); }
-        return 0;
+fn refuse_start(message: str) -> u8 needs { Host } {
+    bs.sys.write_fd(2, message)
+    1
+}
+
+pub fn main() -> u8 {
+    provide { Host } {
+        let args = bs.sys.args()
+        if args.len() == 1 && args[0] == "filters" {
+            let req = bs.json.read()
+            let answer = if bs.json.request(req) { bs.logcat_store.filters(req) } else { bs.json.error("Invalid Logcat request") }
+            bs.sys.write_fd(1, "$answer\n")
+            return 0
+        }
+        if args.len() != 2 || args[0] != "stream" || !bs.sys.env("BS_SESSION").starts_with("/") { return refuse_start("Logcat needs a Studio session\n") }
+        if args[1] != "@studio" && !bs.device_text.serial(args[1]) { return refuse_start("Select a device by serial first.\n") }
+        // A closed pipe ends the loop instead of the process.
+        std.sys.Process.ignore_sigpipe()
+        let app = App {
+            // About 50,000 entries: 2 MiB of entries, 0.8 MiB of matches and 8 MiB of text.
+            ring: bs.logcat_ring.create(setting("BS_LOGCAT_ENTRIES", 50000, 16, 200000), setting("BS_LOGCAT_BYTES", 8388608, 65536, 67108864)),
+            procs: bs.logcat_procs.create(),
+            filter: bs.logcat_filter.create(),
+            parser: bs.logcat_parse.create(),
+            out: bs.mem.new(0), draft: bs.mem.new(0), errors: bs.mem.new(0), listing: bs.mem.new(0),
+            serial: args[1].clone(),
+            guard: !bs.sys.mac() && bs.sys.env("BS_ARCH") == "x64",
+        }
+        app.run()
+        0
     }
-    if args_count() != 3 || args_get(1) != "stream" || !sys.env("BS_SESSION").starts_with("/") {
-        sys.write_fd(2, "Logcat needs a Studio session\n");
-        return 1;
-    }
-    let serial = args_get(2);
-    if serial != "@studio" && !device_text.serial(serial) {
-        sys.write_fd(2, "Select a device by serial first.\n");
-        return 1;
-    }
-    OS.signal(13, 1); // A closed pipe ends the loop instead of the process.
-    // About 50,000 entries: 2.3 MiB of entries, 0.8 MiB of matches and 8 MiB of text.
-    let mut ring = logcat_ring.create(setting("BS_LOGCAT_ENTRIES", 50000, 16, 200000),
-        setting("BS_LOGCAT_BYTES", 8388608, 65536, 67108864));
-    let mut procs = logcat_procs.create();
-    let mut filter = logcat_filter.create(sys.mac());
-    let mut parser = logcat_parse.create();
-    let mut file = mem.new(64);
-    let mut project = logcat_store.project(&mut file);
-    let mut out = mem.new(65536);
-    let mut app = create(serial, &mut ring, &mut procs, &mut filter, &mut parser, &mut project, &mut out);
-    if !ready(&mut app) {
-        sys.write_fd(2, "Insufficient memory for Logcat\n");
-        return 1;
-    }
-    run(&mut app)
 }

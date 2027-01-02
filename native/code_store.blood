@@ -2,316 +2,207 @@
 // documents being edited are read in full; every other declaration comes
 // from the persistent index, one package at a time. Only packages a document
 // can name are loaded: its own, its imports and its qualified names.
+namespace bs.code_store
+
 pub struct Scope {
-    pub store: index_store.Index,
-    pub pkgs: mem.Buf,
-    pub loaded: index_link.Set,
-    pub fresh: index_link.Set,
-    pub want: mem.Buf,
-    pub settled: usize,
-    pub rec: mem.Buf,
-    pub dir: mem.Buf,
-    pub key: mem.Buf,
-    pub path: mem.Buf,
+    store: bs.index_store.Index
+    pkgs: str
+    loaded: Set<str>
+    fresh: Set<str>
+    want: Vec<str> = []
+    settled: u64 = 0
 }
 
-pub fn open(root: &str) -> Scope {
-    let mut sc = Scope { store: index_store.open(root), pkgs: mem.new(4096),
-        loaded: index_link.exact(256), fresh: index_link.exact(256), want: mem.new(1024),
-        settled: 0, rec: mem.new(65536), dir: mem.new(512), key: mem.new(512), path: mem.new(512) };
-    // A leading newline lets every package be found as "\npackage\t".
-    mem.push(&mut sc.pkgs, 10);
-    if sc.store.ok {
-        let mut text = mem.new(65536);
-        if mem.load(&mut text, index_store.file(&mut sc.store, "pkgs"), 268435456) {
-            mem.copy(&mut sc.pkgs, text.p, text.len);
+pub fn open(root: str) -> Scope needs { bs.sys.Host } {
+    let store = bs.index_store.open(root)
+    let index = if store.ok { bs.sys.read(bs.index_store.file(store, "pkgs"), 268435456) } else { "" }
+    Scope { store, pkgs: "\n$index", loaded: Set.new(), fresh: Set.new() }
+}
+
+fn want(mut sc: Scope, name: str) {
+    if sc.loaded.insert("$name") { sc.want.push("$name") }
+}
+
+fn queue_packages(mut sc: Scope, h: bs.code_model.Header, t: [bs.code_scan.Word]) {
+    want(mut sc, "")
+    want(mut sc, h.pkg)
+    for imp in h.imports {
+        for k in 0..imp.target.len() {
+            if imp.target.byte(k) == '.' { want(mut sc, imp.target[..k]) }
         }
-        mem.release(&mut text);
     }
-    sc
-}
-
-// One stored declaration: twelve tab-separated fields and two flags.
-fn symbol(path: &str, p: *mut u8, start: usize, end: usize, defs: &mut Vec<code_model.Symbol>) -> bool {
-    let mut at = [0usize; 13];
-    let mut i = start;
-    let mut k: usize = 0;
-    while k < 12 {
-        at[k] = i;
-        let tab = mem.until(p, end, i, 9);
-        if tab >= end { return false; }
-        i = tab + 1;
-        k += 1;
-    }
-    at[12] = i;
-    if i + 2 > end { return false; }
-    defs.push(code_model.Symbol { path: path,
-        pkg: mem.keep(mem.at(p, at[2]), at[3] - at[2] - 1),
-        owner: mem.keep(mem.at(p, at[3]), at[4] - at[3] - 1),
-        name: mem.keep(mem.at(p, at[0]), at[1] - at[0] - 1),
-        kind: mem.keep(mem.at(p, at[1]), at[2] - at[1] - 1),
-        typ: mem.keep(mem.at(p, at[4]), at[5] - at[4] - 1),
-        line: mem.decimal(p, at[7], end), column: mem.decimal(p, at[8], end),
-        start: mem.decimal(p, at[5], end), end: mem.decimal(p, at[6], end),
-        lo: mem.decimal(p, at[9], end), hi: mem.decimal(p, at[10], end),
-        arity: mem.decimal(p, at[11], end),
-        private: mem.byte(p, i) == 49, constrained: mem.byte(p, i + 1) == 49 });
-    true
-}
-
-// Declarations of one package in the folder named by sc.dir.
-fn folder(sc: &mut Scope, pkg: *mut u8, pn: usize, defs: &mut Vec<code_model.Symbol>) {
-    if !mem.load(&mut sc.rec, index_store.record(&mut sc.store, sc.dir.p, sc.dir.len), 268435456) { return; }
-    let p = sc.rec.p;
-    let n = sc.rec.len;
-    let mut i = mem.until(p, n, 0, 10) + 1;
-    while i < n {
-        let tab = mem.until(p, n, i, 9);
-        let eol = mem.until(p, n, tab, 10);
-        let mut wanted = false;
-        let mut path = "";
-        let mut j = eol + 1;
-        while j < n && mem.byte(p, j) != 10 {
-            let end = mem.until(p, n, j, 10);
-            let c = mem.byte(p, j);
-            if c == 35 {
-                wanted = mem.same(mem.at(p, j + 1), end - j - 1, pkg, pn);
-                if wanted {
-                    sc.path.len = 0;
-                    mem.copy(&mut sc.path, sc.dir.p, sc.dir.len);
-                    mem.unquote(&mut sc.path, p, i, tab);
-                    if index_link.has(&mut sc.fresh, sc.path.p, sc.path.len) { wanted = false; }
-                    else { path = mem.keep(sc.path.p, sc.path.len); }
-                }
-            } else if c == 36 && wanted {
-                symbol(path, p, j + 1, end, defs);
+    let i = h.first
+    while i + 2 < t.len() {
+        if i > 0 && t[i].id && !bs.code_scan.is(t, i-1, ".") && bs.code_scan.is(t, i+1, ".") && t[i+2].id {
+            let chain = t[i].text.to_owned()
+            for _ in 0..32 {
+                if i+2 >= t.len() || !bs.code_scan.is(t, i+1, ".") || !t[i+2].id { break }
+                want(mut sc, chain)
+                i += 2
+                chain.push(".${t[i].text}")
             }
-            j = end + 1;
         }
-        i = j + 1;
+        i += 1
     }
 }
 
-fn package(sc: &mut Scope, name: *mut u8, n: usize, defs: &mut Vec<code_model.Symbol>) {
-    sc.key.len = 0;
-    mem.push(&mut sc.key, 10);
-    mem.copy(&mut sc.key, name, n);
-    mem.push(&mut sc.key, 9);
-    let mut i: usize = 0;
-    loop {
-        let hit = mem.find(sc.pkgs.p, sc.pkgs.len, i, sc.key.p, sc.key.len);
-        if hit >= sc.pkgs.len { break; }
-        let from = hit + sc.key.len;
-        let end = mem.until(sc.pkgs.p, sc.pkgs.len, from, 10);
-        sc.dir.len = 0;
-        mem.unquote(&mut sc.dir, sc.pkgs.p, from, end);
-        folder(sc, name, n, defs);
-        i = end;
-    }
+pub fn add(mut sc: Scope, path: str, source: str, stamp: str, edited: bool, scoped: bool,
+           mut docs: Vec<bs.code_index.Source>, mut defs: Vec<bs.code_model.Symbol>) {
+    let text = bs.code_scan.normalize("$source")
+    sc.fresh.insert("$path")
+    let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+    let h = bs.code_model.header(scan.words)
+    bs.code_model.declarations(path, h, scan.words, mut defs)
+    if scoped { queue_packages(mut sc, h, scan.words) }
+    docs.push(bs.code_index.Source { path: "$path", text, stamp: "$stamp", edited })
 }
 
-fn want(sc: &mut Scope, p: *mut u8, n: usize) {
-    if !index_link.add(&mut sc.loaded, p, n) { return; }
-    mem.copy(&mut sc.want, p, n);
-    mem.push(&mut sc.want, 0);
-}
-
-// Queue the packages this document can refer to.
-fn scope(sc: &mut Scope, h: &code_model.Header, imports: &Vec<code_model.Import>, t: &Vec<code_scan.Word>) {
-    want(sc, mem.ptr(""), 0);
-    want(sc, mem.ptr(h.pkg), str_len(h.pkg) as usize);
-    let count = imports.len();
-    let mut i: usize = 0;
-    while i < count {
-        let target = imports[i].target;
-        let p = mem.ptr(target);
-        let n = str_len(target) as usize;
-        let mut k: usize = 0;
-        while k < n {
-            if mem.byte(p, k) == 46 { want(sc, p, k); }
-            k += 1;
+fn folder(sc: Scope, dir: str, pkg: str, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    let rec = bs.mem.new(65536)
+    if !bs.mem.load(mut rec, bs.index_store.record(sc.store, dir), 268435456) { return }
+    let text = bs.mem.text(rec)
+    let first = true
+    let path = ""
+    let wanted = false
+    for line in text.split_views("\n") {
+        if first { first = false; continue }
+        if line.is_empty() { path = ""; wanted = false; continue }
+        if path.is_empty() {
+            let tab = bs.mem.until(line, 0, '\t')
+            path = "$dir${bs.json.unquote(line[..tab])}"
+        } else if line.starts_with("#") {
+            wanted = line[1..] == pkg && !sc.fresh.contains(path)
+        } else if line.starts_with("$$") && wanted {
+            if bs.code_model.restore(path, line[1..]) is .Some(sym) { defs.push(sym) }
         }
-        i += 1;
     }
-    // Qualified names in the body: every dotted prefix may be a package.
-    let total = t.len();
-    i = h.first;
-    while i + 2 < total {
-        if i > 0 && t[i].id && !code_scan.is(t, i - 1, ".") && code_scan.is(t, i + 1, ".") && t[i + 2].id {
-            let mut chain = mem.new(128);
-            mem.put(&mut chain, t[i].text);
-            let mut j = i;
-            let mut parts: usize = 0;
-            while j + 2 < total && parts < 32 && code_scan.is(t, j + 1, ".") && t[j + 2].id {
-                want(sc, chain.p, chain.len);
-                j += 2;
-                mem.push(&mut chain, 46);
-                mem.put(&mut chain, t[j].text);
-                parts += 1;
-            }
-            mem.release(&mut chain);
-            i = j;
+}
+
+pub fn settle(mut sc: Scope, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    while sc.settled < sc.want.len() {
+        let name = sc.want[sc.settled].clone()
+        sc.settled += 1
+        let key = "\n$name\t"
+        let i: u64 = 0
+        loop {
+            let hit = bs.mem.find(sc.pkgs, i, key)
+            if hit >= sc.pkgs.len() { break }
+            let from = hit + key.len()
+            i = bs.mem.until(sc.pkgs, from, '\n')
+            folder(sc, bs.json.unquote(sc.pkgs[from..i]), name, mut defs)
         }
-        i += 1;
     }
 }
 
-// Read one document in full. Its declarations replace the stored ones.
-pub fn add(sc: &mut Scope, path: &str, source: &str, stamp: &str, edited: bool, scoped: bool,
-           docs: &mut Vec<code_index.Source>, defs: &mut Vec<code_model.Symbol>) {
-    let text = code_scan.normalize(source);
-    docs.push(code_index.Source { path: path, text: text, stamp: stamp, edited: edited });
-    index_link.add(&mut sc.fresh, mem.ptr(path), str_len(path) as usize);
-    let mut t: Vec<code_scan.Word> = Vec.new();
-    let mut imports: Vec<code_model.Import> = Vec.new();
-    code_scan.scan(text, path.ends_with(".kt"), 0, &mut t);
-    let h = code_model.header(text, &t, &mut imports);
-    code_model.declarations(path, h.pkg, h.first, &t, defs);
-    if scoped { scope(sc, &h, &imports, &t); }
+fn row(sc: Scope, p: [u8], mut defs: Vec<bs.code_model.Symbol>) -> bool {
+    let tab = p.len()
+    while tab > 0 && p[tab-1] != '\t' { tab -= 1 }
+    if tab <= 1 { return false }
+    let kind = bs.mem.until(p, 0, '\t') + 1
+    let pkg = bs.mem.until(p, kind, '\t') + 1
+    let owner = bs.mem.until(p, pkg, '\t')
+    if owner >= p.len() || sc.loaded.contains(bs.mem.text(p[pkg..owner])) { return false }
+    let path = bs.json.unquote(bs.mem.text(p[tab..]))
+    if sc.fresh.contains(path) { return false }
+    if bs.code_model.restore(path, p[..tab-1]) is .Some(sym) { defs.push(sym); return true }
+    false
 }
-
-pub fn fresh(sc: &mut Scope, path: &str) -> bool {
-    index_link.has(&mut sc.fresh, mem.ptr(path), str_len(path) as usize)
-}
-
-// Load every queued package. Call after all documents were added, so that
-// stored declarations of those documents are left out.
-pub fn settle(sc: &mut Scope, defs: &mut Vec<code_model.Symbol>) {
-    while sc.settled < sc.want.len {
-        let p = mem.at(sc.want.p, sc.settled);
-        let n = mem.length(p);
-        sc.settled += n + 1;
-        package(sc, p, n, defs);
-    }
-}
-
-fn row(sc: &mut Scope, p: *mut u8, start: usize, end: usize, defs: &mut Vec<code_model.Symbol>) -> bool {
-    let mut tab = end;
-    while tab > start && mem.byte(p, tab - 1) != 9 { tab -= 1; }
-    if tab <= start + 1 { return false; }
-    let kind = mem.until(p, end, start, 9) + 1;
-    let pkg = mem.until(p, end, kind, 9) + 1;
-    let owner = mem.until(p, end, pkg, 9);
-    if owner >= end || index_link.has(&mut sc.loaded, mem.at(p, pkg), owner - pkg) { return false; }
-    sc.path.len = 0;
-    mem.unquote(&mut sc.path, p, tab, end);
-    if index_link.has(&mut sc.fresh, sc.path.p, sc.path.len) { return false; }
-    symbol(mem.keep(sc.path.p, sc.path.len), p, start, tab - 1, defs)
-}
-
 // Declarations from other packages by name, for import suggestions. Names
 // are sorted, so a binary search finds the first candidate.
-pub fn named(sc: &mut Scope, word: &str, prefix: bool, cap: usize, defs: &mut Vec<code_model.Symbol>) {
-    let w = mem.ptr(word);
-    let m = str_len(word) as usize;
-    if m == 0 || !sc.store.ok { return; }
-    let fd = mem.source(index_store.file(&mut sc.store, "names"));
-    if fd < 0 { return; }
-    let mut buf = mem.new(65536);
-    let mut lo: usize = 0;
-    let mut hi = mem.size(fd);
+pub fn named(mut sc: Scope, word: str, prefix: bool, cap: u64, mut defs: Vec<bs.code_model.Symbol>) needs { bs.sys.Host } {
+    let m = word.len()
+    if m == 0 || !sc.store.ok { return }
+    let fd = bs.mem.source(bs.index_store.file(sc.store, "names"))
+    if fd < 0 { return }
+    let buf = bs.mem.new(65536)
+    let lo: u64 = 0
+    let hi = bs.mem.size(fd)
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let base = if mid == 0 { 0 } else { mid - 1 };
-        if !mem.window(&mut buf, fd, base, 16384) { hi = mid; continue; }
-        let s = if mid == 0 { 0 } else { mem.until(buf.p, buf.len, 0, 10) + 1 };
-        if s >= buf.len { hi = mid; continue; }
-        let end = mem.until(buf.p, buf.len, s, 10);
-        let size = if end - s < m { end - s } else { m };
-        if mem.order(mem.at(buf.p, s), size, w, m) < 0 { lo = base + s + 1; } else { hi = mid; }
+        let mid = lo + (hi - lo) / 2
+        let base = if mid == 0 { 0 } else { mid - 1 }
+        if !bs.mem.window(mut buf, fd, base, 16384) { hi = mid; continue }
+        let s = if mid == 0 { 0 } else { bs.mem.until(buf, 0, 10) + 1 }
+        if s >= buf.len() { hi = mid; continue }
+        let end = bs.mem.until(buf, s, 10)
+        let size = if end - s < m { end - s } else { m }
+        if bs.mem.order(buf.view_range(s, s+size), word) < 0 { lo = base + s + 1 } else { hi = mid }
     }
-    let mut offset = lo;
+    let offset = lo
     if lo > 0 {
-        mem.window(&mut buf, fd, lo - 1, 16384);
-        offset = lo - 1 + mem.until(buf.p, buf.len, 0, 10) + 1;
+        bs.mem.window(mut buf, fd, lo - 1, 16384)
+        offset = lo - 1 + bs.mem.until(buf, 0, 10) + 1
     }
-    let mut found: usize = 0;
-    let mut open = true;
+    let found: u64 = 0
+    let open = true
     while open && found < cap {
-        if !mem.window(&mut buf, fd, offset, 262144) || buf.len == 0 { break; }
-        let mut i: usize = 0;
+        if !bs.mem.window(mut buf, fd, offset, 262144) || buf.len() == 0 { break }
+        let i: u64 = 0
         loop {
-            let end = mem.until(buf.p, buf.len, i, 10);
-            if end >= buf.len { break; }
-            let line = mem.at(buf.p, i);
-            if end - i < m || !mem.same(line, m, w, m) || (!prefix && mem.byte(line, m) != 9) {
-                open = false;
-                break;
+            let end = bs.mem.until(buf, i, 10)
+            if end >= buf.len() { break }
+            let line = buf.view_range(i, end)
+            if end - i < m || !bs.mem.starts(line, word) || (!prefix && bs.mem.byte(line, m) != 9) {
+                open = false
+                break
             }
-            if row(sc, buf.p, i, end, defs) { found += 1; }
-            i = end + 1;
-            if found >= cap { break; }
+            if row(sc, line, mut defs) { found += 1 }
+            i = end + 1
+            if found >= cap { break }
         }
-        if i == 0 { break; }
-        offset += i;
+        if i == 0 { break }
+        offset += i
     }
-    mem.close(fd);
-    mem.release(&mut buf);
-}
-
-fn lower(c: u8) -> u8 {
-    if c >= 65 && c <= 90 { return c + 32; }
-    c
+    bs.mem.close(fd)
+    bs.mem.release(mut buf)
 }
 
 // Project declarations in name order, optionally only names containing the
 // query. The response stays below one megabyte.
-pub fn symbols(sc: &mut Scope, query: &str) -> &str {
-    let q = mem.ptr(query);
-    let m = str_len(query) as usize;
-    let mut out = mem.new(65536);
-    mem.put(&mut out, "{\"symbols\":[");
-    let mut l = mem.lines(index_store.file(&mut sc.store, "names"));
-    let mut count: usize = 0;
-    while out.len < 1048576 && (m == 0 || count < 300) && mem.line(&mut l) {
-        let p = mem.at(l.buf.p, l.start);
-        let n = l.end - l.start;
-        let mut at = [0usize; 10];
-        let mut i: usize = 0;
-        let mut k: usize = 0;
+pub fn symbols(mut sc: Scope, query: str) -> str needs { bs.sys.Host } {
+    let m = query.len()
+    let out = bs.mem.new(65536)
+    bs.mem.put(mut out, "{\"symbols\":[")
+    let l = bs.mem.lines(bs.index_store.file(sc.store, "names"))
+    let count: u64 = 0
+    while out.len() < 1048576 && (m == 0 || count < 300) && bs.mem.line(mut l) {
+        let p = l.buf.view_range(l.start,l.end)
+        let n = l.end - l.start
+        let at = [0u64; 10]
+        let i: u64 = 0
+        let k: u64 = 0
         while k < 10 && i < n {
-            at[k] = i;
-            i = mem.until(p, n, i, 9) + 1;
-            k += 1;
+            at[k] = i
+            i = bs.mem.until(p, i, 9) + 1
+            k += 1
         }
-        let mut tab = n;
-        while tab > 0 && mem.byte(p, tab - 1) != 9 { tab -= 1; }
-        if k < 10 || tab < i { continue; }
-        let size = at[1] - 1;
-        if m > 0 {
-            let mut hit = false;
-            let mut s: usize = 0;
-            while !hit && s + m <= size {
-                let mut c: usize = 0;
-                while c < m && lower(mem.byte(p, s + c)) == lower(mem.byte(q, c)) { c += 1; }
-                hit = c == m;
-                s += 1;
-            }
-            if !hit { continue; }
-        }
-        let start = mem.decimal(p, at[5], n);
-        let end = mem.decimal(p, at[6], n);
-        if count > 0 { mem.push(&mut out, 44); }
-        mem.put(&mut out, "{\"path\":");
-        mem.copy(&mut out, mem.at(p, tab), n - tab);
-        mem.put(&mut out, ",\"start\":");
-        mem.number(&mut out, start);
-        mem.put(&mut out, ",\"end\":");
-        mem.number(&mut out, end);
-        mem.put(&mut out, ",\"line\":");
-        mem.number(&mut out, mem.decimal(p, at[7], n));
-        mem.put(&mut out, ",\"column\":");
-        mem.number(&mut out, mem.decimal(p, at[8], n));
-        mem.put(&mut out, ",\"length\":");
-        mem.number(&mut out, if end > start { end - start } else { 0 });
-        mem.put(&mut out, ",\"name\":");
-        mem.quoted(&mut out, p, size);
-        mem.put(&mut out, ",\"kind\":");
-        mem.quoted(&mut out, mem.at(p, at[1]), at[2] - at[1] - 1);
-        mem.push(&mut out, 125);
-        count += 1;
+        let tab = n
+        while tab > 0 && bs.mem.byte(p, tab - 1) != 9 { tab -= 1 }
+        if k < 10 || tab < i { continue }
+        let size = at[1] - 1
+        if m > 0 && !bs.mem.has_fold(p[..size], query) { continue }
+        let start = bs.mem.decimal(p, at[5], n)
+        let end = bs.mem.decimal(p, at[6], n)
+        if count > 0 { bs.mem.push(mut out, 44) }
+        bs.mem.put(mut out, "{\"path\":")
+        bs.mem.copy(mut out, p[tab..])
+        bs.mem.put(mut out, ",\"start\":")
+        bs.mem.number(mut out, start)
+        bs.mem.put(mut out, ",\"end\":")
+        bs.mem.number(mut out, end)
+        bs.mem.put(mut out, ",\"line\":")
+        bs.mem.number(mut out, bs.mem.decimal(p, at[7], n))
+        bs.mem.put(mut out, ",\"column\":")
+        bs.mem.number(mut out, bs.mem.decimal(p, at[8], n))
+        bs.mem.put(mut out, ",\"length\":")
+        bs.mem.number(mut out, if end > start { end - start } else { 0 })
+        bs.mem.put(mut out, ",\"name\":")
+        bs.mem.quoted(mut out, p[..size])
+        bs.mem.put(mut out, ",\"kind\":")
+        bs.mem.quoted(mut out, p[at[1]..at[2]-1])
+        bs.mem.push(mut out, 125)
+        count += 1
     }
-    mem.done(&mut l);
-    mem.put(&mut out, "]}");
-    mem.text(&mut out)
+    bs.mem.done(mut l)
+    bs.mem.put(mut out, "]}")
+    bs.mem.text(out)
 }

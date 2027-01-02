@@ -14,7 +14,9 @@ const worker = path.join(bin, 'debugger')
 const jdk = !['javac', 'java'].some(tool => spawnSync(tool, ['-version']).error)
 
 const source = `import java.util.*;
+interface Named { String name(); }
 public class Probe {
+  Named named = () -> "probe";
   static int counter = 0;
   static final String TITLE = "probe";
   enum Mode { FAST, SLOW }
@@ -25,6 +27,9 @@ public class Probe {
   Mode mode = Mode.SLOW;
   Integer boxed = 41;
   double ratio = 1.5;
+  float tenth = 0.1f;
+  double nan = Double.NaN;
+  double tiny = Double.MIN_VALUE;
   int twice(int n) {
     return n * 2;
   }
@@ -229,6 +234,14 @@ test('breakpoints, frames, variables, stepping and evaluation on a live JVM', as
   assert.equal(value(f, 'Math.max(3, 9)').value, '9')
   assert.equal(value(f, 'Integer.parseInt("12") + boxed').value, '53')
   assert.equal(value(f, 'ratio * 2').value, '3')
+  assert.equal(value(f, 'tenth').value, '0.1')
+  assert.equal(value(f, 'tenth * 2').value, '0.2')
+  assert.equal(value(f, 'tiny').value, '4.94066e-324')
+  assert.equal(value(f, '999999.9').value, '1e+06')
+  assert.equal(value(f, 'nan <= 1').value, 'false')
+  // Java wraps this division. The monitor must survive both operations.
+  assert.equal(value(f, '(-9223372036854775807L - 1) / -1').value, '-9223372036854775808')
+  assert.equal(value(f, '(-9223372036854775807L - 1) % -1').value, '0')
   assert.equal(value(f, '7 / 2').value, '3')
   assert.equal(value(f, '7 / 2.0').value, '3.5')
   assert.equal(value(f, 'mode == Mode.SLOW').value, 'true')
@@ -252,7 +265,7 @@ test('breakpoints, frames, variables, stepping and evaluation on a live JVM', as
   } else {
     // The compiler sees this JVM's classes as generated stubs. Only Android can load the result.
     assert.match(f.debug('eval', {expression:'this.names.stream().map(x -> x.lengthh()).count()', frame:0, compile:true}).failed, /cannot find symbol.*lengthh/)
-    assert.match(f.debug('eval', {expression:'this.names.stream().map(x -> x.length() + Probe.greet(label).length() + mode.ordinal()).count()', frame:0, compile:true}).failed, /needs Android 8/)
+    assert.match(f.debug('eval', {expression:'this.names.stream().map(x -> x.length() + Probe.greet(label).length() + mode.ordinal() + named.name().length()).count()', frame:0, compile:true}).failed, /needs Android 8/)
     assert.equal(fs.readdirSync(f.root).filter(name => name.startsWith('debug-eval-')).length, 0)
   }
 

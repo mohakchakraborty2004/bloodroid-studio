@@ -7,180 +7,143 @@
 // treat an earlier adb success, package version, PID, a renderer-supplied
 // filename or the record alone as proof of installed bytes. Every reuse is
 // checked against the device again.
-pub struct Result {
-    pub rows: &str,
-    pub error: &str,
-}
+namespace bs.deploy
+
+pub struct Result { pub rows: str, pub error: str }
 
 // `cwd` is empty for the host ADB server and the guest directory otherwise.
 pub struct Phone {
-    pub adb: &str,
-    pub serial: &str,
-    pub cwd: &str,
-    pub package: &str,
+    pub adb: str
+    pub serial: str
+    pub cwd: str
+    pub package: str
 }
 
-struct Proof {
-    identity: &str,
-    sha: &str,
-    pid: &str,
+struct Proof { identity: str, sha: str, pid: str }
+
+fn failed(move reason: str) -> Result { Result { rows: "", error: reason } }
+fn unknown() -> Proof { Proof { identity: "", sha: "", pid: "" } }
+
+fn add(mut log: str, line: str) {
+    if log.len() > 0 && line.len() > 0 { log.push("\n") }
+    log.push(line)
 }
 
-fn fail(reason: &str) -> Result { Result {rows:"",error:reason} }
-fn done(log: &str) -> Result { Result {rows:log,error:""} }
-fn unknown() -> Proof { Proof {identity:"",sha:"",pid:""} }
+fn elapsed(label: str, start: i64) -> str { "$label · ${bs.sys.now_ms() - start} ms" }
 
-fn line(a: &str, b: &str) -> &str {
-    if a.is_empty() { return b; }
-    if b.is_empty() { return a; }
-    json.cat(a,"\n",b)
-}
-
-fn elapsed(label: &str, start: i64) -> &str {
-    json.cat(label," · ",str_concat(int_to_string((sys.now_ms() - start) as i32)," ms"))
-}
-
-fn command(t: &Phone) -> Vec<&str> {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(t.adb); args.push("-s"); args.push(t.serial);
+fn command(t: Phone, words: [str]) -> Vec<str> {
+    let args = bs.device_target.argv(t.adb, t.serial)
+    for word in words { args.push("$word") }
     args
 }
 
+fn limit(t: Phone, ms: i64, guest: i64) -> i64 { if t.cwd.len() == 0 { ms } else { guest } }
+
 // adb shell rejoins argv into one command line on the device, so every word
 // sent there is limited to characters the device shell leaves alone.
-fn word(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() == 0 || b.len() > 1024 { return false; }
-    for i in 0..b.len() {
-        let c = b[i];
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 ||
-           c == 46 || c == 45 || c == 95 || c == 61 || c == 43 || c == 58 || c == 44 || c == 64 { continue; }
-        return false;
+fn plain(s: str, extra: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 1024 { return false }
+    for c in b {
+        if !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && bs.mem.until(extra, 0, c) == extra.len() { return false }
     }
     true
 }
 
-fn refused(reason: &str) -> sys.Output {
-    let mut args: Vec<&str> = Vec.new();
-    args.push("/bin/sh"); args.push("-c"); args.push("echo \"$0\" >&2; exit 2"); args.push(reason);
-    sys.run(&args,"","",5000,1024)
+fn word(s: str) -> bool { plain(s, "/.-_=+:,@") }
+
+fn refused(reason: str) -> bs.sys.Output {
+    bs.sys.Output { code: 2, out: "", err: "$reason\n", timed_out: false, truncated: false }
 }
 
 // Starts an activity and waits for it. `extras` are whole `am start` words,
 // such as "--es", "screen", "home". With `front` a running instance is
 // brought forward instead of being created again.
-pub fn start(t: &Phone, component: &str, extras: &Vec<&str>, front: bool) -> sys.Output {
-    let mut args = command(t);
-    args.push("shell"); args.push("am"); args.push("start"); args.push("-W");
-    if front { args.push("--activity-single-top"); }
-    args.push("-n");
-    if !word(component) { return refused("Activity name is not valid."); }
-    args.push(component);
-    for i in 0..extras.len() {
-        if !word(extras[i]) { return refused("Activity extra is not valid."); }
-        args.push(extras[i]);
+pub fn start(t: Phone, component: str, extras: [str], front: bool) -> bs.sys.Output needs { bs.sys.Host } {
+    if !word(component) { return refused("Activity name is not valid.") }
+    let args = command(t, ["shell", "am", "start", "-W"])
+    if front { args.push("--activity-single-top") }
+    args.push("-n")
+    args.push("$component")
+    for extra in extras {
+        if !word(extra) { return refused("Activity extra is not valid.") }
+        args.push("$extra")
     }
-    let ms = if t.cwd.is_empty() { 30000 } else { 90000 };
-    sys.run(&args,t.cwd,"",ms,32768)
+    bs.sys.run(args, t.cwd, "", limit(t, 30000, 90000), 32768)
 }
 
 // Copies a helper file, such as an agent library, to the shell-writable
 // directory on the device. `name` is a plain file name.
-pub fn push(t: &Phone, file: &str, name: &str) -> sys.Output {
+pub fn push(t: Phone, file: str, name: str) -> bs.sys.Output needs { bs.sys.Host } {
     if !word(name) || name.contains("/") || name.starts_with(".") || name.starts_with("-") {
-        return refused("Device file name is not valid.");
+        return refused("Device file name is not valid.")
     }
-    let mut args = command(t);
-    args.push("push"); args.push(file); args.push(str_concat("/data/local/tmp/",name));
-    let ms = if t.cwd.is_empty() { 120000 } else { 480000 };
-    sys.run(&args,t.cwd,"",ms,65536)
+    bs.sys.run(command(t, ["push", "$file", "/data/local/tmp/$name"]), t.cwd, "", limit(t, 120000, 480000), 65536)
 }
 
-// True when Android reported a finished install or a started activity.
-pub fn confirmed(r: &sys.Output, installing: bool) -> bool { confirm(r,installing) }
+fn output(r: bs.sys.Output) -> str { bs.device_target.joined(bs.device_text.trim(r.out), bs.device_text.trim(r.err)) }
 
-fn clean(r: &sys.Output) -> bool {
-    r.code == 0 && !r.timed_out && !r.truncated
+fn hex(s: [u8]) -> bool {
+    for c in s { if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false } }
+    true
 }
 
-fn output(r: &sys.Output) -> &str {
-    line(device_text.trim(r.out),device_text.trim(r.err))
-}
-
-fn hex(c: u8) -> bool {
-    (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
-}
-
-fn boot_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 { return false; }
-    for i in 0..b.len() {
-        if i == 8 || i == 13 || i == 18 || i == 23 {
-            if b[i] != 45 { return false; }
-        } else if !hex(b[i]) { return false; }
+fn boot_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36 { return false }
+    let start: u64 = 0
+    for dash in [8u64, 13, 18, 23, 36] {
+        if (dash < 36 && b[dash] != '-') || !hex(b[start..dash]) { return false }
+        start = dash + 1
     }
     true
 }
 
 // adb shell rejoins argv. Only an absolute package-manager base path with
 // this restricted alphabet can be sent back to the remote checksum command.
-fn base_path(s: &str) -> bool {
-    if !s.starts_with("/data/app/") || !s.ends_with("/base.apk") ||
-       s.contains("..") || s.contains("//") || str_len(s) > 1024 { return false; }
-    let b = s.as_bytes();
-    for i in 0..b.len() {
-        let c = b[i];
-        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
-           c == 47 || c == 46 || c == 45 || c == 95 || c == 61 || c == 126 || c == 43 { continue; }
-        return false;
-    }
-    true
+fn base_path(s: str) -> bool {
+    s.starts_with("/data/app/") && s.ends_with("/base.apk") && !s.contains("..") && !s.contains("//") && plain(s, "/.-_=~+")
 }
 
 // One round trip for the boot ID, current user, single base APK path, its
 // SHA-256 and, for Apply, the running PID. The host sends fixed text and the
 // validated package name. The device expands only its own answers, each in
 // double quotes, and nothing it reports is sent back in a later command.
-fn inspect(t: &Phone, pid: bool) -> Proof {
-    if !device_text.java_name(t.package,true) { return unknown(); }
-    let lookup = json.cat("u=$(am get-current-user) && p=$(pm path --user \"$u\" ",t.package,")");
-    let report = " && cat /proc/sys/kernel/random/boot_id && echo \"$u\" && echo \"$p\"";
-    let mut script = json.cat(lookup,report," && sha256sum \"${p#package:}\" && echo verified");
+fn inspect(t: Phone, pid: bool) -> Proof needs { bs.sys.Host } {
+    if !bs.device_text.java_name(t.package, true) { return unknown() }
+    let script = "u=$$(am get-current-user) && p=$$(pm path --user \"$$u\" ${t.package}) && cat /proc/sys/kernel/random/boot_id && echo \"$$u\" && echo \"$$p\" && sha256sum \"$${p#package:}\" && echo verified"
     // pidof fails for a stopped app, so its status cannot gate this variant.
-    if pid { script = json.cat(script,"; pidof ",t.package); }
-    let mut args = command(t);
-    args.push("shell"); args.push(script);
-    let r = sys.run(&args,t.cwd,"",40000,32768);
-    if r.timed_out || r.truncated || (!pid && r.code != 0) { return unknown(); }
-    let lines = device_text.split(r.out,true);
-    let n = lines.len();
-    if n < 5 || n > 6 || (n == 6 && !pid) || lines[4] != "verified" || !boot_id(lines[0]) ||
-       !device_text.number(lines[1],2147483647,true) || !lines[2].starts_with("package:") {
-        return unknown();
-    }
-    let path = sys.slice(lines[2],8,str_len(lines[2]) as usize);
-    if !base_path(path) { return unknown(); }
-    let fields = device_text.split(lines[3],false);
-    if fields.len() != 2 || fields[1] != path || str_len(fields[0]) != 64 { return unknown(); }
-    let digest = fields[0].as_bytes();
-    for i in 0..digest.len() { if !hex(digest[i]) { return unknown(); } }
-    let identity = json.cat(lines[0],"/",json.cat(lines[1],"/",path));
-    let mut running = "";
-    if n == 6 && device_text.number(lines[5],2147483647,false) { running = lines[5]; }
-    Proof { identity:identity, sha:fields[0], pid:running }
+    if pid { script.push("; pidof ${t.package}") }
+    let r = bs.sys.run(command(t, ["shell", script]), t.cwd, "", 40000, 32768)
+    if r.timed_out || r.truncated || (!pid && r.code != 0) { return unknown() }
+    proof(r.out, pid)
 }
 
-fn confirm(r: &sys.Output, installing: bool) -> bool {
-    if !clean(r) { return false; }
-    let lines = device_text.split(output(r),true);
-    let mut found = false;
-    for i in 0..lines.len() {
-        let s = lines[i];
-        if s.starts_with("Failure") || s.starts_with("Error") || s.starts_with("adb: failed") { return false; }
-        if installing && s == "Success" { found = true; }
+// What the script above reported, or nothing if any part is unexpected.
+fn proof(report: str, pid: bool) -> Proof {
+    let lines = bs.device_text.split(report, true)
+    let n = lines.len()
+    if n < 5 || n > 6 || (n == 6 && !pid) || lines[4] != "verified" || !boot_id(lines[0]) || !bs.device_text.number(lines[1], 2147483647, true) || !lines[2].starts_with("package:") {
+        return unknown()
+    }
+    let path = lines[2][8..]
+    if !base_path(path) { return unknown() }
+    let fields = bs.device_text.split(lines[3], false)
+    if fields.len() != 2 || fields[1] != path || fields[0].len() != 64 || !hex(fields[0]) { return unknown() }
+    let running = if n == 6 && bs.device_text.number(lines[5], 2147483647, false) { lines[5].clone() } else { "" }
+    Proof { identity: "${lines[0]}/${lines[1]}/$path", sha: fields[0].clone(), pid: running }
+}
+
+// True when Android reported a finished install or a started activity.
+pub fn confirmed(r: bs.sys.Output, installing: bool) -> bool {
+    if r.code != 0 || r.timed_out || r.truncated { return false }
+    let found = false
+    for s in bs.device_text.split(output(r), true) {
+        if s.starts_with("Failure") || s.starts_with("Error") || s.starts_with("adb: failed") { return false }
+        if installing && s == "Success" { found = true }
         if !installing && s.starts_with("Status:") {
-            if device_text.trim(sys.slice(s,7,str_len(s) as usize)) != "ok" { return false; }
-            found = true;
+            if bs.device_text.trim(s[7..]) != "ok" { return false }
+            found = true
         }
     }
     found
@@ -190,122 +153,123 @@ fn confirm(r: &sys.Output, installing: bool) -> bool {
 // when the device supports it and pushes the file first on older devices.
 // Without the setting, newer clients ask the device for an install default
 // and try an incremental install whenever a v4 signature sits beside the APK.
-pub fn install(t: &Phone, file: &str) -> sys.Output {
-    sys.setenv("ADB_INSTALL_DEFAULT_INCREMENTAL","false");
-    let mut args = command(t);
-    args.push("install"); args.push("-r");
-    args.push(file);
-    let ms = if t.cwd.is_empty() { 120000 } else { 480000 };
-    sys.run(&args,t.cwd,"",ms,65536)
+pub fn install(t: Phone, file: str) -> bs.sys.Output needs { bs.sys.Host } {
+    bs.sys.setenv("ADB_INSTALL_DEFAULT_INCREMENTAL", "false")
+    bs.sys.run(command(t, ["install", "-r", "$file"]), t.cwd, "", limit(t, 120000, 480000), 65536)
 }
 
-fn scope(t: &Phone, file: &str, component: &str) -> &str {
-    let project = json.cat(json.quote(sys.env("BS_PROJECT")),",",json.quote(file));
-    let phone = json.cat(json.quote(t.cwd),",",json.quote(t.serial));
-    json.cat("[",project,json.cat(",",phone,json.cat(",",json.quote(component),"]")))
+fn record_key(t: Phone, file: str, component: str) -> str needs { std.sys.Env } {
+    let key = "["
+    for part in [bs.sys.env("BS_PROJECT"), "$file", "${t.cwd}", "${t.serial}", "$component"] {
+        if key.len() > 1 { key.push(",") }
+        bs.json.push_quoted(mut key, part)
+    }
+    key.push("]")
+    key
 }
 
 // One record per ADB server, serial and package. Both names use restricted
 // alphabets without "~" or "/", so the file name is unambiguous and stays
 // inside the directory. A linked directory, a name that is too long or a
 // directory in the record's place means deploying without a record.
-fn record_path(t: &Phone) -> &str {
-    let root = sys.env("BS_DATA");
-    if !root.starts_with("/") || !device_text.serial(t.serial) || !device_text.java_name(t.package,true) { return ""; }
-    let guest = if t.cwd.is_empty() { "" } else { "~" };
-    let name = json.cat(guest,t.serial,json.cat("~",t.package,".json"));
-    if str_len(name) > 200 { return ""; }
-    let dir = sys.join(root,"deploy");
-    if sys.is_link(dir) || !sys.mkdirs(dir) { return ""; }
-    let path = sys.join(dir,name);
-    if sys.is_dir(path) { return ""; }
-    path
+fn record_path(t: Phone) -> str needs { bs.sys.Host } {
+    let root = bs.sys.env("BS_DATA")
+    if !root.starts_with("/") || !bs.device_text.serial(t.serial) || !bs.device_text.java_name(t.package, true) { return "" }
+    let name = "${if t.cwd.len() == 0 { "" } else { "~" }}${t.serial}~${t.package}.json"
+    if name.len() > 200 { return "" }
+    let dir = bs.sys.join(root, "deploy")
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { return "" }
+    let path = bs.sys.join(dir, name)
+    if bs.sys.is_dir(path) { "" } else { path }
 }
 
 // Records are an optimization. Wireless serials change with every pairing,
 // so past a small bound drop the other records and any interrupted writes.
 // Only names of the form this worker writes are counted or removed.
-fn prune(record: &str) {
-    let dir = sys.parent(record);
-    let names = sys.list(dir);
-    let mut count = 0;
-    for i in 0..names.len() {
-        if names[i].contains("~") && names[i].ends_with(".json") { count += 1; }
-    }
-    if count <= 64 { return; }
-    for i in 0..names.len() {
-        let other = sys.join(dir,names[i]);
-        if other != record && names[i].contains("~") && names[i].contains(".json") &&
-           !sys.is_dir(other) { sys.remove(other); }
+fn prune(record: str) needs { bs.sys.Host } {
+    let dir = bs.sys.parent(record)
+    let names = bs.sys.list(dir)
+    let count: u64 = 0
+    for name in names { if name.contains("~") && name.ends_with(".json") { count += 1 } }
+    if count <= 64 { return }
+    for name in names {
+        let other = bs.sys.join(dir, name)
+        if other != record && name.contains("~") && name.contains(".json") && !bs.sys.is_dir(other) { bs.sys.remove(other) }
     }
 }
 
-pub fn run(adb: &str, serial: &str, cwd: &str, artifact: &str, component: &str, apply: bool) -> Result {
-    let file = json.get(artifact,"apk");
-    let sha = json.get(artifact,"sha256");
-    let package = json.get(artifact,"package");
-    let t = Phone {adb:adb,serial:serial,cwd:cwd,package:package};
-    let record = record_path(&t);
-    let prior = if record.is_empty() { "" } else { sys.read(record,16384) };
+pub fn run(adb: str, serial: str, cwd: str, artifact: str, component: str, apply: bool) -> Result needs { bs.sys.Host } {
+    let file = bs.json.get(artifact, "apk")
+    let sha = bs.json.get(artifact, "sha256")
+    let t = Phone { adb: "$adb", serial: "$serial", cwd: "$cwd", package: bs.json.get(artifact, "package") }
+    let record = record_path(t)
+    let prior = if record.len() == 0 { "" } else { bs.sys.read(record, 16384) }
     // Invalidate before any install or launch. An interrupted deployment
     // cannot turn into a successful shortcut on the following request.
-    if !record.is_empty() && sys.exists(record) && !sys.remove(record) { return fail("Cannot clear the previous deployment."); }
-    if str_len(sha) != 64 || artifact_digest.content(file) != sha {
-        return fail("APK changed or is missing its verified build digest. Build again.");
+    if record.len() > 0 && bs.sys.exists(record) && !bs.sys.remove(record) { return failed("Cannot clear the previous deployment.") }
+    if sha.len() != 64 || bs.artifact_digest.content(file) != sha {
+        return failed("APK changed or is missing its verified build digest. Build again.")
     }
-    let key = scope(&t,file,component);
+    let key = record_key(t, file, component)
     // Only a record for these exact bytes can skip an install, so a changed
     // APK goes straight to installation without probing the device first.
-    let candidate = json.valid(prior) && json.field(prior,"scope") == key && json.get(prior,"sha256") == sha;
-    let mut state = unknown();
-    let mut log = "";
+    let candidate = bs.json.valid(prior) && bs.json.field(prior, "scope") == key && bs.json.get(prior, "sha256") == sha
+    let state = unknown()
+    let log = ""
     if candidate {
-        let verify_start = sys.now_ms();
-        state = inspect(&t,apply);
-        log = elapsed("Verify installed APK",verify_start);
+        let began = bs.sys.now_ms()
+        state = inspect(t, apply)
+        log = elapsed("Verify installed APK", began)
     }
-    let reuse = !state.sha.is_empty() && state.sha == sha && state.identity == json.get(prior,"identity");
+    let reuse = state.sha.len() > 0 && state.sha == sha && state.identity == bs.json.get(prior, "identity")
     if reuse {
-        log = line(log,"Verified installed APK unchanged. Skipped installation.");
+        add(mut log, "Verified installed APK unchanged. Skipped installation.")
     } else {
-        if apply { log = line(log,"Apply requires installation and app relaunch."); }
+        if apply { add(mut log, "Apply requires installation and app relaunch.") }
         // The digest check above immediately precedes the install unless the
         // device was probed in between. Hash again in that case.
         if candidate {
-            log = line(log,"Recorded installation is not on the device. Installing again.");
-            if artifact_digest.content(file) != sha { return fail("APK changed before installation. Build again."); }
+            add(mut log, "Recorded installation is not on the device. Installing again.")
+            if bs.artifact_digest.content(file) != sha { return failed("APK changed before installation. Build again.") }
         }
-        let install_start = sys.now_ms();
-        let installed = install(&t,file);
-        log = line(log,output(&installed));
-        if installed.timed_out { return fail(line(log,"ADB install timed out.")); }
-        if !confirm(&installed,true) { return fail(line(log,"ADB did not confirm installation.")); }
-        log = line(log,elapsed("Install",install_start));
-        let verify_start = sys.now_ms();
-        state = inspect(&t,false);
-        if !state.sha.is_empty() && state.sha != sha {
-            return fail(line(log,"Installed APK does not match the verified build. Launch cancelled."));
+        let began = bs.sys.now_ms()
+        let installed = install(t, file)
+        add(mut log, output(installed))
+        if installed.timed_out {
+            add(mut log, "ADB install timed out.")
+            return failed(log)
         }
-        if state.sha.is_empty() { log = line(log,"Installed digest unavailable. Future runs will reinstall."); }
-        else { log = line(log,elapsed("Verify installed APK",verify_start)); }
+        if !confirmed(installed, true) {
+            add(mut log, "ADB did not confirm installation.")
+            return failed(log)
+        }
+        add(mut log, elapsed("Install", began))
+        began = bs.sys.now_ms()
+        state = inspect(t, false)
+        if state.sha.len() == 0 { add(mut log, "Installed digest unavailable. Future runs will reinstall.") }
+        else if state.sha != sha {
+            add(mut log, "Installed APK does not match the verified build. Launch cancelled.")
+            return failed(log)
+        } else { add(mut log, elapsed("Verify installed APK", began)) }
     }
-    if artifact_digest.content(file) != sha { return fail("APK changed during deployment. Launch cancelled."); }
-    if reuse && apply && !state.pid.is_empty() {
-        log = line(log,"No changes to apply. Left the running app untouched.");
+    if bs.artifact_digest.content(file) != sha { return failed("APK changed during deployment. Launch cancelled.") }
+    if reuse && apply && state.pid.len() > 0 {
+        add(mut log, "No changes to apply. Left the running app untouched.")
     } else {
-        let plain: Vec<&str> = Vec.new();
-        let launch_start = sys.now_ms();
-        let launch = start(&t,component,&plain,reuse);
-        log = line(log,output(&launch));
-        log = line(log,elapsed("Launch",launch_start));
-        if !confirm(&launch,false) { return fail(line(log,"Android did not confirm launch.")); }
+        let began = bs.sys.now_ms()
+        let launch = start(t, component, [], reuse)
+        add(mut log, output(launch))
+        add(mut log, elapsed("Launch", began))
+        if !confirmed(launch, false) {
+            add(mut log, "Android did not confirm launch.")
+            return failed(log)
+        }
     }
-    if !state.sha.is_empty() {
-        let head = json.cat("{\"scope\":",key,",\"identity\":");
-        let tail = json.cat(",\"sha256\":",json.quote(sha),"}");
-        if record.is_empty() || !sys.atomic(record,json.cat(head,json.quote(state.identity),tail)) {
-            log = line(log,"Could not record deployment. Next run will reinstall.");
-        } else if !reuse { prune(record); }
+    if state.sha.len() > 0 {
+        let proof = "{\"scope\":$key,\"identity\":${bs.json.quote(state.identity)},\"sha256\":${bs.json.quote(sha)}}"
+        if record.len() == 0 || !bs.sys.atomic(record, proof) {
+            add(mut log, "Could not record deployment. Next run will reinstall.")
+        } else if !reuse { prune(record) }
     }
-    done(log)
+    Result { rows: log, error: "" }
 }

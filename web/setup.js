@@ -3,7 +3,7 @@ const components = {
   java: ['J', 'Java & XML', 'Direct APK builds', 'Build Java apps locally. Studio reuses your installed JDK and Android tools.'],
   kotlin: ['K', 'Kotlin & XML', 'Direct APK builds', 'Build Kotlin apps locally. Studio shares the Java tools and adds the Kotlin compiler and runtime.'],
   processors: ['P', 'Annotation processing', 'Optional · KSP and kapt', 'For projects that use Room, Hilt, Moshi or other annotation processors. Adds KSP and kapt for the Kotlin compiler Studio installs.'],
-  gradle: ['G', 'Gradle compatibility', 'Optional · Gradle 8.9 and API 35', 'For projects that need the Android Gradle plugin. Gradle can fetch additional dependencies when building a trusted project.'],
+  native: ['C', 'Native code', 'Optional · NDK and CMake', 'For projects with C or C++ code. Installs the exact NDK and CMake versions the open project asks for. The NDK needs about 3 GB of disk space once unpacked.'],
   guest: ['9', 'Virtual device', 'Android 9 · x86_64', 'Download the 966 MB Android-x86 9.0-r2 image from SourceForge. Allow 4 GiB of free disk space and 4 GiB of RAM. Start it from Devices after setup. Use this older Android version only for isolated tests. All device changes are discarded on stop.'],
   adb: ['›_', 'Android Platform Tools', 'USB debugging · ADB', 'Review Google’s terms to download Platform Tools 37.0.3 (about 10–17 MB). Studio verifies the archive and tests ADB before installing it for your account. No JDK or Gradle required.']
 }
@@ -48,7 +48,8 @@ export function createSetup({$,api,node,button,onChange}) {
     }
   }
   function showJob(value) {
-    job = value
+    // A previous installation may have recorded a component no longer offered.
+    job = Object.hasOwn(components,value.component) ? value : {}
     $('job').hidden = !job.component || !review.hidden
     $('openSetup').classList.toggle('installing',!!job.active)
     $('abort').hidden = $('jobProgress').hidden = !job.active
@@ -97,8 +98,8 @@ export function createSetup({$,api,node,button,onChange}) {
     actions.append(button('Back',back,'secondary'),next)
     review.replaceChildren(node('h3',name),node('p',description),actions)
     if (plan) actions.before(node('p',plan+(size?' · up to '+size+' MB':''),'download-plan'))
-    if (plan || key==='gradle') {
-      actions.before(node('p','Studio verifies downloads from Google, Maven Central, GitHub or Gradle and saves them for your account.'))
+    if (plan) {
+      actions.before(node('p','Studio verifies downloads from Google, Maven Central or GitHub and saves them for your account.'))
     }
     const request = {component:key,network:true}
     async function proceed() {
@@ -153,7 +154,7 @@ export function createSetup({$,api,node,button,onChange}) {
       showJob(progress)
       draw()
       if (job.active) poll()
-      else if (key && (key==='adb' || !state[key])) confirm(key)
+      else if (Object.hasOwn(components,key) && (key==='adb' || !state[key])) confirm(key)
     } catch (e) {
       list.replaceChildren(button('Retry',()=>open(key)))
       error(e.message)

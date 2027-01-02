@@ -1,223 +1,282 @@
 // Scope bounds and public locations are LF-normalized UTF-16 offsets.
 // Local declarations remain visible only within their lexical interval.
+namespace bs.code_model
+
 pub struct Symbol {
-    pub path: &str, pub pkg: &str, pub owner: &str,
-    pub name: &str, pub kind: &str, pub typ: &str,
-    pub line: usize, pub column: usize, pub start: usize, pub end: usize,
-    pub lo: usize, pub hi: usize, pub arity: usize,
-    pub private: bool, pub constrained: bool,
+    pub path: str
+    pub pkg: str
+    pub owner: str
+    pub name: str
+    pub kind: str
+    pub typ: str
+    pub line: u64
+    pub column: u64
+    pub start: u64
+    pub end: u64
+    pub lo: u64
+    pub hi: u64
+    pub arity: u64
+    pub private: bool
+    pub constrained: bool
 }
 
 pub struct Import {
-    pub target: &str, pub alias: &str, pub token: usize, pub first: usize,
+    pub target: str
+    pub alias: str
+    pub token: u64
 }
 
 pub struct Header {
-    pub pkg: &str, pub insert: usize, pub first: usize,
+    pub pkg: str
+    pub insert: u64
+    pub first: u64
+    pub imports: Vec<Import>
 }
 
-pub fn qualified(prefix: &str, name: &str) -> &str {
-    if str_len(name) == 0 { return prefix; }
-    if str_len(prefix) == 0 { return name; }
-    json.cat(prefix,".",name)
+// No limit, and no argument count.
+pub const ANY: u64 = 1000000
+
+pub fn qualified(prefix: str, name: str) -> str {
+    if name.len() == 0 { return "$prefix" }
+    if prefix.len() == 0 { "$name" } else { "$prefix.$name" }
 }
 
-pub fn full(sym: &Symbol) -> &str {
-    qualified(qualified(sym.pkg,sym.owner),sym.name)
+pub fn full(sym: Symbol) -> str { qualified(qualified(sym.pkg, sym.owner), sym.name) }
+
+// Whether whole is qualified(prefix, name), without building it.
+pub fn joins(prefix: str, name: str, whole: str) -> bool {
+    if name.len() == 0 { return whole == prefix }
+    if prefix.len() == 0 { return whole == name }
+    whole.len() == prefix.len() + 1 + name.len() && whole.starts_with(prefix) && whole.byte(prefix.len()) == '.' && whole.ends_with(name)
 }
 
-pub fn local(sym: &Symbol) -> bool {
-    str_eq(sym.kind,"local") || str_eq(sym.kind,"parameter")
+// Whether target is the full name of sym.
+pub fn is_full(sym: Symbol, target: str) -> bool {
+    if target.len() == sym.name.len() { return target == sym.name && sym.pkg.len() == 0 && sym.owner.len() == 0 }
+    if target.len() < sym.name.len() || !target.ends_with(sym.name) { return false }
+    let dot = target.len() - sym.name.len() - 1
+    target.byte(dot) == '.' && dot > 0 && joins(sym.pkg, sym.owner, target[..dot])
 }
 
-pub fn type_kind(kind: &str) -> bool {
-    str_eq(kind,"class") || str_eq(kind,"interface") || str_eq(kind,"object") ||
-        str_eq(kind,"enum") || str_eq(kind,"record") || str_eq(kind,"typealias")
+pub fn local(sym: Symbol) -> bool { sym.kind == "local" || sym.kind == "parameter" }
+
+pub fn type_kind(kind: str) -> bool {
+    kind == "class" || kind == "interface" || kind == "object" || kind == "enum" || kind == "record" || kind == "typealias"
 }
 
-pub fn callable(kind: &str) -> bool {
-    str_eq(kind,"method") || str_eq(kind,"function")
+pub fn callable(kind: str) -> bool { kind == "method" || kind == "function" }
+
+fn eq(t: [bs.code_scan.Word], i: u64, value: str) -> bool { bs.code_scan.is(t, i, value) }
+
+// One stored declaration: twelve tab-separated fields and two flags.
+pub fn store(mut out: std.bytes.Bytes, sym: Symbol) {
+    out.push_str("${sym.name}\t${sym.kind}\t${sym.pkg}\t${sym.owner}\t${sym.typ}\t")
+    for n in [sym.start, sym.end, sym.line, sym.column, sym.lo, sym.hi, sym.arity] {
+        out.push_u64(n)
+        out.push_byte('\t')
+    }
+    out.push_byte(if sym.private { '1' } else { '0' })
+    out.push_byte(if sym.constrained { '1' } else { '0' })
 }
 
-fn eq(t: &Vec<code_scan.Word>, i: usize, value: &str) -> bool {
-    code_scan.is(t,i,value)
+// The declaration in a line written by store.
+pub fn restore(path: str, line: [u8]) -> Option<Symbol> {
+    // The start of each field, and of the flags.
+    let at: [u64; 13] = [0; 13]
+    for i in 1..13 {
+        let tab = bs.mem.until(line, at[i - 1], '\t')
+        if tab >= line.len() { return .None }
+        at[i] = tab + 1
+    }
+    let start = bs.mem.decimal(line, at[5], line.len())
+    let end = bs.mem.decimal(line, at[6], line.len())
+    if at[12] + 2 != line.len() || start >= end { return .None }
+    .Some(Symbol {
+        path: "$path", pkg: bs.mem.text(line[at[2]..at[3] - 1]), owner: bs.mem.text(line[at[3]..at[4] - 1]),
+        name: bs.mem.text(line[at[0]..at[1] - 1]), kind: bs.mem.text(line[at[1]..at[2] - 1]), typ: bs.mem.text(line[at[4]..at[5] - 1]),
+        line: bs.mem.decimal(line, at[7], line.len()), column: bs.mem.decimal(line, at[8], line.len()), start, end,
+        lo: bs.mem.decimal(line, at[9], line.len()), hi: bs.mem.decimal(line, at[10], line.len()), arity: bs.mem.decimal(line, at[11], line.len()),
+        private: line[at[12]] == '1', constrained: line[at[12] + 1] == '1',
+    })
 }
 
 // Index imported names without treating import paths as declarations.
-pub fn header(text: &str, t: &Vec<code_scan.Word>, imports: &mut Vec<Import>) -> Header {
-    let mut pkg = "";
-    let mut insert: usize = 0;
-    let mut first: usize = 1;
-    let mut i: usize = 1;
+pub fn header(t: [bs.code_scan.Word]) -> Header {
+    let h = Header { pkg: "", insert: 0, first: 1, imports: [] }
+    let i: u64 = 1
     while i < t.len() {
-        let package = eq(t,i,"package");
-        if !package && !eq(t,i,"import") {
-            if eq(t,i,"@") && eq(t,i+1,"file") {
-                let line = t[i].line;
-                while i < t.len() && t[i].line == line { i += 1; }
-                first = i;
-                continue;
-            }
-            break;
+        let package = eq(t, i, "package")
+        if !package && !eq(t, i, "import") {
+            if !eq(t, i, "@") || !eq(t, i + 1, "file") { break }
+            let line = t[i].line
+            while i < t.len() && t[i].line == line { i += 1 }
+            h.first = i
+            continue
         }
-        let head = i;
-        i += 1;
-        if eq(t,i,"static") { i += 1; }
-        if i >= t.len() || !t[i].id { break; }
-        let mut target = t[i].text;
-        while eq(t,i+1,".") && i+2 < t.len() && (t[i+2].id || eq(t,i+2,"*")) {
-            i += 2;
-            target = qualified(target,t[i].text);
+        i += 1
+        if eq(t, i, "static") { i += 1 }
+        if i >= t.len() || !t[i].id { break }
+        let target = t[i].text.to_owned()
+        while eq(t, i + 1, ".") && i + 2 < t.len() && (t[i + 2].id || eq(t, i + 2, "*")) {
+            i += 2
+            target.push(".${t[i].text}")
         }
-        let token = i;
-        let mut alias = "";
-        if eq(t,i+1,"as") && i+2 < t.len() && t[i+2].id {
-            i += 2;
-            alias = t[i].text;
+        let token = i
+        let alias = ""
+        if eq(t, i + 1, "as") && i + 2 < t.len() && t[i + 2].id {
+            i += 2
+            alias = t[i].text.to_owned()
         }
-        if package { pkg = target; }
-        else { imports.push(Import { target, alias, token, first:head }); }
-        if eq(t,i+1,";") { i += 1; }
-        insert = t[i].end;
-        i += 1;
-        first = i;
+        if package { h.pkg = target } else { h.imports.push(Import { target, alias, token }) }
+        if eq(t, i + 1, ";") { i += 1 }
+        h.insert = t[i].end
+        i += 1
+        h.first = i
     }
     // Preserve license comments and Kotlin file annotations before imports.
-    if insert == 0 && first < t.len() { insert = t[first].start; }
-    Header { pkg, insert, first }
+    if h.insert == 0 && h.first < t.len() { h.insert = t[h.first].start }
+    h
 }
 
-pub fn arity(t: &Vec<code_scan.Word>, paren: usize) -> usize {
-    if !eq(t,paren,"(") || t[paren].mate == 0 { return 1000000; }
-    let end = t[paren].mate;
-    let mut i = paren+1;
-    let mut count: usize = 0;
-    let mut argument = false;
-    while i < end {
-        if eq(t,i,",") { argument = false; }
-        else if !argument { count += 1; argument = true; }
-        if t[i].mate > i { i = t[i].mate; }
-        i += 1;
+pub fn arity(t: [bs.code_scan.Word], paren: u64) -> u64 {
+    if !eq(t, paren, "(") || t[paren].mate == 0 { return ANY }
+    let count: u64 = 0
+    let argument = false
+    let i = paren + 1
+    while i < t[paren].mate {
+        if eq(t, i, ",") { argument = false } else if !argument {
+            count += 1
+            argument = true
+        }
+        if t[i].mate > i { i = t[i].mate }
+        i += 1
     }
     count
 }
 
-fn limit(t: &Vec<code_scan.Word>, scope: usize) -> usize {
-    if scope == 0 || t[scope].mate == 0 { return 1000000; }
-    t[t[scope].mate].end
+fn limit(t: [bs.code_scan.Word], scope: u64) -> u64 {
+    if scope == 0 || t[scope].mate == 0 { ANY } else { t[t[scope].mate].end }
 }
 
-fn body(t: &Vec<code_scan.Word>, start: usize) -> usize {
-    let mut i = start;
-    while i < t.len() && i < start+256 {
-        if eq(t,i,"{") { return i; }
-        if eq(t,i,";") || eq(t,i,"=") || eq(t,i,"}") || eq(t,i,"class") ||
-           eq(t,i,"fun") || eq(t,i,"val") || eq(t,i,"var") { break; }
-        if t[i].mate > i { i = t[i].mate; }
-        i += 1;
+// The brace that opens the body of a declaration, or zero.
+fn body(t: [bs.code_scan.Word], start: u64) -> u64 {
+    let i = start
+    while i < t.len() && i < start + 256 {
+        let text = t[i].text
+        if text == "{" { return i }
+        if text == ";" || text == "=" || text == "}" || text == "class" || text == "fun" || text == "val" || text == "var" { break }
+        if t[i].mate > i { i = t[i].mate }
+        i += 1
     }
     0
 }
 
-fn modifier(t: &Vec<code_scan.Word>, i: usize, value: &str) -> bool {
-    let mut j = i;
-    while j > 1 && i-j < 12 {
-        j -= 1;
-        if eq(t,j,value) { return true; }
-        if !t[j].id && !eq(t,j,"@") { break; }
+fn modifier(t: [bs.code_scan.Word], i: u64, value: str) -> bool {
+    let j = i
+    while j > 1 && i - j < 12 {
+        j -= 1
+        if t[j].text == value { return true }
+        if !t[j].id && t[j].text != "@" { break }
     }
     false
 }
 
-fn java_type(s: &str) -> bool {
-    !str_eq(s,"return") && !str_eq(s,"throw") && !str_eq(s,"new") &&
-    !str_eq(s,"case") && !str_eq(s,"instanceof") && !str_eq(s,"extends") &&
-    !str_eq(s,"implements") && !str_eq(s,"throws") && !str_eq(s,"yield") &&
-    !str_eq(s,"import") && !str_eq(s,"package") && !type_kind(s)
+// A word that can be the type before a Java name.
+fn java_type(s: str) -> bool {
+    for word in ["return", "throw", "new", "case", "instanceof", "extends", "implements", "throws", "yield", "import", "package"] {
+        if s == word { return false }
+    }
+    !type_kind(s)
 }
 
 // Resolve class ownership from body braces, independently of indentation.
 // Parameter scopes end at the function body, never at the end of the file.
-pub fn declarations(path: &str, pkg: &str, first: usize, t: &Vec<code_scan.Word>,
-                    symbols: &mut Vec<Symbol>) {
-    let kt = path.ends_with(".kt");
-    let mut classes: Vec<usize> = Vec.new();
-    let mut ends: Vec<usize> = Vec.new();
-    while classes.len() < t.len() { classes.push(0); ends.push(0); }
-    let mut i = first;
-    while i < t.len() {
-        let k = i;
-        i += 1;
-        if !t[k].id { continue; }
-        let name = t[k].text;
-        let prev = t[k-1].text;
-        let scope = t[k].outer;
-        let class = classes[scope];
-        let mut owner = t[class].text;
-        let mut kind = "";
-        let mut typ = "";
-        let mut args: usize = 0;
-        let mut lo = t[scope].start;
-        let mut hi = limit(t,scope);
-        let mut constrained = false;
-        let mut paren: usize = 0;
+pub fn declarations(path: str, h: Header, t: [bs.code_scan.Word], mut symbols: Vec<Symbol>) {
+    let kt = path.ends_with(".kt")
+    // For each scope, the word that names its class, and the end of its parameters' visibility.
+    let classes = Vec.filled<u64>(t.len(), 0)
+    let ends = Vec.filled<u64>(t.len(), 0)
+    for k in h.first..t.len() {
+        if !t[k].id { continue }
+        let i = k + 1
+        let name = t[k].text
+        let prev = t[k - 1].text
+        let scope = t[k].outer
+        let class = classes[scope]
+        let owner = t[class].text
+        let typed = t[k - 1].id || prev == ">" || prev == "]"
+        let kind: view str = ""
+        let typ: view str = ""
+        let args: u64 = 0
+        let lo = t[scope].start
+        let hi = limit(t, scope)
+        let constrained = false
+        let paren: u64 = 0
         if type_kind(prev) && !type_kind(name) {
-            kind = prev;
-            let brace = body(t,i);
+            kind = prev
+            let brace = body(t, i)
             if brace != 0 {
-                classes[brace] = k;
-                lo = t[brace].start;
-                hi = limit(t,brace);
-            } else { lo = t[k].start; hi = t[k].end; }
-            if kt && eq(t,i,"(") { ends[i] = hi; classes[i] = k; }
-            constrained = scope != 0 || (!kt && (modifier(t,k,"public") ||
-                str_eq(files.basename(path),str_concat(name,".java"))));
-        } else if eq(t,i,"(") && ((kt && str_eq(prev,"fun")) ||
-                   (!kt && class != 0 && !str_eq(owner,name) && (t[k-1].id || str_eq(prev,">") || str_eq(prev,"]")) && java_type(prev))) {
-            kind = if scope == 0 { "function" } else { "method" };
-            paren = i;
-            if !kt { typ = prev; }
-            constrained = modifier(t,k,"override") || modifier(t,k,"Override") ||
-                modifier(t,k,"abstract") || modifier(t,k,"open");
-        } else if !kt && class != 0 && str_eq(owner,name) && eq(t,i,"(") {
+                classes[brace] = k
+                lo = t[brace].start
+                hi = limit(t, brace)
+            } else {
+                lo = t[k].start
+                hi = t[k].end
+            }
+            if kt && eq(t, i, "(") {
+                ends[i] = hi
+                classes[i] = k
+            }
+            constrained = scope != 0 || (!kt && (modifier(t, k, "public") || bs.files.basename(path) == "$name.java"))
+        } else if eq(t, i, "(") && ((kt && prev == "fun") || (!kt && class != 0 && owner != name && typed && java_type(prev))) {
+            kind = if scope == 0 { "function" } else { "method" }
+            paren = i
+            if !kt { typ = prev }
+            constrained = modifier(t, k, "override") || modifier(t, k, "Override") || modifier(t, k, "abstract") || modifier(t, k, "open")
+        } else if !kt && class != 0 && owner == name && eq(t, i, "(") {
             // A constructor is a reference to the class, not a second symbol.
-            paren = i;
-        } else if kt && (str_eq(prev,"val") || str_eq(prev,"var")) {
-            if eq(t,i,":") { typ = code_scan.word(t,i+1); }
-            else if eq(t,i,"=") && eq(t,i+2,"(") { typ = t[i+1].text; }
-            kind = if scope == 0 { "property" } else if class != 0 { "field" } else { "local" };
-            if class != 0 && eq(t,scope,"(") { hi = ends[scope]; constrained = true; }
-        } else if kt && ends[scope] != 0 && eq(t,i,":") {
-            kind = "parameter";
-            typ = code_scan.word(t,i+1);
-        } else if !kt && scope != 0 && (t[k-1].id || str_eq(prev,"]") || str_eq(prev,">")) &&
-                  java_type(prev) && (eq(t,i,"=") || eq(t,i,";") || eq(t,i,",") || eq(t,i,")")) {
-            kind = if ends[scope] != 0 { "parameter" } else if class != 0 { "field" } else { "local" };
-            typ = prev;
-        } else { continue; }
+            paren = i
+        } else if kt && (prev == "val" || prev == "var") {
+            if eq(t, i, ":") { typ = bs.code_scan.word(t, i + 1) } else if eq(t, i, "=") && eq(t, i + 2, "(") { typ = t[i + 1].text }
+            kind = if scope == 0 { "property" } else if class != 0 { "field" } else { "local" }
+            if class != 0 && eq(t, scope, "(") {
+                hi = ends[scope]
+                constrained = true
+            }
+        } else if kt && ends[scope] != 0 && eq(t, i, ":") {
+            kind = "parameter"
+            typ = bs.code_scan.word(t, i + 1)
+        } else if !kt && scope != 0 && typed && java_type(prev) && (eq(t, i, "=") || eq(t, i, ";") || eq(t, i, ",") || eq(t, i, ")")) {
+            kind = if ends[scope] != 0 { "parameter" } else if class != 0 { "field" } else { "local" }
+            typ = prev
+        } else { continue }
 
         if paren != 0 {
-            let close = t[paren].mate;
-            args = arity(t,paren);
+            let close = t[paren].mate
+            args = arity(t, paren)
             if close > 0 {
-                if kt && eq(t,close+1,":") { typ = code_scan.word(t,close+2); }
-                let brace = body(t,close+1);
-                let mut stop = t[close].end;
-                if brace != 0 { stop = limit(t,brace); }
-                else if kt {
-                    let mut j = close+1;
-                    while j < t.len() && t[j].line == t[close].line { stop = t[j].end; j += 1; }
+                if kt && eq(t, close + 1, ":") { typ = bs.code_scan.word(t, close + 2) }
+                let brace = body(t, close + 1)
+                let stop = t[close].end
+                if brace != 0 { stop = limit(t, brace) } else if kt {
+                    let j = close + 1
+                    while j < t.len() && t[j].line == t[close].line {
+                        stop = t[j].end
+                        j += 1
+                    }
                 }
-                ends[paren] = stop;
+                ends[paren] = stop
             }
-            if str_len(kind) == 0 { continue; }
+            if kind.len() == 0 { continue }
         }
-        if str_eq(kind,"parameter") { hi = ends[scope]; owner = ""; }
-        if str_eq(kind,"local") || str_eq(kind,"parameter") { lo = t[k].start; }
-        if str_eq(kind,"local") { owner = ""; }
-        if typ.contains("\t") || typ.contains("\n") || typ.starts_with("\"") || typ.starts_with("'") { typ = ""; }
-        let private = modifier(t,k,"private");
-        symbols.push(Symbol { path,pkg,owner,name,kind,typ,line:t[k].line,column:t[k].column,
-            start:t[k].start,end:t[k].end,lo,hi,arity:args,private,constrained });
+        if kind == "parameter" { hi = ends[scope] }
+        let inner = kind == "local" || kind == "parameter"
+        if inner { lo = t[k].start }
+        if typ.contains("\t") || typ.contains("\n") || typ.starts_with("\"") || typ.starts_with("'") { typ = "" }
+        symbols.push(Symbol {
+            path: "$path", pkg: h.pkg.clone(), owner: if inner { "" } else { owner.to_owned() }, name: name.to_owned(),
+            kind: kind.to_owned(), typ: typ.to_owned(), line: t[k].line, column: t[k].column, start: t[k].start, end: t[k].end,
+            lo, hi, arity: args, private: modifier(t, k, "private"), constrained,
+        })
     }
 }

@@ -1,147 +1,127 @@
 // Per-library dexing, cached by content. D8 runs once for a library and a
-// given D8, platform and minimum API, in at most four JVMs at a time:
-//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>]/<library>.zip
+// given D8, platform and minimum API, in at most two JVMs at a time:
+//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>][-dl<rules>]/<library>.zip
 // From API 24 a library dexes on its own. Below that, desugaring default
 // interface methods depends on the other libraries, so the whole classpath
-// is part of the key.
-pub struct Dex { pub jars: Vec<&str>, pub names: Vec<&str>, pub outs: Vec<&str> }
+// is part of the key. Core library desugaring always needs the classpath
+// and the exact D8 rules, regardless of minimum API.
+namespace bs.deps_dex
+
+pub struct Dex { pub jars: Vec<str>, pub names: Vec<str>, pub outs: Vec<str> }
 
 pub fn dex() -> Dex {
-    let jars: Vec<&str> = Vec.new();
-    let names: Vec<&str> = Vec.new();
-    let outs: Vec<&str> = Vec.new();
+    let jars: Vec<str> = []
+    let names: Vec<str> = []
+    let outs: Vec<str> = []
     Dex { jars: jars, names: names, outs: outs }
 }
 
 // name identifies the content: a SHA-256, or one derived from an AAR's.
-pub fn add(d: &mut Dex, jar: &str, name: &str) {
-    d.jars.push(jar);
-    d.names.push(name);
+pub fn add(mut d: Dex, jar: str, name: str) {
+    d.jars.push(jar.clone())
+    d.names.push(name.clone())
 }
 
-fn tool() -> &str {
-    let r8 = sys.env("BS_R8");
-    if str_len(r8) > 0 { return r8; }
-    let d8 = sys.which("d8");
-    if str_len(d8) == 0 { return ""; }
-    sys.join(sys.parent(sys.real(d8)), "lib/d8.jar")
+fn tool() -> str needs { bs.sys.Host } {
+    let r8 = bs.sys.env("BS_R8")
+    if !r8.is_empty() { return r8 }
+    let d8 = bs.sys.which("d8")
+    if d8.is_empty() { return "" }
+    bs.sys.join(bs.sys.parent(bs.sys.real(d8)), "lib/d8.jar")
 }
 
-fn platform() -> &str {
-    let jar = sys.env("BS_ANDROID_JAR");
-    if str_len(jar) > 0 { return jar; }
+fn platform() -> str needs { bs.sys.Host } {
+    let jar = bs.sys.env("BS_ANDROID_JAR")
+    if !jar.is_empty() { return jar }
     "/usr/lib/android-sdk/platforms/android-23/android.jar"
 }
 
-pub fn run(w: &mut deps_data.World, d: &mut Dex, min_sdk: usize) -> bool {
-    if d.jars.len() == 0 { return true; }
-    let d8 = tool();
-    let android = platform();
-    let java = sys.which("java");
-    if !d8.starts_with("/") || d8.contains(":") || !sys.is_file(d8) || !sys.is_file(android) || str_len(java) == 0 ||
-       str_len(sys.env("JAVA_TOOL_OPTIONS")) > 0 || str_len(sys.env("JDK_JAVA_OPTIONS")) > 0 ||
-       str_len(sys.env("_JAVA_OPTIONS")) > 0 {
-        deps_data.fail(w, "pre-dexing needs Java, D8 and an Android platform JAR without JVM option overrides", "");
-        return false;
+pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64, rules: str) -> bool needs { bs.sys.Host } {
+    if d.jars.len() == 0 { return true }
+    let d8 = tool()
+    let android = platform()
+    let java = bs.sys.which("java")
+    if !d8.starts_with("/") || d8.contains(":") || !bs.sys.is_file(d8) || !bs.sys.is_file(android) || java.is_empty() ||
+       !bs.sys.env("JAVA_TOOL_OPTIONS").is_empty() || !bs.sys.env("JDK_JAVA_OPTIONS").is_empty() ||
+       !bs.sys.env("_JAVA_OPTIONS").is_empty() {
+        bs.deps_data.fail(mut w, "pre-dexing needs Java, D8 and an Android platform JAR without JVM option overrides")
+        return false
     }
-    let root = sys.join(sys.parent(w.dir), "predex-v1");
-    if sys.is_link(root) || !sys.mkdirs(root) { deps_data.fail(w, "unsafe or unavailable dex cache", ""); return false; }
-    let work = deps_proc.temp(root);
-    if str_len(work) == 0 { deps_data.fail(w, "unsafe or unavailable dex cache", ""); return false; }
+    let desugared = !rules.is_empty()
+    if desugared && (!rules.starts_with("/") || !bs.sys.is_file(rules) || bs.sys.is_link(rules)) {
+        bs.deps_data.fail(mut w, "the rules of the desugared library are unavailable")
+        return false
+    }
+    let root = bs.sys.join(bs.sys.parent(w.dir), "predex-v1")
+    if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
+    let work = bs.deps_proc.temp(root)
+    if work.is_empty() { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
     // The key covers the tools and, below API 24, every library name.
-    let mut inputs: Vec<&str> = Vec.new();
-    inputs.push(d8);
-    inputs.push(android);
-    let shared = min_sdk < 24;
+    let inputs: Vec<str> = [d8.clone(), android.clone()]
+    let shared = min_sdk < 24 || desugared
     if shared {
-        let mut list = mem.new(65536);
-        let mut i: usize = 0;
-        while i < d.names.len() {
-            mem.put(&mut list, d.names[i]);
-            mem.push(&mut list, 10);
-            i += 1;
+        let list = bs.mem.new(65536)
+        for i in 0..d.names.len() {
+            bs.mem.put(mut list, d.names[i])
+            bs.mem.push(mut list, 10)
         }
-        let listing = sys.join(work, "classpath");
-        if !sys.write(listing, mem.text(&mut list)) { deps_data.fail(w, "cannot write dex cache", ""); return false; }
-        inputs.push(listing);
-        mem.release(&mut list);
+        let listing = bs.sys.join(work, "classpath")
+        if !bs.sys.write(listing, bs.mem.text(list)) { bs.deps_data.fail(mut w, "cannot write dex cache"); return false }
+        inputs.push(listing)
     }
-    let mut sums: Vec<usize> = Vec.new();
-    deps_fetch.digests(w, work, work, &inputs, false, &mut sums);
-    if sums[0] == 0 || sums[1] == 0 || (shared && sums[2] == 0) {
-        deps_data.fail(w, "cannot fingerprint D8 or the Android platform", "");
-        deps_proc.remove_tree(work);
-        return false;
+    if desugared { inputs.push(rules.clone()) }
+    let sums = bs.deps_fetch.digests(w.deadline, work, inputs, false)
+    if sums.len() != inputs.len() || sums[0].len() < 32 || sums[1].len() < 32 || (shared && sums[2].len() < 32) ||
+       (desugared && sums[3].len() < 32) {
+        bs.deps_data.fail(mut w, "cannot fingerprint D8 or the Android platform")
+        bs.deps_proc.remove_tree(work)
+        return false
     }
-    let mut config = mem.new(256);
-    mem.copy(&mut config, deps_pool.ptr(sums[0]), 32);
-    mem.push(&mut config, 45);
-    mem.copy(&mut config, deps_pool.ptr(sums[1]), 32);
-    mem.put(&mut config, "-min");
-    mem.number(&mut config, min_sdk);
-    if shared {
-        mem.put(&mut config, "-cp");
-        mem.copy(&mut config, deps_pool.ptr(sums[2]), 32);
-    }
-    let store = sys.join(root, mem.keep(config.p, config.len));
-    if sys.is_link(store) || !sys.mkdirs(store) { deps_data.fail(w, "unsafe or unavailable dex cache", ""); return false; }
+    let config = "${sums[0][..32]}${sums[1][..32]}-min$min_sdk"
+    if shared { config.push("-cp${sums[2][..32]}") }
+    if desugared { config.push("-dl${sums[3][..32]}") }
+    let store = bs.sys.join(root, config)
+    if bs.sys.is_link(store) || !bs.sys.mkdirs(store) { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
     // Two capped JVMs at a time: a weak laptop has neither the cores nor
     // the memory for more, and each library is only ever dexed once.
-    let mut jobs = deps_proc.jobs(2, w.deadline);
-    let mut staged: Vec<&str> = Vec.new();
-    let mut owners: Vec<usize> = Vec.new();
-    let mut i: usize = 0;
-    while i < d.jars.len() {
-        let out = sys.join(store, str_concat(d.names[i], ".zip"));
-        d.outs.push(out);
-        if sys.is_link(out) { deps_data.fail(w, "unsafe dex cache entry ", out); break; }
-        if !sys.is_file(out) {
-            let stage = sys.join(work, str_concat(int_to_string(i as i32), ".zip"));
-            let mut args: Vec<&str> = Vec.new();
-            args.push(java);
-            args.push("-XX:TieredStopAtLevel=1");
-            args.push("-Xmx512m");
-            args.push("-XX:+UseSerialGC");
-            args.push("-Xss1m");
-            args.push("-XX:CICompilerCount=1");
-            args.push("-cp");
-            args.push(d8);
-            args.push("com.android.tools.r8.D8");
-            args.push("--lib");
-            args.push(android);
-            args.push("--min-api");
-            args.push(int_to_string(min_sdk as i32));
+    let jobs = bs.deps_proc.jobs(2, w.deadline)
+    let staged: Vec<str> = []
+    let owners: Vec<u64> = []
+    for i in 0..d.jars.len() {
+        let out = bs.sys.join(store, "${d.names[i]}.zip")
+        d.outs.push(out.clone())
+        if bs.sys.is_link(out) { bs.deps_data.fail(mut w, "unsafe dex cache entry ${out}"); break }
+        if !bs.sys.is_file(out) {
+            let stage = bs.sys.join(work, "${i}.zip")
+            let args: Vec<str> = [
+                java.clone(), "-XX:TieredStopAtLevel=1", "-Xmx512m", "-XX:+UseSerialGC", "-Xss1m", "-XX:CICompilerCount=1", "-cp", d8.clone(),
+                "com.android.tools.r8.D8", "--lib", android.clone(), "--min-api", "$min_sdk"
+            ]
+            if desugared { args.push("--desugared-lib"); args.push(rules.clone()) }
             if shared {
-                let mut k: usize = 0;
-                while k < d.jars.len() {
+                for k in 0..d.jars.len() {
                     if k != i {
-                        args.push("--classpath");
-                        args.push(d.jars[k]);
+                        args.push("--classpath"); args.push(d.jars[k].clone())
                     }
-                    k += 1;
                 }
             }
-            args.push("--intermediate");
-            args.push("--output");
-            args.push(stage);
-            args.push(d.jars[i]);
-            deps_proc.start(&mut jobs, &args, work, str_concat(stage, ".log"));
-            staged.push(stage);
-            owners.push(i);
+            args.push("--intermediate"); args.push("--output"); args.push(stage.clone()); args.push(d.jars[i].clone())
+            bs.deps_proc.start(mut jobs, args, work, "${stage}.log")
+            staged.push(stage)
+            owners.push(i)
         }
-        i += 1;
     }
-    deps_proc.finish(&mut jobs);
-    let mut k: usize = 0;
-    while k < staged.len() && !deps_data.failed(w) {
-        if deps_proc.code(&jobs, k) != 0 || !sys.is_file(staged[k]) {
-            let detail = sys.tail(str_concat(staged[k], ".log"), 2000);
-            deps_data.fail(w, json.cat("D8 failed for ", d.jars[owners[k]], "\n"), detail);
-        } else if !sys.rename(staged[k], d.outs[owners[k]]) && !sys.is_file(d.outs[owners[k]]) {
-            deps_data.fail(w, "cannot write dex cache ", d.outs[owners[k]]);
+    bs.deps_proc.finish(mut jobs)
+    let k: u64 = 0
+    while k < staged.len() && !bs.deps_data.failed(w) {
+        if bs.deps_proc.code(jobs, k) != 0 || !bs.sys.is_file(staged[k]) {
+            let detail = bs.sys.tail("${staged[k]}.log", 2000)
+            bs.deps_data.fail(mut w, "D8 failed for ${d.jars[owners[k]]}\n${detail}")
+        } else if !bs.sys.rename(staged[k], d.outs[owners[k]]) && !bs.sys.is_file(d.outs[owners[k]]) {
+            bs.deps_data.fail(mut w, "cannot write dex cache ${d.outs[owners[k]]}")
         }
-        k += 1;
+        k += 1
     }
-    deps_proc.remove_tree(work);
-    !deps_data.failed(w)
+    bs.deps_proc.remove_tree(work)
+    !bs.deps_data.failed(w)
 }

@@ -1,0 +1,19 @@
+namespace bs.forge_compose
+
+test "Compose packs sorted UTF-8 strings, arrays and plurals by byte offset" {
+    let xml = "<resources><string name='b'>Hi &amp; &#x1f600;!</string><string name='a'>a\\nb</string><plurals name='count'><item quantity='one'>1</item></plurals><string-array name='names'><item>é</item><item>z</item></string-array></resources>"
+    let result = pack(xml)
+    assert result == "version:0\nplurals|count|ONE:MQ==\nstring-array|names|w6k=,eg==\nstring|a|YQpi\nstring|b|SGkgJiDwn5iAIQ==\n"
+    assert content("<![CDATA[<&]]>&quot;&#39;") == "<&\"'"
+    assert qualifiers("values-en-rGB-dark") == "LanguageQualifier(\"en\"), RegionQualifier(\"GB\"), ThemeQualifier.DARK"
+    assert qualifiers("values-b+zh+Hans+CN") == "LanguageQualifier(\"zh\"), ScriptQualifier(\"Hans\"), RegionQualifier(\"CN\")"
+    assert identifier("2-example.txt") == "_2_example_txt"
+}
+
+test "Compose refuses duplicate and malformed values" {
+    assert pack("<resources><string name='x'/><string name='x'/></resources>").starts_with("\u{1}")
+    assert pack("<resources><string name='x'>unfinished").starts_with("\u{1}")
+    assert pack("<resources><string name='x'>&unknown;</string></resources>").starts_with("\u{1}")
+    assert pack("<resources><string-array name='x'><item>open</string-array></resources>").starts_with("\u{1}")
+    assert qualifiers("values-unsupported").starts_with("\u{1}")
+}

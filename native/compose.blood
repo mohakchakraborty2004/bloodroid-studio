@@ -1,20 +1,22 @@
 // Static Compose preview. Parse only literals, modifiers and layout calls.
 // No class loading, code generation, project files or project execution.
+namespace bs.compose
+
 struct Token {
-    word: &str,
-    next: usize, // one past the closing delimiter, or the following token
+    word: str
+    next: u64, // one past the closing delimiter, or the following token
 }
 
 struct Entry {
-    name: &str,
-    params: usize,
-    start: usize,
-    end: usize,
-    priority: usize,
+    name: str
+    params: u64
+    start: u64
+    end: u64
+    priority: u64
 }
 
-fn byte_at(s: &[u8], i: usize) -> i32 {
-    if i < s.len() { return s[i] as i32; }
+fn byte_at(s: [u8], i: u64) -> i32 {
+    if i < s.len() { return s[i].to_i32() }
     -1
 }
 
@@ -22,333 +24,331 @@ fn ident(c: i32) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128
 }
 
-fn quotes(s: &[u8], i: usize) -> bool {
+fn quotes(s: [u8], i: u64) -> bool {
     byte_at(s, i) == 34 && byte_at(s, i+1) == 34 && byte_at(s, i+2) == 34
 }
 
-fn tokenize(text: &str, out: &mut Vec<Token>) -> &str {
-    let s = text.as_bytes();
-    let mut stack: Vec<usize> = Vec.new();
-    let mut depth: usize = 0;
-    let mut i: usize = 0;
+fn tokenize(text: str, mut out: Vec<Token>) -> str {
+    let s: [u8] = text
+    let stack: Vec<u64> = []
+    let depth: u64 = 0
+    let i: u64 = 0
     while i < s.len() {
-        let c = s[i] as i32;
-        let start = i;
-        i += 1;
-        if c <= 32 { continue; }
+        let c = s[i].to_i32()
+        let start = i
+        i += 1
+        if c <= 32 { continue }
         if c == 47 && byte_at(s,i) == 47 {
-            while i < s.len() && s[i] != 10 { i += 1; }
-            continue;
+            while i < s.len() && s[i] != 10 { i += 1 }
+            continue
         }
         if c == 47 && byte_at(s,i) == 42 {
-            i += 1;
-            let mut n: usize = 1;
+            i += 1
+            let n: u64 = 1
             while i < s.len() && n > 0 {
-                if s[i] == 47 && byte_at(s,i+1) == 42 { n += 1; i += 2; }
-                else if s[i] == 42 && byte_at(s,i+1) == 47 { n -= 1; i += 2; }
-                else { i += 1; }
+                if s[i] == 47 && byte_at(s,i+1) == 42 { n += 1; i += 2 }
+                else if s[i] == 42 && byte_at(s,i+1) == 47 { n -= 1; i += 2 }
+                else { i += 1 }
             }
-            if n > 0 { return "Finish the Kotlin comment to preview."; }
-            continue;
+            if n > 0 { return "Finish the Kotlin comment to preview." }
+            continue
         }
         if c == 34 || c == 39 || c == 96 {
-            let triple = quotes(s,start);
-            if triple { i += 2; }
-            let mut closed = false;
+            let triple = quotes(s,start)
+            if triple { i += 2 }
+            let closed = false
             while i < s.len() {
-                if triple && quotes(s,i) { i += 3; closed = true; break; }
-                if !triple && s[i] as i32 == c { i += 1; closed = true; break; }
-                if !triple && s[i] == 10 { break; }
-                if !triple && s[i] == 92 { i += 1; }
-                i += 1;
+                if triple && quotes(s,i) { i += 3; closed = true; break }
+                if !triple && s[i].to_i32() == c { i += 1; closed = true; break }
+                if !triple && s[i] == 10 { break }
+                if !triple && s[i] == 92 { i += 1 }
+                i += 1
             }
-            if !closed { return "Finish the Kotlin string to preview."; }
+            if !closed { return "Finish the Kotlin string to preview." }
         } else if ident(c) {
-            while ident(byte_at(s,i)) { i += 1; }
+            while ident(byte_at(s,i)) { i += 1 }
         } else if c == 40 || c == 91 || c == 123 {
-            if depth >= 96 { return "Compose source is too deeply nested."; }
-            if depth == stack.len() { stack.push(out.len()); }
-            else { stack[depth] = out.len(); }
-            depth += 1;
+            if depth >= 96 { return "Compose source is too deeply nested." }
+            if depth == stack.len() { stack.push(out.len()) }
+            else { stack[depth] = out.len() }
+            depth += 1
         } else if c == 41 || c == 93 || c == 125 {
-            if depth == 0 { return "Unexpected closing delimiter in Compose source."; }
-            depth -= 1;
-            let open = stack[depth];
-            let expected = if c == 41 { "(" } else if c == 93 { "[" } else { "{" };
-            if !str_eq(out[open].word,expected) { return "Mismatched delimiters in Compose source."; }
-            let next = out.len() + 1;
-            out[open] = Token { word: expected, next };
+            if depth == 0 { return "Unexpected closing delimiter in Compose source." }
+            depth -= 1
+            let open = stack[depth]
+            let expected = if c == 41 { "(" } else if c == 93 { "[" } else { "{" }
+            if out[open].word != expected { return "Mismatched delimiters in Compose source." }
+            let next = out.len() + 1
+            out[open] = Token { word: expected, next }
         }
-        if out.len() >= 16384 || i - start > 8192 { return "Compose source exceeds the preview limit."; }
-        let next = out.len() + 1;
-        out.push(Token { word: json.slice(text,start,i), next });
+        if out.len() >= 16384 || i - start > 8192 { return "Compose source exceeds the preview limit." }
+        let next = out.len() + 1
+        out.push(Token { word: bs.text.sub(text,start,i), next })
     }
-    if depth != 0 { return "Finish the Kotlin block or call to preview."; }
+    if depth != 0 { return "Finish the Kotlin block or call to preview." }
     ""
 }
 
-fn word(t: &Vec<Token>, i: usize) -> &str {
-    if i >= t.len() { return ""; }
-    t[i].word
+fn word(t: [Token], i: u64) -> str {
+    if i >= t.len() { return "" }
+    t[i].word.clone()
 }
 
-fn matches_token(t: &Vec<Token>, i: usize, s: &str) -> bool {
-    str_eq(word(t,i),s)
+fn matches_token(t: [Token], i: u64, s: str) -> bool {
+    word(t,i) == s
 }
 
-fn after_call(t: &Vec<Token>, i: usize) -> usize {
-    if matches_token(t,i,"(") { return t[i].next; }
+fn after_call(t: [Token], i: u64) -> u64 {
+    if matches_token(t,i,"(") { return t[i].next }
     i
 }
 
-fn entries(t: &Vec<Token>) -> Vec<Entry> {
-    let mut list: Vec<Entry> = Vec.new();
-    let mut i: usize = 0;
-    let mut priority: usize = 0;
+fn entries(t: [Token]) -> Vec<Entry> {
+    let list: Vec<Entry> = []
+    let i: u64 = 0
+    let priority: u64 = 0
     while i < t.len() && list.len() < 33 {
         if matches_token(t,i,"@") {
-            i += 1;
-            while matches_token(t,i+1,".") { i += 2; }
-            if matches_token(t,i,"Preview") { priority = 3; }
-            if matches_token(t,i,"Composable") && priority == 0 { priority = 1; }
-            i = after_call(t,i+1);
-            continue;
+            i += 1
+            while matches_token(t,i+1,".") { i += 2 }
+            if matches_token(t,i,"Preview") { priority = 3 }
+            if matches_token(t,i,"Composable") && priority == 0 { priority = 1 }
+            i = after_call(t,i+1)
+            continue
         }
-        let activity = matches_token(t,i,"setContent");
+        let activity = matches_token(t,i,"setContent")
         if activity || (priority > 0 && matches_token(t,i,"fun")) {
-            let name = if activity { "setContent" } else { word(t,i+1) };
-            let params = if activity { i+1 } else { i+2 };
-            let body = after_call(t,params);
-            let rank = if activity { 2 } else { priority };
+            let name = if activity { "setContent" } else { word(t,i+1) }
+            let params = if activity { i+1 } else { i+2 }
+            let body = after_call(t,params)
+            let rank = if activity { 2 } else { priority }
             if matches_token(t,body,"{") {
-                list.push(Entry { name, params, start: body+1, end: t[body].next-1, priority: rank });
-                i = t[body].next;
+                list.push(Entry { name, params, start: body+1, end: t[body].next-1, priority: rank })
+                i = t[body].next
             } else if matches_token(t,body,"=") && matches_token(t,body+2,"(") {
-                let mut end = t[body+2].next;
-                if matches_token(t,end,"{") { end = t[end].next; }
-                list.push(Entry { name, params, start: body+1, end, priority: rank });
-                i = end;
-            } else { i += 1; }
-            priority = 0;
-            continue;
+                let end = t[body+2].next
+                if matches_token(t,end,"{") { end = t[end].next }
+                list.push(Entry { name, params, start: body+1, end, priority: rank })
+                i = end
+            } else { i += 1 }
+            priority = 0
+            continue
         }
-        if matches_token(t,i,"class") || matches_token(t,i,"val") || matches_token(t,i,"var") { priority = 0; }
-        i += 1;
+        if matches_token(t,i,"class") || matches_token(t,i,"val") || matches_token(t,i,"var") { priority = 0 }
+        i += 1
     }
     list
 }
 
-fn comma(t: &Vec<Token>, start: usize, end: usize) -> usize {
-    let mut i = start;
-    while i < end && !matches_token(t,i,",") { i = t[i].next; }
+fn comma(t: [Token], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && !matches_token(t,i,",") { i = t[i].next }
     i
 }
 
 // Values remain data. Unknown expressions are JSON null, never source to run.
-fn literal(t: &Vec<Token>, i: usize, end: usize, vars: &str) -> &str {
-    if i >= end { return "null"; }
-    let first = t[i].word;
+fn literal(t: [Token], i: u64, end: u64, vars: str) -> str {
+    if i >= end { return "null" }
+    let first = t[i].word
     if i+1 == end {
         if first.starts_with("\"\"\"") {
-            if first.contains("$") { return "null"; }
-            return json.quote(json.slice(first,3,str_len(first) as usize - 3));
+            if first.contains("$$") { return "null" }
+            return bs.json.quote(bs.text.sub(first,3,first.len() - 3))
         }
         if first.starts_with("\"") {
-            if first.contains("$") || !json.valid(first) { return "null"; }
-            return first;
+            if first.contains("$$") || !bs.json.valid(first) { return "null" }
+            return first.clone()
         }
-        let bound = json.field(vars,first);
-        if str_len(bound) > 0 { return bound; }
-        let c = byte_at(first.as_bytes(),0);
-        if (c >= 48 && c <= 57) || str_eq(first,"true") || str_eq(first,"false") { return json.quote(first); }
-        return "null";
+        let bound = bs.json.field(vars,first)
+        if !bound.is_empty() { return bound.to_owned() }
+        let c = byte_at(first,0)
+        if (c >= 48 && c <= 57) || first == "true" || first == "false" { return bs.json.quote(first) }
+        return "null"
     }
     if matches_token(t,i+1,"(") && t[i+1].next == end {
-        let mut j = i+2;
-        if matches_token(t,j+1,"=") { j += 2; }
-        if (str_eq(first,"stringResource") || str_eq(first,"colorResource") || str_eq(first,"dimensionResource") ||
-            str_eq(first,"painterResource")) && j+6 == end && matches_token(t,j,"R") && matches_token(t,j+1,".") && matches_token(t,j+3,".") {
-            return json.quote(str_concat("@",json.cat(t[j+2].word,"/",t[j+4].word)));
+        let j = i+2
+        if matches_token(t,j+1,"=") { j += 2 }
+        if (first == "stringResource" || first == "colorResource" || first == "dimensionResource" ||
+            first == "painterResource") && j+6 == end && matches_token(t,j,"R") && matches_token(t,j+1,".") && matches_token(t,j+3,".") {
+            return bs.json.quote("@${t[j+2].word}/${t[j+4].word}")
         }
-        if str_eq(first,"Color") && j+2 == end && t[j].word.starts_with("0x") {
-            return json.quote(str_concat("#",json.slice(t[j].word,2,str_len(t[j].word) as usize)));
+        if first == "Color" && j+2 == end && t[j].word.starts_with("0x") {
+            return bs.json.quote("#${bs.json.slice(t[j].word,2,t[j].word.len())}")
         }
-        if (str_eq(first,"RoundedCornerShape") || str_eq(first,"PaddingValues")) &&
-            j+4 == end && matches_token(t,j+1,".") && matches_token(t,j+2,"dp") { return json.quote(str_concat(t[j].word,"dp")); }
+        if (first == "RoundedCornerShape" || first == "PaddingValues") &&
+            j+4 == end && matches_token(t,j+1,".") && matches_token(t,j+2,"dp") { return bs.json.quote("${t[j].word}dp") }
     }
     if i+3 == end && matches_token(t,i+1,".") {
-        if matches_token(t,i+2,"dp") || matches_token(t,i+2,"sp") { return json.quote(str_concat(first,t[i+2].word)); }
-        if str_eq(first,"Color") || str_eq(first,"FontWeight") || str_eq(first,"Alignment") ||
-            str_eq(first,"Arrangement") || str_eq(first,"TextAlign") || str_eq(first,"FontStyle") {
-            return json.quote(json.cat(first,".",t[i+2].word));
+        if matches_token(t,i+2,"dp") || matches_token(t,i+2,"sp") { return bs.json.quote("$first${t[i+2].word}") }
+        if first == "Color" || first == "FontWeight" || first == "Alignment" ||
+            first == "Arrangement" || first == "TextAlign" || first == "FontStyle" {
+            return bs.json.quote("${first}.${t[i+2].word}")
         }
-        let c = byte_at(first.as_bytes(),0);
-        if c >= 48 && c <= 57 { return json.quote(json.cat(first,".",t[i+2].word)); }
+        let c = byte_at(first,0)
+        if c >= 48 && c <= 57 { return bs.json.quote("${first}.${t[i+2].word}") }
     }
     if i+5 == end && matches_token(t,i,"MaterialTheme") && matches_token(t,i+1,".") && matches_token(t,i+3,".") {
-        return json.quote(json.cat(t[i+2].word,".",t[i+4].word));
+        return bs.json.quote("${t[i+2].word}.${t[i+4].word}")
     }
     if i+8 == end && matches_token(t,i,"Arrangement") && matches_token(t,i+2,"spacedBy") && matches_token(t,i+3,"(") &&
-        matches_token(t,i+5,".") && matches_token(t,i+6,"dp") { return json.quote(str_concat(t[i+4].word,"dp")); }
+        matches_token(t,i+5,".") && matches_token(t,i+6,"dp") { return bs.json.quote("${t[i+4].word}dp") }
     "null"
 }
 
-fn arguments(t: &Vec<Token>, open: usize, vars: &str, mods: &mut String) -> &str {
-    if !matches_token(t,open,"(") { return "{}"; }
-    let mut out = String.new();
-    out.push('{');
-    let mut i = open+1;
-    let mut n: i32 = 0;
-    let end = t[open].next-1;
+fn arguments(t: [Token], open: u64, vars: str, mut mods: str) -> str {
+    if !matches_token(t,open,"(") { return "{}" }
+    let out = ""
+    out.push("{")
+    let i = open+1
+    let n: i32 = 0
+    let end = t[open].next-1
     while i < end && n < 32 {
-        let stop = comma(t,i,end);
-        let mut key = int_to_string(n);
-        if i+1 < stop && matches_token(t,i+1,"=") { key = word(t,i); i += 2; }
+        let stop = comma(t,i,end)
+        let key = "${n}"
+        if i+1 < stop && matches_token(t,i+1,"=") { key = word(t,i); i += 2 }
         if matches_token(t,i,"Modifier") && mods.len() == 0 {
-            let mut j = i+1;
+            let j = i+1
             while j+2 < stop && matches_token(t,j,".") && matches_token(t,j+2,"(") {
-                if mods.len() > 0 { mods.push(','); }
-                mods.push_str("{\"name\":");
-                mods.push_str(json.quote(t[j+1].word));
-                mods.push_str(",\"args\":");
-                let mut unused = String.new();
-                mods.push_str(arguments(t,j+2,vars,&mut unused));
-                mods.push('}');
-                j = t[j+2].next;
+                if mods.len() > 0 { mods.push(",") }
+                mods.push("{\"name\":")
+                mods.push(bs.json.quote(t[j+1].word))
+                mods.push(",\"args\":")
+                let unused = ""
+                mods.push(arguments(t,j+2,vars,mut unused))
+                mods.push("}")
+                j = t[j+2].next
             }
-        } else if !str_eq(key,"onClick") && !str_eq(key,"onValueChange") && !str_eq(key,"onCheckedChange") {
-            if out.len() > 1 { out.push(','); }
-            out.push_str(json.quote(key));
-            out.push(':');
-            out.push_str(literal(t,i,stop,vars));
+        } else if key != "onClick" && key != "onValueChange" && key != "onCheckedChange" {
+            if out.len() > 1 { out.push(",") }
+            out.push(bs.json.quote(key))
+            out.push(":")
+            out.push(literal(t,i,stop,vars))
         }
-        n += 1;
-        i = stop+1;
+        n += 1
+        i = stop+1
     }
-    out.push('}');
-    out.as_str()
+    out.push("}")
+    out
 }
 
-fn bind(t: &Vec<Token>, params: usize, args: &str) -> &str {
-    if !matches_token(t,params,"(") { return "{}"; }
-    let mut out = String.new();
-    out.push('{');
-    let end = t[params].next-1;
-    let mut i = params+1;
-    let mut n: i32 = 0;
+fn bind(t: [Token], params: u64, args: str) -> str {
+    if !matches_token(t,params,"(") { return "{}" }
+    let out = ""
+    out.push("{")
+    let end = t[params].next-1
+    let i = params+1
+    let n: i32 = 0
     while i < end && n < 16 {
-        let stop = comma(t,i,end);
-        let key = t[i].word;
-        let mut value = json.field(args,key);
-        if str_len(value) == 0 { value = json.field(args,int_to_string(n)); }
-        if str_len(value) == 0 {
-            let mut j = i;
-            while j < stop && !matches_token(t,j,"=") { j = t[j].next; }
-            value = literal(t,j+1,stop,"{}");
+        let stop = comma(t,i,end)
+        let key = t[i].word
+        let value = bs.json.field(args,key)
+        if value.is_empty() { value = bs.json.field(args,"${n}") }
+        if value.is_empty() {
+            let j = i
+            while j < stop && !matches_token(t,j,"=") { j = t[j].next }
+            value = literal(t,j+1,stop,"{}")
         }
-        if n > 0 { out.push(','); }
-        out.push_str(json.quote(key));
-        out.push(':');
-        out.push_str(value);
-        i = stop+1;
-        n += 1;
+        if n > 0 { out.push(",") }
+        out.push(bs.json.quote(key))
+        out.push(":")
+        out.push(value)
+        i = stop+1
+        n += 1
     }
-    out.push('}');
-    out.as_str()
+    out.push("}")
+    out
 }
 
 struct Render {
-    out: String,
-    count: usize,
-    work: usize,
+    out: str
+    count: u64
+    work: u64
 }
 
 // Descend only into trailing content blocks, never into callback arguments.
 // Spend a shared budget even on empty functions, including indirect recursion.
-fn nodes(t: &Vec<Token>, list: &Vec<Entry>, view: &mut Render, start: usize, end: usize,
-         vars: &str, depth: usize) {
-    view.out.push('[');
-    let mut i = start;
-    let mut first = true;
+fn nodes(t: [Token], list: [Entry], mut render: Render, start: u64, end: u64,
+         vars: str, depth: u64) {
+    render.out.push("[")
+    let i = start
+    let first = true
     while i < end {
-        if depth > 24 || view.count >= 400 || view.work > 65536 || view.out.len() > 131072 {
-            view.count = 401;
-            break;
+        if depth > 24 || render.count >= 400 || render.work > 65536 || render.out.len() > 131072 {
+            render.count = 401
+            break
         }
-        let name = t[i].word;
-        let open = i+1;
-        let body = after_call(t,open);
-        let nested = matches_token(t,body,"{");
-        if !ident(byte_at(name.as_bytes(),0)) || (body == open && !nested) {
-            i = t[i].next;
-            continue;
+        let name = t[i].word
+        let open = i+1
+        let body = after_call(t,open)
+        let nested = matches_token(t,body,"{")
+        if !ident(byte_at(name,0)) || (body == open && !nested) {
+            i = t[i].next
+            continue
         }
-        i = if nested { t[body].next } else { body };
-        view.work += body - open + 1;
-        view.count += 1;
-        if !first { view.out.push(','); }
-        first = false;
-        let mut mods = String.new();
-        let args = arguments(t,open,vars,&mut mods);
-        view.out.push_str("{\"name\":");
-        view.out.push_str(json.quote(name));
-        view.out.push_str(",\"args\":");
-        view.out.push_str(args);
-        view.out.push_str(",\"mods\":[");
-        view.out.push_str(mods.as_str());
-        view.out.push(']');
-        let mut k: usize = 0;
-        while k < list.len() && !str_eq(list[k].name,name) { k += 1; }
+        i = if nested { t[body].next } else { body }
+        render.work += body - open + 1
+        render.count += 1
+        if !first { render.out.push(",") }
+        first = false
+        let mods = ""
+        let args = arguments(t,open,vars,mut mods)
+        render.out.push("{\"name\":")
+        render.out.push(bs.json.quote(name))
+        render.out.push(",\"args\":")
+        render.out.push(args)
+        render.out.push(",\"mods\":[")
+        render.out.push(mods)
+        render.out.push("]")
+        let k: u64 = 0
+        while k < list.len() && list[k].name != name { k += 1 }
         if k < list.len() && list[k].priority != 2 {
-            let bound = bind(t,list[k].params,args);
-            view.out.push_str(",\"expanded\":true,\"children\":");
-            nodes(t,list,view,list[k].start,list[k].end,bound,depth+1);
+            let bound = bind(t,list[k].params,args)
+            render.out.push(",\"expanded\":true,\"children\":")
+            nodes(t,list,mut render,list[k].start,list[k].end,bound,depth+1)
         } else if nested {
-            view.out.push_str(",\"children\":");
-            nodes(t,list,view,body+1,i-1,vars,depth+1);
+            render.out.push(",\"children\":")
+            nodes(t,list,mut render,body+1,i-1,vars,depth+1)
         }
-        view.out.push('}');
+        render.out.push("}")
     }
-    view.out.push(']');
+    render.out.push("]")
 }
 
-fn issue(reason: &str) -> &str {
-    json.cat("{\"issue\":",json.quote(reason),"}")
+fn issue(reason: str) -> str {
+    "{\"issue\":${bs.json.quote(reason)}}"
 }
 
-pub fn preview(text: &str) -> &str {
-    if !text.contains("Composable") && !text.contains("setContent") && !text.contains("@Preview") { return "null"; }
-    if str_len(text) > 131072 { return issue("Compose source exceeds 128 KiB."); }
-    let mut t: Vec<Token> = Vec.new();
-    let problem = tokenize(text,&mut t);
-    if str_len(problem) > 0 { return issue(problem); }
-    let list = entries(&t);
-    if list.len() == 0 { return "null"; }
-    if list.len() > 32 { return issue("Too many Compose functions to preview."); }
-    let mut view = Render { out: String.new(), count: 0, work: 0 };
-    view.out.push_str("{\"entries\":[");
-    let mut rank: usize = 3;
-    let mut first = true;
+pub fn preview(text: str) -> str {
+    if !text.contains("Composable") && !text.contains("setContent") && !text.contains("@Preview") { return "null" }
+    if text.len() > 131072 { return issue("Compose source exceeds 128 KiB.") }
+    let t: Vec<Token> = []
+    let problem = tokenize(text,mut t)
+    if !problem.is_empty() { return issue(problem) }
+    let list = entries(t)
+    if list.len() == 0 { return "null" }
+    if list.len() > 32 { return issue("Too many Compose functions to preview.") }
+    let render = Render { out: "", count: 0, work: 0 }
+    render.out.push("{\"entries\":[")
+    let rank: u64 = 3
+    let first = true
     while rank > 0 {
-        let mut i: usize = 0;
-        while i < list.len() {
+        for i in 0..list.len() {
             if list[i].priority == rank {
-                if !first { view.out.push(','); }
-                first = false;
-                view.out.push_str("{\"name\":");
-                view.out.push_str(json.quote(list[i].name));
-                view.out.push_str(",\"children\":");
-                let vars = bind(&t,list[i].params,"{}");
-                nodes(&t,&list,&mut view,list[i].start,list[i].end,vars,0);
-                if view.count > 400 || view.out.len() > 131072 {
-                    return issue("Recursive or oversized Compose layout.");
+                if !first { render.out.push(",") }
+                first = false
+                render.out.push("{\"name\":")
+                render.out.push(bs.json.quote(list[i].name))
+                render.out.push(",\"children\":")
+                let vars = bind(t,list[i].params,"{}")
+                nodes(t,list,mut render,list[i].start,list[i].end,vars,0)
+                if render.count > 400 || render.out.len() > 131072 {
+                    return issue("Recursive or oversized Compose layout.")
                 }
-                view.out.push('}');
+                render.out.push("}")
             }
-            i += 1;
         }
-        rank -= 1;
+        rank -= 1
     }
-    view.out.push_str("]}");
-    view.out.as_str()
+    render.out.push("]}")
+    render.out
 }

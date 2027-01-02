@@ -1,0 +1,761 @@
+/// What the module graph hands to the release stage: the modules it compiled
+/// and where their outputs are. The graph writes it as the `stage` file of a
+/// variant and ends, so that its memory is free while R8 runs. The first
+/// module is the app.
+namespace bs.forge_release
+
+@derive(std.Json)
+pub struct Plan {
+    pub bundle: bool = false
+    pub revision: str = ""
+    /// Whether the build type is not debuggable.
+    pub release: bool = false
+    pub minify: bool = false
+    pub firebase_perf: bool = false
+    /// Milliseconds the graph took before it handed over.
+    pub elapsed: u64 = 0
+    pub root: str = ""
+    pub min: str = ""
+    pub variant: str = ""
+    /// Lines of tool settings, such as `desugar=` with the JARs of the desugared library.
+    pub kjars: str = ""
+    pub output: str = ""
+    /// Identifies the inputs of the whole build.
+    pub inputs: str = ""
+    pub log: str = ""
+    pub r8: str = ""
+    pub plugin: str = ""
+    pub kotlin: str = ""
+    pub asm: str = ""
+    pub bundletool: str = ""
+    /// Per module, as digits: 0 an app, 1 an Android library, 2 a JVM library,
+    /// 3 the R classes, 4 what is made from libraries, 5 tests.
+    pub kinds: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub dirs: Vec<str> = []
+    pub names: Vec<str> = []
+    /// Where a module's outputs are when not in the variant's own folder. May be left out.
+    pub homes: Vec<str> = []
+    pub types: Vec<str> = []
+    pub flavors: Vec<str> = []
+    pub spaces: Vec<str> = []
+    /// The libraries the app runs with, and the archives of native code.
+    pub side: Vec<bool> = []
+    pub runtime: Vec<str> = []
+    pub native: Vec<str> = []
+    /// The model of every module, as JSON text.
+    pub models: Vec<str> = []
+    /// The folder of the variant, where the stage file was. Not part of the file.
+    @std.Json(omit_empty)
+    pub dir: str = ""
+}
+
+pub struct Unusable {
+    pub message: str
+}
+
+/// Reads a stage file that was in the folder `dir`.
+pub fn Plan.read(text: str, dir: str) -> Plan fails { Unusable } {
+    let interrupted = "The release build was interrupted. Build again."
+    let p: Plan = std.json.decode(text) catch { std.json.Bad { .. } => fail Unusable { message: interrupted } }
+    let n = p.paths.len()
+    let whole = n > 0 && p.kinds.len() == n && p.dirs.len() == n && p.names.len() == n && p.homes.len() <= n &&
+        p.types.len() == n && p.flavors.len() == n && p.spaces.len() == n && p.models.len() == n
+    if !whole { fail Unusable { message: interrupted } }
+    p.dir = dir.clone()
+    p
+}
+
+/// The kind of a module, as `kinds` numbers them.
+pub fn Plan.kind(p: Plan, i: u64) -> u64 { bs.forge_r8.number(p.kinds[i]) }
+
+/// Where the outputs of a module are.
+pub fn Plan.home(p: Plan, i: u64) -> str {
+    if i < p.homes.len() && !p.homes[i].is_empty() { return p.homes[i].clone() }
+    "${p.dir}/mod/${p.names[i]}"
+}
+
+/// The resolver's answer for a module.
+pub fn Plan.answer(p: Plan, i: u64) -> str { "${p.dir}/deps/${p.names[i]}.json" }
+
+/// The `android` object of a module.
+pub fn Plan.android(p: Plan, i: u64) -> bs.forge_variant.Android {
+    bs.forge_variant.Android.parse(bs.forge_variant.val(p.models[i], "android"))
+}
+
+/// A tool setting of `kjars`: what follows `label` on its line.
+pub fn Plan.tool(p: Plan, label: str) -> str {
+    for line in p.kjars.split("\n") {
+        let at = std.bytes.find(line, 0, line.len(), label)
+        if at < line.len() { return line[at + label.len()..].trim().clone() }
+    }
+    ""
+}
+
+/// Whether R8 removes unused resources.
+pub fn Plan.shrinks(p: Plan) -> bool {
+    if !p.minify { return false }
+    let kind = p.android(0).type_of(p.types[0])
+    bs.forge_variant.val(kind, "shrinkResources") == "true"
+}
+
+/// The application ID of the variant.
+pub fn Plan.app_id(p: Plan) -> str {
+    let android = p.android(0)
+    let id = android.setting(p.flavors[0], "applicationId")
+    if id.is_empty() { id = p.spaces[0].clone() }
+    id.push(android.suffix(p.types[0], p.flavors[0], "applicationIdSuffix"))
+    id
+}
+
+// --- What R8 is asked -------------------------------------------------------
+
+/// What a release step ends with when it cannot go on: a sentence for the
+/// person who builds.
+pub struct Failed {
+    pub message: str
+}
+
+/// Firebase Performance 2.x gives the project flag precedence over the
+/// build type, then the selected flavors. With no setting it is on.
+pub fn firebase_enabled(android: bs.forge_variant.Android, kind: str, flavors: str, properties: str) -> bool fails { Failed } {
+    let key = "firebasePerformanceInstrumentationEnabled"
+    // Java properties take the last assignment. An empty or unreadable
+    // override must not silently turn collection hooks on.
+    let flag = ""
+    let given = false
+    for raw in properties.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with(key) { continue }
+        let rest = line[key.len()..]
+        if !rest.is_empty() && !rest.starts_with("=") && !rest.starts_with(":") && !rest.starts_with(" ") && !rest.starts_with("\t") { continue }
+        let value = rest.trim()
+        if value.starts_with("=") || value.starts_with(":") { value = value[1..].trim() }
+        given = true
+        flag = value.clone()
+    }
+    if !given {
+        let options = android.option(kind, flavors, "FirebasePerformance.instrumentationEnabled")
+        if options.is_empty() { return true }
+        let last = options[options.len() - 1]
+        if last.op == "?" { fail Failed { message: "Cannot read FirebasePerformance.instrumentationEnabled: ${last.value}" } }
+        flag = last.value.clone()
+        key = "FirebasePerformance.instrumentationEnabled"
+    }
+    match std.text.ascii_lower_str(flag) {
+        "true" => true,
+        "false" => false,
+        _ => fail Failed { message: "$key must be true or false." },
+    }
+}
+
+/// What the release stage knows of the computer it runs on.
+pub struct Site {
+    /// The android.jar the app is compiled against.
+    pub platform: str
+    pub cores: u64
+    /// MiB of memory that is free.
+    pub free: u64
+    /// MiB of heap that BS_R8_HEAP_MB asks for, 0 when it does not.
+    pub heap: u64
+}
+
+priv fn add(mut lines: str, key: str, value: str) {
+    lines.push(key)
+    lines.push("=")
+    lines.push(value)
+    lines.push("\n")
+}
+
+/// The names in a folder in a fixed order, so that the same project asks the same.
+priv fn sorted(dir: str) -> Vec<str> needs { bs.sys.Host } {
+    let names = bs.sys.list(dir)
+    names.sort()
+    names
+}
+
+/// Entries of a source set folder, as `src/<set>/<name>` of every set.
+priv fn Plan.in_sets(p: Plan, i: u64, name: str) -> Vec<str> needs { bs.sys.Host } {
+    let out: Vec<str> = []
+    for set in bs.forge_variant.sets(p.kind(i) == 2, p.types[i], p.flavors[i]) {
+        let path = "${p.dirs[i]}/src/$set/$name"
+        if bs.sys.exists(path) && !bs.sys.is_link(path) { out.push(path) }
+    }
+    out
+}
+
+/// The files of `res/raw` that say which resources to keep.
+priv fn keep_lists(mut lines: str, res: str) needs { bs.sys.Host } {
+    let dir = bs.sys.join(res, "raw")
+    for name in sorted(dir) {
+        let file = bs.sys.join(dir, name)
+        if name.ends_with(".xml") && bs.sys.is_file(file) && !bs.sys.is_link(file) {
+            if bs.sys.read(file, 1048576).contains("http://schemas.android.com/tools") { add(mut lines, "keep", file) }
+        }
+    }
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return false }
+    }
+    true
+}
+
+/// Rule files named by the build files of one module.
+priv fn Plan.rule_files(p: Plan, i: u64, option: str, mut lines: str) needs { bs.sys.Host } fails { Failed } {
+    for entry in p.android(i).option(p.types[i], p.flavors[i], option) {
+        if entry.op == "?" { fail Failed { message: "${p.paths[i]}: rules cannot be read: ${entry.value}" } }
+        if entry.value.starts_with("default:") {
+            let name: str = entry.value[8..].clone()
+            add(mut lines, "default", name)
+            continue
+        }
+        let file = bs.forge_sign.under(p.dirs[i], entry.value, bs.sys.env("HOME"))
+        // A rules file that was never written is no error in Gradle either.
+        if !bs.sys.is_file(file) { continue }
+        if !printable(file) { fail Failed { message: "${p.paths[i]}: unsupported rules path $file" } }
+        add(mut lines, "rules", file)
+    }
+}
+
+/// The startup profiles of the modules and the libraries.
+priv fn Plan.profiles(p: Plan, components: Option<std.json.DocNode>, mut lines: str) needs { bs.sys.Host } {
+    for i in 0..p.paths.len() {
+        if p.kind(i) > 1 || (i < p.side.len() && p.side[i]) { continue }
+        for text in p.in_sets(i, "baseline-prof.txt") { add(mut lines, "profile", text) }
+        // The AndroidX baseline profile plugin places checked-in profiles
+        // under generated/ in the selected source set.
+        for folder in ["baselineProfiles", "generated/baselineProfiles"] {
+            for dir in p.in_sets(i, folder) {
+                if bs.sys.is_link(bs.sys.parent(dir)) { continue }
+                for name in sorted(dir) {
+                    let file = bs.sys.join(dir, name)
+                    if !name.ends_with(".txt") || bs.sys.is_link(file) || !bs.sys.is_file(file) { continue }
+                    add(mut lines, if name == "startup-prof.txt" { "startup" } else { "profile" }, file)
+                }
+            }
+        }
+    }
+    let .Some(parts) = components else { return }
+    let it = parts.elems()
+    while it.next(parts) is .Some(c) {
+        if !bs.forge_doc.flag(c, "runtime") { continue }
+        let .Some(aar) = c.get("aar") else { continue }
+        let text = bs.forge_doc.field(aar, "profile")
+        if !text.is_empty() { add(mut lines, "profile", text) }
+    }
+}
+
+/// Where the rules of the desugared library for D8 and R8 are, taken out of
+/// its JARs once for a variant.
+pub fn desugar_rules(tmp: str, jars: str) -> str needs { bs.sys.Host } fails { Failed } {
+    let inside = "META-INF/desugar/d8/desugar.json"
+    let out = bs.sys.join(tmp, "desugar")
+    let rules = bs.sys.join(out, inside)
+    if bs.sys.is_file(rules) { return rules }
+    if !bs.sys.mkdirs(out) { fail Failed { message: "Cannot stage the rules of the desugared library" } }
+    for jar in jars.split(":") {
+        let done = bs.sys.run(["/usr/bin/unzip", "-q", "-o", jar.clone(), inside.clone(), "-d", out.clone()], tmp, "", 60000, 4096)
+        if done.code == 0 && bs.sys.is_file(rules) { return rules }
+    }
+    fail Failed { message: "The desugared library has no rules for D8" }
+}
+
+/// The `agp` of the app: the version of the Android plugin its build asks for.
+pub fn Plan.agp(p: Plan) -> str { bs.forge_variant.val(bs.forge_variant.val(p.models[0], "android"), "agp") }
+
+/// The inputs and the rules of R8, or of D8 for a build that is not
+/// minified, as the lines the helper reads. `work` is where it writes and
+/// `report` where the mapping goes. With `shrink` it removes resources too.
+pub fn Plan.request(p: Plan, work: str, report: str, shrink: bool, site: Site) -> str
+    needs { bs.sys.Host } fails { Failed }
+{
+    let lines = ""
+    add(mut lines, "mode", if p.minify { "r8" } else { "d8" })
+    add(mut lines, "work", work)
+    add(mut lines, "report", report)
+    add(mut lines, "min", p.min)
+    if p.firebase_perf { add(mut lines, "firebasePerf", "1") }
+    add(mut lines, "agp", p.agp())
+    if p.bundle && p.minify { add(mut lines, "r8metadata", "1") }
+    add(mut lines, "lib", site.platform)
+    // Libraries refer to parts of Android that an app has to ask for, such as
+    // the old HTTP client, and the plugin shows R8 all of them.
+    let optional = bs.sys.join(bs.sys.parent(site.platform), "optional")
+    for part in sorted(optional) {
+        if part.ends_with(".jar") { add(mut lines, "lib", bs.sys.join(optional, part)) }
+    }
+    let system = bs.sys.join(bs.sys.parent(site.platform), "core-for-system-modules.jar")
+    if bs.sys.is_file(system) { add(mut lines, "lib", system) }
+    // Every thread holds the methods it works on. Two are nearly as fast as
+    // four, as collecting garbage is the larger part, and need far less heap.
+    add(mut lines, "threads", if site.cores > 1 { "2" } else { "1" })
+    // Android 9 and later run DEX straight from the APK when it is stored.
+    if bs.forge_r8.number(p.min) >= 28 { add(mut lines, "storedex", "1") }
+    for i in 0..p.paths.len() {
+        if i < p.side.len() && p.side[i] { continue }
+        let dir = bs.sys.join(p.home(i), "classes")
+        if bs.sys.is_dir(dir) { add(mut lines, "program", dir) }
+        add(mut lines, "data", bs.sys.join(p.home(i), "jres.zip"))
+    }
+    for jar in p.runtime { add(mut lines, "program", jar) }
+    let reply = bs.sys.read(p.answer(0), 33554432)
+    let doc = std.json.Doc.parse(reply) catch { std.json.Bad { .. } => std.json.Doc.parse("{}") catch { std.json.Bad { .. } => fail Failed { message: "Cannot read the libraries of the app" } } }
+    let root = doc.root()
+    // What the app compiles against but does not package.
+    if root.get("compile") is .Some(compiled) {
+        let it = compiled.elems()
+        while it.next(compiled) is .Some(item) {
+            let path = bs.forge_doc.text(item)
+            if !p.runtime.contains(path) { add(mut lines, "cp", path) }
+        }
+    }
+    if !p.plugin.is_empty() {
+        add(mut lines, "profgen", p.plugin)
+        add(mut lines, "profgen", p.kotlin)
+        add(mut lines, "profgen", p.asm)
+        p.profiles(root.get("components"), mut lines)
+    }
+    // The newer parts of the Java library: the rules that send calls there and
+    // the library itself. The JAR with the rules also holds its conversions.
+    let jars = p.tool("desugar=")
+    if !jars.is_empty() {
+        add(mut lines, "desugar", desugar_rules(bs.sys.join(p.dir, "deps"), jars)?)
+        for jar in jars.split(":") { add(mut lines, "desugarjar", jar) }
+        if !p.release { add(mut lines, "debuggable", "1") }
+    }
+    if !p.minify { return lines }
+    add(mut lines, "plugin", p.plugin)
+    let properties = bs.sys.read(bs.sys.join(p.root, "gradle.properties"), 1048576)
+    if properties.contains("android.enableR8.fullMode=false") { add(mut lines, "compat", "1") }
+    if properties.contains("android.r8.strictFullModeForKeepRules=false") { add(mut lines, "legacykeep", "1") }
+    p.rule_files(0, "proguardFiles", mut lines)?
+    for i in 0..p.paths.len() {
+        if p.kind(i) > 1 { continue }
+        // Of a library only the consumer rules reach the app.
+        if p.kind(i) == 1 { p.rule_files(i, "consumerProguardFiles", mut lines)? }
+        for res in p.in_sets(i, "res") { keep_lists(mut lines, res) }
+    }
+    let traced = bs.forge_r8.traced(p.shrinks(), p.agp(), properties)
+    if !bs.forge_r8.aapt_rules(p.minify, p.shrinks(), p.agp(), properties).is_empty() {
+        add(mut lines, "rules", bs.sys.join(p.dir, "res/aapt-rules.txt"))
+    }
+    if root.get("components") is .Some(parts) {
+        let it = parts.elems()
+        while it.next(parts) is .Some(c) {
+            if !bs.forge_doc.flag(c, "runtime") { continue }
+            if bs.forge_doc.field(c, "kind") == "jar" { add(mut lines, "library", "${bs.forge_doc.field(c, "file")}\t") }
+            let .Some(aar) = c.get("aar") else { continue }
+            if !aar.is_object() { continue }
+            if aar.get("jars") is .Some(inner) {
+                let first = inner.elems()
+                if first.next(inner) is .Some(jar) { add(mut lines, "library", "${bs.forge_doc.text(jar)}\t${bs.forge_doc.field(aar, "proguard")}") }
+            }
+            let res = bs.forge_doc.field(aar, "res")
+            if !res.is_empty() { keep_lists(mut lines, res) }
+        }
+    }
+    if shrink {
+        add(mut lines, "resin", bs.sys.join(p.dir, "res/resources.ap_"))
+        add(mut lines, "resout", bs.sys.join(work, "shrunk.proto.ap_"))
+        if traced { add(mut lines, "optimized", "1") }
+    }
+    lines
+}
+
+/// What the output depends on beyond sources and dependencies. No password.
+pub fn Plan.identity(p: Plan, key: Option<bs.forge_sign.Key>, site: Site) -> str
+    needs { bs.sys.Host } fails { Failed }
+{
+    let out = "release-3\n${p.revision}\n"
+    if key is .Some(k) {
+        out.push(bs.forge_helper.stat_id(k.store))
+        out.push("${k.alias}|${k.v1}|${k.v2}|${k.v3}|${k.v4}\n")
+    }
+    out.push("${p.r8}${p.plugin}${p.bundletool}\n${p.tool("desugar=")}\n")
+    let source = bs.sys.join(bs.sys.env("BS_APP"), "forge")
+    if p.firebase_perf {
+        out.push("firebasePerf=1\n")
+        out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeFirebase.java")))
+    }
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeShrink.java")))
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeBundle.java")))
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeSign.java")))
+    out.push(bs.forge_helper.stat_id(bs.sys.join(source, "ForgeSdk.java")))
+    // Rule files are inputs like sources.
+    for line in p.request("", "", false, site)?.split("\n") {
+        let at = std.bytes.find_byte_opt(line, '=') ?? 0
+        let named = match line[..at] { "rules" | "profile" | "startup" | "keep" => true, _ => false }
+        if !named { continue }
+        let file: str = line[at + 1..].clone()
+        if !file.starts_with(p.dir) { out.push(bs.forge_helper.stat_id(file)) }
+    }
+    out.push(bs.sys.read(bs.sys.join(p.root, "gradle.properties"), 1048576))
+    out
+}
+
+/// The key that signs the variant, read again from the build files because
+/// the stage file holds no secret. Nothing when the output stays unsigned.
+/// `debug_store` is the key of debug builds.
+pub fn Plan.key(p: Plan, debug_store: str) -> Option<bs.forge_sign.Key>
+    needs { bs.sys.Host } fails { bs.forge_sign.Refused }
+{
+    let home = bs.sys.env("HOME")
+    let local = bs.sys.read(bs.sys.join(p.root, "local.properties"), 1048576)
+    let set = bs.forge_sign.Given {
+        store: bs.sys.env("BS_SIGNING_STORE_FILE"),
+        pass: bs.sys.env("BS_SIGNING_STORE_PASSWORD"),
+        alias: bs.sys.env("BS_SIGNING_KEY_ALIAS"),
+        key_pass: bs.sys.env("BS_SIGNING_KEY_PASSWORD"),
+    }
+    let min_sdk = bs.forge_r8.number(p.min)
+    if bs.forge_sign.given(p.root, home, local, set) is .Some(k) { return .Some(bs.forge_sign.checked(move k, min_sdk)?) }
+    let found = bs.forge_sign.configured(p.signing_options()?, bs.forge_sign.Variant {
+        home, dir: p.dirs[0].clone(), build_type: p.types[0].clone(), flavors: p.flavors[0].clone(), debug_store: debug_store.clone(),
+    })?
+    let .Some(k) = move found else { return .None }
+    .Some(bs.forge_sign.checked(move k, min_sdk)?)
+}
+
+/// The signing options of the app, from the model worker.
+priv fn Plan.signing_options(p: Plan) -> str needs { bs.sys.Host } fails { bs.forge_sign.Refused } {
+    let unread = "Cannot read the signing configuration."
+    let child = bs.sys.run([bs.sys.join(bs.sys.env("BS_BIN"), "model"), "signing"], p.root, "{}", 120000, 16777216)
+    let doc = std.json.Doc.parse(child.out) catch { std.json.Bad { .. } => fail bs.forge_sign.Refused { message: unread } }
+    if child.code != 0 || child.truncated || !bs.forge_doc.flag(doc.root(), "ok") { fail bs.forge_sign.Refused { message: unread } }
+    let .Some(modules) = doc.root().get("modules") else { return "[]" }
+    let it = modules.elems()
+    while it.next(modules) is .Some(m) {
+        if bs.forge_doc.field(m, "path") == p.paths[0] {
+            if m.get("options") is .Some(options) { return bs.forge_doc.raw(options) }
+        }
+    }
+    "[]"
+}
+
+// --- Running R8 -------------------------------------------------------------
+
+/// What a helper that failed wrote, errors first.
+priv fn said(child: bs.sys.Output) -> str { "${child.err}\n${child.out}".trim().clone() }
+
+/// Bytes of the files, for the first guess of what R8 needs.
+priv fn size(files: Vec<str>) -> u64 needs { bs.sys.Host } {
+    let sum: u64 = 0
+    for file in files { sum += try { std.sys.Fs.stat(file)?.len } catch { std.sys.IoError { .. } => 0 } }
+    sum
+}
+
+/// Compiles the code of the app to DEX in `work`, with R8 when the build
+/// minifies. `helper` holds the classes of ForgeShrink. A run that ends for
+/// want of heap is repeated once a step higher at a time, never beyond the
+/// memory that is free, and each repeat is written to the log.
+pub fn Plan.code(p: Plan, work: str, report: str, shrink: bool, site: Site, helper: str, mut log: str)
+    needs { bs.sys.Host } fails { Failed }
+{
+    let start = std.sys.Clock.now()
+    let lines = p.request(work, report, shrink, site)?
+    let file = bs.sys.join(work, "shrink.args")
+    if !bs.sys.write(file, lines) { fail Failed { message: "Cannot stage the release step" } }
+    if helper.is_empty() { fail Failed { message: "Cannot prepare R8. The release step needs a JDK." } }
+    let cp = "$helper:${p.r8}"
+    if p.firebase_perf {
+        if !bs.sys.is_file(p.asm) { fail Failed { message: "Firebase Performance needs the ASM library from the release tools." } }
+        let perf = bs.forge_tools.classes("ForgeFirebase", p.asm)
+        if perf.is_empty() { fail Failed { message: "Cannot prepare Firebase Performance instrumentation." } }
+        cp.push(":$perf:${p.asm}")
+    }
+    let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free, p.minify, p.bundle)
+    loop {
+        let a = bs.forge_r8.java(mb, cp, "ForgeShrink")
+        a.push(file.clone())
+        let child = bs.sys.run_tail(a, work, "", 3600000, 32000)
+        if child.code == 0 {
+            let ms = (std.sys.Clock.now() - start) / 1000000
+            let label = if p.minify { "R8 ${p.agp()} full mode, $mb MiB heap" } else { "D8 release" }
+            log.push("$label · $ms ms\n")
+            return
+        }
+        if child.timed_out { fail Failed { message: "R8 timed out after an hour." } }
+        if child.code != 3 || site.heap >= 256 { fail Failed { message: said(child) } }
+        if mb >= bs.forge_r8.AUTO_LIMIT {
+            fail Failed { message: "R8 exhausted its automatic heap limit of $mb MiB. Set BS_R8_HEAP_MB to a larger value if enough memory is available." }
+        }
+        let .Some(next) = bs.forge_r8.more(mb, bs.forge_helper.available_mb()) else {
+            fail Failed { message: "R8 needs more than $mb MiB and this computer has less free. Close other programs and build again." }
+        }
+        log.push("R8 needed more than $mb MiB. Trying again with $next MiB.\n")
+        bs.apk.cleanup(bs.sys.join(work, "dex"))
+        mb = next
+    }
+}
+
+// --- The App Bundle ---------------------------------------------------------
+
+/// The no-compress extensions the app adds, for the bundle's own rules.
+priv fn uncompressed(android: bs.forge_variant.Android) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in android.overall("androidResources.noCompress") {
+        out.push(if entry.value.starts_with(".") { entry.value.clone() } else { ".${entry.value}" })
+    }
+    out
+}
+
+priv fn last(list: Vec<bs.forge_variant.Entry>) -> str {
+    if list.is_empty() { "" } else { list[list.len() - 1].value.clone() }
+}
+
+/// What the bundle helper is asked, as the lines it reads from its input.
+/// They hold the passwords of the key, so they are never written to a file.
+pub fn Plan.bundle_request(p: Plan, key: Option<bs.forge_sign.Key>, work: str, out: str, table: str, assets: Vec<str>) -> str needs { bs.sys.Host } {
+    let android = p.android(0)
+    let lines = ""
+    add(mut lines, "work", work)
+    add(mut lines, "out", out)
+    add(mut lines, "res", table)
+    add(mut lines, "dex", bs.sys.join(work, "dex.zip"))
+    for lib in p.native { add(mut lines, "lib", lib) }
+    if bs.sys.is_file("$work/metadata.zip") { add(mut lines, "root", "$work/metadata.zip") }
+    if bs.sys.is_file("$work/app-metadata.properties") { add(mut lines, "appmetadata", "$work/app-metadata.properties") }
+    if bs.sys.is_file("$work/dependencies.b64") { add(mut lines, "dependencies", bs.sys.read("$work/dependencies.b64", 33554432)) }
+    if bs.sys.is_file(bs.sys.join(work, "jres.zip")) { add(mut lines, "root", bs.sys.join(work, "jres.zip")) }
+    if bs.sys.is_file(bs.sys.join(work, "profile.zip")) { add(mut lines, "profile", bs.sys.join(work, "profile.zip")) }
+    if p.minify { add(mut lines, "mapping", bs.sys.join(work, "report/mapping.txt")) }
+    if p.minify && bs.sys.is_file("$work/r8.json") { add(mut lines, "r8metadata", "$work/r8.json") }
+    for zip in assets {
+        if bs.sys.is_file(zip) { add(mut lines, "assets", zip) }
+    }
+    for end in uncompressed(android) { add(mut lines, "nocompress", end) }
+    if last(android.overall("bundle.language.enableSplit")) == "false" { add(mut lines, "nosplit", "LANGUAGE") }
+    if last(android.overall("bundle.density.enableSplit")) == "false" { add(mut lines, "nosplit", "SCREEN_DENSITY") }
+    if last(android.overall("bundle.abi.enableSplit")) == "false" { add(mut lines, "nosplit", "ABI") }
+    if key is .Some(k) {
+        add(mut lines, "ks", k.store)
+        add(mut lines, "pass", k.pass)
+        add(mut lines, "alias", k.alias)
+        add(mut lines, "keypass", k.key_pass)
+    }
+    lines
+}
+
+/// Makes the App Bundle `out` from what is in `work`, signed when there is a key.
+/// `helper` holds the classes of ForgeBundle.
+pub fn Plan.aab(p: Plan, key: Option<bs.forge_sign.Key>, work: str, out: str, table: str, assets: Vec<str>, helper: str)
+    needs { bs.sys.Host } fails { Failed }
+{
+    if helper.is_empty() { fail Failed { message: "Cannot prepare bundletool. The release step needs a JDK." } }
+    let lines = p.bundle_request(key, work, out, table, assets)
+    let child = bs.sys.run_tail(bs.forge_r8.java(512, "$helper:${p.bundletool}", "ForgeBundle"), work, lines, 1200000, 32000)
+    if child.code != 0 { fail Failed { message: said(child) } }
+}
+
+/// Moves a finished file to where the project expects it. Never through a link.
+pub fn publish(from: str, to: str) -> bool needs { bs.sys.Host } {
+    let parent = bs.sys.parent(to).to_owned()
+    if bs.sys.is_link(to) || bs.sys.is_link(parent) || !bs.sys.mkdirs(parent) { return false }
+    !bs.sys.is_link(from) && bs.sys.publish(from, to)
+}
+
+// --- The last step ----------------------------------------------------------
+
+priv fn aapt2(args: Vec<str>, work: str) needs { bs.sys.Host } fails { Failed } {
+    let all: Vec<str> = [bs.forge_res.aapt2()]
+    for a in args { all.push(a.clone()) }
+    let bad = bs.apk.step(all, work)
+    if !bad.is_empty() { fail Failed { message: bad } }
+}
+
+/// An APK or App Bundle that is ready in `work`, and the reply that names it.
+priv struct Made {
+    file: str
+    reply: str
+}
+
+priv fn usable(move m: Made) -> Made fails { Failed } {
+    if !bs.json.boolval(m.reply, "ok") { fail Failed { message: bs.json.get(m.reply, "log") } }
+    m
+}
+
+priv fn Plan.bundled(p: Plan, key: Option<bs.forge_sign.Key>, work: str, table: str, assets: Vec<str>, mut log: str) -> Made
+    needs { bs.sys.Host } fails { Failed }
+{
+    let start = bs.sys.now_ms()
+    let file = bs.sys.join(work, "signed.aab")
+    p.aab(key, work, file, table, assets, bs.forge_tools.classes("ForgeBundle", p.bundletool))?
+    bs.apk.timing(mut log, if key is .Some(_) { "Bundle, sign and verify" } else { "Bundle" }, start)
+    let note = if key is .Some(_) { "Signed and verified App Bundle." } else { "App Bundle without a signature. The build type names no signing configuration." }
+    let reply = bs.apk.success(note, file, p.app_id(), "", bs.artifact_digest.content(file))
+    Made { file, reply }
+}
+
+priv fn Plan.packaged(p: Plan, key: Option<bs.forge_sign.Key>, work: str, table: str, assets: Vec<str>, mut log: str) -> Made
+    needs { bs.sys.Host } fails { Failed }
+{
+    let start = bs.sys.now_ms()
+    let binary = bs.sys.join(work, "binary.ap_")
+    aapt2(["convert", "--output-format", "binary", "-o", binary.clone(), table.clone()], work)?
+    let small = bs.sys.join(work, "optimized.ap_")
+    aapt2(["optimize", "--shorten-resource-paths", "-o", small.clone(), binary], work)?
+    bs.apk.timing(mut log, if p.shrinks() { "Shrunk resource table and short paths" } else { "Short resource paths" }, start)
+    let packing = bs.sys.now_ms()
+    let code = bs.sys.join(work, "dex.zip")
+    let inputs: Vec<str> = []
+    let dex: Vec<bool> = []
+    // Match Android's DEX, native libraries, then resources order. On small
+    // apps the DEX can fill most of the first 16 KiB page before the first .so.
+    let all: Vec<str> = [code.clone()]
+    for zip in p.native { all.push(zip.clone()) }
+    all.push(small)
+    all.push(bs.sys.join(work, "profile.zip"))
+    all.push(bs.sys.join(work, "metadata.zip"))
+    all.push(bs.sys.join(work, "jres.zip"))
+    for zip in assets { all.push(zip.clone()) }
+    for zip in all {
+        if !bs.sys.is_file(zip) { continue }
+        inputs.push(zip.clone())
+        dex.push(zip == code)
+    }
+    let aligned = bs.sys.join(work, "aligned.apk")
+    let bad = bs.forge_zip.merge(inputs, dex, aligned)
+    if !bad.is_empty() { fail Failed { message: bad } }
+    bs.apk.timing(mut log, "Package and align", packing)
+    let .Some(k) = key else {
+        let reply = bs.apk.inspect(aligned, "APK without a signature. The build type names no signing configuration.", bs.artifact_digest.content(aligned))
+        return usable(Made { file: aligned, reply })?
+    }
+    let digest = bs.forge_pack.sign_with(work, k, mut log)?
+    let file = bs.sys.join(work, "signed.apk")
+    let reply = bs.apk.attested(file, "Signed and verified release APK.", digest)
+    usable(Made { file, reply })?
+}
+
+/// A text field of a reply, quoted again.
+priv fn again(reply: str, key: str) -> str { bs.json.quote(bs.json.get(reply, key)) }
+
+/// Everything after the modules are compiled, in the folder `work`. Returns
+/// the reply for the finished output, which is then where the project expects it.
+priv fn Plan.stages(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets: Vec<str>, work: str, mut log: str) -> str
+    needs { bs.sys.Host } fails { Failed }
+{
+    let report = bs.sys.join(work, "report")
+    let shrink = p.shrinks()
+    p.metadata(key, work)?
+    p.code(work, report, shrink, site, bs.forge_tools.classes("ForgeShrink", p.r8), mut log)?
+    let table = if shrink { bs.sys.join(work, "shrunk.proto.ap_") } else { bs.sys.join(p.dir, "res/resources.ap_") }
+    let made = if p.bundle { p.bundled(key, work, table, assets, mut log)? } else { p.packaged(key, work, table, assets, mut log)? }
+    if bs.forge_graph.output_linked(p.output, p.root) || !publish(made.file, p.output) { fail Failed { message: if p.bundle { "Cannot publish the App Bundle" } else { "Cannot publish the release APK" } } }
+    if !p.bundle {
+        // The v4 signature is a file of its own. One of an earlier build would not fit.
+        let signature = "${made.file}.idsig"
+        let _ = bs.sys.remove("${p.output}.idsig")
+        if bs.sys.is_file(signature) && !publish(signature, "${p.output}.idsig") { fail Failed { message: "Cannot publish the v4 signature" } }
+    }
+    if p.minify {
+        let into = bs.sys.join(p.dirs[0], "build/outputs/mapping/${p.variant}")
+        for name in bs.sys.list(report) {
+            let dest = bs.sys.join(into, name)
+            if bs.forge_graph.output_linked(dest, p.root) || !publish(bs.sys.join(report, name), dest) { fail Failed { message: "Cannot publish mapping.txt" } }
+        }
+        log.push("Mapping: $into/mapping.txt\n")
+    }
+    // What an unchanged build answers without running any of this again.
+    let signature = if !p.bundle && bs.sys.is_file("${p.output}.idsig") { bs.artifact_digest.content("${p.output}.idsig") } else { "" }
+    let record = "{\"signature\":${bs.json.quote(signature)},\"inputs\":${bs.json.quote(p.inputs)},\"apk\":${again(made.reply, "sha256")},\"package\":${again(made.reply, "package")},\"activity\":${again(made.reply, "activity")}}"
+    let _ = bs.sys.atomic(bs.sys.join(p.dir, if p.bundle { "record.aab" } else { "record" }), record)
+    made.reply
+}
+
+/// The last step of a release: R8, packaging and signing. Returns the reply
+/// of the build without the log of the earlier steps.
+pub fn Plan.finish(p: Plan, key: Option<bs.forge_sign.Key>, site: Site, assets: Vec<str>, mut log: str) -> str needs { bs.sys.Host } {
+    let work = bs.apk.temp(p.dir)
+    if work.is_empty() { return bs.apk.fail("Cannot stage the release build") }
+    defer bs.apk.cleanup(work)
+    p.stages(key, site, assets, work, mut log) catch { Failed { message } => bs.apk.fail(message) }
+}
+
+/// Finishes the build a result hands over in `stage`. Any other result is
+/// returned as it is. The process that compiled the modules has ended, so
+/// its memory is free, and this one has read nothing but its request.
+pub fn conclude(result: str) -> str needs { bs.sys.Host } {
+    let file = bs.json.get(result, "stage")
+    if file.is_empty() { return result.clone() }
+    let begun = bs.sys.now_ms()
+    let dir = bs.sys.parent(file).to_owned()
+    let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
+    defer bs.sys.unlock(lock)
+    let state = bs.sys.read(file, 268435456)
+    let _ = bs.sys.remove(file)
+    let p = Plan.read(state, dir) catch { Unusable { message } => return bs.apk.fail(message) }
+    let key = p.key(bs.apk.key_path()) catch { bs.forge_sign.Refused { message } => return bs.apk.fail(message) }
+    let assets: Vec<str> = []
+    for zip in bs.sys.read(bs.sys.join(dir, "assets.list"), 1048576).split("\n") { if !zip.is_empty() { assets.push(zip.clone()) } }
+    let site = Site {
+        platform: bs.apk.platform(),
+        cores: bs.forge_graph.cores(),
+        free: bs.forge_helper.available_mb(),
+        heap: bs.forge_r8.number(bs.sys.env("BS_R8_HEAP_MB")),
+    }
+    let log = p.log.clone()
+    let made = p.finish(key, site, assets, mut log)
+    bs.apk.timing(mut log, "BloodForge total", begun - p.elapsed.to_i64())
+    log.push(bs.json.get(made, "log"))
+    if !bs.json.boolval(made, "ok") { return bs.apk.fail(log) }
+    bs.apk.success(log, p.output, bs.json.get(made, "package"), bs.json.get(made, "activity"), bs.json.get(made, "sha256"))
+}
+
+/// Only a project with its own Git checkout contributes a revision. Never
+/// include absolute paths, remote names, or a surrounding repository.
+pub fn revision(android: bs.forge_variant.Android, root: str, release: bool) -> str needs { bs.sys.Host } {
+    let include = last(android.overall("vcsInfo.include"))
+    if !(include == "true" || (include.is_empty() && release)) || !bs.sys.exists("$root/.git") || bs.sys.is_link("$root/.git") { return "" }
+    let git = bs.sys.which("git")
+    if git.is_empty() { return "" }
+    let head = bs.sys.run([git, "--git-dir=.git", "rev-parse", "--verify", "HEAD"], root, "", 5000, 256)
+    let id = head.out.trim()
+    if head.code == 0 && (id.len() == 40 || id.len() == 64) && bs.deps_pool.hex(id, 0, id.len()) { return id.clone() }
+    ""
+}
+
+/// Unknown expressions are treated as opt-outs, like explicit false.
+pub fn include_report(android: bs.forge_variant.Android, variant: str, bundle: bool) -> bool {
+    let kind = if bundle { "Bundle" } else { "Apk" }
+    let flag = last(android.overall("dependenciesInfo.includeIn$kind"))
+    for item in android.options {
+        if item.scope != "variant:$variant" { continue }
+        if item.name == "dependenciesInfo.includedIn$kind" || item.name == "dependenciesInfo.includeIn$kind" {
+            flag = item.value.clone()
+        }
+    }
+    flag.is_empty() || flag == "true"
+}
+
+priv fn Plan.metadata(p: Plan, key: Option<bs.forge_sign.Key>, work: str) needs { bs.sys.Host } fails { Failed } {
+    let names: Vec<str> = []
+    let parts: Vec<Vec<u8>> = []
+    if bs.forge_r8.release_version(p.agp()) {
+        let properties = "appMetadataVersion=1.1\nandroidGradlePluginVersion=${p.agp()}\n"
+        names.push("META-INF/com/android/build/gradle/app-metadata.properties")
+        parts.push(std.slice.to_vec(properties))
+        if p.bundle && !bs.sys.write("$work/app-metadata.properties", properties) { fail Failed { message: "Cannot stage app metadata" } }
+    }
+    if !p.revision.is_empty() {
+        let text = "repositories {\n  system: GIT\n  local_root_path: \"$$PROJECT_DIR\"\n  revision: \"${p.revision}\"\n}\n"
+        names.push("META-INF/version-control-info.textproto")
+        parts.push(std.slice.to_vec(text))
+    }
+    if !names.is_empty() {
+        let bad = bs.forge_zip.store(names, parts, "$work/metadata.zip")
+        if !bad.is_empty() { fail Failed { message: bad } }
+    }
+    if !p.release || !include_report(p.android(0), p.variant, p.bundle) { return }
+    if !p.bundle {
+        let .Some(k) = key else { return }
+        if k.v2 == "false" && k.v3 != "true" { return }
+    }
+    let report = bs.json.get(bs.sys.read(p.answer(0), 33554432), "dependencyReport")
+    if report.is_empty() { fail Failed { message: "Missing SDK dependency report." } }
+    if p.bundle {
+        if !bs.sys.write("$work/dependencies.b64", report) { fail Failed { message: "Cannot stage SDK dependency report." } }
+    } else { bs.forge_tools.encrypt(report, work)? }
+}

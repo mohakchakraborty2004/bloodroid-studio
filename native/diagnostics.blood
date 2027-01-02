@@ -1,356 +1,71 @@
-// One trusted editor snapshot per request. Never run Gradle, project code,
-// annotation processors or scripts. Tool paths come from the native router.
-mod sys;
-mod json;
-mod mem;
-mod files;
-mod coordinates;
+/// Checks one trusted editor snapshot per process. Never runs Gradle, project code, annotation
+/// processors or scripts. Tool paths come from the native router.
+namespace bs.diagnostics
 
-bridge "C" Scratch {
-    fn mkdir(path: *const u8, mode: i32) -> i32;
-    fn rmdir(path: *const u8) -> i32;
-    fn unsetenv(key: *const u8) -> i32;
-}
+fn refuse(message: str) -> bs.diagnostics.compiler.Refused { bs.diagnostics.compiler.Refused { message: message.clone() } }
 
-fn number(s: &str) -> i32 {
-    let b = s.as_bytes();
-    if b.len() == 0 || b.len() > 10 { return -1; }
-    let mut n: i64 = 0;
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] < 48 || b[i] > 57 { return -1; }
-        n = n * 10 + (b[i] as i64) - 48;
-        i += 1;
-    }
-    if n > 2147483647 { return -1; }
-    n as i32
-}
-
-fn clean(path: &str) {
-    if sys.is_link(path) || !sys.is_dir(path) { sys.remove(path); return; }
-    let entries = sys.list(path);
-    let mut i: usize = 0;
-    while i < entries.len() {
-        clean(sys.join(path, entries[i]));
-        i += 1;
-    }
-    Scratch.rmdir(sys.c(path));
-}
-
-fn safe_name(path: &str) -> bool {
-    if str_len(path) > 4096 || !files.valid(path) { return false; }
-    let b = path.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] < 32 || b[i] == 127 || b[i] == 92 || b[i] == 58 { return false; }
-        i += 1;
-    }
+/// A project path that is safe to show to a compiler.
+fn safe_name(path: str) -> bool {
+    if path.len() > 4096 || !bs.files.valid(path) { return false }
+    let b: [u8] = path
+    for c in b { if c < ' ' || c is 127 | '\\' | ':' { return false } }
     path.ends_with(".java") || path.ends_with(".kt")
 }
 
-fn jar(path: &str) -> bool {
-    path.starts_with("/") && !path.contains(":") && sys.is_file(path)
-}
+// A string field, or "" for a missing field and every other type.
+fn text(req: str, key: str) -> str { if bs.json.field(req, key).starts_with("\"") { bs.json.get(req, key) } else { "" } }
 
-fn options(args: &mut Vec<&str>, kotlin: bool, flag: &str) {
-    if kotlin { args.push(flag); } else { args.push(str_concat("-J", flag)); }
-}
-
-fn compile(work: &str, path: &str, text: &str, revision: &str) -> &str {
-    let kotlin = path.ends_with(".kt");
-    let home = sys.env("JAVA_HOME");
-    let binary = if kotlin { "bin/java" } else { "bin/javac" };
-    let tool = sys.join(home, binary);
-    if !home.starts_with("/") || str_len(sys.which(tool)) == 0 {
-        return json.error("Set up a JDK to check this file");
+fn check(move input: Vec<u8>) -> str
+    needs { bs.diagnostics.compiler.Environ, bs.sys.Host }
+    fails { bs.diagnostics.compiler.Refused }
+{
+    let exact = std.bytes.is_valid_utf8(input)
+    let request = bs.sys.text(move input)
+    if !bs.json.request(request) || !bs.json.boolval(request, "trust") { fail refuse("Trust this project before running compiler diagnostics") }
+    let key = bs.sys.env("BS_KEY")
+    if key.len() == 0 || text(request, "key") != key { fail refuse("Project changed. Reload to continue.") }
+    let .Some(revision) = bs.diagnostics.report.number(bs.json.field(request, "revision")) else { fail refuse("Invalid editor revision") }
+    let root = bs.sys.env("BS_PROJECT")
+    let path = text(request, "path")
+    if !safe_name(path) || bs.files.stamp(root, path).len() == 0 { fail refuse("Select a Java or Kotlin source file in this project") }
+    let source = text(request, "text")
+    // Bytes that are not UTF-8 were decoded to U+FFFD.
+    if !bs.json.field(request, "text").starts_with("\"") || source.len() > 524288 || source.contains("\r") || (!exact && source.contains("\u{FFFD}")) {
+        fail refuse("Use LF text up to 512 KiB")
     }
-    let android = sys.env("BS_ANDROID_JAR");
-    let cp = sys.env("BS_KOTLIN_CP");
-    let stdlib = sys.env("BS_KOTLIN_STDLIB");
-    if kotlin && (!cp.starts_with("/") || !jar(stdlib)) {
-        return json.error("Set up the Kotlin compiler to check this file");
-    }
-    if Scratch.unsetenv(sys.c("JDK_JAVAC_OPTIONS")) != 0 ||
-       Scratch.unsetenv(sys.c("JAVA_TOOL_OPTIONS")) != 0 ||
-       Scratch.unsetenv(sys.c("JDK_JAVA_OPTIONS")) != 0 ||
-       Scratch.unsetenv(sys.c("_JAVA_OPTIONS")) != 0 ||
-       Scratch.unsetenv(sys.c("CLASSPATH")) != 0 {
-        return json.error("Cannot isolate compiler options");
-    }
-    let source = sys.join("source", files.basename(path));
-    if !sys.mkdirs(sys.join(work, "source")) || !sys.mkdirs(sys.join(work, "classes")) ||
-       !sys.create(sys.join(work, source), text) {
-        return json.error("Cannot stage the editor buffer");
-    }
-    let mut args: Vec<&str> = Vec.new();
-    args.push(tool);
-    options(&mut args, kotlin, "-XX:TieredStopAtLevel=1");
-    options(&mut args, kotlin, "-XX:ActiveProcessorCount=1");
-    options(&mut args, kotlin, "-XX:+UseSerialGC");
-    options(&mut args, kotlin, "-Xmx256m");
-    options(&mut args, kotlin, "-Duser.language=en");
-    options(&mut args, kotlin, "-Duser.country=US");
-    options(&mut args, kotlin, "-Dfile.encoding=UTF-8");
-    options(&mut args, kotlin, str_concat("-Djava.io.tmpdir=", work));
-    if kotlin {
-        args.push("-cp"); args.push(cp);
-        args.push("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler");
-        args.push("-no-stdlib"); args.push("-no-reflect");
-        args.push("-Xdisable-default-scripting-plugin");
-        args.push("-jvm-target"); args.push("1.8");
-        if jar(android) { args.push("-no-jdk"); }
-        args.push("-classpath");
-        if jar(android) { args.push(json.cat(android, ":", stdlib)); }
-        else { args.push(stdlib); }
-    } else {
-        args.push("-encoding"); args.push("UTF-8");
-        args.push("-proc:none"); args.push("-implicit:none");
-        args.push("-classpath"); args.push("classes");
-        args.push("-Xmaxerrs"); args.push("50");
-        args.push("-Xmaxwarns"); args.push("50");
-        if jar(android) {
-            args.push("-source"); args.push("8");
-            args.push("-target"); args.push("8");
-            args.push("-bootclasspath"); args.push(android);
-        }
-    }
-    args.push("-d"); args.push("classes");
-    // A fixed relative prefix also prevents @argfile and option expansion.
-    args.push(source);
-    let result = sys.run_group(&args, work, "", 15000, 262144);
-    if result.timed_out { return json.error("Compiler check timed out"); }
-    if result.truncated { return json.error("Compiler output too large"); }
-    if result.code != 0 && result.code != 1 { return json.error("Compiler check failed. Check local tools."); }
-    let output = json.cat(result.err, "\n", result.out);
-    if files.failed(files.checked(output)) { return json.error("Invalid compiler output"); }
-    report(path, text, revision, output, result.code, work)
-}
-
-fn check(request: &str) -> &str {
-    if !json.request(request) || !json.boolval(request, "trust") {
-        return json.error("Trust this project before running compiler diagnostics");
-    }
-    let key = sys.env("BS_KEY");
-    if str_len(key) == 0 || !str_eq(key, json.get(request, "key")) {
-        return json.error("Project changed. Reload to continue.");
-    }
-    let revision = json.field(request, "revision");
-    if number(revision) < 0 { return json.error("Invalid editor revision"); }
-    let path = json.get(request, "path");
-    let root = sys.env("BS_PROJECT");
-    if !json.field(request, "path").starts_with("\"") || !safe_name(path) ||
-       str_len(files.stamp(root, path)) == 0 {
-        return json.error("Select a Java or Kotlin source file in this project");
-    }
-    let text = json.get(request, "text");
-    if !json.field(request, "text").starts_with("\"") || str_len(text) > 524288 ||
-       files.failed(files.checked(text)) || text.contains("\r") {
-        return json.error("Use LF text up to 512 KiB");
-    }
-    let session = sys.real(sys.env("BS_SESSION"));
-    if !session.starts_with("/") || str_len(session) < 2 || !sys.is_dir(session) ||
-       str_eq(session, root) || session.starts_with(str_concat(root, "/")) ||
-       root.starts_with(str_concat(session, "/")) {
-        return json.error("Cannot isolate compiler scratch");
+    let session = bs.sys.real(bs.sys.env("BS_SESSION"))
+    if session.len() < 2 || !bs.sys.is_dir(session) || session == root || session.starts_with("$root/") || root.starts_with("$session/") {
+        fail refuse("Cannot isolate compiler scratch")
     }
     // The lock dies with this worker. Reclaim scratch left by process-group
     // cancellation before accepting another snapshot in this window.
-    if sys.lock(sys.join(session, "diagnostics.lock"), true, false) < 0 {
-        return json.error("Compiler check already running");
+    if bs.sys.lock("$session/diagnostics.lock", true, false) < 0 { fail refuse("Compiler check already running") }
+    clean(session)
+    defer clean(session)
+    let work = "$session/diagnostics"
+    if !bs.mem.mkdir(work) { fail refuse("Cannot create compiler scratch") }
+    let android = bs.diagnostics.compiler.is_jar(bs.sys.env("BS_ANDROID_JAR"))
+    let snapshot = bs.diagnostics.report.Snapshot { path, text: source, revision, work, android }
+    let result = bs.diagnostics.compiler.run(snapshot)?
+    let .Some(response) = bs.diagnostics.report.render(snapshot, result.output, result.code) else {
+        fail refuse("Compiler failed without a source location. Check local tools.")
     }
-    let work = sys.join(session, "diagnostics");
-    clean(work);
-    if Scratch.mkdir(sys.c(work), 448) != 0 { return json.error("Cannot create compiler scratch"); }
-    let response = compile(work, path, text, revision);
-    clean(work);
     response
 }
 
-fn main() -> i32 {
-    if args_count() != 2 || !str_eq(args_get(1), "diagnostics") { return 1; }
-    if !sys.write_fd(1, check(json.read())) { return 1; }
-    0
+fn clean(session: str) needs { bs.sys.Host } {
+    let dir = std.os.DirFd.open_dir_nofollow(session) catch { std.os.Errno { .. } => return }
+    dir.remove_tree_at_bytes(b"diagnostics") catch { std.os.Errno { .. } => () }
+    std.os.DirFd.close_quiet(move dir)
 }
 
-// javac renders a caret line with literal tabs and one space per other
-// UTF-16 unit. Kotlin reports the column directly. Never echo source lines.
-fn caret(s: &str) -> i32 {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() && (b[i] == 32 || b[i] == 9) { i += 1; }
-    if i == b.len() || b[i] != 94 { return 0; }
-    (i as i32) + 1
-}
-
-fn lines(output: &str) -> Vec<&str> {
-    let mut list: Vec<&str> = Vec.new();
-    let b = output.as_bytes();
-    let mut i: usize = 0;
-    let mut start: usize = 0;
-    while i <= b.len() {
-        if i == b.len() || b[i] == 10 {
-            let mut end = i;
-            if i > start && b[i-1] == 13 { end -= 1; }
-            list.push(sys.slice(output, start, end));
-            start = i + 1;
-        }
-        i += 1;
+pub fn main() -> u8 {
+    provide { bs.sys.Host, bs.diagnostics.compiler.Environ } {
+        let args = bs.sys.args()
+        if args.len() != 1 || args[0] != "diagnostics" { return 1 }
+        let input = bs.sys.read_fd_bytes(0, 16777217)
+        if input.len() > 16777216 { input = [] }
+        let response = check(move input) catch { bs.diagnostics.compiler.Refused { message } => bs.json.error(message) }
+        if bs.sys.write_fd(1, response) { 0 } else { 1 }
     }
-    list
-}
-
-fn coordinate(header: &str, offset: &mut usize) -> i32 {
-    let b = header.as_bytes();
-    let start = *offset;
-    let mut i = start;
-    while i < b.len() && b[i] >= 48 && b[i] <= 57 { i += 1; }
-    if i == b.len() || b[i] != 58 { return 0; }
-    *offset = i + 1;
-    number(sys.slice(header, start, i))
-}
-
-// Translate a 1-based UTF-16 position to the original byte and edit offsets.
-// Reject positions beyond the supplied buffer or inside a surrogate pair.
-fn locate(c: &mut coordinates.Cursor, data: &[u8], line: usize, column: usize) -> bool {
-    let mut i = c.byte;
-    let mut row = c.line;
-    if row >= line {
-        while i > 0 && data[i-1] != 10 { i -= 1; }
-        while row > line {
-            i -= 1;
-            row -= 1;
-            while i > 0 && data[i-1] != 10 { i -= 1; }
-        }
-    }
-    while row < line && i < data.len() {
-        if data[i] == 10 { row += 1; }
-        i += 1;
-    }
-    let mut col: usize = 1;
-    while col < column && i < data.len() && data[i] != 10 {
-        col += if data[i] >= 240 { 2 } else { 1 };
-        i += 1;
-        while i < data.len() && data[i] >= 128 && data[i] < 192 { i += 1; }
-    }
-    if row != line || col != column { return false; }
-    coordinates.advance(c, data, i);
-    true
-}
-
-fn identifier(data: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < data.len() {
-        let b = data[i];
-        if (b < 65 || b > 90) && (b < 97 || b > 122) &&
-           (b < 48 || b > 57) && b != 95 && b != 36 { break; }
-        i += 1;
-    }
-    i
-}
-
-fn range(out: &mut String, path: &str, start: usize, end: usize) {
-    out.push_str("{\"path\":");
-    out.push_str(json.quote(path));
-    out.push_str(",\"start\":");
-    out.push_str(int_to_string(start as i32));
-    out.push_str(",\"end\":");
-    out.push_str(int_to_string(end as i32));
-}
-
-fn report(path: &str, text: &str, revision: &str, output: &str, code: i32, work: &str) -> &str {
-    let kotlin = path.ends_with(".kt");
-    let compiler = if kotlin { "kotlinc" } else { "javac" };
-    let name = str_concat(files.basename(path), ":");
-    let prefix = str_concat("source/", name);
-    let absolute = sys.join(work, prefix);
-    let rows = lines(output);
-    let data = text.as_bytes();
-    let mut cursor = coordinates.origin();
-    let mut out = String.new();
-    out.push_str(json.cat("{\"ok\":true,\"path\":", json.quote(path), ",\"revision\":"));
-    out.push_str(revision);
-    out.push_str(json.cat(",\"compiler\":", json.quote(compiler), ",\"diagnostics\":["));
-    let mut count = 0;
-    let mut errors = 0;
-    let mut i: usize = 0;
-    while i < rows.len() && count < 100 {
-        let header = rows[i];
-        i += 1;
-        let mut pos: usize = 0;
-        if header.starts_with(prefix) { pos = str_len(prefix) as usize; }
-        else if header.starts_with(absolute) { pos = str_len(absolute) as usize; }
-        else if header.starts_with(name) { pos = str_len(name) as usize; }
-        else { continue; }
-        let line = coordinate(header, &mut pos);
-        let mut column = 0;
-        if kotlin { column = coordinate(header, &mut pos); }
-        else if i + 1 < rows.len() { column = caret(rows[i+1]); }
-        if line <= 0 || column <= 0 { continue; }
-        let detail = sys.slice(header, pos, str_len(header) as usize);
-        let mut severity = "error";
-        if detail.starts_with(" error: ") { pos += 8; }
-        else if detail.starts_with(" warning: ") { pos += 10; severity = "warning"; }
-        else { continue; }
-        if !kotlin { i += 2; }
-        if !locate(&mut cursor, data, line as usize, column as usize) { continue; }
-        let mut message = sys.slice(header, pos, str_len(header) as usize);
-        if str_len(message) > 2048 { message = "Compiler message exceeds size limit"; }
-        if str_eq(severity, "error") { errors += 1; }
-        if count > 0 { out.push(','); }
-        count += 1;
-        let end = identifier(data, cursor.byte);
-        let token = sys.slice(text, cursor.byte, end);
-        range(&mut out, path, cursor.units, cursor.units + (end - cursor.byte));
-        out.push(',');
-        coordinates.position(&mut out, &cursor);
-        out.push_str(json.cat(",\"severity\":", json.quote(severity), ",\"message\":"));
-        out.push_str(json.quote(message));
-        out.push_str(",\"fixes\":[");
-        fixes(&mut out, path, data, &cursor, message, token);
-        out.push_str("]}");
-    }
-    if code != 0 && errors == 0 { return json.error("Compiler failed without a source location. Check local tools."); }
-    out.push_str("]}");
-    out.as_str()
-}
-
-// Only offer literal, reviewable edits. No compiler output becomes edit text.
-fn qualified(token: &str) -> &str {
-    if str_eq(token, "List") || str_eq(token, "ArrayList") || str_eq(token, "Map") ||
-       str_eq(token, "HashMap") || str_eq(token, "Set") || str_eq(token, "HashSet") ||
-       str_eq(token, "Date") || str_eq(token, "UUID") || str_eq(token, "Locale") {
-        return str_concat("java.util.", token);
-    }
-    if str_eq(token, "File") || str_eq(token, "IOException") { return str_concat("java.io.", token); }
-    if !jar(sys.env("BS_ANDROID_JAR")) { return ""; }
-    if str_eq(token, "Activity") { return "android.app.Activity"; }
-    if str_eq(token, "Bundle") { return "android.os.Bundle"; }
-    if str_eq(token, "View") { return "android.view.View"; }
-    if str_eq(token, "Intent") || str_eq(token, "Context") { return str_concat("android.content.", token); }
-    if str_eq(token, "TextView") || str_eq(token, "Button") || str_eq(token, "Toast") ||
-       str_eq(token, "LinearLayout") || str_eq(token, "EditText") {
-        return str_concat("android.widget.", token);
-    }
-    ""
-}
-
-fn fixes(out: &mut String, path: &str, data: &[u8], c: &coordinates.Cursor, msg: &str, token: &str) {
-    let mut before = "";
-    let mut edit = "";
-    let mut verb = "Insert ";
-    if str_eq(msg, "';' expected") { edit = ";"; }
-    else if str_eq(msg, "')' expected") || str_eq(msg, "syntax error: Expecting ')'.") { edit = ")"; }
-    else if str_eq(msg, "syntax error: Expecting '}'.") { edit = "}"; }
-    else if str_eq(msg, "cannot find symbol") || msg.starts_with("unresolved reference ") || msg.starts_with("Unresolved reference") {
-        if c.byte > 0 && data[c.byte-1] == 46 { return; }
-        before = token;
-        verb = "Use ";
-        edit = qualified(token);
-    }
-    if str_len(edit) == 0 { return; }
-    out.push_str(json.cat("{\"title\":", json.quote(str_concat(verb, edit)), ",\"changes\":["));
-    range(out, path, c.units, c.units + (str_len(before) as usize));
-    out.push_str(json.cat(",\"before\":", json.quote(before), ",\"text\":"));
-    out.push_str(json.quote(edit));
-    out.push_str("}]}");
 }

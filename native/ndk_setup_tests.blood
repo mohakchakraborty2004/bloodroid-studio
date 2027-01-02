@@ -1,0 +1,41 @@
+namespace bs.ndk_setup
+
+test "Setup deduplicates module requests and respects local NDK paths" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("sdk-plan")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let local = "{\"dir\":\"lib\",\"android\":{\"settings\":[{\"key\":\"ndkPath\",\"value\":\"/my/ndk\"},{\"key\":\"ndkBuild.path\",\"value\":\"jni/Android.mk\"}]}}"
+        let cmake = "{\"android\":{\"settings\":[{\"key\":\"cmake.path\",\"value\":\"CMakeLists.txt\"},{\"key\":\"cmake.version\",\"value\":\"4.1.0+\"},{\"key\":\"ndkVersion\",\"value\":\"29.0.14206865\"}]}}"
+        let shaders = "{\"dir\":\"shaders\",\"android\":{\"agp\":\"9.0.0\"}}"
+        assert plan(packages(root, "{}")) == "NDK 27.0.12077973, CMake 3.22.1"
+        assert packages(root, "{\"modules\":[$local]}").is_empty()
+        assert plan(packages(root, "{\"modules\":[$cmake,$cmake,$local]}")) == "NDK 29.0.14206865, CMake 4.1.0"
+        assert bs.sys.mkdirs("$root/shaders/src/main/shaders")
+        assert plan(packages(root, "{\"modules\":[$shaders]}")) == "NDK 28.2.13676358"
+    }
+}
+
+test "Setup accepts only matching stable SDK archives" {
+    let xml = """
+        <remotePackage path="cmake;4.1.0">
+        <uses-license ref="android-sdk-license"/><channelRef ref="channel-0"/>
+        <archive><host-os>linux</host-os><host-bits>32</host-bits></archive>
+        <archive><host-os>linux</host-os><complete>
+        <size>44000</size><checksum type="sha1">0123456789abcdef0123456789abcdef01234567</checksum>
+        <url>cmake-4.1.0-linux.zip</url></complete></archive>
+        </remotePackage>
+        """
+    let path = "cmake;4.1.0"
+    let .Some(a) = archive(xml, path, false) else { fail std.NotFound {} }
+    assert a.file == "cmake-4.1.0-linux.zip" && a.size == "44000" && pin(a.file).len() == 64
+    assert archive(xml, path, true) is .None
+    assert archive(xml, "ndk;4.1.0", false) is .None
+    for bad in ["../x.zip", "x?a.zip", "a b.zip", "not-a-zip"] {
+        assert archive(std.text.replace(xml, a.file, bad), path, false) is .None
+    }
+    assert archive(std.text.replace(xml, "channel-0", "channel-1"), path, false) is .None
+    assert archive(std.text.replace(xml, "android-sdk-license", "other"), path, false) is .None
+    assert archive(std.text.replace(xml, "44000", "4b"), path, false) is .None
+    assert archive(std.text.replace(xml, a.sha1, "unverified"), path, false) is .None
+}

@@ -6,1094 +6,942 @@
 // One compiler run and one D8 run, each capped at 256 MiB, produce a small
 // dex. The app loads it with InMemoryDexClassLoader and runs it on the
 // stopped thread. Nothing stays running and nothing is cached.
-bridge "C" SnipOS {
-    fn unsetenv(name: *const u8) -> i32;
-    fn alarm(seconds: i32) -> i32;
-}
+namespace bs.debug_snippet
 
+// One class to write as source. id 0 is a class that is not loaded.
 struct Kind {
-    name: &str,
-    id: i64,
-    mods: i32,
-    depth: i32,
-    full: bool,
-    done: bool,
-    word: &str,
-    head: &str,
-    consts: &str,
-    body: &str,
+    name: str
+    id: i64
+    mods: i32
+    depth: i32
+    full: bool
+    done: bool
+    word: str
+    head: str
+    consts: str
+    body: str
 }
 
 struct Plan {
-    kinds: Vec<Kind>,
-    root: &str,
-    dry: bool,
-    force: bool,
+    kinds: Vec<Kind>
+    root: str
+    // Only skip over types, without planning the classes they name.
+    dry: bool
+    // Supertypes need their members wherever they are.
+    force: bool
 }
 
-struct Cur {
-    p: *mut u8,
-    n: usize,
-    i: usize,
-}
+// A position in a JVM signature.
+struct Cur { text: str, i: u64 }
 
-fn failed(message: &str) -> &str { json.cat("{\"failed\":",json.quote(message),"}") }
+fn failed(message: str) -> str { "{\"failed\":${bs.json.quote(message)}}" }
 
-fn cursor(s: &str) -> Cur { Cur { p:mem.ptr(s), n:str_len(s) as usize, i:0 } }
-fn peek(s: &mut Cur) -> u8 { if s.i < s.n { mem.byte(s.p,s.i) } else { 0 } }
+fn cursor(move text: str) -> Cur { Cur { text, i: 0 } }
+fn peek(s: Cur) -> u8 { bs.mem.byte(s.text, s.i) }
+fn more(s: Cur) -> bool { s.i < s.text.len() }
 
 // ---- names ---------------------------------------------------------------
-fn platform(name: &str) -> bool {
-    if name.starts_with("android.support.") { return false; }
-    name.starts_with("java.") || name.starts_with("javax.") || name.starts_with("android.") ||
-    name.starts_with("dalvik.") || name.starts_with("kotlin.") || name.starts_with("org.json.") ||
-    name.starts_with("org.xml.") || name.starts_with("org.w3c.") || name.starts_with("org.xmlpull.")
-}
-
-fn keyword(s: &str) -> bool {
-    let words = " abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null _ ";
-    words.contains(json.cat(" ",s," "))
-}
-
-fn ident(s: &str) -> bool {
-    let n = str_len(s) as usize;
-    if n == 0 || n > 200 { return false; }
-    let p = mem.ptr(s);
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        let digit = b >= 48 && b <= 57;
-        if !(digit || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36) { return false; }
-        if i == 0 && digit { return false; }
-        i += 1;
+fn platform(name: str) -> bool {
+    if name.starts_with("android.support.") { return false }
+    for prefix in ["java.", "javax.", "android.", "dalvik.", "kotlin.", "org.json.", "org.xml.", "org.w3c.", "org.xmlpull."] {
+        if name.starts_with(prefix) { return true }
     }
-    !keyword(s)
+    false
 }
 
-// Index of the last byte equal to c, or -1.
-fn last(s: &str, c: u8) -> i32 {
-    let p = mem.ptr(s);
-    let mut i = str_len(s) as i32 - 1;
-    while i >= 0 {
-        if mem.byte(p,i as usize) == c { return i; }
-        i -= 1;
-    }
-    -1
+priv const KEYWORDS: str = " abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null _ "
+
+// True for a name that Java source can use.
+fn ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 200 || (b[0] >= '0' && b[0] <= '9') { return false }
+    for c in b { if !part(c) || c == '.' { return false } }
+    !KEYWORDS.contains(" $s ")
 }
 
-fn package_of(name: &str) -> &str {
-    let dot = last(name,46);
-    if dot < 0 { "" } else { sys.slice(name,0,dot as usize) }
+fn package_of(name: str) -> str {
+    let dot = bs.debug_core.last(name, '.')
+    if dot < 0 { "" } else { name[..dot.to_u64()].clone() }
 }
 
-fn simple_of(name: &str) -> &str {
-    let n = str_len(name) as usize;
-    let cut = last(name,36);
-    let dot = last(name,46);
-    let at = if cut > dot { cut } else { dot };
-    sys.slice(name,(at + 1) as usize,n)
+fn simple_of(name: str) -> str {
+    let at = std.num.max(bs.debug_core.last(name, '$'), bs.debug_core.last(name, '.'))
+    name[(at + 1).to_u64()..].clone()
 }
 
 // The outer class of a nested one, or empty.
-fn outer_of(name: &str) -> &str {
-    let cut = last(name,36);
-    if cut <= last(name,46) + 1 { return ""; }
-    sys.slice(name,0,cut as usize)
+fn outer_of(name: str) -> str {
+    let cut = bs.debug_core.last(name, '$')
+    if cut <= bs.debug_core.last(name, '.') + 1 { "" } else { name[..cut.to_u64()].clone() }
 }
 
 // Anonymous and local classes have no name a source file can use.
-fn denotable(name: &str) -> bool {
-    let n = str_len(name) as usize;
-    let p = mem.ptr(name);
-    let mut start = (last(name,46) + 1) as usize;
-    let mut i = start;
-    while i <= n {
-        if i == n || mem.byte(p,i) == 36 {
-            if !ident(sys.slice(name,start,i)) { return false; }
-            start = i + 1;
-        }
-        i += 1;
+fn denotable(name: str) -> bool {
+    let start = (bs.debug_core.last(name, '.') + 1).to_u64()
+    while start <= name.len() {
+        let end = bs.mem.until(name, start, '$')
+        if !ident(bs.sys.slice(name, start, end)) { return false }
+        start = end + 1
     }
     true
 }
 
-fn written(name: &str, kt: bool) -> &str {
-    if kt && name == "java.lang.Object" { return "Any"; }
-    if kt && name == "java.lang.String" { return "String"; }
-    let n = str_len(name) as usize;
-    let p = mem.ptr(name);
-    let mut out = mem.new(n);
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        mem.push(&mut out,if b == 36 { 46 } else { b });
-        i += 1;
-    }
-    mem.text(&mut out)
+fn written(name: str, kt: bool) -> str {
+    if kt && name == "java.lang.Object" { return "Any" }
+    if kt && name == "java.lang.String" { return "String" }
+    name.replace_ascii_byte('$', '.')
 }
 
-fn primitive(b: u8, kt: bool) -> &str {
-    if b == 73 { return if kt { "Int" } else { "int" }; }
-    if b == 74 { return if kt { "Long" } else { "long" }; }
-    if b == 90 { return if kt { "Boolean" } else { "boolean" }; }
-    if b == 66 { return if kt { "Byte" } else { "byte" }; }
-    if b == 67 { return if kt { "Char" } else { "char" }; }
-    if b == 83 { return if kt { "Short" } else { "short" }; }
-    if b == 70 { return if kt { "Float" } else { "float" }; }
-    if b == 68 { return if kt { "Double" } else { "double" }; }
-    if b == 86 { return if kt { "Unit" } else { "void" }; }
-    ""
+fn primitive(b: u8, kt: bool) -> str {
+    match b {
+        'I' => if kt { "Int" } else { "int" }
+        'J' => if kt { "Long" } else { "long" }
+        'Z' => if kt { "Boolean" } else { "boolean" }
+        'B' => if kt { "Byte" } else { "byte" }
+        'C' => if kt { "Char" } else { "char" }
+        'S' => if kt { "Short" } else { "short" }
+        'F' => if kt { "Float" } else { "float" }
+        'D' => if kt { "Double" } else { "double" }
+        'V' => if kt { "Unit" } else { "void" }
+        _ => ""
+    }
 }
+
+// The widest type: what source gets when it cannot name the real one.
+fn anything(kt: bool) -> str { if kt { "Any" } else { "java.lang.Object" } }
 
 // ---- the classes to model ------------------------------------------------
-fn lookup(plan: &mut Plan, name: &str) -> i32 {
-    let mut i: usize = 0;
-    while i < plan.kinds.len() {
-        if plan.kinds[i].name == name { return i as i32; }
-        i += 1;
-    }
-    -1
-}
-
-fn class_mods(c: &mut debug_core.Ctx, id: i64) -> i32 {
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,id);
-    let mut r = jdwp.call(&mut c.vm,2,3,&mut body);
-    if r.bad { 0 } else { jdwp.r32(&mut r) }
-}
-
-fn class_id(c: &mut debug_core.Ctx, name: &str) -> i64 {
-    let ids = debug_core.classes_by_signature(c,debug_core.signature(name));
-    if ids.len() > 0 { ids[0] } else { 0 }
+fn lookup(plan: Plan, name: str) -> Option<u64> {
+    for i in 0..plan.kinds.len() { if plan.kinds[i].name == name { return .Some(i) } }
+    .None
 }
 
 // The frame's own classes are modelled with members a few steps out.
 // Library classes get members only when they are a supertype.
-fn detailed(plan: &mut Plan, name: &str, depth: i32) -> bool {
-    depth == 0 || (depth <= 2 && !plan.root.is_empty() && name.starts_with(plan.root))
+fn detailed(plan: Plan, name: str, depth: i32) -> bool {
+    depth == 0 || (depth <= 2 && plan.root.len() > 0 && name.starts_with(plan.root))
 }
 
-fn missing(plan: &mut Plan, name: &str) -> bool {
-    plan.kinds.push(Kind { name:name, id:0, mods:0, depth:99, full:false, done:true, word:"", head:"", consts:"", body:"" });
-    false
+// Records a class. Returns whether source may name it.
+fn record(mut plan: Plan, name: str, id: i64, mods: i32, depth: i32, full: bool) -> bool {
+    plan.kinds.push(Kind { name: name.clone(), id, mods, depth, full, done: id == 0, word: "", head: "", consts: "", body: "" })
+    id != 0
 }
 
 // True when source may name this class.
-fn add(plan: &mut Plan, c: &mut debug_core.Ctx, name: &str, depth: i32) -> bool {
-    if plan.dry { return true; }
-    if !denotable(name) { return false; }
-    let wants = plan.force || detailed(plan,name,depth);
-    let at = lookup(plan,name);
-    if at >= 0 {
-        let k = at as usize;
-        if plan.kinds[k].id == 0 { return false; }
+fn add(mut plan: Plan, mut c: bs.debug_core.Ctx, name: str, depth: i32) -> bool needs { bs.sys.C } {
+    if plan.dry { return true }
+    if !denotable(name) { return false }
+    let wants = plan.force || detailed(plan, name, depth)
+    if lookup(plan, name) is .Some(k) {
+        if plan.kinds[k].id == 0 { return false }
         if wants && !plan.kinds[k].full {
-            plan.kinds[k].full = true;
-            plan.kinds[k].done = false;
-            if depth < plan.kinds[k].depth { plan.kinds[k].depth = depth; }
+            plan.kinds[k].full = true
+            plan.kinds[k].done = false
+            if depth < plan.kinds[k].depth { plan.kinds[k].depth = depth }
         }
-        return true;
+        return true
     }
-    if plan.kinds.len() >= 600 { return false; }
-    let outer = outer_of(name);
-    if !outer.is_empty() {
-        let forced = plan.force;
-        plan.force = false;
-        let ok = add(plan,c,outer,depth);
-        plan.force = forced;
-        if !ok { return missing(plan,name); }
+    if plan.kinds.len() >= 600 { return false }
+    let outer = outer_of(name)
+    if outer.len() > 0 {
+        let forced = plan.force
+        plan.force = false
+        let ok = add(mut plan, mut c, outer, depth)
+        plan.force = forced
+        if !ok { return record(mut plan, name, 0, 0, 99, false) }
     }
-    let id = class_id(c,name);
-    if id == 0 { return missing(plan,name); }
-    plan.kinds.push(Kind { name:name, id:id, mods:class_mods(c,id), depth:depth, full:wants, done:false,
-        word:"", head:"", consts:"", body:"" });
-    true
+    let id = bs.debug_core.class_named(mut c, name)
+    if id == 0 { return record(mut plan, name, 0, 0, 99, false) }
+    let r = bs.debug_core.ask(mut c, 2, 3, id)
+    record(mut plan, name, id, bs.jdwp.r32(mut r), depth, wants)
+}
+
+// The signature of a class with its type parameters, or "".
+fn generic_of(mut c: bs.debug_core.Ctx, id: i64) -> str needs { bs.sys.C } {
+    let r = bs.debug_core.ask(mut c, 2, 13, id)
+    bs.jdwp.rspan(mut r)
+    bs.jdwp.rstr(mut r)
 }
 
 // Type parameters of a platform class, for a Kotlin type written without them.
-fn arity(plan: &mut Plan, c: &mut debug_core.Ctx, name: &str) -> i32 {
-    let id = class_id(c,name);
-    if id == 0 { return 0; }
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,id);
-    let mut r = jdwp.call(&mut c.vm,2,13,&mut body);
-    if r.bad { return 0; }
-    jdwp.rstr(&mut r);
-    let generic = jdwp.rstr(&mut r);
-    if !generic.starts_with("<") { return 0; }
-    let mut s = cursor(generic);
-    formals(plan,c,&mut s)
+fn arity(mut plan: Plan, mut c: bs.debug_core.Ctx, name: str) -> u64 needs { bs.sys.C } {
+    let id = bs.debug_core.class_named(mut c, name)
+    if id == 0 { return 0 }
+    let s = cursor(generic_of(mut c, id))
+    formals(mut plan, mut c, mut s)
 }
 
 // Skips <T:Bound;U::Bound;> and counts its parameters.
-fn formals(plan: &mut Plan, c: &mut debug_core.Ctx, s: &mut Cur) -> i32 {
-    if peek(s) != 60 { return 0; }
-    s.i += 1;
-    let was = plan.dry;
-    plan.dry = true;
-    let mut count = 0;
-    while s.i < s.n && peek(s) != 62 {
-        while s.i < s.n && peek(s) != 58 { s.i += 1; }
-        count += 1;
-        while peek(s) == 58 {
-            s.i += 1;
-            if peek(s) == 58 { continue; }
-            one(plan,c,s,99,false);
+fn formals(mut plan: Plan, mut c: bs.debug_core.Ctx, mut s: Cur) -> u64 needs { bs.sys.C } {
+    if peek(s) != '<' { return 0 }
+    s.i += 1
+    let was = plan.dry
+    plan.dry = true
+    let count: u64 = 0
+    while more(s) && peek(s) != '>' {
+        s.i = bs.mem.until(s.text, s.i, ':')
+        count += 1
+        while peek(s) == ':' {
+            s.i += 1
+            if peek(s) != ':' { one(mut plan, mut c, mut s, 99, false) }
         }
     }
-    s.i += 1;
-    plan.dry = was;
+    s.i += 1
+    plan.dry = was
     count
+}
+
+// Type arguments up to the closing bracket, as source.
+fn arguments(mut plan: Plan, mut c: bs.debug_core.Ctx, mut s: Cur, depth: i32, kt: bool) -> str needs { bs.sys.C } {
+    let out = ""
+    while more(s) && peek(s) != '>' {
+        let w = peek(s)
+        let lead = ""
+        if w is '*' | '+' | '-' { s.i += 1 }
+        if w == '+' { lead = if kt { "out " } else { "? extends " } }
+        if w == '-' { lead = if kt { "in " } else { "? super " } }
+        let inner = if w == '*' { "" } else { one(mut plan, mut c, mut s, depth, kt) }
+        if out.len() > 0 { out.push(", ") }
+        if inner.len() == 0 { out.push(if kt { "*" } else { "?" }) } else {
+            out.push(lead)
+            out.push(inner)
+        }
+    }
+    s.i += 1
+    out
 }
 
 // Reads one type of a JVM signature and writes it as source. Empty when
 // source cannot name it. Type variables become their widest bound.
-fn one(plan: &mut Plan, c: &mut debug_core.Ctx, s: &mut Cur, depth: i32, kt: bool) -> &str {
-    let b = peek(s);
-    s.i += 1;
-    if b == 91 {
-        let lead = peek(s);
-        let item = one(plan,c,s,depth,kt);
-        if !kt { return if item.is_empty() { "" } else { str_concat(item,"[]") }; }
-        if lead != 91 && lead != 76 && lead != 84 {
-            return if item.is_empty() { "" } else { str_concat(item,"Array") };
-        }
-        return if item.is_empty() { "Array<*>" } else { json.cat("Array<",item,">") };
+fn one(mut plan: Plan, mut c: bs.debug_core.Ctx, mut s: Cur, depth: i32, kt: bool) -> str needs { bs.sys.C } {
+    let b = peek(s)
+    s.i += 1
+    if b == '[' {
+        let lead = peek(s)
+        let item = one(mut plan, mut c, mut s, depth, kt)
+        if item.len() == 0 { return if kt && lead is '[' | 'L' | 'T' { "Array<*>" } else { "" } }
+        if !kt { return "$item[]" }
+        return if lead is '[' | 'L' | 'T' { "Array<$item>" } else { "${item}Array" }
     }
-    if b == 84 {
-        while s.i < s.n && peek(s) != 59 { s.i += 1; }
-        s.i += 1;
-        return if kt { "Any" } else { "java.lang.Object" };
+    if b == 'T' {
+        s.i = bs.mem.until(s.text, s.i, ';') + 1
+        return anything(kt)
     }
-    if b != 76 { return primitive(b,kt); }
-    let mut name = mem.new(64);
-    let mut args = String.new();
-    let mut given = 0;
-    loop {
-        let ch = peek(s);
-        if ch == 0 { break; }
-        s.i += 1;
-        if ch == 59 { break; }
-        if ch == 60 {
-            args = String.new();
-            given = 0;
-            while s.i < s.n && peek(s) != 62 {
-                let w = peek(s);
-                let mut item = "";
-                if w == 42 { s.i += 1; }
-                else {
-                    let mut lead = "";
-                    if w == 43 { s.i += 1; lead = if kt { "out " } else { "? extends " }; }
-                    if w == 45 { s.i += 1; lead = if kt { "in " } else { "? super " }; }
-                    let inner = one(plan,c,s,depth,kt);
-                    if !inner.is_empty() { item = str_concat(lead,inner); }
-                }
-                if item.is_empty() { item = if kt { "*" } else { "?" }; }
-                if given > 0 { args.push_str(", "); }
-                args.push_str(item);
-                given += 1;
-            }
-            s.i += 1;
-            continue;
-        }
+    if b != 'L' { return primitive(b, kt) }
+    let name = ""
+    let args = ""
+    while more(s) {
+        let start = s.i
+        while more(s) && !(peek(s) is ';' | '<' | '.') { s.i += 1 }
+        name.push(s.text[start..s.i].clone().replace_ascii_byte('/', '.'))
+        let ch = peek(s)
+        s.i += 1
+        if ch == '<' { args = arguments(mut plan, mut c, mut s, depth, kt) }
         // An inner class of a generic outer: only its own arguments count.
-        if ch == 46 { mem.push(&mut name,36); args = String.new(); given = 0; continue; }
-        mem.push(&mut name,if ch == 47 { 46 } else { ch });
+        else if ch == '.' {
+            name.push("$$")
+            args = ""
+        } else { break }
     }
-    let whole = mem.text(&mut name);
-    if !denotable(whole) { return ""; }
-    if !platform(whole) {
-        // Modelled classes are written without type parameters.
-        return if add(plan,c,whole,depth) { written(whole,kt) } else { "" };
-    }
-    if given > 0 { return json.cat(written(whole,kt),"<",str_concat(args.as_str(),">")); }
-    if !kt || plan.dry { return written(whole,kt); }
-    let count = arity(plan,c,whole);
-    if count == 0 { return written(whole,kt); }
-    let mut stars = String.new();
-    let mut i = 0;
-    while i < count {
-        stars.push_str(if i > 0 { ", *" } else { "*" });
-        i += 1;
-    }
-    json.cat(written(whole,kt),"<",str_concat(stars.as_str(),">"))
+    if !denotable(name) { return "" }
+    let shown = written(name, kt)
+    // Modelled classes are written without type parameters.
+    if !platform(name) { return if add(mut plan, mut c, name, depth) { shown } else { "" } }
+    if args.len() > 0 { return "$shown<$args>" }
+    if !kt || plan.dry { return shown }
+    let count = arity(mut plan, mut c, name)
+    if count == 0 { return shown }
+    "$shown<*${std.text.repeat(", *", count - 1)}>"
 }
 
 // A type without its type arguments, to spot methods javac calls the same.
-fn erased(text: &str) -> &str {
-    let n = str_len(text) as usize;
-    let p = mem.ptr(text);
-    let mut out = mem.new(n);
-    let mut nest = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        if b == 60 { nest += 1; }
-        else if b == 62 { nest -= 1; }
-        else if nest == 0 { mem.push(&mut out,b); }
-        i += 1;
+fn erased(text: str) -> str {
+    let out = bs.mem.new(text.len())
+    let nest: i64 = 0
+    for b in std.bytes.of_str(text) {
+        if b == '<' { nest += 1 } else if b == '>' { nest -= 1 } else if nest == 0 { out.push_byte(b) }
     }
-    mem.text(&mut out)
+    out.into_str_lossy()
 }
 
-fn access(mods: i32) -> &str {
-    if (mods & 1) != 0 { return "public "; }
-    if (mods & 4) != 0 { return "protected "; }
-    if (mods & 2) != 0 { return "private "; }
-    ""
+fn access(mods: i32) -> str {
+    if (mods & 1) != 0 { "public " } else if (mods & 4) != 0 { "protected " } else if (mods & 2) != 0 { "private " } else { "" }
 }
 
-fn placeholder(text: &str) -> &str {
-    if text == "boolean" { return "false"; }
-    if text == "int" || text == "long" || text == "short" || text == "byte" || text == "char" ||
-       text == "float" || text == "double" { return json.cat("(",text,")0"); }
-    json.cat("(",text,")null")
+fn placeholder(text: str) -> str {
+    match text {
+        "boolean" => "false"
+        "int" | "long" | "short" | "byte" | "char" | "float" | "double" => "($text)0"
+        _ => "($text)null"
+    }
 }
 
-// Arguments for a stub constructor's call to its superclass.
-fn super_args(plan: &mut Plan, c: &mut debug_core.Ctx, class: i64, depth: i32) -> &str {
-    let mut pass = 0;
-    while pass < 2 {
-        let mut body = mem.new(16);
-        jdwp.wtype(&mut c.vm,&mut body,class);
-        let mut r = jdwp.call(&mut c.vm,2,15,&mut body);
-        if r.bad { return ""; }
-        let count = jdwp.r32(&mut r);
-        let mut i = 0;
-        while i < count && !r.bad {
-            jdwp.rmethod(&mut c.vm,&mut r);
-            let name = jdwp.rstr(&mut r);
-            let plain = jdwp.rstr(&mut r);
-            let generic = jdwp.rstr(&mut r);
-            let mods = jdwp.r32(&mut r);
-            i += 1;
-            if r.bad || name != "<init>" || (mods & 0x1000) != 0 { continue; }
-            if pass == 0 && (mods & 5) == 0 { continue; }
-            if pass == 1 && (mods & 7) != 0 { continue; }
-            let mut s = cursor(if generic.is_empty() { plain } else { generic });
-            formals(plan,c,&mut s);
-            if peek(&mut s) != 40 { continue; }
-            s.i += 1;
-            let mut list = String.new();
-            let mut usable = true;
-            let mut n = 0;
-            while s.i < s.n && peek(&mut s) != 41 {
-                let text = one(plan,c,&mut s,depth + 1,false);
-                if text.is_empty() { usable = false; break; }
-                if n > 0 { list.push_str(", "); }
-                list.push_str(placeholder(text));
-                n += 1;
+// The parameter types of a method signature, or nothing when source cannot
+// name one. The cursor ends at the closing parenthesis.
+fn parameters(mut plan: Plan, mut c: bs.debug_core.Ctx, mut s: Cur, depth: i32) -> Option<Vec<str>> needs { bs.sys.C } {
+    formals(mut plan, mut c, mut s)
+    if peek(s) != '(' { return .None }
+    s.i += 1
+    let out: Vec<str> = []
+    while more(s) && peek(s) != ')' {
+        let text = one(mut plan, mut c, mut s, depth, false)
+        if text.len() == 0 { return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+// One row of a reply that lists fields or methods.
+struct Member { name: str, sig: str, mods: i32 }
+
+// Fields (14) or methods (15) of one class, with generic signatures.
+fn members(mut c: bs.debug_core.Ctx, class: i64, number: i32, limit: u64) -> Vec<Member> needs { bs.sys.C } {
+    let out: Vec<Member> = []
+    let r = bs.debug_core.ask(mut c, 2, number, class)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        if number == 14 { bs.jdwp.rfield(c.vm, mut r) } else { bs.jdwp.rmethod(c.vm, mut r) }
+        let name = bs.jdwp.rstr(mut r)
+        let plain = bs.jdwp.rstr(mut r)
+        let wide = bs.jdwp.rstr(mut r)
+        let mods = bs.jdwp.r32(mut r)
+        if r.bad || out.len() >= limit { break }
+        out.push(Member { name, sig: if wide.len() == 0 { plain } else { wide }, mods })
+    }
+    out
+}
+
+// Arguments for a stub constructor's call to its superclass. Accessible
+// constructors come first, then package-private ones.
+fn super_args(mut plan: Plan, mut c: bs.debug_core.Ctx, class: i64, depth: i32) -> str needs { bs.sys.C } {
+    let all = members(mut c, class, 15, 65535)
+    for open in [true, false] {
+        for m in all {
+            if m.name != "<init>" || (m.mods & 0x1000) != 0 { continue }
+            if (if open { (m.mods & 5) == 0 } else { (m.mods & 7) != 0 }) { continue }
+            let s = cursor(m.sig.clone())
+            if parameters(mut plan, mut c, mut s, depth + 1) is .Some(types) {
+                let list = ""
+                for text in types {
+                    if list.len() > 0 { list.push(", ") }
+                    list.push(placeholder(text))
+                }
+                return list
             }
-            if usable { return list.as_str(); }
         }
-        pass += 1;
     }
     ""
+}
+
+// The extends and implements part of a class. Sets extended when the
+// superclass is named there.
+fn heading(mut plan: Plan, mut c: bs.debug_core.Ctx, k: u64, parent: i64, parent_name: str, mut extended: bool) -> str needs { bs.sys.C } {
+    let id = plan.kinds[k].id
+    let depth = plan.kinds[k].depth
+    let contract = plan.kinds[k].word == "interface"
+    let listed = plan.kinds[k].word == "enum"
+    let head = ""
+    let others: Vec<str> = []
+    // Supertypes keep their type arguments, so overrides still line up.
+    let generic = generic_of(mut c, id)
+    if generic.len() > 0 {
+        let s = cursor(generic)
+        formals(mut plan, mut c, mut s)
+        // The superclass comes first, java.lang.Object for an interface.
+        let first = true
+        while more(s) {
+            let text = one(mut plan, mut c, mut s, depth, false)
+            if first {
+                if text.len() > 0 && !contract && !listed && text != "java.lang.Object" {
+                    head = " extends $text"
+                    extended = true
+                }
+            } else if text.len() > 0 { others.push(text) }
+            first = false
+        }
+    } else {
+        if !listed && parent != 0 && parent_name != "java.lang.Object" && denotable(parent_name) && (platform(parent_name) || add(mut plan, mut c, parent_name, depth)) {
+            head = " extends ${written(parent_name, false)}"
+            extended = true
+        }
+        let r = bs.debug_core.ask(mut c, 2, 10, id)
+        for _ in 0..bs.jdwp.r32(mut r) {
+            let other = bs.jdwp.rtype(c.vm, mut r)
+            if r.bad { break }
+            let oi = bs.debug_core.class_of(mut c, other, 2)
+            let text = bs.debug_core.type_name(c.classes[oi].sig)
+            if denotable(text) && (platform(text) || add(mut plan, mut c, text, depth)) { others.push(written(text, false)) }
+        }
+    }
+    if others.len() > 0 {
+        head.push(if contract { " extends " } else { " implements " })
+        head.push(std.text.join(others, ", "))
+    }
+    head
 }
 
 // Fields, methods and supertypes of one class, as Java source.
-fn build(plan: &mut Plan, c: &mut debug_core.Ctx, k: usize) {
-    plan.kinds[k].done = true;
-    let name = plan.kinds[k].name;
-    let id = plan.kinds[k].id;
-    let mods = plan.kinds[k].mods;
-    let depth = plan.kinds[k].depth;
-    let contract = (mods & 0x200) != 0;
-    let parent = if contract { 0 } else { debug_core.superclass(c,id) };
-    let mut parent_name = "";
+fn build(mut plan: Plan, mut c: bs.debug_core.Ctx, k: u64) needs { bs.sys.C } {
+    let id = plan.kinds[k].id
+    let mods = plan.kinds[k].mods
+    let depth = plan.kinds[k].depth
+    let contract = (mods & 0x200) != 0
+    let parent = if contract { 0 } else { bs.debug_core.superclass(mut c, id) }
+    let parent_name = ""
     if parent != 0 {
-        let pi = debug_core.class_of(c,parent,1);
-        parent_name = debug_core.type_name(c.classes[pi].sig);
+        let pi = bs.debug_core.class_of(mut c, parent, 1)
+        parent_name = bs.debug_core.type_name(c.classes[pi].sig)
     }
-    let listed = (mods & 0x4000) != 0 && parent_name == "java.lang.Enum";
-    plan.kinds[k].word = if contract { "interface" } else if listed { "enum" }
-        else if (mods & 0x400) != 0 { "abstract class" } else { "class" };
-    plan.kinds[k].head = "";
-    plan.kinds[k].consts = "";
-    plan.kinds[k].body = "";
+    let listed = (mods & 0x4000) != 0 && parent_name == "java.lang.Enum"
+    plan.kinds[k].done = true
+    plan.kinds[k].head = ""
+    plan.kinds[k].consts = ""
+    plan.kinds[k].body = ""
     if !plan.kinds[k].full || (mods & 0x2000) != 0 {
-        if listed || (mods & 0x400) != 0 { plan.kinds[k].word = if contract { "interface" } else { "class" }; }
-        return;
+        plan.kinds[k].word = if contract { "interface" } else { "class" }
+        return
+    }
+    plan.kinds[k].word = if contract { "interface" } else if listed { "enum" } else if (mods & 0x400) != 0 { "abstract class" } else { "class" }
+    let extended = false
+    plan.force = true
+    plan.kinds[k].head = heading(mut plan, mut c, k, parent, parent_name, mut extended)
+    plan.force = false
+    let upward = if extended { super_args(mut plan, mut c, parent, depth) } else { "" }
+    let own = simple_of(plan.kinds[k].name)
+
+    let out = ""
+    let consts = ""
+    for f in members(mut c, id, 14, 600) {
+        if !ident(f.name) { continue }
+        if listed && (f.mods & 0x4000) != 0 {
+            if consts.len() > 0 { consts.push(", ") }
+            consts.push(f.name)
+            continue
+        }
+        if contract || (f.mods & 0x1000) != 0 { continue }
+        let s = cursor(f.sig.clone())
+        let text = one(mut plan, mut c, mut s, depth + 1, false)
+        if text.len() == 0 { continue }
+        out.push("  ${access(f.mods)}${if (f.mods & 8) != 0 { "static " } else { "" }}$text ${f.name};\n")
     }
 
-    // Supertypes keep their type arguments, so overrides still line up.
-    let mut head = String.new();
-    let mut extended = false;
-    plan.force = true;
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,id);
-    let mut r = jdwp.call(&mut c.vm,2,13,&mut body);
-    let mut generic = "";
-    if !r.bad { jdwp.rstr(&mut r); generic = jdwp.rstr(&mut r); }
-    if !generic.is_empty() {
-        let mut s = cursor(generic);
-        formals(plan,c,&mut s);
-        let mut index = 0;
-        let mut shown = 0;
-        while s.i < s.n {
-            let text = one(plan,c,&mut s,depth,false);
-            let first = index == 0 && !contract;
-            index += 1;
-            if text.is_empty() { continue; }
-            if first {
-                if !listed && text != "java.lang.Object" { head.push_str(" extends "); head.push_str(text); extended = true; }
-                continue;
-            }
-            head.push_str(if shown > 0 { ", " } else if contract { " extends " } else { " implements " });
-            head.push_str(text);
-            shown += 1;
+    let seen: Vec<str> = []
+    for m in members(mut c, id, 15, 800) {
+        if (m.mods & 0x1040) != 0 || m.name == "<clinit>" { continue }
+        let making = m.name == "<init>"
+        if making && (contract || listed) { continue }
+        if !making && !ident(m.name) { continue }
+        if listed && (m.name == "values" || m.name == "valueOf") { continue }
+        if contract && (m.mods & 1) == 0 { continue }
+        let s = cursor(m.sig.clone())
+        let .Some(types) = parameters(mut plan, mut c, mut s, depth + 1) else { continue }
+        s.i += 1
+        let back = if making { "" } else { one(mut plan, mut c, mut s, depth + 1, false) }
+        if !making && back.len() == 0 { continue }
+        let list = ""
+        let mark = m.name.clone()
+        for i in 0..types.len() {
+            if i > 0 { list.push(", ") }
+            list.push("${types[i]} p$i")
+            mark.push(",")
+            mark.push(erased(types[i]))
         }
-    } else {
-        if !listed && parent != 0 && parent_name != "java.lang.Object" && denotable(parent_name) &&
-           (platform(parent_name) || add(plan,c,parent_name,depth)) {
-            head.push_str(" extends "); head.push_str(written(parent_name,false));
-            extended = true;
-        }
-        let mut ask = mem.new(16);
-        jdwp.wtype(&mut c.vm,&mut ask,id);
-        let mut ir = jdwp.call(&mut c.vm,2,10,&mut ask);
-        let count = if ir.bad { 0 } else { jdwp.r32(&mut ir) };
-        let mut shown = 0;
-        let mut i = 0;
-        while i < count && !ir.bad {
-            let other = jdwp.rtype(&mut c.vm,&mut ir);
-            i += 1;
-            let oi = debug_core.class_of(c,other,2);
-            let text = debug_core.type_name(c.classes[oi].sig);
-            if !denotable(text) || !(platform(text) || add(plan,c,text,depth)) { continue; }
-            head.push_str(if shown > 0 { ", " } else if contract { " extends " } else { " implements " });
-            head.push_str(written(text,false));
-            shown += 1;
-        }
+        if seen.contains(mark) { continue }
+        seen.push(mark)
+        let open = (m.mods & 0x400) != 0 && !listed
+        out.push("  ")
+        out.push(if contract { "public " } else { access(m.mods) })
+        if (m.mods & 8) != 0 { out.push("static ") } else if contract && !open { out.push("default ") }
+        if open && !contract { out.push("abstract ") }
+        out.push(if making { own.clone() } else { "$back ${m.name}" })
+        out.push("($list)")
+        out.push(if open { ";\n" } else if making && upward.len() > 0 { " { super($upward); throw null; }\n" } else { " { throw null; }\n" })
     }
-    plan.force = false;
-    let upward = if extended { super_args(plan,c,parent,depth) } else { "" };
-    let own = simple_of(name);
-
-    let mut out = String.new();
-    let mut consts = String.new();
-    let mut fb = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut fb,id);
-    let mut fr = jdwp.call(&mut c.vm,2,14,&mut fb);
-    let fields = if fr.bad { 0 } else { jdwp.r32(&mut fr) };
-    let mut i = 0;
-    while i < fields && !fr.bad && i < 600 {
-        jdwp.rfield(&mut c.vm,&mut fr);
-        let field = jdwp.rstr(&mut fr);
-        let plain = jdwp.rstr(&mut fr);
-        let wide = jdwp.rstr(&mut fr);
-        let bits = jdwp.r32(&mut fr);
-        i += 1;
-        if fr.bad || !ident(field) { continue; }
-        if listed && (bits & 0x4000) != 0 {
-            if consts.len() > 0 { consts.push_str(", "); }
-            consts.push_str(field);
-            continue;
-        }
-        if contract || (bits & 0x1000) != 0 { continue; }
-        let mut s = cursor(if wide.is_empty() { plain } else { wide });
-        let text = one(plan,c,&mut s,depth + 1,false);
-        if text.is_empty() { continue; }
-        out.push_str("  "); out.push_str(access(bits));
-        if (bits & 8) != 0 { out.push_str("static "); }
-        out.push_str(text); out.push_str(" "); out.push_str(field); out.push_str(";\n");
-    }
-
-    let mut seen: Vec<&str> = Vec.new();
-    let mut mb = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut mb,id);
-    let mut mr = jdwp.call(&mut c.vm,2,15,&mut mb);
-    let methods = if mr.bad { 0 } else { jdwp.r32(&mut mr) };
-    i = 0;
-    while i < methods && !mr.bad && i < 800 {
-        jdwp.rmethod(&mut c.vm,&mut mr);
-        let method = jdwp.rstr(&mut mr);
-        let plain = jdwp.rstr(&mut mr);
-        let wide = jdwp.rstr(&mut mr);
-        let bits = jdwp.r32(&mut mr);
-        i += 1;
-        if mr.bad || (bits & 0x1040) != 0 || method == "<clinit>" { continue; }
-        let making = method == "<init>";
-        if making && (contract || listed) { continue; }
-        if !making && !ident(method) { continue; }
-        if listed && (method == "values" || method == "valueOf") { continue; }
-        if contract && (bits & 1) == 0 { continue; }
-        let mut s = cursor(if wide.is_empty() { plain } else { wide });
-        formals(plan,c,&mut s);
-        if peek(&mut s) != 40 { continue; }
-        s.i += 1;
-        let mut list = String.new();
-        let mut key = String.new();
-        key.push_str(method);
-        let mut usable = true;
-        let mut n = 0;
-        while s.i < s.n && peek(&mut s) != 41 {
-            let text = one(plan,c,&mut s,depth + 1,false);
-            if text.is_empty() { usable = false; break; }
-            if n > 0 { list.push_str(", "); }
-            list.push_str(text); list.push_str(" p"); list.push_str(int_to_string(n));
-            key.push_str(","); key.push_str(erased(text));
-            n += 1;
-        }
-        if !usable { continue; }
-        s.i += 1;
-        let back = if making { "" } else { one(plan,c,&mut s,depth + 1,false) };
-        if !making && back.is_empty() { continue; }
-        let mark = key.as_str();
-        let mut twice = false;
-        let mut j: usize = 0;
-        while j < seen.len() { if seen[j] == mark { twice = true; } j += 1; }
-        if twice { continue; }
-        seen.push(mark);
-        let open = (bits & 0x400) != 0 && !listed;
-        out.push_str("  "); out.push_str(if contract { "public " } else { access(bits) });
-        if (bits & 8) != 0 { out.push_str("static "); }
-        else if contract && !open { out.push_str("default "); }
-        if open && !contract { out.push_str("abstract "); }
-        if making { out.push_str(own); } else { out.push_str(back); out.push_str(" "); out.push_str(method); }
-        out.push_str("("); out.push_str(list.as_str()); out.push_str(")");
-        if open { out.push_str(";\n"); }
-        else if making && !upward.is_empty() { out.push_str(json.cat(" { super(",upward,"); throw null; }\n")); }
-        else { out.push_str(" { throw null; }\n"); }
-    }
-    plan.kinds[k].head = head.as_str();
-    plan.kinds[k].consts = consts.as_str();
-    plan.kinds[k].body = out.as_str();
+    plan.kinds[k].consts = consts
+    plan.kinds[k].body = out
 }
 
-fn emit(plan: &mut Plan, k: usize, nested: bool) -> &str {
-    let name = plan.kinds[k].name;
-    let mut out = String.new();
-    out.push_str(if nested { "public static " } else { "public " });
-    out.push_str(plan.kinds[k].word); out.push_str(" "); out.push_str(simple_of(name));
-    out.push_str(plan.kinds[k].head); out.push_str(" {\n");
-    if plan.kinds[k].word == "enum" { out.push_str(plan.kinds[k].consts); out.push_str(";\n"); }
-    out.push_str(plan.kinds[k].body);
-    let mut i: usize = 0;
-    while i < plan.kinds.len() {
-        if plan.kinds[i].id != 0 && outer_of(plan.kinds[i].name) == name { out.push_str(emit(plan,i,true)); }
-        i += 1;
+// Appends one class with the classes nested in it.
+fn emit(plan: Plan, k: u64, nested: bool, mut out: str) {
+    let kind = plan.kinds[k]
+    out.push(if nested { "public static " } else { "public " })
+    out.push("${kind.word} ${simple_of(kind.name)}${kind.head} {\n")
+    if kind.word == "enum" { out.push("${kind.consts};\n") }
+    out.push(kind.body)
+    for i in 0..plan.kinds.len() {
+        if plan.kinds[i].id != 0 && outer_of(plan.kinds[i].name) == kind.name { emit(plan, i, true, mut out) }
     }
-    out.push_str("}\n");
-    out.as_str()
-}
-
-fn dir_of(package: &str) -> &str {
-    let n = str_len(package) as usize;
-    let p = mem.ptr(package);
-    let mut out = mem.new(n);
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        mem.push(&mut out,if b == 46 { 47 } else { b });
-        i += 1;
-    }
-    mem.text(&mut out)
+    out.push("}\n")
 }
 
 // Writes one file per top-level class. Returns their paths under work.
-fn stubs(plan: &mut Plan, c: &mut debug_core.Ctx, work: &str) -> Vec<&str> {
-    loop {
-        let mut next = -1;
-        let mut i: usize = 0;
-        while i < plan.kinds.len() {
-            if !plan.kinds[i].done { next = i as i32; break; }
-            i += 1;
+fn stubs(mut plan: Plan, mut c: bs.debug_core.Ctx, work: str) -> Vec<str> needs { bs.sys.Host } {
+    // Building a class may plan more of them, or ask for more of an earlier one.
+    while true {
+        let next: Option<u64> = .None
+        for i in 0..plan.kinds.len() {
+            if !plan.kinds[i].done {
+                next = .Some(i)
+                break
+            }
         }
-        if next < 0 { break; }
-        build(plan,c,next as usize);
+        let .Some(k) = next else { break }
+        build(mut plan, mut c, k)
     }
-    let mut files: Vec<&str> = Vec.new();
-    let mut i: usize = 0;
-    while i < plan.kinds.len() {
-        let name = plan.kinds[i].name;
-        if plan.kinds[i].id != 0 && outer_of(name).is_empty() {
-            let package = package_of(name);
-            let folder = if package.is_empty() { "stubs" } else { sys.join("stubs",dir_of(package)) };
-            let file = sys.join(folder,str_concat(simple_of(name),".java"));
-            let mut text = String.new();
-            if !package.is_empty() { text.push_str(json.cat("package ",package,";\n")); }
-            text.push_str(emit(plan,i,false));
-            if sys.mkdirs(sys.join(work,folder)) && sys.create(sys.join(work,file),text.as_str()) { files.push(file); }
-        }
-        i += 1;
+    let files: Vec<str> = []
+    for i in 0..plan.kinds.len() {
+        let name = plan.kinds[i].name.clone()
+        if plan.kinds[i].id == 0 || outer_of(name).len() > 0 { continue }
+        let package = package_of(name)
+        let folder = if package.len() == 0 { "stubs" } else { "stubs/${package.replace_ascii_byte('.', '/')}" }
+        let file = "$folder/${simple_of(name)}.java"
+        let text = if package.len() == 0 { "" } else { "package $package;\n" }
+        emit(plan, i, false, mut text)
+        if bs.sys.mkdirs("$work/$folder") && bs.sys.create("$work/$file", text) { files.push(file) }
     }
     files
 }
 
 // ---- the compilers -------------------------------------------------------
-fn wipe(path: &str, depth: i32) {
-    if depth > 24 || !path.starts_with(sys.env("BS_SESSION")) { return; }
-    let names = sys.list(path);
-    let mut i: usize = 0;
-    while i < names.len() {
-        let item = sys.join(path,names[i]);
-        if sys.is_dir(item) && !sys.is_link(item) { wipe(item,depth + 1); } else { sys.remove(item); }
-        i += 1;
-    }
-    mem.rmdir(path);
-}
-
-fn gather(work: &str, folder: &str, found: &mut Vec<&str>, depth: i32) {
-    if depth > 24 { return; }
-    let names = sys.list(sys.join(work,folder));
-    let mut i: usize = 0;
-    while i < names.len() {
-        let item = sys.join(folder,names[i]);
-        if sys.is_dir(sys.join(work,item)) { gather(work,item,found,depth + 1); }
-        else if item.ends_with(".class") { found.push(item); }
-        i += 1;
+fn gather(work: str, folder: str, mut found: Vec<str>, depth: i32) needs { bs.sys.Host } {
+    if depth > 24 { return }
+    for name in bs.sys.list("$work/$folder") {
+        let item = "$folder/$name"
+        if bs.sys.is_dir("$work/$item") { gather(work, item, mut found, depth + 1) } else if item.ends_with(".class") { found.push(item) }
     }
 }
 
-fn jvm(binary: &str) -> &str {
-    let home = sys.env("JAVA_HOME");
+fn jvm(binary: str) -> str needs { bs.sys.Host } {
+    let home = bs.sys.env("JAVA_HOME")
     if home.starts_with("/") {
-        let inside = sys.which(sys.join(home,str_concat("bin/",binary)));
-        if !inside.is_empty() { return inside; }
+        let inside = bs.sys.which(bs.sys.join(home, "bin/$binary"))
+        if inside.len() > 0 { return inside }
     }
-    sys.which(binary)
+    bs.sys.which(binary)
 }
 
 // The same small, single-threaded JVM the editor's compiler check uses.
-fn capped(args: &mut Vec<&str>, prefix: &str, work: &str) {
-    args.push(str_concat(prefix,"-XX:TieredStopAtLevel=1"));
-    args.push(str_concat(prefix,"-XX:ActiveProcessorCount=1"));
-    args.push(str_concat(prefix,"-XX:+UseSerialGC"));
-    args.push(str_concat(prefix,"-Xmx256m"));
-    args.push(str_concat(prefix,"-Duser.language=en"));
-    args.push(str_concat(prefix,"-Dfile.encoding=UTF-8"));
-    args.push(json.cat(prefix,"-Djava.io.tmpdir=",work));
+fn capped(mut args: Vec<str>, prefix: str, work: str) {
+    for flag in ["-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC", "-Xmx256m", "-Duser.language=en", "-Dfile.encoding=UTF-8", "-Djava.io.tmpdir=$work"] {
+        args.push("$prefix$flag")
+    }
 }
 
+fn extend(mut args: Vec<str>, more: [str]) { for arg in more { args.push(arg.clone()) } }
+
 // The compiler's own words for what is wrong with the expression.
-fn complaint(output: &str) -> &str {
-    let lines = device_text.split(output,true);
-    let mut out = String.new();
-    let mut shown = 0;
-    let mut i: usize = 0;
-    while i < lines.len() && shown < 3 {
-        let line = lines[i];
-        let n = str_len(line) as usize;
-        let at = mem.seek(mem.ptr(line),n,0,"error: ");
-        if at < n {
-            if shown > 0 { out.push_str(" · "); }
-            out.push_str(debug_inspect.clip(sys.slice(line,at + 7,n),240));
-            shown += 1;
-            // javac names the missing symbol a few lines further down.
-            let mut k = i + 1;
-            while k < lines.len() && k < i + 5 {
-                let more = device_text.trim(lines[k]);
-                if more.starts_with("symbol:") { out.push_str(" ("); out.push_str(debug_inspect.clip(more,120)); out.push_str(")"); break; }
-                k += 1;
+fn complaint(output: str) -> str {
+    let lines = bs.device_text.split(output, true)
+    let found: Vec<str> = []
+    for i in 0..lines.len() {
+        let at = bs.mem.find(lines[i], 0, "error: ")
+        if at >= lines[i].len() { continue }
+        let text = bs.debug_inspect.clip(lines[i][at + 7..].clone(), 240)
+        // javac names the missing symbol a few lines further down.
+        for k in i + 1..std.num.min(lines.len(), i + 5) {
+            if lines[k].starts_with("symbol:") {
+                text.push(" (${bs.debug_inspect.clip(lines[k], 120)})")
+                break
             }
         }
-        i += 1;
+        found.push(text)
+        if found.len() == 3 { break }
     }
-    if shown == 0 { return str_concat("The compiler could not build this expression. ",debug_inspect.clip(device_text.trim(output),300)); }
-    out.as_str()
+    if found.len() > 0 { return std.text.join(found, " · ") }
+    "The compiler could not build this expression. ${bs.debug_inspect.clip(bs.device_text.trim(output).to_owned(), 300)}"
+}
+
+fn part(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$' || b == '.'
+}
+
+// End of the text literal that starts at i.
+fn literal_end(b: [u8], i: u64) -> u64 {
+    let at = i + 1
+    while at < b.len() && b[at] != b[i] { at += if b[at] == '\\' { 2 } else { 1 } }
+    std.num.min(at + 1, b.len())
 }
 
 // Replaces the word `this` outside text literals.
-fn renamed(source: &str, word: &str) -> &str {
-    let n = str_len(source) as usize;
-    let p = mem.ptr(source);
-    let mut out = mem.new(n + 16);
-    let mut quote: u8 = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        if quote != 0 {
-            mem.push(&mut out,b);
-            if b == 92 && i + 1 < n { i += 1; mem.push(&mut out,mem.byte(p,i)); }
-            else if b == quote { quote = 0; }
-            i += 1;
-            continue;
+fn renamed(source: str, word: str) -> str {
+    let b: [u8] = source
+    let out = bs.mem.new(b.len() + 16)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' || b[i] == '\'' {
+            let end = literal_end(b, i)
+            out.push_bytes(b[i..end])
+            i = end
+            continue
         }
-        if b == 34 || b == 39 { quote = b; mem.push(&mut out,b); i += 1; continue; }
-        let lone = i + 4 <= n && mem.is(mem.at(p,i),4,"this") &&
-            (i == 0 || !part(mem.byte(p,i - 1))) && (i + 4 == n || mem.byte(p,i + 4) == 46 || !part(mem.byte(p,i + 4)));
-        if lone { mem.put(&mut out,word); i += 4; continue; }
-        mem.push(&mut out,b);
-        i += 1;
+        let after = bs.mem.byte(b, i + 4)
+        if std.bytes.starts_with(b[i..], "this") && (i == 0 || !part(b[i - 1])) && (after == '.' || !part(after)) {
+            out.push_str(word)
+            i += 4
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
     }
-    mem.text(&mut out)
-}
-fn part(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b == 46
+    out.into_str_lossy()
 }
 
 // True when the expression uses this name on its own, not after a dot.
-fn bare(source: &str, name: &str) -> bool {
-    let n = str_len(source) as usize;
-    let m = str_len(name) as usize;
-    let p = mem.ptr(source);
-    let mut i: usize = 0;
-    while i < n {
-        let b = mem.byte(p,i);
-        if b == 34 || b == 39 {
-            i += 1;
-            while i < n && mem.byte(p,i) != b { if mem.byte(p,i) == 92 { i += 1; } i += 1; }
-            i += 1;
-            continue;
+fn bare(source: str, name: str) -> bool {
+    let b: [u8] = source
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' || b[i] == '\'' {
+            i = literal_end(b, i)
+            continue
         }
-        if !part(b) { i += 1; continue; }
-        let start = i;
-        while i < n && part(mem.byte(p,i)) && mem.byte(p,i) != 46 { i += 1; }
-        if i == start { i += 1; continue; }
-        if i - start == m && mem.is(mem.at(p,start),m,name) && (start == 0 || mem.byte(p,start - 1) != 46) { return true; }
+        let start = i
+        while i < b.len() && part(b[i]) && b[i] != '.' { i += 1 }
+        if i == start {
+            i += 1
+            continue
+        }
+        if std.bytes.eq(b[start..i], name) && (start == 0 || b[start - 1] != '.') { return true }
     }
     false
 }
 
 // Class names the expression writes itself, such as a constructor call.
 // A bare name is looked up in the frame's package.
-fn mentioned(plan: &mut Plan, c: &mut debug_core.Ctx, source: &str, package: &str) {
-    let n = str_len(source) as usize;
-    let p = mem.ptr(source);
-    let mut tried = 0;
-    let mut i: usize = 0;
-    while i < n && tried < 24 {
-        let b = mem.byte(p,i);
-        if b == 34 || b == 39 {
-            i += 1;
-            while i < n && mem.byte(p,i) != b { if mem.byte(p,i) == 92 { i += 1; } i += 1; }
-            i += 1;
-            continue;
+fn mentioned(mut plan: Plan, mut c: bs.debug_core.Ctx, source: str, package: str) needs { bs.sys.C } {
+    let b: [u8] = source
+    let tried: u64 = 0
+    let i: u64 = 0
+    while i < b.len() && tried < 24 {
+        if b[i] == '"' || b[i] == '\'' {
+            i = literal_end(b, i)
+            continue
         }
-        if !part(b) || (b >= 48 && b <= 57) { i += 1; continue; }
+        if !part(b[i]) || (b[i] >= '0' && b[i] <= '9') {
+            i += 1
+            continue
+        }
         // One dotted run of names, such as com.example.Lap or lap.label.
-        let start = i;
-        while i < n && part(mem.byte(p,i)) { i += 1; }
-        let run = sys.slice(source,start,i);
-        let words = debug_core.split(run,46);
-        let mut name = String.new();
-        let mut k: usize = 0;
-        while k < words.len() {
-            if words[k].is_empty() { break; }
-            let lead = mem.byte(mem.ptr(words[k]),0);
-            if name.len() > 0 { name.push_str("."); }
-            name.push_str(words[k]);
-            if lead >= 65 && lead <= 90 {
-                let whole = if k == 0 && !package.is_empty() { json.cat(package,".",words[0]) } else { name.as_str() };
-                if !platform(whole) { add(plan,c,whole,0); tried += 1; }
-                break;
+        let start = i
+        while i < b.len() && part(b[i]) { i += 1 }
+        let name = ""
+        for word in bs.debug_core.split(source[start..i].clone(), '.') {
+            let bare = name.len() == 0
+            if !bare { name.push(".") }
+            name.push(word)
+            let lead = bs.mem.byte(word, 0)
+            if lead < 'A' || lead > 'Z' { continue }
+            let whole = if bare && package.len() > 0 { "$package.$word" } else { name.clone() }
+            if !platform(whole) {
+                add(mut plan, mut c, whole, 0)
+                tried += 1
             }
-            k += 1;
+            break
         }
     }
 }
 
 // ---- running it in the app -----------------------------------------------
-fn method_id(c: &mut debug_core.Ctx, class: i64, tag: i32, name: &str, sig: &str) -> i64 {
-    let ci = debug_core.class_of(c,class,tag);
-    debug_core.methods(c,ci);
-    let mut i: usize = 0;
-    while i < c.classes[ci].methods.len() {
-        if c.classes[ci].methods[i].name == name && (sig.is_empty() || c.classes[ci].methods[i].sig == sig) {
-            return c.classes[ci].methods[i].id;
-        }
-        i += 1;
-    }
-    0
+fn pin(mut c: bs.debug_core.Ctx, object: i64, hold: bool) needs { bs.sys.C } {
+    let _ = bs.debug_core.inquire(mut c, 9, if hold { 7 } else { 8 }, object)
 }
 
-fn pin(c: &mut debug_core.Ctx, object: i64, hold: bool) {
-    let mut body = mem.new(16);
-    jdwp.wobj(&mut c.vm,&mut body,object);
-    jdwp.call(&mut c.vm,9,if hold { 7 } else { 8 },&mut body);
+// The class that a java.lang.Class object stands for, or 0.
+fn reflected(mut c: bs.debug_core.Ctx, object: i64) -> i64 needs { bs.sys.C } {
+    let r = bs.debug_core.inquire(mut c, 17, 1, object)
+    bs.jdwp.r8(mut r)
+    bs.jdwp.rtype(c.vm, mut r)
 }
 
-fn reflected(c: &mut debug_core.Ctx, object: i64) -> i64 {
-    let mut body = mem.new(16);
-    jdwp.wobj(&mut c.vm,&mut body,object);
-    let mut r = jdwp.call(&mut c.vm,17,1,&mut body);
-    if r.bad { return 0; }
-    jdwp.r8(&mut r);
-    jdwp.rtype(&mut c.vm,&mut r)
+fn object(bits: i64) -> bs.jdwp.Value { bs.jdwp.Value { tag: 'L', bits } }
+fn string(mut c: bs.debug_core.Ctx, text: str) -> bs.jdwp.Value needs { bs.sys.C } {
+    bs.jdwp.Value { tag: 's', bits: bs.debug_eval.make_string(mut c, text) }
 }
 
-fn object(tag: i32, bits: i64) -> jdwp.Value { jdwp.Value { tag:tag, bits:bits } }
+priv const TOO_OLD: str = "Compiled evaluation needs Android 8 or newer"
+priv const NOT_TAKEN: str = "The app could not take the compiled expression"
+priv const NOT_LOADED: str = "The app could not load the compiled expression"
 
 // Copies the dex into a byte array in the app and loads it beside the
-// frame's own classes. Returns the loaded class, or 0 with p.fail set.
-fn load(c: &mut debug_core.Ctx, p: &mut debug_eval.Run, dex: &mut mem.Buf, parent: i64, entry: &str) -> i64 {
-    let arrays = debug_core.classes_by_signature(c,"[B");
-    let bytes = if arrays.len() > 0 { arrays[0] } else { 0 };
-    let klass = class_id(c,"java.lang.Class");
-    let buffers = class_id(c,"java.nio.ByteBuffer");
-    let loaders = class_id(c,"java.lang.ClassLoader");
-    let lookup = method_id(c,klass,1,"forName","(Ljava/lang/String;)Ljava/lang/Class;");
-    let wrap = method_id(c,buffers,1,"wrap","([B)Ljava/nio/ByteBuffer;");
-    let find = method_id(c,loaders,1,"loadClass","(Ljava/lang/String;)Ljava/lang/Class;");
-    if bytes == 0 || lookup == 0 || wrap == 0 || find == 0 { p.fail = "The app's runtime cannot load compiled expressions"; return 0; }
+// frame's own classes. Returns the loaded class, or 0 with p.problem set.
+fn load(mut c: bs.debug_core.Ctx, mut p: bs.debug_eval.Run, dex: [u8], parent: i64, entry: str) -> i64 needs { bs.sys.C } {
+    let arrays = bs.debug_core.classes_by_signature(mut c, "[B")
+    let klass = bs.debug_core.class_named(mut c, "java.lang.Class")
+    let buffers = bs.debug_core.class_named(mut c, "java.nio.ByteBuffer")
+    let loaders = bs.debug_core.class_named(mut c, "java.lang.ClassLoader")
+    let lookup = bs.debug_eval.method_id(mut c, klass, "forName", "(Ljava/lang/String;)Ljava/lang/Class;")
+    let wrap = bs.debug_eval.method_id(mut c, buffers, "wrap", "([B)Ljava/nio/ByteBuffer;")
+    let find = bs.debug_eval.method_id(mut c, loaders, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")
+    if arrays.len() == 0 || lookup == 0 || wrap == 0 || find == 0 {
+        p.problem = "The app's runtime cannot load compiled expressions"
+        return 0
+    }
+    let wanted = string(mut c, "dalvik.system.InMemoryDexClassLoader")
+    let named = bs.debug_eval.invoke(mut c, mut p, 0, klass, lookup, [wanted], false)
+    if named.tag == 0 || named.bits == 0 {
+        p.problem = TOO_OLD
+        return 0
+    }
+    let loader_class = reflected(mut c, named.bits)
+    let make = bs.debug_eval.method_id(mut c, loader_class, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V")
+    if make == 0 {
+        p.problem = TOO_OLD
+        return 0
+    }
 
-    let mut one_arg: Vec<jdwp.Value> = Vec.new();
-    one_arg.push(object(115,debug_eval.make_string(c,"dalvik.system.InMemoryDexClassLoader")));
-    let named = debug_eval.invoke(c,p,0,klass,lookup,&one_arg,false);
-    if named.tag == 0 || named.bits == 0 { p.fail = "Compiled evaluation needs Android 8 or newer"; return 0; }
-    let loader_class = reflected(c,named.bits);
-    let make = method_id(c,loader_class,1,"<init>","(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-    if make == 0 { p.fail = "Compiled evaluation needs Android 8 or newer"; return 0; }
-
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,bytes);
-    jdwp.w32(&mut body,dex.len as i32);
-    let mut r = jdwp.call(&mut c.vm,4,1,&mut body);
-    if r.bad { p.fail = "The app could not take the compiled expression"; return 0; }
-    jdwp.r8(&mut r);
-    let array = jdwp.robj(&mut c.vm,&mut r);
-    pin(c,array,true);
-    let mut fill = mem.new(dex.len + 32);
-    jdwp.wobj(&mut c.vm,&mut fill,array);
-    jdwp.w32(&mut fill,0);
-    jdwp.w32(&mut fill,dex.len as i32);
-    mem.copy(&mut fill,dex.p,dex.len);
-    let mut class = 0;
-    if !jdwp.call(&mut c.vm,13,3,&mut fill).bad {
-        let mut wrap_args: Vec<jdwp.Value> = Vec.new();
-        wrap_args.push(object(91,array));
-        let buffer = debug_eval.invoke(c,p,0,buffers,wrap,&wrap_args,false);
-        if buffer.tag != 0 && buffer.bits != 0 {
-            pin(c,buffer.bits,true);
-            let mut make_args: Vec<jdwp.Value> = Vec.new();
-            make_args.push(object(76,buffer.bits));
-            make_args.push(object(76,parent));
-            let loader = debug_eval.invoke(c,p,0,loader_class,make,&make_args,true);
-            if loader.tag != 0 && loader.bits != 0 {
-                pin(c,loader.bits,true);
-                let mut find_args: Vec<jdwp.Value> = Vec.new();
-                find_args.push(object(115,debug_eval.make_string(c,entry)));
-                let loaded = debug_eval.invoke(c,p,loader.bits,loaders,find,&find_args,false);
-                if loaded.tag != 0 && loaded.bits != 0 { class = reflected(c,loaded.bits); }
-                pin(c,loader.bits,false);
-            }
-            pin(c,buffer.bits,false);
-        }
-    } else { p.fail = "The app could not take the compiled expression"; }
-    pin(c,array,false);
-    if class == 0 && p.fail.is_empty() { p.fail = "The app could not load the compiled expression"; }
+    let body = bs.mem.new(16)
+    bs.jdwp.wtype(c.vm, mut body, arrays[0])
+    bs.jdwp.w32(mut body, dex.len().to_i32())
+    let r = bs.jdwp.call(mut c.vm, 4, 1, body)
+    bs.jdwp.r8(mut r)
+    let array = bs.jdwp.robj(c.vm, mut r)
+    if r.bad {
+        p.problem = NOT_TAKEN
+        return 0
+    }
+    pin(mut c, array, true)
+    let class = fill(mut c, mut p, array, dex)
+    if class != 0 { class = start(mut c, mut p, array, buffers, wrap, loader_class, make, loaders, find, parent, entry) }
+    pin(mut c, array, false)
+    if class == 0 && p.problem.len() == 0 { p.problem = NOT_LOADED }
     class
 }
 
-fn loader_of(c: &mut debug_core.Ctx, class: i64) -> i64 {
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,class);
-    let mut r = jdwp.call(&mut c.vm,2,2,&mut body);
-    if r.bad { 0 } else { jdwp.robj(&mut c.vm,&mut r) }
+// Returns 1, or 0 with p.problem set.
+fn fill(mut c: bs.debug_core.Ctx, mut p: bs.debug_eval.Run, array: i64, dex: [u8]) -> i64 needs { bs.sys.C } {
+    let body = bs.mem.new(dex.len() + 16)
+    bs.jdwp.wobj(c.vm, mut body, array)
+    bs.jdwp.w32(mut body, 0)
+    bs.jdwp.w32(mut body, dex.len().to_i32())
+    body.push_bytes(dex)
+    if !bs.jdwp.call(mut c.vm, 13, 3, body).bad { return 1 }
+    p.problem = NOT_TAKEN
+    0
 }
 
-pub fn evaluate(c: &mut debug_core.Ctx, thread: i64, index: i32, source: &str) -> &str {
-    let mut p = debug_eval.start(c,thread,index);
-    if !p.frame.ok { return failed("Select a stopped thread first"); }
-    let expression = device_text.trim(source);
-    if expression.is_empty() { return failed("Enter an expression"); }
-    if str_len(expression) > 4096 { return failed("Expression is too long"); }
-    let kt = p.kotlin;
-    let android = if sys.env("BS_ANDROID_JAR").is_empty() { "/usr/lib/android-sdk/platforms/android-23/android.jar" }
-        else { sys.env("BS_ANDROID_JAR") };
-    let compilers = sys.env("BS_KOTLIN_CP");
-    let stdlib = sys.env("BS_KOTLIN_STDLIB");
-    let r8 = sys.env("BS_R8");
-    let d8 = sys.which("d8");
-    let runner = jvm("java");
-    let javac = jvm("javac");
-    if runner.is_empty() || (!kt && javac.is_empty()) { return failed("Set up a JDK to compile expressions"); }
-    if kt && (!compilers.starts_with("/") || !sys.is_file(stdlib)) { return failed("Set up the Kotlin compiler to compile expressions"); }
-    if !sys.is_file(android) { return failed("Set up the Android platform to compile expressions"); }
-    if !sys.is_file(r8) && d8.is_empty() { return failed("Set up the Android build tools to compile expressions"); }
-    let ci = debug_core.class_of(c,p.frame.class,p.frame.tag);
-    let home = debug_core.type_name(c.classes[ci].sig);
-    let parent = loader_of(c,p.frame.class);
-    if parent == 0 { return failed("Select a frame in your app's own code to compile an expression"); }
+fn start(
+    mut c: bs.debug_core.Ctx, mut p: bs.debug_eval.Run, array: i64, buffers: i64, wrap: i64,
+    loader_class: i64, make: i64, loaders: i64, find: i64, parent: i64, entry: str,
+) -> i64 needs { bs.sys.C } {
+    let buffer = bs.debug_eval.invoke(mut c, mut p, 0, buffers, wrap, [bs.jdwp.Value { tag: '[', bits: array }], false)
+    if buffer.tag == 0 || buffer.bits == 0 { return 0 }
+    pin(mut c, buffer.bits, true)
+    let class: i64 = 0
+    let loader = bs.debug_eval.invoke(mut c, mut p, 0, loader_class, make, [object(buffer.bits), object(parent)], true)
+    if loader.tag != 0 && loader.bits != 0 {
+        pin(mut c, loader.bits, true)
+        let name = string(mut c, entry)
+        let loaded = bs.debug_eval.invoke(mut c, mut p, loader.bits, loaders, find, [name], false)
+        if loaded.tag != 0 && loaded.bits != 0 { class = reflected(mut c, loaded.bits) }
+        pin(mut c, loader.bits, false)
+    }
+    pin(mut c, buffer.bits, false)
+    class
+}
+
+// What the host needs to compile for Android.
+struct Tools { android: str, compilers: str, stdlib: str, r8: str, d8: str, java: str, javac: str }
+
+fn tools() -> Tools needs { bs.sys.Host } {
+    let android = bs.sys.env("BS_ANDROID_JAR")
+    Tools {
+        android: if android.len() == 0 { "/usr/lib/android-sdk/platforms/android-23/android.jar" } else { android },
+        compilers: bs.sys.env("BS_KOTLIN_CP"), stdlib: bs.sys.env("BS_KOTLIN_STDLIB"), r8: bs.sys.env("BS_R8"),
+        d8: bs.sys.which("d8"), java: jvm("java"), javac: jvm("javac"),
+    }
+}
+
+// Why these tools cannot compile the expression, or "".
+fn lacking(t: Tools, kt: bool) -> str needs { bs.sys.Host } {
+    if t.java.len() == 0 || (!kt && t.javac.len() == 0) { return "Set up a JDK to compile expressions" }
+    if kt && (!t.compilers.starts_with("/") || !bs.sys.is_file(t.stdlib)) { return "Set up the Kotlin compiler to compile expressions" }
+    if !bs.sys.is_file(t.android) { return "Set up the Android platform to compile expressions" }
+    if !bs.sys.is_file(t.r8) && t.d8.len() == 0 { return "Set up the Android build tools to compile expressions" }
+    ""
+}
+
+// The parameters of the compiled method and the values it is called with.
+struct Call { kt: bool, names: Vec<str>, params: str, values: Vec<bs.jdwp.Value> }
+
+fn pass(mut call: Call, mut plan: Plan, mut c: bs.debug_core.Ctx, name: str, sig: str, value: bs.jdwp.Value) needs { bs.sys.C } {
+    let s = cursor(sig.clone())
+    let text = one(mut plan, mut c, mut s, 0, call.kt)
+    if text.len() == 0 { text = anything(call.kt) }
+    call.names.push(name.clone())
+    parameter(mut call, name, text, value)
+}
+
+fn parameter(mut call: Call, name: str, text: str, value: bs.jdwp.Value) {
+    if call.params.len() > 0 { call.params.push(", ") }
+    call.params.push(if call.kt { "`$name`: $text" } else { "$text $name" })
+    call.values.push(value)
+}
+
+fn kotlin_source(call: Call, package: str, shared: bool, receiver: bool, expression: str) -> str {
+    let out = "@file:Suppress(\"UNCHECKED_CAST\", \"PLATFORM_CLASS_MAPPED_TO_KOTLIN\", \"DEPRECATION\")\n"
+    if package.len() > 0 {
+        out.push("package bloodroid.eval\n")
+        if shared { out.push("import $package.*\n") }
+    }
+    out.push("fun bloodroidEval(${call.params}): Any? = ")
+    out.push(if receiver { "with(`$$receiver`) {\n" } else { "run {\n" })
+    out.push(expression)
+    out.push("\n}\n")
+    out
+}
+
+fn java_source(call: Call, package: str, shared: bool, receiver: bool, expression: str) -> str {
+    let out = ""
+    if package.len() > 0 {
+        out.push("package bloodroid.eval;\n")
+        if shared { out.push("import $package.*;\n") }
+    }
+    out.push("public class BloodroidEval {\n  public static java.lang.Object bloodroidEval(${call.params}) throws java.lang.Throwable {\n")
+    let body = if receiver { renamed(expression, "$$receiver") } else { expression.clone() }
+    out.push(if body.contains("return ") { "$body\n" } else { "return (\n$body\n);\n" })
+    out.push("  }\n}\n")
+    out
+}
+
+// android.jar has no lambda factory. javac only needs to see its shape.
+priv const LAMBDAS: str = "package java.lang.invoke;\npublic final class LambdaMetafactory {\n  public static CallSite metafactory(MethodHandles.Lookup a, String b, MethodType c, MethodType d, MethodHandle e, MethodType f) { throw null; }\n  public static CallSite altMetafactory(MethodHandles.Lookup a, String b, MethodType c, Object... d) { throw null; }\n}\n"
+
+fn compiler(t: Tools, kt: bool, work: str, files: [str]) -> Vec<str> {
+    if kt {
+        let args: Vec<str> = [t.java.clone()]
+        capped(mut args, "", work)
+        extend(mut args, [
+            "-cp", t.compilers.clone(), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-jdk", "-no-stdlib", "-no-reflect", "-nowarn",
+            "-Xdisable-default-scripting-plugin", "-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions",
+            "-jvm-target", "1.8", "-classpath", "${t.android}:${t.stdlib}", "-d", "out", "src/BloodroidEval.kt",
+        ])
+        extend(mut args, files)
+        return args
+    }
+    let args: Vec<str> = [t.javac.clone()]
+    capped(mut args, "-J", work)
+    extend(mut args, [
+        "-encoding", "UTF-8", "-proc:none", "-implicit:none", "-nowarn", "-Xlint:none", "-Xmaxerrs", "20",
+        "-source", "8", "-target", "8", "-bootclasspath", t.android.clone(), "-classpath", "out", "-sourcepath", "stubs",
+        "-d", "out", "src/BloodroidEval.java",
+    ])
+    args
+}
+
+// Compiles the staged source and converts it. Returns what went wrong, or ""
+// with the bytes in dex.
+fn produce(t: Tools, kt: bool, work: str, files: [str], mut dex: std.bytes.Bytes) -> str needs { bs.sys.Host, bs.debug_core.C } {
+    for name in [c"JDK_JAVAC_OPTIONS", c"JAVA_TOOL_OPTIONS", c"JDK_JAVA_OPTIONS", c"_JAVA_OPTIONS", c"CLASSPATH"] { bs.debug_core.C.unsetenv(name) }
+    let built = bs.sys.run_group(compiler(t, kt, work, files), work, "", 90000, 262144)
+    if built.timed_out { return "The compiler took too long" }
+    if built.code != 0 { return complaint("${built.err}\n${built.out}") }
+    let classes: Vec<str> = []
+    gather(work, "out", mut classes, 0)
+    if classes.len() == 0 { return "The compiler produced nothing for this expression" }
+    let args: Vec<str> = []
+    if bs.sys.is_file(t.r8) {
+        args.push(t.java.clone())
+        capped(mut args, "", work)
+        extend(mut args, ["-cp", t.r8.clone(), "com.android.tools.r8.D8"])
+    } else { args.push(t.d8.clone()) }
+    extend(mut args, ["--lib", t.android.clone(), "--min-api", "26", "--output", "out"])
+    extend(mut args, classes)
+    let packed = bs.sys.run_group(args, work, "", 60000, 262144)
+    if !packed.timed_out && packed.code == 0 && bs.mem.load(mut dex, "$work/out/classes.dex", 4194304) { return "" }
+    "Could not convert the expression for Android. ${bs.debug_inspect.clip(bs.device_text.trim(packed.err).to_owned(), 300)}"
+}
+
+// Deletes the scratch folder of one evaluation, without following links.
+fn wipe(name: str) needs { bs.sys.Host } {
+    let session = std.os.DirFd.open_dir(bs.sys.env("BS_SESSION")) catch { std.os.Errno { .. } => return }
+    session.remove_tree_at_bytes(name) catch { std.os.Errno { .. } => () }
+    std.os.DirFd.close_quiet(move session)
+}
+
+pub fn evaluate(mut c: bs.debug_core.Ctx, thread: i64, index: i32, source: str) -> str needs { bs.sys.Host, bs.debug_core.C } {
+    let p = bs.debug_eval.start(mut c, thread, index)
+    if !p.frame.ok { return failed("Select a stopped thread first") }
+    let expression = bs.device_text.trim(source).to_owned()
+    if expression.len() == 0 { return failed("Enter an expression") }
+    if expression.len() > 4096 { return failed("Expression is too long") }
+    let kt = p.kotlin
+    let t = tools()
+    let problem = lacking(t, kt)
+    if problem.len() > 0 { return failed(problem) }
+    let ci = bs.debug_core.class_of(mut c, p.frame.class, p.frame.tag)
+    let home = bs.debug_core.type_name(c.classes[ci].sig)
+    let r = bs.debug_core.ask(mut c, 2, 2, p.frame.class)
+    let parent = bs.jdwp.robj(c.vm, mut r)
+    if parent == 0 { return failed("Select a frame in your app's own code to compile an expression") }
     // The compilers may take longer than an ordinary request is allowed.
-    SnipOS.alarm(280);
+    bs.debug_core.C.alarm(280)
 
     // What the expression may name: this and every visible local with a value.
-    let package = package_of(home);
-    let mut root = package;
-    let first = mem.until(mem.ptr(package),str_len(package) as usize,0,46);
-    if first < str_len(package) as usize {
-        let second = mem.until(mem.ptr(package),str_len(package) as usize,first + 1,46);
-        root = sys.slice(package,0,second);
-    }
-    let mut plan = Plan { kinds:Vec.new(), root:root, dry:false, force:false };
-    let mut params = String.new();
-    let mut values: Vec<jdwp.Value> = Vec.new();
-    let me = debug_eval.this_now(c,&mut p);
-    let mut receiver = false;
+    let package = package_of(home)
+    let first = bs.mem.until(package, 0, '.')
+    let second = if first < package.len() { bs.mem.until(package, first + 1, '.') } else { first }
+    let plan = Plan { kinds: [], root: package[..second].clone(), dry: false, force: false }
+    let call = Call { kt, names: [], params: "", values: [] }
+    let me = bs.debug_eval.this_now(mut c, mut p)
     // The frame's class is modelled even in a static method, so its package resolves.
-    let modelled = denotable(home) && add(&mut plan,c,home,0);
-    if me != 0 && modelled {
-        receiver = true;
-        params.push_str(if kt { json.cat("`$receiver`: ",written(home,true),"") } else { str_concat(written(home,false)," $receiver") });
-        values.push(object(76,me));
-    }
-    mentioned(&mut plan,c,expression,package);
-    debug_eval.locals_now(c,&mut p);
-    let mut names: Vec<&str> = Vec.new();
-    let total = debug_eval.local_count(&mut p);
-    let mut i = total;
+    let receiver = denotable(home) && add(mut plan, mut c, home, 0) && me != 0
+    if receiver { parameter(mut call, "$$receiver", written(home, kt), object(me)) }
+    mentioned(mut plan, mut c, expression, package)
+    bs.debug_eval.locals_now(mut c, mut p)
     // The innermost of two locals with one name is the one in scope.
+    let i = p.locals.len()
     while i > 0 {
-        i -= 1;
-        let name = debug_eval.local_name(&mut p,i);
-        if !ident(name) || name == "$receiver" { continue; }
-        let mut taken = false;
-        let mut j: usize = 0;
-        while j < names.len() { if names[j] == name { taken = true; } j += 1; }
-        if taken { continue; }
-        let value = debug_eval.local_at(c,&mut p,i);
-        if value.tag == 0 { continue; }
-        let generic = debug_eval.local_generic(&mut p,i);
-        let plain = debug_eval.local_sig(&mut p,i);
-        let mut s = cursor(if generic.is_empty() { plain } else { generic });
-        let mut text = one(&mut plan,c,&mut s,0,kt);
-        if text.is_empty() { text = if kt { "Any" } else { "java.lang.Object" }; }
-        names.push(name);
-        if params.len() > 0 { params.push_str(", "); }
-        if kt { params.push_str(json.cat("`",name,"`: ")); params.push_str(text); }
-        else { params.push_str(text); params.push_str(" "); params.push_str(name); }
-        values.push(value);
+        i -= 1
+        let name = p.locals[i].name.clone()
+        if !ident(name) || name == "$$receiver" || call.names.contains(name) { continue }
+        let value = bs.debug_eval.local_at(mut c, mut p, i)
+        if value.tag == 0 { continue }
+        let sig = if p.locals[i].generic.len() == 0 { p.locals[i].sig.clone() } else { p.locals[i].generic.clone() }
+        pass(mut call, mut plan, mut c, name, sig, value)
     }
 
     // A field the expression names on its own is handed in by value, so
     // private fields read the same way they do in the source file.
-    let members = debug_inspect.fields(c,p.frame.class);
-    let mut extra = 0;
-    let mut f: usize = 0;
-    while f < members.len() && extra < 16 {
-        let name = members[f].name;
-        let fixed = (members[f].mods & 8) != 0;
-        f += 1;
-        if !ident(name) || (!fixed && me == 0) || !bare(expression,name) { continue; }
-        let mut taken = false;
-        let mut j: usize = 0;
-        while j < names.len() { if names[j] == name { taken = true; } j += 1; }
-        if taken { continue; }
-        let value = debug_inspect.field_value(c,if fixed { 0 } else { me },&members[f - 1]);
-        if value.tag == 0 { continue; }
-        let mut s = cursor(if members[f - 1].generic.is_empty() { members[f - 1].sig } else { members[f - 1].generic });
-        let mut text = one(&mut plan,c,&mut s,0,kt);
-        if text.is_empty() { text = if kt { "Any" } else { "java.lang.Object" }; }
-        names.push(name);
-        if params.len() > 0 { params.push_str(", "); }
-        if kt { params.push_str(json.cat("`",name,"`: ")); params.push_str(text); }
-        else { params.push_str(text); params.push_str(" "); params.push_str(name); }
-        values.push(value);
-        extra += 1;
+    let extra: u64 = 0
+    for f in bs.debug_inspect.fields(mut c, p.frame.class) {
+        if extra == 16 { break }
+        let fixed = bs.debug_inspect.fixed(f)
+        if !ident(f.name) || (!fixed && me == 0) || !bare(expression, f.name) || call.names.contains(f.name) { continue }
+        let value = bs.debug_inspect.field_value(mut c, if fixed { 0 } else { me }, f)
+        if value.tag == 0 { continue }
+        pass(mut call, mut plan, mut c, f.name, if f.generic.len() == 0 { f.sig } else { f.generic }, value)
+        extra += 1
     }
 
-    let work = debug_core.path(str_concat("debug-eval-",i64_to_string(sys.now_ms())));
-    if !sys.mkdirs(sys.join(work,"src")) || !sys.mkdirs(sys.join(work,"out")) || !sys.mkdirs(sys.join(work,"stubs")) {
-        return failed("Could not stage the expression");
+    let scratch = "debug-eval-${bs.sys.now_ms()}"
+    let work = bs.debug_core.path(scratch)
+    let dex = bs.mem.new(0)
+    let staged = bs.sys.mkdirs("$work/src") && bs.sys.mkdirs("$work/out") && bs.sys.mkdirs("$work/stubs")
+    if staged {
+        let files = stubs(mut plan, mut c, work)
+        let shared = false
+        for k in plan.kinds { if k.id != 0 && package_of(k.name) == package { shared = true } }
+        if !kt {
+            bs.sys.mkdirs("$work/stubs/java/lang/invoke")
+            bs.sys.create("$work/stubs/java/lang/invoke/LambdaMetafactory.java", LAMBDAS)
+        }
+        let text = if kt { kotlin_source(call, package, shared, receiver, expression) } else { java_source(call, package, shared, receiver, expression) }
+        staged = bs.sys.create("$work/src/BloodroidEval.${if kt { "kt" } else { "java" }}", text)
+        if staged { problem = produce(t, kt, work, files, mut dex) }
     }
-    let files = stubs(&mut plan,c,work);
-    let mut shared = false;
-    let mut q: usize = 0;
-    while q < plan.kinds.len() {
-        if plan.kinds[q].id != 0 && package_of(plan.kinds[q].name) == package { shared = true; }
-        q += 1;
-    }
-    let mut text = String.new();
-    if kt {
-        text.push_str("@file:Suppress(\"UNCHECKED_CAST\", \"PLATFORM_CLASS_MAPPED_TO_KOTLIN\", \"DEPRECATION\")\n");
-        if !package.is_empty() { text.push_str("package bloodroid.eval\n"); }
-        if shared && !package.is_empty() { text.push_str(json.cat("import ",package,".*\n")); }
-        text.push_str(json.cat("fun bloodroidEval(",params.as_str(),"): Any? = "));
-        text.push_str(if receiver { "with(`$receiver`) {\n" } else { "run {\n" });
-        text.push_str(expression);
-        text.push_str("\n}\n");
-    } else {
-        if !package.is_empty() { text.push_str("package bloodroid.eval;\n"); }
-        if shared && !package.is_empty() { text.push_str(json.cat("import ",package,".*;\n")); }
-        text.push_str("public class BloodroidEval {\n  public static java.lang.Object bloodroidEval(");
-        text.push_str(params.as_str());
-        text.push_str(") throws java.lang.Throwable {\n");
-        let body = if receiver { renamed(expression,"$receiver") } else { expression };
-        if body.contains("return ") { text.push_str(body); text.push_str("\n"); }
-        else { text.push_str(json.cat("return (\n",body,"\n);\n")); }
-        text.push_str("  }\n}\n");
-    }
-    // android.jar has no lambda factory. javac only needs to see its shape.
-    if !kt {
-        sys.mkdirs(sys.join(work,"stubs/java/lang/invoke"));
-        sys.create(sys.join(work,"stubs/java/lang/invoke/LambdaMetafactory.java"),
-            "package java.lang.invoke;\npublic final class LambdaMetafactory {\n  public static CallSite metafactory(MethodHandles.Lookup a, String b, MethodType c, MethodType d, MethodHandle e, MethodType f) { throw null; }\n  public static CallSite altMetafactory(MethodHandles.Lookup a, String b, MethodType c, Object... d) { throw null; }\n}\n");
-    }
-    let snippet = if kt { "src/BloodroidEval.kt" } else { "src/BloodroidEval.java" };
-    if !sys.create(sys.join(work,snippet),text.as_str()) { wipe(work,0); return failed("Could not stage the expression"); }
-
-    SnipOS.unsetenv(sys.c("JDK_JAVAC_OPTIONS"));
-    SnipOS.unsetenv(sys.c("JAVA_TOOL_OPTIONS"));
-    SnipOS.unsetenv(sys.c("JDK_JAVA_OPTIONS"));
-    SnipOS.unsetenv(sys.c("_JAVA_OPTIONS"));
-    SnipOS.unsetenv(sys.c("CLASSPATH"));
-    let mut args: Vec<&str> = Vec.new();
-    if kt {
-        args.push(runner);
-        capped(&mut args,"",work);
-        args.push("-cp"); args.push(compilers);
-        args.push("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler");
-        args.push("-no-jdk"); args.push("-no-stdlib"); args.push("-no-reflect"); args.push("-nowarn");
-        args.push("-Xdisable-default-scripting-plugin");
-        args.push("-Xno-param-assertions"); args.push("-Xno-call-assertions"); args.push("-Xno-receiver-assertions");
-        args.push("-jvm-target"); args.push("1.8");
-        args.push("-classpath"); args.push(json.cat(android,":",stdlib));
-        args.push("-d"); args.push("out");
-        args.push(snippet);
-        let mut k: usize = 0;
-        while k < files.len() { args.push(files[k]); k += 1; }
-    } else {
-        args.push(javac);
-        capped(&mut args,"-J",work);
-        args.push("-encoding"); args.push("UTF-8");
-        args.push("-proc:none"); args.push("-implicit:none"); args.push("-nowarn"); args.push("-Xlint:none");
-        args.push("-Xmaxerrs"); args.push("20");
-        args.push("-source"); args.push("8"); args.push("-target"); args.push("8");
-        args.push("-bootclasspath"); args.push(android);
-        args.push("-classpath"); args.push("out");
-        args.push("-sourcepath"); args.push("stubs");
-        args.push("-d"); args.push("out");
-        args.push(snippet);
-    }
-    let built = sys.run_group(&args,work,"",90000,262144);
-    if built.timed_out { wipe(work,0); return failed("The compiler took too long"); }
-    if built.code != 0 {
-        let said = complaint(json.cat(built.err,"\n",built.out));
-        wipe(work,0);
-        return failed(said);
-    }
-    let mut classes: Vec<&str> = Vec.new();
-    gather(work,"out",&mut classes,0);
-    if classes.len() == 0 { wipe(work,0); return failed("The compiler produced nothing for this expression"); }
-    let mut dexer: Vec<&str> = Vec.new();
-    if sys.is_file(r8) {
-        dexer.push(runner);
-        capped(&mut dexer,"",work);
-        dexer.push("-cp"); dexer.push(r8); dexer.push("com.android.tools.r8.D8");
-    } else { dexer.push(d8); }
-    dexer.push("--lib"); dexer.push(android);
-    dexer.push("--min-api"); dexer.push("26");
-    dexer.push("--output"); dexer.push("out");
-    let mut k: usize = 0;
-    while k < classes.len() { dexer.push(classes[k]); k += 1; }
-    let packed = sys.run_group(&dexer,work,"",60000,262144);
-    let mut dex = mem.new(65536);
-    let have = !packed.timed_out && packed.code == 0 && mem.load(&mut dex,sys.c(sys.join(work,"out/classes.dex")),4194304);
-    wipe(work,0);
-    if !have { return failed(str_concat("Could not convert the expression for Android. ",debug_inspect.clip(device_text.trim(packed.err),300))); }
+    wipe(scratch)
+    if !staged { return failed("Could not stage the expression") }
+    if problem.len() > 0 { return failed(problem) }
 
     // Its own package: no breakpoint or class request of the session matches
     // it, so loading it cannot stop the thread that is evaluating.
     // A class without a package can only be named from the same place.
-    let entry = if kt { "BloodroidEvalKt" } else { "BloodroidEval" };
-    let class = load(c,&mut p,&mut dex,parent,if package.is_empty() { entry } else { str_concat("bloodroid.eval.",entry) });
-    if class == 0 { return failed(p.fail); }
-    let method = method_id(c,class,1,"bloodroidEval","");
-    if method == 0 { return failed("The app could not load the compiled expression"); }
-    p.fail = "";
-    let v = debug_eval.invoke(c,&mut p,0,class,method,&values,false);
-    if v.tag == 0 { return failed(p.fail); }
-    debug_eval.shown(c,source,&v)
+    let entry = if kt { "BloodroidEvalKt" } else { "BloodroidEval" }
+    let class = load(mut c, mut p, dex, parent, if package.len() == 0 { entry } else { "bloodroid.eval.$entry" })
+    if class == 0 { return failed(p.problem) }
+    let method = bs.debug_eval.method_id(mut c, class, "bloodroidEval", "")
+    if method == 0 { return failed(NOT_LOADED) }
+    p.problem = ""
+    let v = bs.debug_eval.invoke(mut c, mut p, 0, class, method, call.values, false)
+    if v.tag == 0 { failed(p.problem) } else { bs.debug_eval.shown(mut c, source, v) }
 }

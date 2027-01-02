@@ -1,0 +1,98 @@
+namespace bs.test_scan
+
+priv fn scanned(source: str) -> str {
+    let out = std.bytes.Bytes.new()
+    scan(source, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "JUnit 4 and 5 methods are found with their lines" {
+    let source = """
+        package com.example.app;
+
+        import org.junit.Test;
+
+        public class AdderTest {
+            @Test
+            public void adds() { }
+
+            @org.junit.jupiter.api.Test void subtracts() {}
+
+            void helper() {}
+
+            @ParameterizedTest
+            @ValueSource(ints = {1, 2})
+            void many(int n) {}
+        }
+        """
+    assert scanned(source) == "{\"class\":\"com.example.app.AdderTest\",\"line\":5,\"tests\":[{\"name\":\"adds\",\"line\":7},{\"name\":\"subtracts\",\"line\":9},{\"name\":\"many\",\"line\":15}]}"
+}
+
+test "Kotlin names in backticks, nested classes and old test cases" {
+    let source = """
+        package a.b
+        class Outer {
+            @Test fun `adds two numbers`() = Unit
+            class Inner {
+                @Test
+                fun deep() {}
+            }
+        }
+        class Plain { fun testNothing() {} }
+        class Old : TestCase() {
+            fun testOld() {}
+            fun other() {}
+        }
+        """
+    let got = scanned(source)
+    assert got.contains("{\"class\":\"a.b.Outer$$Inner\",\"line\":4,\"tests\":[{\"name\":\"deep\",\"line\":6}]}")
+    assert got.contains("{\"class\":\"a.b.Outer\",\"line\":2,\"tests\":[{\"name\":\"adds two numbers\",\"line\":3}]}")
+    assert got.contains("{\"class\":\"a.b.Old\",\"line\":10,\"tests\":[{\"name\":\"testOld\",\"line\":11}]}")
+    assert !got.contains("Plain")
+}
+
+test "strings and comments hide what they hold" {
+    let source = "class T {\n  // @Test fun no() {}\n  /* @Test fun no2() {} */\n  val s = \"@Test fun no3() {\"\n  val t = \"\"\"\n @Test fun no4() {} \"\"\"\n  @Test fun yes() {}\n}\n"
+    assert scanned(source) == "{\"class\":\"T\",\"line\":1,\"tests\":[{\"name\":\"yes\",\"line\":7}]}"
+}
+
+test "a cut source does not trap" {
+    assert scanned("class T { @Test fun `open") == ""
+    assert scanned("class T { val s = \"open") == ""
+    assert scanned("class T { /* open") == ""
+    assert scanned("@") == ""
+    assert scanned("class") == ""
+}
+
+test "source sets belong to their kind of test" {
+    assert belongs("test", "test") && belongs("testDebug", "test") && belongs("test", "jvm")
+    assert !belongs("testFixtures", "test") && !belongs("testing", "test") && !belongs("testDebug", "jvm")
+    assert belongs("androidTest", "androidTest") && belongs("androidTestFree", "androidTest")
+    assert !belongs("main", "test") && !belongs("androidTest", "test")
+}
+
+test "sources lists the files of a module relative to the project" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("scan")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let module = std.path.join(root, "app")
+        std.sys.Fs.make_dir_all(std.path.join(module, "src/test/java/a"))?
+        std.sys.Fs.make_dir_all(std.path.join(module, "src/androidTest/kotlin"))?
+        std.sys.Fs.make_dir_all(std.path.join(module, "src/main/java"))?
+        std.sys.write_text(std.path.join(module, "src/test/java/a/ATest.java"), "package a; class ATest { @Test void one() {} }")?
+        std.sys.write_text(std.path.join(module, "src/test/java/a/Helper.java"), "package a; class Helper { void one() {} }")?
+        std.sys.write_text(std.path.join(module, "src/test/java/a/notes.txt"), "class N { @Test void one() {} }")?
+        std.sys.write_text(std.path.join(module, "src/main/java/M.java"), "class M { @Test void one() {} }")?
+        std.sys.write_text(std.path.join(module, "src/androidTest/kotlin/D.kt"), "class D { @Test fun onDevice() {} }")?
+        let out = std.bytes.Bytes.new()
+        sources(root, module, "test", mut out)
+        assert out.to_str()? == "[{\"file\":\"app/src/test/java/a/ATest.java\",\"classes\":[{\"class\":\"a.ATest\",\"line\":1,\"tests\":[{\"name\":\"one\",\"line\":1}]}]}]"
+        out.clear()
+        sources(root, module, "androidTest", mut out)
+        assert out.to_str()? == "[{\"file\":\"app/src/androidTest/kotlin/D.kt\",\"classes\":[{\"class\":\"D\",\"line\":1,\"tests\":[{\"name\":\"onDevice\",\"line\":1}]}]}]"
+        out.clear()
+        sources(root, std.path.join(root, "absent"), "test", mut out)
+        assert out.to_str()? == "[]"
+    }
+}

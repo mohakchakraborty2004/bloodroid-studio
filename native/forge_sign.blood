@@ -1,0 +1,162 @@
+/// The key that signs a variant. Passwords come from a fresh read of the build
+/// files and go to the signer over a pipe. They are never written, logged or
+/// put on a command line.
+namespace bs.forge_sign
+
+pub struct Key {
+    pub store: str
+    pub pass: str
+    pub alias: str
+    pub key_pass: str
+    // "true", "false" or nothing for each signature scheme, as the build files say.
+    pub v1: str = ""
+    pub v2: str = ""
+    pub v3: str = ""
+    pub v4: str = ""
+}
+
+/// Why no key can be used. The text names no password.
+pub struct Refused {
+    pub message: str
+}
+
+/// The value of `name` in the text of a properties file, or "".
+pub fn property(lines: str, name: str) -> str {
+    for raw in lines.split("\n") {
+        let line = raw.trim()
+        let .Some(eq) = std.bytes.find_byte_opt(line, '=') else { continue }
+        if line[..eq].trim() == name { return line[eq + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// A relative path is below `dir`, and `~/` is the home folder.
+pub fn under(dir: str, path: str, home: str) -> str {
+    if path.starts_with("~/") {
+        let rest: str = path[2..].clone()
+        return std.path.join(home, rest)
+    }
+    if path.starts_with("/") || path.is_empty() { path.clone() } else { std.path.join(dir, path) }
+}
+
+/// What overrides the build files for the four values of a key: each is
+/// `android.injected.signing.*` of local.properties, the names Android Studio
+/// passes, or else the BS_SIGNING_* variable, here already read.
+pub struct Given {
+    pub store: str
+    pub pass: str
+    pub alias: str
+    pub key_pass: str
+}
+
+priv fn either(local: str, name: str, variable: str) -> str {
+    let found = property(local, "android.injected.signing.$name")
+    if found.is_empty() { variable.clone() } else { found }
+}
+
+/// The key a user gives without changing the build files, when there is one.
+pub fn given(root: str, home: str, local: str, env: Given) -> Option<Key> {
+    let store = either(local, "store.file", env.store)
+    if store.is_empty() { return .None }
+    .Some(Key {
+        store: under(root, store, home),
+        pass: either(local, "store.password", env.pass),
+        alias: either(local, "key.alias", env.alias),
+        key_pass: either(local, "key.password", env.key_pass),
+        v1: property(local, "android.injected.signing.v1-enabled"),
+        v2: property(local, "android.injected.signing.v2-enabled"),
+        v3: property(local, "android.injected.signing.v3-enabled"),
+        v4: property(local, "android.injected.signing.v4-enabled"),
+    })
+}
+
+// The last value of a setting of a signing configuration. What could not be
+// read starts with "?".
+priv fn value(options: Vec<bs.forge_variant.Entry>, scope: str, name: str) -> str {
+    let found = ""
+    // Older DSLs expose isV1SigningEnabled and its v2-v4 counterparts.
+    let legacy = if name.starts_with("enableV") { "v${name[7..]}Enabled" } else { name.clone() }
+    for item in options {
+        if item.scope != scope { continue }
+        if item.name != name && item.name != legacy { continue }
+        found = if item.op == "?" { "?${item.value}" } else { item.value.clone() }
+    }
+    found
+}
+
+/// Where a variant builds and which configurations its module has.
+pub struct Variant {
+    pub home: str
+    /// The folder of the module, which relative store files are below.
+    pub dir: str
+    pub build_type: str
+    pub flavors: str
+    /// The key of debug builds, used when the build files name none.
+    pub debug_store: str
+}
+
+/// The key the build files name for the variant. `options` are those of the
+/// app module as the model worker reads them for signing. Nothing is returned
+/// when the variant names no configuration or an empty one: Gradle leaves
+/// such an output unsigned.
+pub fn configured(options: str, v: Variant) -> Option<Key> fails { Refused } {
+    let holder = bs.forge_variant.Android.parse("{\"options\":$options}")
+    let named = holder.option(v.build_type, v.flavors, "signingConfig")
+    let unclear = bs.forge_variant.unread(named)
+    if !unclear.is_empty() { fail Refused { message: "The signing configuration cannot be read: $unclear" } }
+    let config = if named.is_empty() { "" } else { named[named.len() - 1].value.clone() }
+    if config.is_empty() || config == "null" {
+        if v.build_type != "debug" { return .None }
+        config = "debug"
+    }
+    let scope = "signing:$config"
+    let file = value(holder.options, scope, "storeFile")
+    let k = Key {
+        store: under(v.dir, file, v.home),
+        pass: value(holder.options, scope, "storePassword"),
+        alias: value(holder.options, scope, "keyAlias"),
+        key_pass: value(holder.options, scope, "keyPassword"),
+        v1: value(holder.options, scope, "enableV1Signing"),
+        v2: value(holder.options, scope, "enableV2Signing"),
+        v3: value(holder.options, scope, "enableV3Signing"),
+        v4: value(holder.options, scope, "enableV4Signing"),
+    }
+    if config == "debug" && k.store.is_empty() {
+        k.store = v.debug_store.clone()
+        k.pass = "android"
+        k.alias = "androiddebugkey"
+        k.key_pass = "android"
+    }
+    let bad = ""
+    if file.starts_with("?") { bad = file }
+    if bad.is_empty() && k.pass.starts_with("?") && k.pass.contains(" line ") { bad = k.pass.clone() }
+    if bad.is_empty() && k.alias.starts_with("?") { bad = k.alias.clone() }
+    if !bad.is_empty() {
+        let where = bad[1..]
+        fail Refused { message: "Signing configuration $config cannot be read: $where" }
+    }
+    if k.store.is_empty() && k.pass.is_empty() && k.alias.is_empty() { return .None }
+    .Some(k)
+}
+
+/// A key that can be handed to the signer: complete, on one line each, and
+/// with a store that exists.
+pub fn checked(move k: Key, min_sdk: u64) -> Key needs { std.sys.Fs } fails { Refused } {
+    // The signer writes a JAR signature by default even when every
+    // supported device can verify v2. Keep explicit choices and v1-only keys.
+    for setting in [k.v1.clone(), k.v2.clone(), k.v3.clone(), k.v4.clone()] {
+        if !setting.is_empty() && setting != "true" && setting != "false" {
+            fail Refused { message: "Cannot read the APK signing scheme. Use true or false." }
+        }
+    }
+    if k.v1.is_empty() && ((min_sdk >= 24 && k.v2 != "false") || (min_sdk >= 28 && k.v3 == "true")) { k.v1 = "false" }
+    if k.key_pass.is_empty() { k.key_pass = k.pass.clone() }
+    if k.store.is_empty() || k.pass.is_empty() || k.alias.is_empty() {
+        fail Refused { message: "The signing configuration needs a store file, a store password and a key alias." }
+    }
+    let all = "${k.store}${k.pass}${k.alias}${k.key_pass}"
+    if all.contains("\n") || all.contains("\r") { fail Refused { message: "Unsupported character in the signing configuration." } }
+    let present = try { std.sys.Fs.stat(k.store)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !present { fail Refused { message: "The keystore ${k.store} does not exist." } }
+    k
+}

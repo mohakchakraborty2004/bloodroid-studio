@@ -1,154 +1,101 @@
 // What the Logcat panel keeps outside a stream: the user's saved filters and
 // the application ID that "package:mine" stands for.
+namespace bs.logcat_store
 
-fn storage() -> &str { sys.join(sys.env("BS_DATA"), "logcat-filters.json") }
+priv const MAX_FILTERS: u64 = 32
 
-fn item(entry: &str) -> &str {
-    let name = json.field(entry, "name");
-    let query = json.field(entry, "query");
-    if !json.is_object(entry) || json.keys(entry).len() != 2 || !name.starts_with("\"") ||
-       !query.starts_with("\"") { return ""; }
-    let label = device_text.trim(json.unquote(name));
-    let text = device_text.trim(json.unquote(query));
-    if label.is_empty() || str_len(label) > 64 || text.is_empty() || str_len(text) > 512 { return ""; }
-    json.cat(json.cat("{\"name\":", json.quote(label), ",\"query\":"), json.quote(text), "}")
+fn storage() -> str needs { bs.sys.Host } { bs.sys.join(bs.sys.env("BS_DATA"), "logcat-filters.json") }
+
+// One filter as it is stored, or "" when it is malformed.
+fn item(entry: str) -> str {
+    let name = bs.json.field(entry, "name")
+    let query = bs.json.field(entry, "query")
+    if !bs.json.is_object(entry) || bs.json.keys(entry).len() != 2 || !name.starts_with("\"") || !query.starts_with("\"") { return "" }
+    let label = bs.json.unquote(name)
+    let text = bs.json.unquote(query)
+    let label = bs.device_text.trim(label)
+    let text = bs.device_text.trim(text)
+    if label.is_empty() || label.len() > 64 || text.is_empty() || text.len() > 512 { return "" }
+    "{\"name\":${bs.json.quote(label)},\"query\":${bs.json.quote(text)}}"
 }
 
 // Rebuilds a stored or submitted list. Empty when any item is malformed.
-fn list(array: &str) -> &str {
-    if !array.starts_with("[") || !json.valid(array) { return ""; }
-    let mut out = String.new();
-    out.push_str("{\"filters\":[");
-    let mut i: usize = 0;
-    loop {
-        let entry = json.at(array, i);
-        if entry.is_empty() { break; }
-        if i >= 32 { return ""; }
-        let clean = item(entry);
-        if clean.is_empty() { return ""; }
-        if i > 0 { out.push_str(","); }
-        out.push_str(clean);
-        i += 1;
+fn list(array: str) -> str {
+    if !array.starts_with("[") || !bs.json.valid(array) { return "" }
+    let out = "{\"filters\":["
+    for i in 0..=MAX_FILTERS {
+        let entry = bs.json.at(array, i)
+        if entry.is_empty() { break }
+        if i == MAX_FILTERS { return "" }
+        let clean = item(entry)
+        if clean.is_empty() { return "" }
+        if i > 0 { out.push(",") }
+        out.push(clean)
     }
-    out.push_str("]}");
-    out.as_str()
+    out.push("]}")
+    out
 }
 
-pub fn filters(req: &str) -> &str {
-    if !sys.env("BS_DATA").starts_with("/") { return json.error("Studio session is not configured"); }
-    let action = json.get(req, "action");
+pub fn filters(req: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.env("BS_DATA").starts_with("/") { return bs.json.error("Studio session is not configured") }
+    let action = bs.json.get(req, "action")
     if action == "list" {
-        let saved = sys.read(storage(), 65536);
-        let stored = list(json.field(saved, "filters"));
-        if stored.is_empty() { return "{\"filters\":[]}"; }
-        return stored;
+        let saved = bs.sys.read(storage(), 65536)
+        let stored = list(bs.json.field(saved, "filters"))
+        return if stored.is_empty() { "{\"filters\":[]}" } else { stored }
     }
-    if action != "save" { return json.error("Unknown filter action"); }
-    let next = list(json.field(req, "filters"));
+    if action != "save" { return bs.json.error("Unknown filter action") }
+    let next = list(bs.json.field(req, "filters"))
     if next.is_empty() {
-        return json.error("Use up to 32 filters, each with a name of up to 64 and a query of up to 512 characters");
+        return bs.json.error("Use up to 32 filters, each with a name of up to 64 and a query of up to 512 characters")
     }
-    if !sys.mkdirs(sys.env("BS_DATA")) || !sys.atomic(storage(), next) {
-        return json.error("Could not save Logcat filters");
+    if !bs.sys.mkdirs(bs.sys.env("BS_DATA")) || !bs.sys.atomic(storage(), next) {
+        return bs.json.error("Could not save Logcat filters")
     }
     next
 }
 
-pub struct Project {
-    pub artifact: *const u8,
-    pub gradle: *const u8,
-    pub kotlin: *const u8,
-    pub manifest: *const u8,
-    pub buf_at: &mut mem.Buf,
-    flags: i32,
-}
-
-pub fn project(file: &mut mem.Buf) -> Project {
-    let root = sys.env("BS_PROJECT");
-    let session = sys.env("BS_SESSION");
-    let none = sys.c("");
-    let inside = root.starts_with("/");
-    Project {
-        artifact: if session.starts_with("/") { sys.c(sys.join(session, "artifact.json")) } else { none },
-        gradle: if inside { sys.c(sys.join(root, "app/build.gradle")) } else { none },
-        kotlin: if inside { sys.c(sys.join(root, "app/build.gradle.kts")) } else { none },
-        manifest: if inside { sys.c(sys.join(root, "app/src/main/AndroidManifest.xml")) } else { none },
-        buf_at: file,
-        // O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-        flags: if sys.mac() { 0x1000100 } else { 0xa0000 } }
-}
-
-bridge "C" StoreOS {
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn close(fd: i32) -> i32;
-}
-
-// mem.load asks which platform this is on every call. A stream lives long
-// enough for that to add up, so the answer is taken once in project().
-fn buf(p: &mut Project) -> &mut mem.Buf { p.buf_at }
-
-fn load(p: &mut Project, path: *const u8, limit: usize) -> bool {
-    let b = buf(p);
-    b.len = 0;
-    let fd = StoreOS.open(path, p.flags, 0);
-    if fd < 0 { return false; }
-    let n = mem.fill(b, fd, limit + 1);
-    StoreOS.close(fd);
-    if n < 0 || n as usize > limit { b.len = 0; return false; }
-    true
-}
-
 fn part(c: u8) -> bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
 }
 
-// Copies the quoted application ID that follows a keyword. Returns its
-// length, or 0 when the keyword is missing or the value is not an ID.
-fn quoted(p: &mut Project, word: &str, dst: *mut u8) -> usize {
-    let b = buf(p);
-    let text = b.p;
-    let n = b.len;
-    let mut at = mem.seek(text, n, 0, word);
+// The quoted application ID that follows a keyword. Empty when the keyword is
+// missing or the value is not an ID.
+fn quoted(text: [u8], word: str) -> Vec<u8> {
+    let n = text.len()
+    let at = bs.mem.find(text, 0, word)
     while at < n {
-        let mut i = at + (str_len(word) as usize);
-        while i < n && (mem.byte(text, i) == 32 || mem.byte(text, i) == 61 || mem.byte(text, i) == 40 ||
-                        mem.byte(text, i) == 9) { i += 1; }
-        if i < n && (mem.byte(text, i) == 34 || mem.byte(text, i) == 39) {
-            let start = i + 1;
-            let mut end = start;
-            let mut dotted = false;
-            while end < n && part(mem.byte(text, end)) {
-                if mem.byte(text, end) == 46 { dotted = true; }
-                end += 1;
-            }
-            if end < n && mem.byte(text, end) == mem.byte(text, i) && dotted && end - start < 256 {
-                let mut k: usize = 0;
-                while start + k < end {
-                    mem.set(dst, k, mem.byte(text, start + k));
-                    k += 1;
-                }
-                return end - start;
-            }
+        let i = at + word.len()
+        while i < n && (text[i] == ' ' || text[i] == '=' || text[i] == '(' || text[i] == '\t') { i += 1 }
+        if i < n && (text[i] == '"' || text[i] == '\'') {
+            let end = i + 1
+            while end < n && part(text[end]) { end += 1 }
+            let id = text[i + 1..end]
+            if end < n && text[end] == text[i] && id.len() < 256 && bs.mem.until(id, 0, '.') < id.len() { return id.to_vec() }
         }
-        at = mem.seek(text, n, at + 1, word);
+        at = bs.mem.find(text, at + 1, word)
     }
-    0
+    []
 }
 
-// The package of the last build, else the one the project declares. dst
-// holds 256 bytes. The file buffer is given back before returning.
-pub fn mine(p: &mut Project, dst: *mut u8) -> usize {
-    let mut size: usize = 0;
-    if load(p, p.artifact, 2097152) { size = quoted(p, "\"package\":", dst); }
-    if size == 0 && load(p, p.gradle, 1048576) {
-        size = quoted(p, "applicationId", dst);
-        if size == 0 { size = quoted(p, "namespace", dst); }
+// The package of the last build, else the one the project declares. Empty
+// when there is none.
+pub fn mine() -> Vec<u8> needs { bs.sys.Host } {
+    let session = bs.sys.env("BS_SESSION")
+    let root = bs.sys.env("BS_PROJECT")
+    let text = bs.mem.new(0)
+    if session.starts_with("/") && bs.mem.load(mut text, bs.sys.join(session, "artifact.json"), 2097152) {
+        let id = quoted(text, "\"package\":")
+        if id.len() > 0 { return id }
     }
-    if size == 0 && load(p, p.kotlin, 1048576) {
-        size = quoted(p, "applicationId", dst);
-        if size == 0 { size = quoted(p, "namespace", dst); }
+    if !root.starts_with("/") { return [] }
+    for name in ["app/build.gradle", "app/build.gradle.kts"] {
+        if !bs.mem.load(mut text, bs.sys.join(root, name), 1048576) { continue }
+        for word in ["applicationId", "namespace"] {
+            let id = quoted(text, word)
+            if id.len() > 0 { return id }
+        }
     }
-    if size == 0 && load(p, p.manifest, 1048576) { size = quoted(p, "package=", dst); }
-    mem.release(buf(p));
-    size
+    if bs.mem.load(mut text, bs.sys.join(root, "app/src/main/AndroidManifest.xml"), 1048576) { return quoted(text, "package=") }
+    []
 }

@@ -1,315 +1,313 @@
 // UTF-8 request/response codec for one-shot Blood workers.
-// Values are borrowed slices of the request. Only escapes allocate new strings.
-pub fn slice(s: &str, start: usize, end: usize) -> &str {
-    sys.slice(s, start, end)
+// field, at and slice lend parts of the request. get and unquote return text.
+namespace bs.json
+
+pub fn slice(s: str, start: u64, end: u64) -> view str { bs.sys.slice(s, start, end) }
+
+pub fn read() -> str needs { bs.sys.C } {
+    let input = bs.sys.read_fd_bytes(0, 16777217)
+    if input.len() > 16777216 { return "" }
+    bs.sys.text(move input)
 }
 
-pub fn read() -> &str {
-    let input = sys.read_fd(0, 16777217);
-    if str_len(input) > 16777216 { return ""; }
-    input
-}
+pub fn cat(a: str, b: str, c: str) -> str { "$a$b$c" }
 
-pub fn cat(a: &str, b: &str, c: &str) -> &str {
-    str_concat(str_concat(a, b), c)
-}
+@inline
+fn byte(s: [u8], i: u64) -> i32 { if i < s.len() { s[i].to_i32() } else { -1 } }
 
-fn byte(s: &str, i: usize) -> i32 {
-    if i >= str_len(s) as usize { return -1; }
-    // The pinned seed allocates a fresh slice descriptor for every as_bytes().
-    // Read a single byte directly after checking the byte length above.
-    let p = @unsafe { (s as *const u8) as usize };
-    @unsafe { *((p + i) as *const u8) as i32 }
-}
-
-fn space(s: &str, start: usize) -> usize {
-    let mut i = start;
-    loop {
-        let c = byte(s, i);
-        if c != 32 && c != 10 && c != 13 && c != 9 { break; }
-        i += 1;
-    }
+fn space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t') { i += 1 }
     i
 }
 
-fn hex4(s: &str, start: usize) -> i32 {
-    let mut n = 0;
-    let mut i = start;
-    while i < start + 4 {
-        let c = byte(s, i);
-        n *= 16;
-        if c >= 48 && c <= 57 { n += c - 48; }
-        else if c >= 65 && c <= 70 { n += c - 55; }
-        else if c >= 97 && c <= 102 { n += c - 87; }
-        else { return -1; }
-        i += 1;
+fn hex4(s: [u8], start: u64) -> i32 {
+    let n: i32 = 0
+    for i in start..start + 4 {
+        let c = byte(s, i)
+        n *= 16
+        if c >= '0' && c <= '9' { n += c - '0' } else if c >= 'A' && c <= 'F' { n += c - 55 } else if c >= 'a' && c <= 'f' { n += c - 87 } else { return -1 }
     }
     n
 }
 
-fn codepoint(s: &str, i: usize) -> i32 {
-    let high = hex4(s, i);
-    if high < 55296 || high > 57343 { return high; }
-    if high >= 56320 || byte(s, i + 4) != 92 || byte(s, i + 5) != 117 { return -1; }
-    let low = hex4(s, i + 6);
-    if low < 56320 || low > 57343 { return -1; }
+fn codepoint(s: [u8], i: u64) -> i32 {
+    let high = hex4(s, i)
+    if high < 55296 || high > 57343 { return high }
+    if high >= 56320 || byte(s, i + 4) != '\\' || byte(s, i + 5) != 'u' { return -1 }
+    let low = hex4(s, i + 6)
+    if low < 56320 || low > 57343 { return -1 }
     65536 + (high - 55296) * 1024 + low - 56320
 }
 
 fn escape(c: i32) -> i32 {
-    if c == 34 || c == 47 || c == 92 { return c; }
-    if c == 110 { return 10; }
-    if c == 114 { return 13; }
-    if c == 116 { return 9; }
-    if c == 98 { return 8; }
-    if c == 102 { return 12; }
-    -1
+    match c {
+        '"' | '/' | '\\' => c
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'b' => 8
+        'f' => 12
+        _ => -1
+    }
 }
 
-fn string_end(s: &str, start: usize) -> usize {
-    if byte(s, start) != 34 { return 0; }
-    let mut i = start + 1;
-    while i < str_len(s) as usize {
-        let c = byte(s, i);
-        if c == 34 { return i + 1; }
-        if c < 32 { return 0; }
-        if c == 92 {
-            i += 1;
-            if byte(s, i) == 117 {
-                let cp = codepoint(s, i + 1);
+fn string_end(s: [u8], start: u64) -> u64 {
+    if byte(s, start) != '"' { return 0 }
+    let i = start + 1
+    while i < s.len() {
+        let c = s[i]
+        if c == '"' { return i + 1 }
+        if c < ' ' { return 0 }
+        if c == '\\' {
+            i += 1
+            if byte(s, i) == 'u' {
+                let cp = codepoint(s, i + 1)
                 // Embedded NULs cannot be passed to POSIX file/process APIs.
-                if cp <= 0 { return 0; }
-                i += 4;
-                if cp > 65535 { i += 6; }
-            } else if escape(byte(s, i)) < 0 { return 0; }
+                if cp <= 0 { return 0 }
+                i += 4
+                if cp > 65535 { i += 6 }
+            } else if escape(byte(s, i)) < 0 { return 0 }
         }
-        i += 1;
+        i += 1
     }
     0
 }
 
-pub fn quote(s: &str) -> &str {
-    let mut out = String.new();
-    out.push(34 as char);
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    let hex = "0123456789abcdef".as_bytes();
-    while i < str_len(s) as usize {
-        let c = byte(s, i);
-        if c == 34 || c == 92 || c < 32 {
-            out.push_str(slice(s, start, i));
-            out.push(92 as char);
-            if c < 32 {
-                out.push_str("u00");
-                out.push(hex[(c / 16) as usize] as char);
-                out.push(hex[(c % 16) as usize] as char);
-            } else { out.push(c as char); }
-            start = i + 1;
+// Append s as a JSON string.
+pub fn push_quoted(mut out: str, s: str) {
+    let b: [u8] = s
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\\' || c < ' ' {
+            out.push(s[start..i])
+            if c < ' ' {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, c.to_u64(), 4)
+            } else { out.push(if c == '"' { "\\\"" } else { "\\\\" }) }
+            start = i + 1
         }
-        i += 1;
     }
-    out.push_str(slice(s, start, i));
-    out.push(34 as char);
-    out.as_str()
+    out.push(s[start..])
+    out.push("\"")
 }
 
-pub fn unquote(s: &str) -> &str {
-    if byte(s, 0) != 34 { return s; }
-    let mut out = String.new();
-    let mut i: usize = 1;
-    let mut start = i;
-    while i < str_len(s) as usize {
-        let c = byte(s, i);
-        if c == 34 {
-            if start == 1 { return slice(s, 1, i); }
-            out.push_str(slice(s, start, i));
-            return out.as_str();
+pub fn quote(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 2)
+    push_quoted(mut out, s)
+    out
+}
+
+// The text of a JSON string. Any other value comes back as it is written.
+pub fn unquote(s: str) -> str {
+    let b: [u8] = s
+    if byte(b, 0) != '"' { return "$s" }
+    let out = ""
+    let i: u64 = 1
+    let start = i
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push(s[start..i])
+            return out
         }
-        if c == 92 {
-            out.push_str(slice(s, start, i));
-            i += 1;
-            let mut cp = escape(byte(s, i));
-            if byte(s, i) == 117 {
-                cp = codepoint(s, i + 1);
-                i += 4;
-                if cp > 65535 { i += 6; }
+        if c == '\\' {
+            out.push(s[start..i])
+            i += 1
+            let cp = escape(byte(b, i))
+            if byte(b, i) == 'u' {
+                cp = codepoint(b, i + 1)
+                i += 4
+                if cp > 65535 { i += 6 }
             }
-            if cp <= 0 { return ""; }
-            out.push(cp as char);
-            start = i + 1;
+            if cp <= 0 { return "" }
+            out.push(std.text.from_scalar(cp.to_u32()))
+            start = i + 1
         }
-        i += 1;
+        i += 1
     }
     ""
 }
 
-pub fn error(s: &str) -> &str {
-    cat("{\"error\":", quote(s), "}")
-}
+pub fn error(s: str) -> str { "{\"error\":${quote(s)}}" }
 
-fn digits(s: &str, start: usize) -> usize {
-    let mut i = start;
-    while byte(s, i) >= 48 && byte(s, i) <= 57 { i += 1; }
+fn digits(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
     i
 }
 
-fn scalar(s: &str, start: usize) -> usize {
-    let mut i = start;
-    if str_eq(slice(s, i, i + 4), "true") || str_eq(slice(s, i, i + 4), "null") { return i + 4; }
-    if str_eq(slice(s, i, i + 5), "false") { return i + 5; }
-    if byte(s, i) == 45 { i += 1; }
-    let end = digits(s, i);
-    if end == i || (end > i + 1 && byte(s, i) == 48) { return 0; }
-    i = end;
-    if byte(s, i) == 46 {
-        let dec = digits(s, i + 1);
-        if dec == i + 1 { return 0; }
-        i = dec;
+fn word(s: [u8], at: u64, text: str) -> bool {
+    at + text.len() <= s.len() && std.bytes.eq(s[at..at + text.len()], text)
+}
+
+fn scalar(s: [u8], start: u64) -> u64 {
+    if word(s, start, "true") || word(s, start, "null") { return start + 4 }
+    if word(s, start, "false") { return start + 5 }
+    let i = start
+    if byte(s, i) == '-' { i += 1 }
+    let end = digits(s, i)
+    if end == i || (end > i + 1 && byte(s, i) == '0') { return 0 }
+    i = end
+    if byte(s, i) == '.' {
+        let dec = digits(s, i + 1)
+        if dec == i + 1 { return 0 }
+        i = dec
     }
-    if byte(s, i) == 101 || byte(s, i) == 69 {
-        i += 1;
-        if byte(s, i) == 43 || byte(s, i) == 45 { i += 1; }
-        let exp = digits(s, i);
-        if exp == i { return 0; }
-        i = exp;
+    if byte(s, i) == 'e' || byte(s, i) == 'E' {
+        i += 1
+        if byte(s, i) == '+' || byte(s, i) == '-' { i += 1 }
+        let exp = digits(s, i)
+        if exp == i { return 0 }
+        i = exp
     }
     i
 }
 
-fn value_end(s: &str, start: usize, depth: i32) -> usize {
-    if depth > 64 { return 0; }
-    let c = byte(s, start);
-    if c == 34 { return string_end(s, start); }
-    if c != 123 && c != 91 { return scalar(s, start); }
-    let mut i = space(s, start + 1);
-    if byte(s, i) == c + 2 { return i + 1; }
+fn value_end(s: [u8], start: u64, depth: i32) -> u64 {
+    if depth > 64 { return 0 }
+    let c = byte(s, start)
+    if c == '"' { return string_end(s, start) }
+    if c != '{' && c != '[' { return scalar(s, start) }
+    let i = space(s, start + 1)
+    if byte(s, i) == c + 2 { return i + 1 }
     loop {
-        if c == 123 {
-            let next = string_end(s, i);
-            if next == 0 { return 0; }
-            i = space(s, next);
-            if byte(s, i) != 58 { return 0; }
-            i = space(s, i + 1);
+        if c == '{' {
+            let next = string_end(s, i)
+            if next == 0 { return 0 }
+            i = space(s, next)
+            if byte(s, i) != ':' { return 0 }
+            i = space(s, i + 1)
         }
-        let end = value_end(s, i, depth + 1);
-        if end == 0 { return 0; }
-        i = space(s, end);
-        if byte(s, i) == c + 2 { return i + 1; }
-        if byte(s, i) != 44 { return 0; }
-        i = space(s, i + 1);
+        let end = value_end(s, i, depth + 1)
+        if end == 0 { return 0 }
+        i = space(s, end)
+        if byte(s, i) == c + 2 { return i + 1 }
+        if byte(s, i) != ',' { return 0 }
+        i = space(s, i + 1)
     }
-    0
 }
 
-pub fn valid(s: &str) -> bool {
-    let end = value_end(s, space(s, 0), 0);
-    end > 0 && space(s, end) == str_len(s) as usize
+pub fn valid(s: str) -> bool {
+    let end = value_end(s, space(s, 0), 0)
+    end > 0 && space(s, end) == s.len()
 }
 
-pub fn field(obj: &str, key: &str) -> &str {
-    let start = space(obj, 0);
-    if byte(obj, start) != 123 { return ""; }
-    let mut i = space(obj, start + 1);
-    while byte(obj, i) == 34 {
-        let end = string_end(obj, i);
-        if end == 0 { return ""; }
-        let name = unquote(slice(obj, i, end));
-        i = space(obj, end);
-        if byte(obj, i) != 58 { return ""; }
-        i = space(obj, i + 1);
-        let stop = value_end(obj, i, 0);
-        if stop == 0 { return ""; }
-        if str_eq(name, key) { return slice(obj, i, stop); }
-        i = space(obj, stop);
-        if byte(obj, i) != 44 { return ""; }
-        i = space(obj, i + 1);
+// The value of a key as it is written, or "" if absent.
+pub fn field(obj: str, key: str) -> view str from { obj } {
+    let b: [u8] = obj
+    let start = space(b, 0)
+    if byte(b, start) != '{' { return "" }
+    let i = space(b, start + 1)
+    while byte(b, i) == '"' {
+        let end = string_end(b, i)
+        if end == 0 { return "" }
+        // Escaped keys are compared after decoding, plain ones in place.
+        let name: [u8] = b[i + 1..end - 1]
+        let found = if std.bytes.find_byte(name, 0, name.len(), '\\') == name.len() { std.bytes.eq(name, key) } else { unquote(obj[i..end]) == key }
+        i = space(b, end)
+        if byte(b, i) != ':' { return "" }
+        i = space(b, i + 1)
+        let stop = value_end(b, i, 0)
+        if stop == 0 { return "" }
+        if found { return obj[i..stop] }
+        i = space(b, stop)
+        if byte(b, i) != ',' { return "" }
+        i = space(b, i + 1)
     }
     ""
 }
 
-pub fn get(obj: &str, key: &str) -> &str {
-    let v = field(obj, key);
-    if str_eq(v, "null") { return ""; }
+pub fn get(obj: str, key: str) -> str {
+    let v = field(obj, key)
+    if v == "null" { return "" }
     unquote(v)
 }
 
-pub fn boolval(obj: &str, key: &str) -> bool {
-    str_eq(field(obj, key), "true")
-}
+pub fn boolval(obj: str, key: str) -> bool { field(obj, key) == "true" }
 
-pub fn at(array: &str, index: usize) -> &str {
-    let start = space(array, 0);
-    if byte(array, start) != 91 { return ""; }
-    let mut i = space(array, start + 1);
-    let mut n: usize = 0;
-    while n <= index {
-        let stop = value_end(array, i, 0);
-        if stop == 0 { return ""; }
-        if n == index { return slice(array, i, stop); }
-        i = space(array, stop);
-        if byte(array, i) != 44 { return ""; }
-        i = space(array, i + 1);
-        n += 1;
+pub fn at(array: str, index: u64) -> view str {
+    let b: [u8] = array
+    let i = first(array)
+    let n: u64 = 0
+    while i > 0 {
+        let end = value_end(b, i, 0)
+        if end == 0 { return "" }
+        if n == index { return array[i..end] }
+        i = after(array, end)
+        n += 1
     }
     ""
 }
 
-fn bounded_keys(obj: &str, limit: usize) -> Vec<&str> {
-    let mut names: Vec<&str> = Vec.new();
-    let start = space(obj, 0);
-    if byte(obj, start) != 123 { return names; }
-    let mut i = space(obj, start + 1);
-    while byte(obj, i) == 34 {
-        let end = string_end(obj, i);
-        if end == 0 { return names; }
-        names.push(unquote(slice(obj, i, end)));
-        if names.len() > limit { return names; }
-        i = space(obj, end);
-        if byte(obj, i) != 58 { return names; }
-        let stop = value_end(obj, space(obj, i + 1), 0);
-        if stop == 0 { return names; }
-        i = space(obj, stop);
-        if byte(obj, i) != 44 { return names; }
-        i = space(obj, i + 1);
+fn bounded_keys(obj: str, limit: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let b: [u8] = obj
+    let start = space(b, 0)
+    if byte(b, start) != '{' { return names }
+    let i = space(b, start + 1)
+    while byte(b, i) == '"' {
+        let end = string_end(b, i)
+        if end == 0 { return names }
+        names.push(unquote(obj[i..end]))
+        if names.len() > limit { return names }
+        i = space(b, end)
+        if byte(b, i) != ':' { return names }
+        let stop = value_end(b, space(b, i + 1), 0)
+        if stop == 0 { return names }
+        i = space(b, stop)
+        if byte(b, i) != ',' { return names }
+        i = space(b, i + 1)
     }
     names
 }
 
-pub fn is_object(s: &str) -> bool { byte(s, space(s, 0)) == 123 }
+pub fn is_object(s: str) -> bool { byte(s, space(s, 0)) == '{' }
 
-pub fn keys(obj: &str) -> Vec<&str> { bounded_keys(obj, str_len(obj) as usize) }
+pub fn keys(obj: str) -> Vec<str> { bounded_keys(obj, obj.len()) }
 
 // Renderer messages have a small, flat envelope. Check escaped keys after
 // decoding so all workers agree on the meaning of identity and consent fields.
-pub fn request(obj: &str) -> bool {
-    if !is_object(obj) || !valid(obj) { return false; }
-    let names = bounded_keys(obj, 32);
-    if names.len() > 32 { return false; }
-    let mut i: usize = 0;
-    while i < names.len() {
-        let mut j: usize = 0;
-        while j < i {
-            if str_eq(names[i], names[j]) { return false; }
-            j += 1;
-        }
-        i += 1;
+pub fn request(obj: str) -> bool {
+    if !is_object(obj) || !valid(obj) { return false }
+    let names = bounded_keys(obj, 32)
+    if names.len() > 32 { return false }
+    for i in 0..names.len() {
+        for j in 0..i { if names[i] == names[j] { return false } }
     }
     true
 }
 
 // Linear walk over a validated array: first, then stop and after per element.
-pub fn first(array: &str) -> usize {
-    let start = space(array, 0);
-    if byte(array, start) != 91 { return 0; }
-    let i = space(array, start + 1);
-    if byte(array, i) == 93 { return 0; }
-    i
+pub fn first(array: str) -> u64 {
+    let start = space(array, 0)
+    if byte(array, start) != '[' { return 0 }
+    let i = space(array, start + 1)
+    if byte(array, i) == ']' { 0 } else { i }
 }
 
-pub fn stop(s: &str, start: usize) -> usize { value_end(s, start, 0) }
+pub fn stop(s: str, start: u64) -> u64 { value_end(s, start, 0) }
 
-pub fn after(s: &str, end: usize) -> usize {
-    let i = space(s, end);
-    if end == 0 || byte(s, i) != 44 { return 0; }
+pub fn after(s: str, end: u64) -> u64 {
+    let i = space(s, end)
+    if end == 0 || byte(s, i) != ',' { return 0 }
     space(s, i + 1)
 }
+
+// Every element of an array as it is written.
+pub fn items(array: str) -> Vec<view str> from { array } {
+    let out: Vec<view str> = []
+    let i = first(array)
+    while i > 0 {
+        let end = stop(array, i)
+        if end == 0 { break }
+        out.push(array[i..end])
+        i = after(array, end)
+    }
+    out
+}
+
+// Every element of an array of strings, decoded.
+pub fn strings(array: str) -> Vec<str> { [unquote(item) for item in items(array)] }

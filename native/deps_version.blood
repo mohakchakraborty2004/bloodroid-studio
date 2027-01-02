@@ -2,152 +2,112 @@
 // between digits and letters. A number is higher than a word, the words dev,
 // rc, snapshot, final, ga, release and sp have fixed ranks, and a version
 // with an extra numeric part is higher while an extra word is lower.
-fn separator(c: i32) -> bool { c == 46 || c == 45 || c == 95 || c == 43 }
+namespace bs.deps_version
 
-fn part_end(p: *mut u8, n: usize, start: usize) -> usize {
-    let numeric = deps_pool.digit(deps_pool.byte(p, n, start));
-    let mut i = start;
-    while i < n {
-        let c = deps_pool.byte(p, n, i);
-        if separator(c) || deps_pool.digit(c) != numeric { break; }
-        i += 1;
-    }
+fn separator(c: u8) -> bool { c == '.' || c == '-' || c == '_' || c == '+' }
+
+fn digit_at(s: [u8], i: u64) -> bool { bs.deps_pool.digit(bs.mem.byte(s, i)) }
+
+fn part_end(s: [u8], start: u64) -> u64 {
+    let numeric = digit_at(s, start)
+    let i = start
+    while i < s.len() && !separator(s[i]) && bs.deps_pool.digit(s[i]) == numeric { i += 1 }
     i
 }
 
-fn next(p: *mut u8, n: usize, start: usize) -> usize {
-    let mut i = start;
-    while i < n && separator(deps_pool.byte(p, n, i)) { i += 1; }
+fn next(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && separator(s[i]) { i += 1 }
     i
 }
 
-fn lower(c: i32) -> i32 { if deps_pool.upper(c) { c + 32 } else { c } }
-
-fn word(p: *mut u8, start: usize, end: usize, name: &str) -> bool {
-    let m = str_len(name) as usize;
-    if end - start != m { return false; }
-    let q = mem.ptr(name);
-    let mut i: usize = 0;
-    while i < m {
-        if lower(mem.byte(p, start + i) as i32) != mem.byte(q, i) as i32 { return false; }
-        i += 1;
+fn special(part: [u8]) -> i32 {
+    let rank: i32 = 0
+    for word in ["rc", "snapshot", "final", "ga", "release", "sp"] {
+        rank += 1
+        if std.bytes.eq_ignore_ascii_case(part, 0, part.len(), word) { return rank }
     }
-    true
+    if std.bytes.eq_ignore_ascii_case(part, 0, part.len(), "dev") { -1 } else { 0 }
 }
 
-fn special(p: *mut u8, start: usize, end: usize) -> i32 {
-    if word(p, start, end, "dev") { return -1; }
-    if word(p, start, end, "rc") { return 1; }
-    if word(p, start, end, "snapshot") { return 2; }
-    if word(p, start, end, "final") { return 3; }
-    if word(p, start, end, "ga") { return 4; }
-    if word(p, start, end, "release") { return 5; }
-    if word(p, start, end, "sp") { return 6; }
-    0
+// Numbers of any length: without leading zeros the longer one is higher.
+fn numbers(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < a.len() && a[i] == '0' { i += 1 }
+    while j + 1 < b.len() && b[j] == '0' { j += 1 }
+    let x = a[i..]
+    let y = b[j..]
+    if x.len() != y.len() { return if x.len() > y.len() { 1 } else { -1 } }
+    bs.mem.order(x, y)
 }
 
-fn numbers(p: *mut u8, a: usize, ae: usize, q: *mut u8, b: usize, be: usize) -> i32 {
-    let mut i = a;
-    let mut j = b;
-    while i + 1 < ae && mem.byte(p, i) == 48 { i += 1; }
-    while j + 1 < be && mem.byte(q, j) == 48 { j += 1; }
-    if ae - i != be - j { return if ae - i > be - j { 1 } else { -1 }; }
-    while i < ae {
-        let x = mem.byte(p, i);
-        let y = mem.byte(q, j);
-        if x != y { return if x > y { 1 } else { -1 }; }
-        i += 1;
-        j += 1;
-    }
-    0
-}
-
-pub fn order(p: *mut u8, n: usize, q: *mut u8, m: usize) -> i32 {
-    let mut i = next(p, n, 0);
-    let mut j = next(q, m, 0);
+pub fn order(a: [u8], b: [u8]) -> i32 {
+    let i = next(a, 0)
+    let j = next(b, 0)
     loop {
-        if i >= n && j >= m { return 0; }
-        if i >= n { return if deps_pool.digit(deps_pool.byte(q, m, j)) { -1 } else { 1 }; }
-        if j >= m { return if deps_pool.digit(deps_pool.byte(p, n, i)) { 1 } else { -1 }; }
-        let ie = part_end(p, n, i);
-        let je = part_end(q, m, j);
-        let a = deps_pool.digit(deps_pool.byte(p, n, i));
-        let b = deps_pool.digit(deps_pool.byte(q, m, j));
-        if a && b {
-            let c = numbers(p, i, ie, q, j, je);
-            if c != 0 { return c; }
-        } else if a { return 1; }
-        else if b { return -1; }
-        else if !mem.same(mem.at(p, i), ie - i, mem.at(q, j), je - j) {
-            let x = special(p, i, ie);
-            let y = special(q, j, je);
+        if i >= a.len() && j >= b.len() { return 0 }
+        if i >= a.len() { return if digit_at(b, j) { -1 } else { 1 } }
+        if j >= b.len() { return if digit_at(a, i) { 1 } else { -1 } }
+        let x = a[i..part_end(a, i)]
+        let y = b[j..part_end(b, j)]
+        if digit_at(a, i) && digit_at(b, j) {
+            let c = numbers(x, y)
+            if c != 0 { return c }
+        } else if digit_at(a, i) { return 1 }
+        else if digit_at(b, j) { return -1 }
+        else if !std.bytes.eq(x, y) {
+            let r = special(x)
+            let q = special(y)
             // Two spellings of one special word (RC and rc) are equal.
-            if x != 0 { return if x > y { 1 } else if x < y { -1 } else { 0 }; }
-            if y != 0 { return if y > 0 { -1 } else { 1 }; }
-            let c = mem.order(mem.at(p, i), ie - i, mem.at(q, j), je - j);
-            return if c > 0 { 1 } else if c < 0 { -1 } else { 0 };
+            if r != 0 { return if r > q { 1 } else if r < q { -1 } else { 0 } }
+            if q != 0 { return if q > 0 { -1 } else { 1 } }
+            return bs.mem.order(x, y)
         }
-        i = next(p, n, ie);
-        j = next(q, m, je);
+        i = next(a, i + x.len())
+        j = next(b, j + y.len())
     }
 }
 
 // Compare interned versions. 0 (no version) is lower than any version.
-pub fn compare(a: usize, b: usize) -> i32 {
-    if a == b { return 0; }
-    if a == 0 { return -1; }
-    if b == 0 { return 1; }
-    order(deps_pool.ptr(a), deps_pool.len(a), deps_pool.ptr(b), deps_pool.len(b))
+pub fn compare(p: bs.deps_pool.Pool, a: u64, b: u64) -> i32 {
+    if a == b { return 0 }
+    if a == 0 { return -1 }
+    if b == 0 { return 1 }
+    order(bs.deps_pool.text(p, a), bs.deps_pool.text(p, b))
 }
 
-pub fn higher(a: usize, b: usize) -> usize {
-    if compare(a, b) >= 0 { return a; }
-    b
-}
+pub fn higher(p: bs.deps_pool.Pool, a: u64, b: u64) -> u64 { if compare(p, a, b) >= 0 { a } else { b } }
 
 // 0 exact, 1 a single bracketed version such as [1.2], 2 a range, a prefix
 // such as 1.+ or a latest.* selector, which needs the repository's listing.
-pub fn kind(p: *mut u8, n: usize) -> i32 {
-    if n == 0 { return 0; }
-    let first = deps_pool.byte(p, n, 0);
-    let last = deps_pool.byte(p, n, n - 1);
-    if first == 91 || first == 40 || first == 93 {
-        let mut i: usize = 1;
-        while i < n {
-            if deps_pool.byte(p, n, i) == 44 { return 2; }
-            i += 1;
-        }
-        if first == 91 && last == 93 && n > 2 { return 1; }
-        return 2;
+pub fn kind(s: [u8]) -> i32 {
+    if s.len() == 0 { return 0 }
+    let first = s[0]
+    let last = s[s.len() - 1]
+    if first == '[' || first == '(' || first == ']' {
+        if bs.mem.until(s, 1, ',') < s.len() { return 2 }
+        return if first == '[' && last == ']' && s.len() > 2 { 1 } else { 2 }
     }
-    if last == 43 || mem.starts(p, n, "latest.") { return 2; }
-    0
+    if last == '+' || bs.mem.starts(s, "latest.") { 2 } else { 0 }
 }
 
-fn bound(p: *mut u8, start: usize, end: usize, q: *mut u8, m: usize) -> i32 {
-    order(q, m, mem.at(p, start), end - start)
-}
-
-// True if version q satisfies the selector p of kind 2.
-pub fn within(p: *mut u8, n: usize, q: *mut u8, m: usize) -> bool {
-    if mem.starts(p, n, "latest.") { return true; }
-    let first = deps_pool.byte(p, n, 0);
-    if first != 91 && first != 40 && first != 93 {
-        // 1.+ accepts any version that continues the prefix "1.".
-        let stem = n - 1;
-        return m >= stem && mem.same(p, stem, q, stem);
-    }
-    let last = deps_pool.byte(p, n, n - 1);
-    let mut comma: usize = 1;
-    while comma < n && deps_pool.byte(p, n, comma) != 44 { comma += 1; }
-    if comma >= n { return false; }
+// True if the version satisfies a selector of kind 2.
+pub fn within(s: [u8], version: [u8]) -> bool {
+    if bs.mem.starts(s, "latest.") { return true }
+    let n = s.len()
+    let first = s[0]
+    // 1.+ accepts any version that continues the prefix "1.".
+    if first != '[' && first != '(' && first != ']' { return bs.mem.starts(version, s[..n - 1]) }
+    let comma = bs.mem.until(s, 1, ',')
+    if comma >= n { return false }
     if comma > 1 {
-        let c = bound(p, 1, comma, q, m);
-        if c < 0 || (c == 0 && first != 91) { return false; }
+        let c = order(version, s[1..comma])
+        if c < 0 || (c == 0 && first != '[') { return false }
     }
     if comma + 1 < n - 1 {
-        let c = bound(p, comma + 1, n - 1, q, m);
-        if c > 0 || (c == 0 && last != 93) { return false; }
+        let c = order(version, s[comma + 1..n - 1])
+        if c > 0 || (c == 0 && s[n - 1] != ']') { return false }
     }
     true
 }

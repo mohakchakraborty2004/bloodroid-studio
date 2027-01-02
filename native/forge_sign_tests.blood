@@ -1,0 +1,113 @@
+namespace bs.forge_sign
+
+priv const OPTIONS: str = """
+[{"scope":"buildType:release","name":"signingConfig","op":"=","value":"upload"},
+{"scope":"buildType:staging","name":"signingConfig","op":"=","value":"null"},
+{"scope":"flavor:paid","name":"signingConfig","op":"=","value":"paid"},
+{"scope":"signing:upload","name":"storeFile","op":"=","value":"../upload.p12"},
+{"scope":"signing:upload","name":"storePassword","op":"=","value":"first"},
+{"scope":"signing:upload","name":"storePassword","op":"=","value":"secret"},
+{"scope":"signing:upload","name":"keyAlias","op":"=","value":"upload"},
+{"scope":"signing:upload","name":"enableV3Signing","op":"=","value":"true"},
+{"scope":"signing:paid","name":"storeFile","op":"?","value":"app/build.gradle line 12"},
+{"scope":"signing:empty","name":"enableV1Signing","op":"=","value":"true"}]
+"""
+
+priv fn variant(build_type: str, flavors: str) -> Variant {
+    Variant { home: "/home/me", dir: "/p/app", build_type: build_type.clone(), flavors: flavors.clone(), debug_store: "/home/me/.android/debug.keystore" }
+}
+
+priv fn why(options: str, v: Variant) -> str {
+    let _ = configured(options, v) catch { Refused { message } => return message }
+    ""
+}
+
+test "properties are read by name" {
+    let text = "# keys\n a.b = one \nempty=\nandroid.injected.signing.store.file=~/k.jks\nlast=x=y"
+    assert property(text, "a.b") == "one"
+    assert property(text, "empty") == ""
+    assert property(text, "last") == "x=y"
+    assert property(text, "a") == ""
+    assert under("/p", "k.jks", "/h") == "/p/k.jks"
+    assert under("/p", "/abs/k.jks", "/h") == "/abs/k.jks"
+    assert under("/p", "~/k.jks", "/h") == "/h/k.jks"
+    assert under("/p", "", "/h") == ""
+}
+
+test "a key given outside the build files wins, file before environment" {
+    let none = Given { store: "", pass: "", alias: "", key_pass: "" }
+    assert given("/p", "/h", "other=1", none) is .None
+    let env = Given { store: "env.jks", pass: "env-pass", alias: "env-alias", key_pass: "" }
+    let .Some(k) = given("/p", "/h", "android.injected.signing.key.alias=local\nandroid.injected.signing.v2-enabled=false", env) else {
+        assert false
+        return
+    }
+    assert k.store == "/p/env.jks" && k.pass == "env-pass" && k.alias == "local" && k.key_pass == "" && k.v2 == "false" && k.v1 == ""
+}
+
+test "the build type names the configuration and the last value counts" {
+    let .Some(k) = configured(OPTIONS, variant("release", "free play"))? else {
+        assert false
+        return
+    }
+    assert k.store == "/p/app/../upload.p12" && k.pass == "secret" && k.alias == "upload" && k.key_pass == "" && k.v3 == "true" && k.v1 == ""
+}
+
+test "without a configuration only debug is signed, with the debug key" {
+    assert configured(OPTIONS, variant("staging", "free play"))? is .None
+    assert configured("[]", variant("release", ""))? is .None
+    let .Some(k) = configured("[]", variant("debug", ""))? else {
+        assert false
+        return
+    }
+    assert k.store == "/home/me/.android/debug.keystore" && k.pass == "android" && k.alias == "androiddebugkey" && k.key_pass == "android"
+    // A configuration with nothing filled in leaves the output unsigned, as in Gradle.
+    let empty = OPTIONS.replace("\"value\":\"upload\"}", "\"value\":\"empty\"}")
+    assert configured(empty, variant("release", "free play"))? is .None
+}
+
+test "what cannot be read is refused with the place" {
+    assert why(OPTIONS, variant("debug", "paid play")) == "Signing configuration paid cannot be read: app/build.gradle line 12"
+    let unclear = "[{\"scope\":\"buildType:release\",\"name\":\"signingConfig\",\"op\":\"?\",\"value\":\"app/build.gradle line 3\"}]"
+    assert why(unclear, variant("release", "")) == "The signing configuration cannot be read: app/build.gradle line 3"
+}
+
+test "a key is complete and its store exists" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/k.jks", "store")?
+        let k = checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "" }, 23)?
+        assert k.key_pass == "p" && k.v1 == ""
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "" }, 24)?.v1 == "false"
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "", v2: "false" }, 24)?.v1 == ""
+        assert checked(Key { store: "/k.jks", pass: "p", alias: "a", key_pass: "", v1: "true" }, 28)?.v1 == "true"
+        let gone = try { let _ = checked(Key { store: "/gone.jks", pass: "p", alias: "a", key_pass: "" }, 23)?; "" } catch { Refused { message } => message }
+        assert gone == "The keystore /gone.jks does not exist."
+        let part = try { let _ = checked(Key { store: "/k.jks", pass: "", alias: "a", key_pass: "x" }, 23)?; "" } catch { Refused { message } => message }
+        assert part == "The signing configuration needs a store file, a store password and a key alias."
+        let lines = try { let _ = checked(Key { store: "/k.jks", pass: "a\nb", alias: "a", key_pass: "" }, 23)?; "" } catch { Refused { message } => message }
+        assert lines == "Unsupported character in the signing configuration."
+    }
+}
+
+test "legacy signing switches and injected switches are explicit choices" {
+    let .Some(k) = configured(OPTIONS.replace("enableV3Signing", "v3SigningEnabled"), variant("release", ""))? else {
+        assert false
+        return
+    }
+    assert k.v3 == "true"
+    let set = Given { store: "/test", pass: "p", alias: "a", key_pass: "" }
+    let .Some(injected) = given("/p", "/h", "android.injected.signing.v3-enabled=false\nandroid.injected.signing.v4-enabled=true", set) else {
+        assert false
+        return
+    }
+    assert injected.v3 == "false" && injected.v4 == "true"
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/test", "store")?
+        let older = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v2: "false", v3: "true" }, 27)?
+        assert older.v1.is_empty()
+        let modern = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v2: "false", v3: "true" }, 28)?
+        assert modern.v1 == "false" && modern.v2 == "false" && modern.v3 == "true"
+        let bad = try { let _ = checked(Key { store: "/test", pass: "p", alias: "a", key_pass: "", v1: "?unreadable" }, 23)?; "" } catch { Refused { message } => message }
+        assert bad.contains("Cannot read the APK signing scheme")
+    }
+}

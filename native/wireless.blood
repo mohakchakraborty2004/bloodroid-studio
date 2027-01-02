@@ -1,90 +1,62 @@
 // One explicitly approved phone per request. No shell, legacy tcpip mode,
 // implicit default port or disconnect-all. Discovery only looks for the
 // one-time name in a QR code that Studio is showing.
-bridge "C" WirelessOS {
-    fn usleep(micros: i32) -> i32;
+namespace bs.wireless
+
+// A private IPv4 address and a port.
+fn endpoint(s: str) -> bool {
+    if s.len() < 9 || s.len() > 21 { return false }
+    let b: [u8] = s
+    let parts: [i64; 4] = [0; 4]
+    let start: u64 = 0
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '.' && b[i] != ':' { continue }
+        if n > 3 || (n == 3) != (b[i] == ':') { return false }
+        let part = bs.sys.slice(s, start, i)
+        if !bs.device_text.number(part, 255, true) { return false }
+        parts[n] = bs.mem.decimal(part, 0, part.len()).to_i64()
+        start = i + 1
+        n += 1
+    }
+    let local = parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31)
+    n == 4 && local && bs.device_text.number(bs.sys.slice(s, start, b.len()), 65535, false)
 }
 
-fn endpoint(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 9 || bytes.len() > 21 { return false; }
-    let mut start: usize = 0;
-    let mut part = 0;
-    let mut first = "";
-    for i in 0..bytes.len() {
-        let c = bytes[i];
-        if c == 46 || c == 58 {
-            if part > 3 || (part == 3) != (c == 58) { return false; }
-            let n = sys.slice(s,start,i);
-            if !device_text.number(n,255,true) { return false; }
-            if part == 0 { first = n; }
-            if part == 1 && first != "10" && !(first == "192" && n == "168") &&
-                !(first == "172" && device_text.number(n,31,false) && !device_text.number(n,15,false)) {
-                return false;
-            }
-            start = i + 1;
-            part += 1;
-        }
-    }
-    let port = sys.slice(s,start,bytes.len());
-    part == 4 && device_text.number(port,65535,false)
-}
-
-fn pairing_code(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 6 { return false; }
-    for i in 0..6 {
-        if b[i] < 48 || b[i] > 57 { return false; }
-    }
-    true
+fn pairing_code(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < '0' || c > '9' { return false } }
+    b.len() == 6
 }
 
 // Some versions report failure on stdout and exit zero. Accept only a
 // positive acknowledgement for this exact endpoint, never arbitrary output.
-fn acknowledged(action: &str, address: &str, stdout: &str) -> bool {
-    let line = device_text.trim(stdout);
-    if action == "connect" {
-        return line == str_concat("connected to ",address) ||
-               line == str_concat("already connected to ",address);
-    }
-    if action == "disconnect" { return line == str_concat("disconnected ",address); }
-    let prompt = "Enter pairing code:";
-    let mut message = line;
-    if line.starts_with(prompt) {
-        message = device_text.trim(sys.slice(line,str_len(prompt) as usize,str_len(line) as usize));
-    }
-    let paired = str_concat("Successfully paired to ",address);
-    message == paired || (message.starts_with(str_concat(paired," [guid=")) &&
-        message.ends_with("]") && !message.contains("\n") && !message.contains("\r"))
+fn acknowledged(action: str, address: str, stdout: str) -> bool {
+    let line = bs.device_text.trim(stdout)
+    if action == "connect" { return line == "connected to $address" || line == "already connected to $address" }
+    if action == "disconnect" { return line == "disconnected $address" }
+    let prompt = "Enter pairing code:"
+    let message: view str = if line.starts_with(prompt) { bs.device_text.trim(line[prompt.len()..]) } else { line }
+    let paired = "Successfully paired to $address"
+    message == paired || (message.starts_with("$paired [guid=") && message.ends_with("]") && !message.contains("\n") && !message.contains("\r"))
 }
 
-fn failure(reason: &str) -> &str {
-    json.cat("{\"ok\":false,\"reason\":",json.quote(reason),"}")
-}
+fn failure(reason: str) -> str { "{\"ok\":false,\"reason\":${bs.json.quote(reason)}}" }
 
 // The renderer creates these and keeps them in memory while the code is shown.
-fn token(s: &str, size: usize) -> bool {
-    let b = s.as_bytes();
-    if b.len() != size { return false; }
-    for i in 0..size {
-        let c = b[i];
-        if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false; }
-    }
-    true
+fn token(s: [u8], size: u64) -> bool {
+    for c in s { if !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') { return false } }
+    s.len() == size
 }
 
-fn one_time_name(s: &str) -> bool {
-    s.starts_with("studio-") && token(sys.slice(s,7,str_len(s) as usize),10)
-}
+fn one_time_name(s: str) -> bool { s.starts_with("studio-") && token(s[7..], 10) }
 
 // Rows are "name TAB type TAB address". Ignore every other phone nearby.
-fn discovered(rows: &str, service: &str) -> &str {
-    let lines = device_text.split(rows,true);
-    for i in 0..lines.len() {
-        let fields = device_text.split(lines[i],false);
-        if fields.len() == 3 && fields[0] == service &&
-            (fields[1] == "_adb-tls-pairing._tcp" || fields[1] == "_adb-tls-pairing._tcp.") {
-            return fields[2];
+fn discovered(rows: str, service: str) -> str {
+    for line in bs.device_text.split(rows, true) {
+        let fields = bs.device_text.split(line, false)
+        if fields.len() == 3 && fields[0] == service && (fields[1] == "_adb-tls-pairing._tcp" || fields[1] == "_adb-tls-pairing._tcp.") {
+            return fields[2].clone()
         }
     }
     ""
@@ -92,132 +64,101 @@ fn discovered(rows: &str, service: &str) -> &str {
 
 // ADB connects to a phone right after pairing and names it by its GUID. A
 // second connection by address would list the same phone twice.
-fn connected(adb: &str, guid: &str) -> &str {
-    if guid.is_empty() || !device_text.serial(guid) { return ""; }
-    let mut args: Vec<&str> = Vec.new();
-    args.push(adb); args.push("devices");
-    let deadline = sys.now_ms() + 6000;
-    while sys.now_ms() < deadline {
-        let list = sys.run(&args,"","",5000,262144);
-        if list.code != 0 { return ""; }
-        let lines = device_text.split(list.out,true);
-        for i in 0..lines.len() {
-            let fields = device_text.split(lines[i],false);
-            if fields.len() == 2 && fields[1] == "device" && fields[0].starts_with(str_concat(guid,".")) {
-                return fields[0];
-            }
+fn connected(adb: str, guid: str) -> str needs { bs.sys.Host } {
+    if guid.len() == 0 || !bs.device_text.serial(guid) { return "" }
+    let deadline = bs.sys.now_ms() + 6000
+    while bs.sys.now_ms() < deadline {
+        let list = bs.sys.run(["$adb", "devices"], "", "", 5000, 262144)
+        if list.code != 0 { return "" }
+        for line in bs.device_text.split(list.out, true) {
+            let fields = bs.device_text.split(line, false)
+            if fields.len() == 2 && fields[1] == "device" && fields[0].starts_with("$guid.") { return fields[0].clone() }
         }
-        WirelessOS.usleep(500000);
+        bs.sys.sleep_ms(500)
     }
     ""
 }
 
 // Call only on an acknowledged reply, which may end in " [guid=NAME]".
-fn guid(reply: &str) -> &str {
-    let line = device_text.trim(reply);
-    let b = line.as_bytes();
-    let mut start = b.len();
-    while start > 0 && b[start - 1] != 61 { start -= 1; }
-    if start == 0 || !line.ends_with("]") { return ""; }
-    sys.slice(line,start,b.len() - 1)
+fn guid(reply: str) -> str {
+    let line = bs.device_text.trim(reply)
+    if !line.ends_with("]") { return "" }
+    let .Some(at) = std.bytes.rfind_byte(line, '=') else { return "" }
+    "${line[at + 1..line.len() - 1]}"
 }
 
-fn scan(adb: &str, service: &str, secret: &str) -> &str {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(adb); args.push("mdns"); args.push("services");
-    let list = sys.run(&args,"","",5000,65536);
-    if list.timed_out { return failure("timeout"); }
-    if list.truncated || list.code != 0 { return failure("response"); }
-    let address = discovered(list.out,service);
-    if address.is_empty() { return failure("waiting"); }
-    if !endpoint(address) { return failure("address"); }
-    let mut pair: Vec<&str> = Vec.new();
-    pair.push(adb); pair.push("pair"); pair.push(address);
-    let result = sys.run(&pair,"",str_concat(secret,"\n"),15000,8192);
-    if result.timed_out { return failure("timeout"); }
-    if result.truncated { return failure("response"); }
-    if result.code != 0 || !acknowledged("pair",address,result.out) { return failure("scan"); }
-    json.cat("{\"ok\":true,\"serial\":",json.quote(connected(adb,guid(result.out))),"}")
+fn scan(adb: str, service: str, secret: str) -> str needs { bs.sys.Host } {
+    let list = bs.sys.run(["$adb", "mdns", "services"], "", "", 5000, 65536)
+    if list.timed_out { return failure("timeout") }
+    if list.truncated || list.code != 0 { return failure("response") }
+    let address = discovered(list.out, service)
+    if address.len() == 0 { return failure("waiting") }
+    if !endpoint(address) { return failure("address") }
+    let result = bs.sys.run(["$adb", "pair", "$address"], "", "$secret\n", 15000, 8192)
+    if result.timed_out { return failure("timeout") }
+    if result.truncated { return failure("response") }
+    if result.code != 0 || !acknowledged("pair", address, result.out) { return failure("scan") }
+    "{\"ok\":true,\"serial\":${bs.json.quote(connected(adb, guid(result.out)))}}"
 }
 
-fn show(adb: &str, service: &str, secret: &str) -> &str {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(adb); args.push("mdns"); args.push("check");
-    let check = sys.run(&args,"","",15000,8192);
-    if check.timed_out { return failure("timeout"); }
-    if check.code != 0 || !device_text.trim(check.out).starts_with("mdns daemon version") {
-        return failure("discovery");
-    }
-    let text = json.cat(json.cat("WIFI:T:ADB;S:",service,";P:"),secret,";;");
-    let rows = qr.rows(text);
-    if rows.is_empty() { return failure("response"); }
-    json.cat("{\"ok\":true,\"rows\":",rows,"}")
+fn show(adb: str, service: str, secret: str) -> str needs { bs.sys.Host } {
+    let check = bs.sys.run(["$adb", "mdns", "check"], "", "", 15000, 8192)
+    if check.timed_out { return failure("timeout") }
+    if check.code != 0 || !bs.device_text.trim(check.out).starts_with("mdns daemon version") { return failure("discovery") }
+    let rows = bs.qr.rows("WIFI:T:ADB;S:$service;P:$secret;;")
+    if rows.len() == 0 { return failure("response") }
+    "{\"ok\":true,\"rows\":$rows}"
 }
 
-pub fn handle(req: &str, adb: &str) -> &str {
-    if str_len(req) > 512 || !json.request(req) { return json.error("Invalid wireless request"); }
-    let names = json.keys(req);
-    for i in 0..names.len() {
-        let name = names[i];
-        if name != "key" && name != "trust" && name != "action" && name != "endpoint" && name != "code" &&
-            name != "service" && name != "secret" {
-            return json.error("Unexpected wireless request field");
+pub fn handle(req: str, adb: str) -> str needs { bs.sys.Host } {
+    if req.len() > 512 || !bs.json.request(req) { return bs.json.error("Invalid wireless request") }
+    for name in bs.json.keys(req) {
+        if name != "key" && name != "trust" && name != "action" && name != "endpoint" && name != "code" && name != "service" && name != "secret" {
+            return bs.json.error("Unexpected wireless request field")
         }
     }
-    if !json.boolval(req,"trust") { return json.error("Confirm you trust this device and network"); }
-    let action = json.get(req,"action");
-    let by_qr = action == "qr" || action == "scan";
-    if action != "pair" && action != "connect" && action != "disconnect" && !by_qr {
-        return json.error("Unknown wireless action");
-    }
-    let address = json.get(req,"endpoint");
-    let service = json.get(req,"service");
-    let secret = json.get(req,"secret");
-    let mut input = "";
+    if !bs.json.boolval(req, "trust") { return bs.json.error("Confirm you trust this device and network") }
+    let action = bs.json.get(req, "action")
+    let by_qr = action == "qr" || action == "scan"
+    if action != "pair" && action != "connect" && action != "disconnect" && !by_qr { return bs.json.error("Unknown wireless action") }
+    let address = bs.json.get(req, "endpoint")
+    let service = bs.json.get(req, "service")
+    let secret = bs.json.get(req, "secret")
+    let input = ""
     if by_qr {
-        if !json.field(req,"endpoint").is_empty() || !json.field(req,"code").is_empty() ||
-            !json.field(req,"service").starts_with("\"") || !json.field(req,"secret").starts_with("\"") ||
-            !one_time_name(service) || !token(secret,12) {
-            return json.error("Show a new QR code");
+        if has(req, "endpoint") || has(req, "code") || !quoted(req, "service") || !quoted(req, "secret") || !one_time_name(service) || !token(secret, 12) {
+            return bs.json.error("Show a new QR code")
         }
     } else {
-        if !json.field(req,"service").is_empty() || !json.field(req,"secret").is_empty() {
-            return json.error("Unexpected wireless request field");
-        }
-        if !json.field(req,"endpoint").starts_with("\"") || !endpoint(address) {
-            return json.error("Enter the private IPv4 address and port shown on your phone");
+        if has(req, "service") || has(req, "secret") { return bs.json.error("Unexpected wireless request field") }
+        if !quoted(req, "endpoint") || !endpoint(address) {
+            return bs.json.error("Enter the private IPv4 address and port shown on your phone")
         }
         if action == "pair" {
-            let code = json.get(req,"code");
-            if !json.field(req,"code").starts_with("\"") || !pairing_code(code) {
-                return json.error("Enter the six digits shown in Pair using pairing code");
-            }
-            input = str_concat(code,"\n");
-        } else if !json.field(req,"code").is_empty() {
-            return json.error("Only pairing accepts a code");
-        }
+            let code = bs.json.get(req, "code")
+            if !quoted(req, "code") || !pairing_code(code) { return bs.json.error("Enter the six digits shown in Pair using pairing code") }
+            input = "$code\n"
+        } else if has(req, "code") { return bs.json.error("Only pairing accepts a code") }
     }
-    if !adb.starts_with("/") { return failure("tools"); }
+    if !adb.starts_with("/") { return failure("tools") }
     // ADB passes the code to its server. Do not send it to a remote server
     // or launch a client/server configured to trace protocol messages.
-    let socket = sys.env("ADB_SERVER_SOCKET");
-    if (!socket.is_empty() && !socket.starts_with("localfilesystem:/")) ||
-        !sys.env("ANDROID_ADB_SERVER_ADDRESS").is_empty() || !sys.env("ANDROID_ADB_SERVER_PORT").is_empty() ||
-        !sys.env("ADB_TRACE").is_empty() {
-        return failure("environment");
+    let socket = bs.sys.env("ADB_SERVER_SOCKET")
+    if (socket.len() > 0 && !socket.starts_with("localfilesystem:/")) || bs.sys.env("ANDROID_ADB_SERVER_ADDRESS").len() > 0 || bs.sys.env("ANDROID_ADB_SERVER_PORT").len() > 0 || bs.sys.env("ADB_TRACE").len() > 0 {
+        return failure("environment")
     }
     // Showing a code changes nothing, so it need not wait for a running scan.
-    if action == "qr" { return show(adb,service,secret); }
-    if sys.lock(sys.join(sys.env("BS_SESSION"),"wireless.lock"),true,false) < 0 {
-        return failure("busy");
-    }
-    if action == "scan" { return scan(adb,service,secret); }
-    let mut args: Vec<&str> = Vec.new();
-    args.push(adb); args.push(action); args.push(address);
-    let result = sys.run(&args,"",input,15000,8192);
-    if result.timed_out { return failure("timeout"); }
-    if result.truncated { return failure("response"); }
-    if result.code == 127 || result.err.contains("unknown command") { return failure("tools"); }
-    if result.code != 0 || !acknowledged(action,address,result.out) { return failure(action); }
+    if action == "qr" { return show(adb, service, secret) }
+    // The lock dies with this worker.
+    if bs.sys.lock(bs.sys.join(bs.sys.env("BS_SESSION"), "wireless.lock"), true, false) < 0 { return failure("busy") }
+    if action == "scan" { return scan(adb, service, secret) }
+    let result = bs.sys.run(["$adb", "$action", "$address"], "", input, 15000, 8192)
+    if result.timed_out { return failure("timeout") }
+    if result.truncated { return failure("response") }
+    if result.code == 127 || result.err.contains("unknown command") { return failure("tools") }
+    if result.code != 0 || !acknowledged(action, address, result.out) { return failure(action) }
     "{\"ok\":true}"
 }
+
+fn has(req: str, key: str) -> bool { bs.json.field(req, key).len() > 0 }
+fn quoted(req: str, key: str) -> bool { bs.json.field(req, key).starts_with("\"") }

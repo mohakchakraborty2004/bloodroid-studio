@@ -1,0 +1,212 @@
+// Developer-only reference export used by perf/model.cjs --gradle.
+// Studio reads projects natively and never loads this script.
+import org.gradle.api.artifacts.ExternalModuleDependency
+import org.gradle.api.artifacts.FileCollectionDependency
+import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.attributes.Category
+
+def modelOut = System.getProperty('bloodroid.model.out')
+def knownPlugins = (System.getProperty('bloodroid.model.plugins') ?: '').tokenize(' ')
+
+def attempt = { Closure read -> try { read() } catch (Throwable ignored) { null } }
+def text = { value -> value == null ? null : value.toString() }
+
+def relative = { File base, File file ->
+    def a = base.canonicalFile.toPath()
+    def b = file.canonicalFile.toPath()
+    b.startsWith(a) ? a.relativize(b).toString().replace(File.separator, '/') : null
+}
+
+// Dependency configurations a build script declares into directly.
+def declarable = { String name ->
+    def bases = ['implementation', 'api', 'compileOnly', 'runtimeOnly', 'annotationProcessor', 'kapt', 'ksp',
+                 'coreLibraryDesugaring', 'lintChecks', 'lintPublish', 'compileOnlyApi']
+    if (bases.contains(name)) return true
+    if (name.contains('Classpath')) return false
+    if ((name.startsWith('ksp') && name.length() > 3 && Character.isUpperCase(name.charAt(3))) ||
+        (name.startsWith('kapt') && name.length() > 4 && Character.isUpperCase(name.charAt(4)))) return true
+    for (int i = 1; i < name.length(); i++) {
+        if (Character.isUpperCase(name.charAt(i))) {
+            def rest = name.substring(i)
+            if (bases.contains(rest.substring(0, 1).toLowerCase() + rest.substring(1))) return true
+        }
+    }
+    false
+}
+
+def javaLevel = { value ->
+    if (value == null) return null
+    def s = value.toString()
+    s ==~ /[1-9]/ ? '1.' + s : s
+}
+
+def fieldRows = { String scope, Map fields, boolean resources ->
+    (fields ?: [:]).collect { key, field ->
+        def name = resources ? key.toString().substring(key.toString().indexOf('/') + 1) : key.toString()
+        [scope: scope, name: attempt { field.name } ?: name, type: text(field.type), value: text(field.value)]
+    }
+}
+
+def sourceDefaults = { String set, String kind ->
+    def base = "src/${set}/"
+    if (kind == 'manifest') return [base + 'AndroidManifest.xml']
+    if (kind == 'mlModels') return [base + 'ml']
+    if (kind == 'renderscript') return [base + 'rs']
+    if (kind == 'kotlin') return [base + 'java', base + 'kotlin']
+    [base + kind]
+}
+
+def describeAndroid = { project, android ->
+    def config = android.defaultConfig
+    def sdk = text(attempt { android.compileSdkVersion })
+    def result = [
+        namespace    : attempt { android.namespace },
+        compileSdk   : sdk?.startsWith('android-') ? sdk.substring(8) : sdk,
+        minSdk       : text(attempt { config.minSdkVersion?.apiString }),
+        targetSdk    : text(attempt { config.targetSdkVersion?.apiString }),
+        applicationId: attempt { config.applicationId },
+        versionCode  : attempt { config.versionCode },
+        versionName  : attempt { config.versionName },
+    ]
+    result.buildTypes = android.buildTypes.collect { type ->
+        [name               : type.name,
+         debuggable         : attempt { type.debuggable } ?: false,
+         minifyEnabled      : attempt { type.minifyEnabled } ?: false,
+         shrinkResources    : attempt { type.shrinkResources } ?: false,
+         applicationIdSuffix: attempt { type.applicationIdSuffix },
+         versionNameSuffix  : attempt { type.versionNameSuffix }]
+    }.sort { it.name }
+    result.flavorDimensions = (attempt { android.flavorDimensionList } ?: attempt { android.flavorDimensions } ?: []).collect { it.toString() }
+    result.productFlavors = android.productFlavors.collect { flavor ->
+        [name               : flavor.name,
+         dimension          : attempt { flavor.dimension },
+         applicationId      : attempt { flavor.applicationId },
+         applicationIdSuffix: attempt { flavor.applicationIdSuffix },
+         versionNameSuffix  : attempt { flavor.versionNameSuffix },
+         minSdk             : text(attempt { flavor.minSdkVersion?.apiString }),
+         targetSdk          : text(attempt { flavor.targetSdkVersion?.apiString }),
+         versionCode        : attempt { flavor.versionCode },
+         versionName        : attempt { flavor.versionName }]
+    }.sort { it.name }
+    def configs = [], resources = []
+    configs.addAll(fieldRows('defaultConfig', attempt { config.buildConfigFields }, false))
+    resources.addAll(fieldRows('defaultConfig', attempt { config.resValues }, true))
+    android.buildTypes.each { type ->
+        configs.addAll(fieldRows('buildType:' + type.name, attempt { type.buildConfigFields }, false))
+        resources.addAll(fieldRows('buildType:' + type.name, attempt { type.resValues }, true))
+    }
+    android.productFlavors.each { flavor ->
+        configs.addAll(fieldRows('flavor:' + flavor.name, attempt { flavor.buildConfigFields }, false))
+        resources.addAll(fieldRows('flavor:' + flavor.name, attempt { flavor.resValues }, true))
+    }
+    def order = { a, b -> (a.scope + '\u0000' + a.name) <=> (b.scope + '\u0000' + b.name) }
+    result.buildConfigFields = configs.sort(order)
+    result.resValues = resources.sort(order)
+    def features = new TreeMap()
+    ['compose', 'buildConfig', 'viewBinding', 'dataBinding', 'aidl', 'renderScript', 'resValues', 'shaders',
+     'prefab', 'prefabPublishing', 'mlModelBinding', 'androidResources'].each { name ->
+        def value = attempt { android.buildFeatures."$name" }
+        // Resources are on unless a library turns them off; newer plugins report the default.
+        if (value != null && (name != 'androidResources' || value == false)) features[name] = value
+    }
+    result.buildFeatures = features
+    result.compileOptions = [
+        sourceCompatibility         : javaLevel(attempt { android.compileOptions.sourceCompatibility }),
+        targetCompatibility         : javaLevel(attempt { android.compileOptions.targetCompatibility }),
+        coreLibraryDesugaringEnabled: attempt { android.compileOptions.coreLibraryDesugaringEnabled } ?: false,
+    ]
+    def sets = []
+    android.sourceSets.each { set ->
+        ['java', 'kotlin', 'res', 'assets', 'aidl', 'jniLibs', 'resources', 'renderscript', 'shaders',
+         'baselineProfiles', 'mlModels', 'manifest'].each { kind ->
+            def files = kind == 'manifest' ? attempt { [set.manifest.srcFile] } : attempt { set."$kind".srcDirs }
+            if (files == null) return
+            def dirs = files.collect { file ->
+                relative(project.projectDir, file) ?: '//' + (relative(project.rootDir, file) ?: file.path)
+            }.unique().sort()
+            if (dirs != sourceDefaults(set.name, kind).sort()) sets << [name: set.name, type: kind, dirs: dirs]
+        }
+    }
+    result.sourceSets = sets.sort { a, b -> (a.name + '\u0000' + a.type) <=> (b.name + '\u0000' + b.type) }
+    result
+}
+
+def describeDependencies = { project ->
+    def rows = []
+    // The Kotlin plugin adds its own standard library. It is implied by the plugin, not declared.
+    def kotlinLibraries = attempt { project.extensions.findByName('kotlin')?.coreLibrariesVersion }
+    project.configurations.each { configuration ->
+        if (!declarable(configuration.name)) return
+        configuration.dependencies.each { dependency ->
+            def row = [configuration: configuration.name]
+            def category = attempt { dependency.attributes.getAttribute(Category.CATEGORY_ATTRIBUTE)?.name }
+            if (dependency instanceof ProjectDependency) {
+                row.kind = 'project'
+                row.path = attempt { dependency.path } ?: attempt { dependency.dependencyProject.path }
+                if (dependency.targetConfiguration != null) row.targetConfiguration = dependency.targetConfiguration
+                if (attempt { dependency.requestedCapabilities.any { it.name.endsWith('-test-fixtures') } }) row.testFixtures = true
+            } else if (dependency instanceof ExternalModuleDependency) {
+                if (configuration.name == 'api' && dependency.group == 'org.jetbrains.kotlin' && dependency.name == 'kotlin-stdlib' &&
+                    kotlinLibraries != null && dependency.version == kotlinLibraries) return
+                row.kind = 'module'
+                row.group = dependency.group
+                row.name = dependency.name
+                row.version = dependency.version
+                def artifact = dependency.artifacts ? dependency.artifacts.first() : null
+                if (artifact?.classifier) row.classifier = artifact.classifier
+                if (artifact != null && artifact.extension && (artifact.extension != 'jar' || !artifact.classifier)) row.ext = artifact.extension
+                def excludes = dependency.excludeRules.collect { (it.group ?: '') + ':' + (it.module ?: '') }.sort()
+                if (excludes) row.excludes = excludes
+                if (!dependency.transitive) row.transitive = false
+            } else if (dependency instanceof FileCollectionDependency) {
+                row.kind = 'files'
+                row.files = (attempt { dependency.files.files } ?: []).collect { file ->
+                    relative(project.rootDir, file) ?: file.path
+                }.sort()
+            } else {
+                row.kind = 'other'
+                row.description = dependency.toString()
+            }
+            if (category == 'platform') row.platform = 'platform'
+            if (category == 'enforced-platform') row.platform = 'enforcedPlatform'
+            rows << row
+        }
+    }
+    rows.unique()
+}
+
+def describe = { project ->
+    def has = { String id -> project.pluginManager.hasPlugin(id) }
+    def module = [
+        path     : project.path,
+        dir      : relative(project.rootDir, project.projectDir) ?: '',
+        buildFile: project.buildFile.exists() ? relative(project.rootDir, project.buildFile) : null,
+        plugins  : knownPlugins.findAll { has(it) }.sort(),
+    ]
+    def android = project.extensions.findByName('android')
+    def isAndroid = ['com.android.application', 'com.android.library', 'com.android.test',
+                     'com.android.dynamic-feature'].any { has(it) }
+    module.android = isAndroid && android != null ? describeAndroid(project, android) : null
+    // AGP 9 defaults to enabled. The native model records only an opt-out.
+    if (isAndroid && (attempt { android.enableKotlin }) == false) module.enableKotlin = false
+    def java = attempt { project.extensions.findByName('java') }
+    module.java = has('java') ? [
+        sourceCompatibility: javaLevel(attempt { java.rawSourceCompatibility }),
+        targetCompatibility: javaLevel(attempt { java.rawTargetCompatibility }),
+    ] : null
+    def kotlin = project.extensions.findByName('kotlin')
+    def target = attempt { kotlin.compilerOptions.jvmTarget.orNull?.target }
+    if (target == null && android != null) target = attempt { android.kotlinOptions.jvmTarget }
+    module.kotlin = (has('org.jetbrains.kotlin.android') || has('org.jetbrains.kotlin.jvm')) ? [jvmTarget: javaLevel(target)] : null
+    module.jvmToolchain = text(attempt { java.toolchain.languageVersion.orNull?.asInt() })
+    module.dependencies = describeDependencies(project)
+    module
+}
+
+if (modelOut && gradle.parent == null) {
+    gradle.projectsEvaluated { build ->
+        def root = build.rootProject
+        def modules = root.allprojects.findAll { it == root || it.buildFile.exists() }.collect { describe(it) }
+        new File(modelOut).setText(groovy.json.JsonOutput.toJson([gradle: build.gradleVersion, modules: modules]), 'UTF-8')
+    }
+}

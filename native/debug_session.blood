@@ -1,296 +1,280 @@
 // What one session child does: attach, react to one VM event, or answer one
-// editor request. The monitor forks a child for each and keeps no heap itself.
-fn text(req: &str, name: &str) -> &str {
-    let v = json.field(req,name);
-    if !v.starts_with("\"") { return ""; }
-    json.unquote(v)
+// editor request. The monitor forks a child for each and keeps no state of
+// the app itself.
+namespace bs.debug_session
+
+fn text(req: str, name: str) -> str {
+    let v = bs.json.field(req, name)
+    if v.starts_with("\"") { bs.json.unquote(v) } else { "" }
 }
 
-fn whole(req: &str, name: &str) -> i32 {
-    let v = json.field(req,name);
-    if !device_text.number(v,2147483647,true) { return 0; }
-    debug_core.num(v) as i32
+fn whole(req: str, name: str) -> i32 {
+    let v = bs.json.field(req, name)
+    if bs.device_text.number(v, 2147483647, true) { bs.debug_core.num(v).to_i32() } else { 0 }
 }
 
-fn ident(req: &str, name: &str) -> i64 {
-    let v = text(req,name);
-    let n = str_len(v) as usize;
-    if n == 0 || n > 20 { return 0; }
-    debug_core.num(v)
-}
-
-pub fn attach(c: &mut debug_core.Ctx) {
-    let mut r = jdwp.simple(&mut c.vm,1,1);
-    let mut machine = "";
-    if !r.bad {
-        jdwp.rstr(&mut r);
-        jdwp.r32(&mut r);
-        jdwp.r32(&mut r);
-        jdwp.rstr(&mut r);
-        machine = jdwp.rstr(&mut r);
-    }
-    c.st.art = machine.contains("Dalvik") || machine.contains("ART");
+pub fn attach(mut c: bs.debug_core.Ctx) needs { bs.sys.Host } {
+    let r = bs.jdwp.simple(mut c.vm, 1, 1)
+    bs.jdwp.rspan(mut r)
+    bs.jdwp.r32(mut r)
+    bs.jdwp.r32(mut r)
+    bs.jdwp.rspan(mut r)
+    let machine = bs.jdwp.rstr(mut r)
+    c.st.art = machine.contains("Dalvik") || machine.contains("ART")
     // Hold every thread until the breakpoints are in place.
-    jdwp.simple(&mut c.vm,1,8);
-    debug_break.sync(c);
-    c.st.status = "running";
-    c.st.message = "";
-    jdwp.simple(&mut c.vm,1,9);
-    c.changed = true;
-    debug_core.log(json.cat("Attached to ",c.st.package,json.cat(" (PID ",c.st.pid,str_concat(", ",str_concat(machine,")")))));
+    bs.jdwp.simple(mut c.vm, 1, 8)
+    bs.debug_break.sync(mut c)
+    c.st.status = "running"
+    c.st.message = ""
+    bs.jdwp.simple(mut c.vm, 1, 9)
+    c.changed = true
+    bs.debug_core.log("Attached to ${c.st.package} (PID ${c.st.pid}, $machine)")
 }
 
-fn where_text(at: &debug_core.Place) -> &str {
-    json.cat(at.file,":",json.cat(int_to_string(at.line)," in ",at.method))
-}
+fn where_text(at: bs.debug_core.Place) -> str { "${at.file}:${at.line} in ${at.method}" }
 
-fn stop(c: &mut debug_core.Ctx, reason: &str, thread: i64, at: &debug_core.Place, holding: bool) {
-    if holding { c.st.holds += 1; }
-    c.dirty = true;
-    if c.st.step != 0 { debug_break.clear(c,1,c.st.step); c.st.step = 0; }
+fn stop(mut c: bs.debug_core.Ctx, reason: str, thread: i64, at: bs.debug_core.Place, holding: bool) needs { bs.sys.Host } {
+    if holding { c.st.holds += 1 }
+    c.dirty = true
+    bs.debug_break.finish_step(mut c)
     if c.st.status == "stopped" {
-        debug_core.log(json.cat("Another thread reached ",where_text(at),""));
-        return;
+        bs.debug_core.log("Another thread reached ${where_text(at)}")
+        return
     }
-    c.st.status = "stopped";
-    c.st.reason = reason;
-    c.st.thread = thread;
-    c.st.at = debug_core.place_json(at);
-    c.changed = true;
+    c.st.status = "stopped"
+    c.st.reason = reason.clone()
+    c.st.thread = thread
+    c.st.at = bs.debug_core.place_json(at)
+    c.changed = true
 }
 
-fn release(c: &mut debug_core.Ctx, policy: i32, thread: i64) {
-    if policy == 2 { jdwp.simple(&mut c.vm,1,9); }
-    if policy == 1 {
-        let mut body = mem.new(16);
-        jdwp.wobj(&mut c.vm,&mut body,thread);
-        jdwp.call(&mut c.vm,11,3,&mut body);
-    }
+// Lets the app go on after an event that stops nothing.
+fn release(mut c: bs.debug_core.Ctx, policy: i32, thread: i64) needs { bs.sys.C } {
+    if policy == 2 { bs.jdwp.simple(mut c.vm, 1, 9) }
+    if policy == 1 { let _ = bs.debug_core.inquire(mut c, 11, 3, thread) }
 }
 
 // Returns true when the app should stay stopped at this breakpoint.
-fn breakpoint(c: &mut debug_core.Ctx, id: i32, thread: i64, at: &debug_core.Place) -> bool {
-    let owner = debug_break.owner(c,id);
-    if owner.is_empty() { return false; }
-    let test = debug_break.condition(debug_break.desired(),owner);
-    if !test.is_empty() {
-        let verdict = debug_eval.holds(c,thread,test);
-        if verdict == "false" { return false; }
-        if !verdict.is_empty() { debug_core.log(json.cat("Condition could not be checked at ",where_text(at),str_concat(": ",verdict))); }
+fn breakpoint(mut c: bs.debug_core.Ctx, id: i32, thread: i64, at: bs.debug_core.Place) -> bool needs { bs.sys.Host } {
+    let owner = bs.debug_break.owner(c, id)
+    if owner.len() == 0 { return false }
+    let wanted = bs.debug_break.condition(bs.debug_break.desired(), owner)
+    if wanted.len() > 0 {
+        let verdict = bs.debug_eval.holds(mut c, thread, wanted)
+        if verdict == "false" { return false }
+        if verdict.len() > 0 { bs.debug_core.log("Condition could not be checked at ${where_text(at)}: $verdict") }
     }
-    debug_core.log(str_concat("Breakpoint at ",where_text(at)));
+    bs.debug_core.log("Breakpoint at ${where_text(at)}")
     true
 }
+
+fn depth_of(kind: str) -> i32 { if kind == "into" { 0 } else if kind == "out" { 2 } else { 1 } }
 
 // Returns true when the step is finished and the app should stay stopped.
-fn stepped(c: &mut debug_core.Ctx, id: i32, thread: i64, at: &debug_core.Place) -> bool {
-    if id != c.st.step { return false; }
-    debug_break.clear(c,1,id);
-    c.st.step = 0;
-    c.dirty = true;
-    let depth = if c.st.step_kind == "into" { 0 } else if c.st.step_kind == "out" { 2 } else { 1 };
-    let mut again = -1;
+fn stepped(mut c: bs.debug_core.Ctx, id: i32, thread: i64, at: bs.debug_core.Place) -> bool needs { bs.sys.C } {
+    if id == 0 || id != c.st.step { return false }
+    bs.debug_break.finish_step(mut c)
+    c.dirty = true
+    let depth = depth_of(c.st.step_kind)
+    let again: i32 = -1
     // Code without line numbers is not something the user can read.
-    if at.line <= 0 { again = 2; }
-    else if at.file == c.st.step_file && at.line == c.st.step_line && depth != 2 { again = depth; }
+    if at.line <= 0 { again = 2 } else if at.file == c.st.step_file && at.line == c.st.step_line && depth != 2 { again = depth }
     // Stepping over a call to an inline function passes through its body.
-    else if depth == 1 && at.inlined && !c.st.step_inlined { again = 1; }
+    else if depth == 1 && at.inlined && !c.st.step_inlined { again = 1 }
     if again >= 0 && c.st.step_count < 64 {
-        c.st.step_count += 1;
-        if debug_break.step(c,thread,again) { return false; }
+        c.st.step_count += 1
+        return !bs.debug_break.step(mut c, thread, again)
     }
     true
 }
 
-fn exception(c: &mut debug_core.Ctx, object: i64, handled: bool, at: &debug_core.Place) {
-    let ci = debug_core.object_class(c,object);
-    let name = if ci >= 0 { debug_core.type_name(c.classes[ci as usize].sig) } else { "Exception" };
-    let full = debug_eval.exception_text(c,object);
-    let mut message = "";
-    if str_len(full) > str_len(name) + 2 { message = sys.slice(full,str_len(name) as usize + 2,str_len(full) as usize); }
-    let mut out = String.new();
-    out.push_str("{\"type\":"); out.push_str(json.quote(name));
-    out.push_str(",\"message\":"); out.push_str(json.quote(debug_inspect.clip(message,2000)));
-    out.push_str(",\"caught\":"); out.push_str(debug_core.flag(handled));
-    out.push_str(",\"ref\":"); out.push_str(json.quote(debug_core.dec(object)));
-    out.push_str("}");
-    c.st.exception = out.as_str();
-    debug_core.log(json.cat(if handled { "Exception " } else { "Uncaught exception " },full,str_concat(" at ",where_text(at))));
+fn exception(mut c: bs.debug_core.Ctx, object: i64, handled: bool, at: bs.debug_core.Place) needs { bs.sys.Host } {
+    let name = "Exception"
+    if bs.debug_core.object_class(mut c, object) is .Some(ci) { name = bs.debug_core.type_name(c.classes[ci].sig) }
+    let full = bs.debug_eval.exception_text(mut c, object)
+    let message = bs.debug_inspect.clip(bs.sys.slice(full, name.len() + 2, full.len()).to_owned(), 2000)
+    c.st.exception = "{\"type\":${bs.json.quote(name)},\"message\":${bs.json.quote(message)},\"caught\":$handled,\"ref\":\"$object\"}"
+    bs.debug_core.log("${if handled { "Exception" } else { "Uncaught exception" }} $full at ${where_text(at)}")
 }
 
 // One command packet from the VM. Anything but a composite event is ignored.
-pub fn event(c: &mut debug_core.Ctx, r: &mut jdwp.Rd) {
-    r.pos = 8;
-    let flags = jdwp.r8(r);
-    let set = jdwp.r8(r);
-    let command = jdwp.r8(r);
-    if r.bad || (flags & 128) != 0 || set != 64 || command != 100 { return; }
-    let policy = jdwp.r8(r);
-    let count = jdwp.r32(r);
-    let mut keep = false;
-    let mut thread: i64 = 0;
-    let mut i = 0;
-    while i < count && !r.bad {
-        let kind = jdwp.r8(r);
-        let id = jdwp.r32(r);
-        if kind == 99 { c.over = true; debug_core.log("The app exited"); return; }
-        if kind == 9 { jdwp.rstr(r); i += 1; continue; }
-        thread = jdwp.robj(&mut c.vm,r);
-        if kind == 90 || kind == 6 || kind == 7 { i += 1; continue; }
+pub fn event(mut c: bs.debug_core.Ctx, mut r: bs.jdwp.Rd) needs { bs.sys.Host } {
+    r.pos = 8
+    let flags = bs.jdwp.r8(mut r)
+    let set = bs.jdwp.r8(mut r)
+    let command = bs.jdwp.r8(mut r)
+    if r.bad || (flags & 128) != 0 || set != 64 || command != 100 { return }
+    let policy = bs.jdwp.r8(mut r)
+    let keep = false
+    let thread: i64 = 0
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let kind = bs.jdwp.r8(mut r)
+        let id = bs.jdwp.r32(mut r)
+        if r.bad { break }
+        if kind == 99 {
+            c.over = true
+            bs.debug_core.log("The app exited")
+            return
+        }
+        if kind == 9 {
+            bs.jdwp.rspan(mut r)
+            continue
+        }
+        thread = bs.jdwp.robj(c.vm, mut r)
+        if kind is 90 | 6 | 7 { continue }
         if kind == 8 {
-            let tag = jdwp.r8(r);
-            let class = jdwp.rtype(&mut c.vm,r);
-            let sig = jdwp.rstr(r);
-            jdwp.r32(r);
-            if !r.bad { debug_break.prepared(c,class,tag,sig); }
-            i += 1;
-            continue;
+            let tag = bs.jdwp.r8(mut r)
+            let class = bs.jdwp.rtype(c.vm, mut r)
+            let sig = bs.jdwp.rstr(mut r)
+            bs.jdwp.r32(mut r)
+            if !r.bad { bs.debug_break.prepared(mut c, class, tag, sig) }
+            continue
         }
-        if kind != 1 && kind != 2 && kind != 4 { break; }
-        let tag = jdwp.r8(r);
-        let class = jdwp.rtype(&mut c.vm,r);
-        let method = jdwp.rmethod(&mut c.vm,r);
-        let index = jdwp.r64(r);
-        let mut thrown: i64 = 0;
-        let mut handled = false;
+        if !(kind is 1 | 2 | 4) { break }
+        let tag = bs.jdwp.r8(mut r)
+        let class = bs.jdwp.rtype(c.vm, mut r)
+        let method = bs.jdwp.rmethod(c.vm, mut r)
+        let index = bs.jdwp.r64(mut r)
+        let thrown: i64 = 0
+        let handled = false
         if kind == 4 {
-            let object = jdwp.rvalue(&mut c.vm,r);
-            thrown = object.bits;
-            jdwp.r8(r);
-            handled = jdwp.rtype(&mut c.vm,r) != 0;
-            jdwp.rmethod(&mut c.vm,r);
-            jdwp.r64(r);
+            thrown = bs.jdwp.rvalue(c.vm, mut r).bits
+            bs.jdwp.r8(mut r)
+            handled = bs.jdwp.rtype(c.vm, mut r) != 0
+            bs.jdwp.rmethod(c.vm, mut r)
+            bs.jdwp.r64(mut r)
         }
-        if r.bad { break; }
-        let at = debug_core.place(c,tag,class,method,index);
-        let holding = policy == 2 && !keep;
-        if kind == 2 && breakpoint(c,id,thread,&at) { stop(c,"breakpoint",thread,&at,holding); keep = true; }
-        if kind == 1 && stepped(c,id,thread,&at) { stop(c,"step",thread,&at,holding); keep = true; }
+        if r.bad { break }
+        let at = bs.debug_core.place(mut c, tag, class, method, index)
+        let holding = policy == 2 && !keep
+        if kind == 2 && breakpoint(mut c, id, thread, at) {
+            stop(mut c, "breakpoint", thread, at, holding)
+            keep = true
+        }
+        if kind == 1 && stepped(mut c, id, thread, at) {
+            stop(mut c, "step", thread, at, holding)
+            keep = true
+        }
         if kind == 4 {
-            let fresh = c.st.status != "stopped";
-            stop(c,"exception",thread,&at,holding);
-            if fresh { exception(c,thrown,handled,&at); }
-            keep = true;
+            let fresh = c.st.status != "stopped"
+            stop(mut c, "exception", thread, at, holding)
+            if fresh { exception(mut c, thrown, handled, at) }
+            keep = true
         }
-        i += 1;
     }
-    if !keep { release(c,policy,thread); }
+    if !keep { release(mut c, policy, thread) }
 }
 
-fn verified(c: &mut debug_core.Ctx) -> &str {
-    let mut out = String.new();
-    out.push_str("[");
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(c.st.installed,i);
-        if item.is_empty() { break; }
-        if i > 0 { out.push_str(","); }
-        out.push_str("{\"key\":"); out.push_str(json.field(item,"key"));
-        out.push_str(",\"verified\":"); out.push_str(debug_core.flag(!json.get(item,"ids").is_empty()));
-        out.push_str(",\"note\":"); out.push_str(json.field(item,"note"));
-        out.push_str("}");
-        i += 1;
+fn verified(installed: str) -> str {
+    let rows: Vec<str> = []
+    for item in bs.debug_core.items(installed) {
+        let set = bs.json.get(item, "ids").len() > 0
+        rows.push("{\"key\":${bs.json.field(item, "key")},\"verified\":$set,\"note\":${bs.json.field(item, "note")}}")
     }
-    out.push_str("]");
-    out.as_str()
+    "[${std.text.join(rows, ",")}]"
 }
 
 // What the editor shows. Built from files, so it needs no VM round trip.
-pub fn snapshot(active: bool) -> &str {
-    let st = debug_core.load();
-    let mut c = debug_core.Ctx { vm:jdwp.offline(), classes:Vec.new(), st:st, prepared:Vec.new(), changed:false, dirty:false, over:false };
-    let live = active && c.st.status != "ended";
-    let mut out = String.new();
-    out.push_str("{\"active\":"); out.push_str(debug_core.flag(live));
-    out.push_str(",\"seq\":"); out.push_str(int_to_string(c.st.seq));
-    out.push_str(",\"status\":"); out.push_str(json.quote(if live { c.st.status } else { "ended" }));
-    out.push_str(",\"reason\":"); out.push_str(json.quote(c.st.reason));
-    out.push_str(",\"thread\":"); out.push_str(json.quote(debug_core.dec(c.st.thread)));
-    out.push_str(",\"at\":"); out.push_str(if live && !c.st.at.is_empty() { c.st.at } else { "null" });
-    out.push_str(",\"exception\":"); out.push_str(if live && !c.st.exception.is_empty() { c.st.exception } else { "null" });
-    out.push_str(",\"message\":"); out.push_str(json.quote(c.st.message));
-    out.push_str(",\"package\":"); out.push_str(json.quote(c.st.package));
-    out.push_str(",\"breakpoints\":"); out.push_str(if live { verified(&mut c) } else { "[]" });
-    out.push_str(",\"log\":"); out.push_str(json.quote(sys.tail(debug_core.path("debug.log"),16384)));
-    out.push_str("}");
-    out.as_str()
+pub fn snapshot(active: bool) -> str needs { bs.sys.Host } {
+    let st = bs.debug_core.load()
+    let live = active && st.status != "ended"
+    let out = "{\"active\":$live,\"seq\":${st.seq},\"status\":${bs.json.quote(if live { st.status } else { "ended" })}"
+    out.push(",\"reason\":${bs.json.quote(st.reason)},\"thread\":\"${st.thread}\"")
+    out.push(",\"at\":${if live && st.at.len() > 0 { st.at } else { "null" }}")
+    out.push(",\"exception\":${if live && st.exception.len() > 0 { st.exception } else { "null" }}")
+    out.push(",\"message\":${bs.json.quote(st.message)},\"package\":${bs.json.quote(st.package)}")
+    out.push(",\"breakpoints\":${if live { verified(st.installed) } else { "[]" }}")
+    out.push(",\"log\":${bs.json.quote(bs.sys.tail(bs.debug_core.path("debug.log"), 16384))}}")
+    out
 }
 
-fn pause(c: &mut debug_core.Ctx) {
-    jdwp.simple(&mut c.vm,1,8);
-    c.st.holds += 1;
-    let thread = debug_inspect.main_thread(c);
-    let f = debug_inspect.frame(c,thread,0);
-    let mut at = debug_core.Place { file:"", dir:"", line:0, class:"", method:"", inlined:false };
-    if f.ok { at = debug_core.place(c,f.tag,f.class,f.method,f.index); }
-    c.st.status = "stopped";
-    c.st.reason = "pause";
-    c.st.thread = thread;
-    c.st.at = debug_core.place_json(&at);
-    c.changed = true;
-    debug_core.log("Paused");
+fn pause(mut c: bs.debug_core.Ctx) needs { bs.sys.Host } {
+    bs.jdwp.simple(mut c.vm, 1, 8)
+    c.st.holds += 1
+    let thread = bs.debug_inspect.main_thread(mut c)
+    let f = bs.debug_inspect.frame(mut c, thread, 0)
+    let at = bs.debug_core.Place { file: "", dir: "", line: 0, class: "", method: "", inlined: false }
+    if f.ok { at = bs.debug_core.place(mut c, f.tag, f.class, f.method, f.index) }
+    c.st.status = "stopped"
+    c.st.reason = "pause"
+    c.st.thread = thread
+    c.st.at = bs.debug_core.place_json(at)
+    c.changed = true
+    bs.debug_core.log("Paused")
 }
 
-fn go(c: &mut debug_core.Ctx) {
-    if c.st.step != 0 { debug_break.clear(c,1,c.st.step); c.st.step = 0; }
-    debug_core.resume_all(c);
-    debug_core.running(c);
+fn go(mut c: bs.debug_core.Ctx) needs { bs.sys.C } {
+    bs.debug_core.resume_all(mut c)
+    bs.debug_core.running(mut c)
 }
 
-fn step(c: &mut debug_core.Ctx, how: &str) -> &str {
-    if c.st.thread == 0 { return json.error("No thread is stopped"); }
-    if c.st.reason == "pause" && debug_inspect.frame_count(c,c.st.thread) < 1 { return json.error("This thread has no frames to step through"); }
-    let depth = if how == "into" { 0 } else if how == "out" { 2 } else { 1 };
-    c.st.step_kind = how;
-    c.st.step_file = json.get(c.st.at,"file");
-    c.st.step_line = debug_core.num(json.field(c.st.at,"line")) as i32;
-    c.st.step_inlined = json.boolval(c.st.at,"inlined");
-    c.st.step_count = 0;
-    if !debug_break.step(c,c.st.thread,depth) { return json.error(jdwp.problem(c.vm.err)); }
-    debug_core.resume_all(c);
-    debug_core.running(c);
+// Returns a problem, or "" once the app runs again.
+fn step(mut c: bs.debug_core.Ctx, move how: str) -> str needs { bs.sys.C } {
+    let thread = c.st.thread
+    if thread == 0 { return "No thread is stopped" }
+    if c.st.reason == "pause" && bs.debug_inspect.frame_count(mut c, thread) < 1 { return "This thread has no frames to step through" }
+    let depth = depth_of(how)
+    c.st.step_kind = how
+    c.st.step_file = bs.json.get(c.st.at, "file")
+    c.st.step_line = bs.debug_core.num(bs.json.field(c.st.at, "line")).to_i32()
+    c.st.step_inlined = bs.json.boolval(c.st.at, "inlined")
+    c.st.step_count = 0
+    if !bs.debug_break.step(mut c, thread, depth) { return bs.jdwp.problem(c.vm.err) }
+    go(mut c)
     ""
 }
 
-pub fn request(c: &mut debug_core.Ctx, req: &str) -> &str {
-    let command = text(req,"command");
+priv const DONE: str = "{\"ok\":true}"
+
+pub fn request(mut c: bs.debug_core.Ctx, req: str) -> str needs { bs.sys.Host, bs.debug_core.C } {
+    let command = text(req, "command")
     if command == "exit" {
-        if c.vm.fd >= 0 { jdwp.simple(&mut c.vm,1,6); }
-        c.over = true;
-        return "{\"ok\":true}";
+        if c.vm.fd >= 0 { bs.jdwp.simple(mut c.vm, 1, 6) }
+        c.over = true
+        return DONE
     }
-    if c.vm.fd < 0 { return json.error("The app is not attached yet"); }
-    if command == "sync" { debug_break.sync(c); return "{\"ok\":true}"; }
-    if command == "pause" {
-        if c.st.status == "running" { pause(c); }
-        return "{\"ok\":true}";
+    if c.vm.fd < 0 { return bs.json.error("The app is not attached yet") }
+    let stopped = c.st.status == "stopped"
+    match command {
+        "sync" => {
+            bs.debug_break.sync(mut c)
+            return DONE
+        }
+        "pause" => {
+            if c.st.status == "running" { pause(mut c) }
+            return DONE
+        }
+        "threads" => return bs.debug_inspect.threads(mut c)
+        "resume" => {
+            if stopped {
+                bs.debug_break.finish_step(mut c)
+                go(mut c)
+            }
+            return DONE
+        }
+        _ => ()
     }
-    if command == "threads" { return debug_inspect.threads(c); }
-    let stopped = c.st.status == "stopped";
-    if command == "resume" {
-        if stopped { go(c); }
-        return "{\"ok\":true}";
-    }
-    if !stopped { return json.error("The app is running. Pause it or wait for a breakpoint."); }
+    if !stopped { return bs.json.error("The app is running. Pause it or wait for a breakpoint.") }
     if command == "step" {
-        let problem = step(c,text(req,"kind"));
-        if !problem.is_empty() { return problem; }
-        return "{\"ok\":true}";
+        let problem = step(mut c, text(req, "kind"))
+        return if problem.len() > 0 { bs.json.error(problem) } else { DONE }
     }
-    let mut thread = ident(req,"thread");
-    if thread == 0 { thread = c.st.thread; }
-    if thread == 0 { return json.error("No thread is selected"); }
-    if command == "frames" { return debug_inspect.frames(c,thread,whole(req,"start"),whole(req,"count")); }
-    if command == "locals" { return debug_inspect.locals(c,thread,whole(req,"frame")); }
-    if command == "children" {
-        let object = ident(req,"ref");
-        if object == 0 { return json.error("Nothing to expand"); }
-        return debug_inspect.children(c,object,whole(req,"start"),whole(req,"count"));
+    let thread = bs.debug_core.num(text(req, "thread"))
+    if thread == 0 { thread = c.st.thread }
+    if thread == 0 { return bs.json.error("No thread is selected") }
+    match command {
+        "frames" => bs.debug_inspect.frames(mut c, thread, whole(req, "start"), whole(req, "count"))
+        "locals" => bs.debug_inspect.locals(mut c, thread, whole(req, "frame"))
+        "children" => {
+            let object = bs.debug_core.num(text(req, "ref"))
+            if object == 0 { return bs.json.error("Nothing to expand") }
+            bs.debug_inspect.children(mut c, object, whole(req, "start"), whole(req, "count"))
+        }
+        "eval" => {
+            let source = text(req, "expression")
+            if bs.json.boolval(req, "compile") { return bs.debug_snippet.evaluate(mut c, thread, whole(req, "frame"), source) }
+            bs.debug_eval.evaluate(mut c, thread, whole(req, "frame"), source)
+        }
+        _ => bs.json.error("Unknown debug command")
     }
-    if command == "eval" {
-        let source = text(req,"expression");
-        if json.boolval(req,"compile") { return debug_snippet.evaluate(c,thread,whole(req,"frame"),source); }
-        return debug_eval.evaluate(c,thread,whole(req,"frame"),source);
-    }
-    json.error("Unknown debug command")
 }

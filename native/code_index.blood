@@ -1,186 +1,141 @@
 // One private snapshot per window. Reuse only declarations, never source
 // buffers, and never write declarations from an unsaved overlay to disk.
+namespace bs.code_index
+
 pub struct Source {
-    pub path: &str, pub text: &str, pub stamp: &str, pub edited: bool,
+    pub path: str
+    pub text: str
+    pub stamp: str
+    pub edited: bool
 }
 
-pub fn source(path: &str) -> bool {
-    path.ends_with(".java") || path.ends_with(".kt")
+pub struct Snapshot {
+    pub docs: Vec<Source>
+    pub defs: Vec<bs.code_model.Symbol>
 }
+
+pub struct Refused { pub message: str }
 
 // Not an error: the project is analysed from the persistent index instead.
-pub fn large() -> &str { "\0large" }
+pub struct Large {}
 
-fn field(out: &mut String, value: &str) {
-    out.push_str(value);
-    out.push('\t');
-}
+const WEIGHT: u64 = 8388608
 
-fn number(out: &mut String, n: usize) {
-    field(out,int_to_string(n as i32));
-}
+pub fn source(path: str) -> bool { path.ends_with(".java") || path.ends_with(".kt") }
 
-fn save(out: &mut String, sym: &code_model.Symbol) {
-    field(out,sym.name);
-    field(out,sym.kind);
-    field(out,sym.pkg);
-    field(out,sym.owner);
-    field(out,sym.typ);
-    number(out,sym.start);
-    number(out,sym.end);
-    number(out,sym.line);
-    number(out,sym.column);
-    number(out,sym.lo);
-    number(out,sym.hi);
-    number(out,sym.arity);
-    if sym.private { out.push('1'); } else { out.push('0'); }
-    if sym.constrained { out.push('1'); } else { out.push('0'); }
-    out.push('\n');
-}
+fn refuse(message: str) -> Refused { Refused { message: "$message" } }
 
-fn until(bytes: &[u8], start: usize, stop: u8) -> usize {
-    let mut i = start;
-    while i < bytes.len() && bytes[i] != stop { i += 1; }
-    i
-}
+struct Found { path: str, stamp: str }
 
-fn load(path: &str, block: &str, defs: &mut Vec<code_model.Symbol>) -> bool {
-    let bytes = block.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        let mut fields: Vec<&str> = Vec.new();
-        let mut nums = [0usize;7];
-        let mut j: usize = 0;
-        while j < 12 {
-            let end = until(bytes,i,9);
-            if end >= bytes.len() { return false; }
-            let value = sys.slice(block,i,end);
-            if j < 5 { fields.push(value); }
-            else { nums[j-5] = code_scan.decimal(value,0); }
-            i = end+1;
-            j += 1;
+// Every source with its stamp. Projects that cannot fit the limits are
+// recognized here, before any source is read.
+fn sources(root: str) -> Vec<Found> needs { bs.sys.Host } fails { Large } {
+    let found: Vec<Found> = []
+    let limit = bs.tree.eager()
+    let seen: u64 = 0
+    let weight: u64 = 0
+    let w = bs.tree.open(root, false)
+    while seen <= limit && bs.tree.next(mut w) {
+        let folder = bs.mem.text(w.path)
+        seen += bs.tree.count(w)
+        for i in 0..bs.tree.count(w) {
+            let name = bs.tree.file_name(w, i)
+            if !source(name) { continue }
+            weight += bs.tree.file_size(w, i)
+            found.push(Found { path: "$folder$name", stamp: bs.mem.text(bs.tree.file_stamp(w, i)) })
         }
-        if i+2 >= bytes.len() || bytes[i+2] != 10 || nums[0] >= nums[1] { return false; }
-        defs.push(code_model.Symbol { path, name:fields[0], kind:fields[1], pkg:fields[2],
-            owner:fields[3],typ:fields[4],start:nums[0],end:nums[1],line:nums[2],
-            column:nums[3],lo:nums[4],hi:nums[5],arity:nums[6],
-            private:bytes[i]==49, constrained:bytes[i+1]==49 });
-        i += 3;
+    }
+    bs.tree.close(mut w)
+    if seen > limit || weight > WEIGHT { fail Large {} }
+    found
+}
+
+// Declarations of every source, and the text of those that were read.
+// With all, every source is read.
+pub fn project(root: str, active: str, changes: str, all: bool) -> Snapshot needs { bs.sys.Host } fails { Refused, Large } {
+    let keys = bs.json.keys(changes)
+    if keys.len() > 100 { fail refuse("Too many unsaved documents") }
+    let found = sources(root)?
+    let session = bs.sys.env("BS_SESSION")
+    let file = bs.sys.join(session, "code-v1")
+    let prefix = "${bs.json.quote(root)}\n"
+    // Entries of the last snapshot in project order: a line with path and
+    // stamp, the declarations, and an empty line.
+    let old = if session.starts_with("/") { bs.sys.read(file, WEIGHT + 1) } else { "" }
+    if old.len() > WEIGHT || !old.starts_with(prefix) || !old.ends_with("\n\n") { old = prefix.clone() }
+    let pos = prefix.len()
+    // The new snapshot, once it differs from the start of the old one.
+    let out = std.bytes.Bytes.new()
+    let dirty = false
+    let total: u64 = 0
+    let edits: u64 = 0
+    let docs: Vec<Source> = []
+    let defs: Vec<bs.code_model.Symbol> = []
+    for one in move found {
+        let Found { path, stamp } = move one
+        let overlay = keys.contains(path)
+        if overlay { edits += 1 }
+        let key = "${bs.json.quote(path)}\t$stamp\n"
+        let start = pos
+        let hit = bs.mem.at(old, pos, key)
+        pos = bs.mem.until(old, pos, '\n') + 1
+        let body = pos
+        while pos < old.len() && old.byte(pos) != '\n' { pos = bs.mem.until(old, pos, '\n') + 1 }
+        let cached: view str = bs.sys.slice(old, body, pos)
+        pos = if pos < old.len() { pos + 1 } else { old.len() }
+        if !hit && out.len() == 0 { out.push_str(old[..start]) }
+        let text = ""
+        if overlay {
+            let value = bs.json.field(changes, path)
+            if !value.starts_with("\"") { fail refuse("Expected unsaved text") }
+            text = bs.json.unquote(value)
+            if text.len() > 524288 { fail refuse("Invalid or oversized project source") }
+        } else if all || !hit || path == active {
+            text = bs.files.read(root, path)
+            if bs.files.failed(text) {
+                if all || path == active { fail refuse("Cannot safely read all required project sources") }
+                dirty = true
+                continue
+            }
+        }
+        total += text.len()
+        if total > WEIGHT || defs.len() > 30000 { fail Large {} }
+        text = bs.code_scan.normalize(move text)
+        let before = defs.len()
+        if hit && !overlay {
+            if !load(path, cached, mut defs) {
+                bs.sys.remove(file)
+                fail refuse("Index cache reset. Retry the request.")
+            }
+        } else {
+            let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+            bs.code_model.declarations(path, bs.code_model.header(scan.words), scan.words, mut defs)
+        }
+        if hit {
+            if out.len() > 0 { out.push_str(old[start..pos]) }
+        } else if overlay { out.push_str("-\n\n") } else {
+            dirty = true
+            out.push_str(key)
+            for n in before..defs.len() {
+                bs.code_model.store(mut out, defs[n])
+                out.push_byte('\n')
+            }
+            out.push_byte('\n')
+        }
+        docs.push(Source { path, text, stamp, edited: overlay })
+    }
+    if edits != keys.len() { fail refuse("Unknown project document in edits") }
+    if dirty && session.starts_with("/") && out.len() <= WEIGHT { bs.sys.atomic(file, out) }
+    Snapshot { docs, defs }
+}
+
+fn load(path: str, block: [u8], mut defs: Vec<bs.code_model.Symbol>) -> bool {
+    let at: u64 = 0
+    while at < block.len() {
+        let line: [u8] = block[at..bs.mem.until(block, at, '\n')]
+        let .Some(sym) = bs.code_model.restore(path, line) else { return false }
+        defs.push(sym)
+        at += line.len() + 1
     }
     true
-}
-
-fn edited(keys: &Vec<&str>, path: &str) -> bool {
-    let mut i: usize = 0;
-    while i < keys.len() {
-        if str_eq(keys[i],path) { return true; }
-        i += 1;
-    }
-    false
-}
-
-pub fn project(root: &str, active: &str, changes: &str, all: bool,
-               docs: &mut Vec<Source>, defs: &mut Vec<code_model.Symbol>) -> &str {
-    let keys = json.keys(changes);
-    if keys.len() > 100 { return "Too many unsaved documents"; }
-    // One walk yields paths, stamps and sizes. Sources that cannot fit the
-    // limits below are never read here.
-    let mut stamps: Vec<&str> = Vec.new();
-    let mut paths: Vec<&str> = Vec.new();
-    let limit = tree.eager();
-    let mut weight: usize = 0;
-    let mut w = tree.open(root,false);
-    let mut full = mem.new(512);
-    while paths.len() <= limit && tree.next(&mut w) {
-        let count = tree.count(&mut w);
-        let mut k: usize = 0;
-        while k < count && paths.len() <= limit {
-            let item = tree.file_name(&mut w,k);
-            let n = mem.length(item);
-            full.len = 0;
-            mem.copy(&mut full,w.path.p,w.path.len);
-            mem.copy(&mut full,item,n);
-            paths.push(mem.keep(full.p,full.len));
-            stamps.push(mem.keep(tree.file_stamp(&mut w,k),w.width));
-            if mem.ends(item,n,".java") || mem.ends(item,n,".kt") { weight += tree.file_size(&mut w,k); }
-            k += 1;
-        }
-    }
-    tree.close(&mut w);
-    if paths.len() > limit || weight > 8388608 { return large(); }
-    let session = sys.env("BS_SESSION");
-    let file = sys.join(session,"code-v1");
-    let can_cache = session.starts_with("/");
-    let old = if can_cache { sys.read(file,8388609) } else { "" };
-    let bytes = old.as_bytes();
-    let prefix = str_concat(json.quote(root),"\n");
-    let mut pos = bytes.len();
-    if bytes.len() <= 8388608 && old.starts_with(prefix) && old.ends_with("\n\n") {
-        pos = str_len(prefix) as usize;
-    }
-    let mut out = String.new();
-    out.push_str(prefix);
-    let mut dirty = false;
-    let mut total: i64 = 0;
-    let mut edits: usize = 0;
-    let mut i: usize = 0;
-    while i < paths.len() {
-        let path = paths[i];
-        let stamp = stamps[i];
-        i += 1;
-        if !source(path) { continue; }
-        let overlay = edited(&keys,path);
-        if overlay { edits += 1; }
-        let key = json.cat(json.quote(path),"\t",stamp);
-        let end = until(bytes,pos,10);
-        let hit = end < bytes.len() && str_len(stamp) > 0 && str_eq(sys.slice(old,pos,end),key);
-        if end < bytes.len() { pos = end+1; }
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != 10 { pos = until(bytes,pos,10)+1; }
-        let cached = sys.slice(old,start,pos);
-        if pos < bytes.len() { pos += 1; }
-        let mut text = "";
-        if overlay {
-            let value = json.field(changes,path);
-            if !value.starts_with("\"") { return "Expected unsaved text"; }
-            text = json.unquote(value);
-        } else if all || !hit || str_eq(path,active) {
-            text = files.read(root,path);
-            if files.failed(text) {
-                if all || str_eq(path,active) { return "Cannot safely read all required project sources"; }
-                dirty = true;
-                continue;
-            }
-        }
-        if str_len(text) > 524288 || files.failed(files.checked(text)) { return "Invalid or oversized project source"; }
-        total += str_len(text);
-        if total > 8388608 || defs.len() > 30000 { return large(); }
-        text = code_scan.normalize(text);
-        docs.push(Source { path,text,stamp,edited:overlay });
-        if !overlay && hit {
-            if !load(path,cached,defs) { sys.remove(file); return "Index cache reset. Retry the request."; }
-        } else {
-            let mut t: Vec<code_scan.Word> = Vec.new();
-            let mut imports: Vec<code_model.Import> = Vec.new();
-            code_scan.scan(text,path.ends_with(".kt"),0,&mut t);
-            let header = code_model.header(text,&t,&mut imports);
-            let before = defs.len();
-            code_model.declarations(path,header.pkg,header.first,&t,defs);
-            if !overlay {
-                dirty = true;
-                out.push_str(key);
-                out.push('\n');
-                let mut n = before;
-                while n < defs.len() { save(&mut out,&defs[n]); n += 1; }
-                out.push('\n');
-                continue;
-            }
-        }
-        if hit { out.push_str(key); out.push('\n'); out.push_str(cached); }
-        else { out.push_str("-\n"); }
-        out.push('\n');
-    }
-    if edits != keys.len() { return "Unknown project document in edits"; }
-    if dirty && can_cache && out.len() <= 8388608 { sys.atomic(file,out.as_str()); }
-    ""
 }

@@ -117,11 +117,12 @@ Bloodroid Studio — настільне середовище розробки з
 
 ## Збирання й тестування Studio
 
-У Linux x86-64 установіть Git, Node.js 22.12+, npm, Clang і LLVM версії 18, GNU coreutils, awk, компонувальник і стандартні інструменти збирання. Потрібне графічне середовище з бібліотеками Electron і підтримкою пісочниці Chromium. Під час збирання завантажується [зафіксована версія інструментів Blood][blood], якщо `BLOOD_ROOT` не вказує на локальну копію цієї версії.
+У Linux x86-64 установіть Git, Node.js 22.12+, npm, Clang і LLVM версії 18, GNU coreutils, awk, компонувальник і стандартні інструменти збирання. Потрібне графічне середовище з бібліотеками Electron і підтримкою пісочниці Chromium. Під час збирання завантажується [зафіксована версія інструментів Anomaly Blood 0.0.30][blood], якщо `ANOMALY_BLOOD_ROOT` не вказує на локальну копію цієї версії.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio поширюється за ліцензією [Apache License 
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

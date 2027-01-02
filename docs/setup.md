@@ -25,6 +25,11 @@ and estimated download before continuing.
   Projects may use their own Gradle wrapper and download plugins or dependencies
   during a trusted build. Studio does not select an old system Gradle.
 
+- **Native code** is optional. It installs the NDK and the CMake version that
+  the open project asks for, or the defaults of its Android plugin, and
+  nothing else. An NDK is a download of about 700 MB and takes 3 GB of disk
+  space. See [Native code](native-builds.md).
+
 **Android Platform Tools** provides ADB for device access. Studio can detect
 ADB separately from the build SDK. If you already have it, Java, Kotlin and
 Gradle setup leave it in place. If you only need a USB connection, Platform

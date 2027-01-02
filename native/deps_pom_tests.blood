@@ -1,0 +1,10 @@
+namespace bs.deps_pom
+
+test "POM values exclude surrounding comments and spaces" {
+    let doc = "<project><version> <!-- a --><!--b--> 1.0 <!-- c --> <!--d--> </version><empty><!--x--></empty></project>"
+    let nodes: Vec<Node> = []
+    assert index(mut nodes, doc)
+    assert doc[nodes[1].body..nodes[1].body_end] == "1.0"
+    assert nodes[2].body == nodes[2].body_end
+    assert !index(mut nodes, "<project><version><!-- missing end</version></project>")
+}

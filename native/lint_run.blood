@@ -1,0 +1,389 @@
+/// Android Lint as the command line tool of the project's own plugin version, from
+/// `native/lint_run.blood`. Studio resolves the lint libraries once from Google's Maven
+/// repository, describes one module to it and turns its XML report into problem events.
+namespace bs.lint_run
+
+priv const HALF_HOUR_MS: i64 = 1800000
+
+/// Lint 31.13 belongs to plugin 8.13, and lint 32.1 to plugin 9.1.
+pub fn version(agp: str) -> str {
+    let major = bs.test_xml.number(agp)
+    let dot = agp.find(".") ?? agp.len()
+    if dot >= agp.len() || agp.contains("-") || major < 8 || major > 20 { return "31.13.0" }
+    if major == 8 && bs.test_xml.number(agp[dot + 1..]) < 4 { return "31.13.0" }
+    "${major + 23}${agp[dot..]}"
+}
+
+fn tool(name: str) -> Vec<str> needs { bs.sys.Host } {
+    let args: Vec<str> = []
+    args.push(std.path.join(bs.sys.env("BS_BIN"), name))
+    args
+}
+
+// The class path of lint `version`, or "".
+fn libraries(version: str) -> str needs { bs.sys.Host } {
+    let request = "{\"schema\":1,\"root\":\":lint\",\"variant\":{\"buildType\":\"release\",\"flavors\":[]},\"kotlin\":false,\"jvm\":true,\"modules\":{\":lint\":{\"dependencies\":[{\"configuration\":\"implementation\",\"module\":\"com.android.tools.lint:lint:$version\"}]}}}"
+    let args = tool("deps")
+    args.push("graph")
+    let r = bs.sys.run(args, bs.sys.env("BS_PROJECT"), request, HALF_HOUR_MS, 33554432)
+    let c = std.json.Cursor.new(r.out)
+    if r.code != 0 || !bs.test_json.flag(c, "ok") { return "" }
+    let out = ""
+    for jar in bs.test_json.strings(c, "runtime") {
+        if !out.is_empty() { out.push(":") }
+        out.push(jar)
+    }
+    out
+}
+
+fn escape(mut out: std.bytes.Bytes, text: [u8]) {
+    for c in text {
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else { out.push_byte(c) }
+    }
+}
+
+fn entry(mut out: std.bytes.Bytes, tag: str, name: str, path: str, more: [u8]) {
+    out.push_str("    <$tag $name=\"")
+    escape(mut out, path)
+    out.push_byte('"')
+    out.push_bytes(more)
+    out.push_str("/>\n")
+}
+
+// Lint wants every source file by name.
+fn code(mut out: std.bytes.Bytes, dir: str, more: str) needs { bs.sys.Host } {
+    let list: Vec<str> = []
+    bs.test_scan.files(dir, mut list, 0)
+    for file in list { entry(mut out, "src", "file", file, more) }
+}
+
+fn source_set(mut out: std.bytes.Bytes, dir: str, set: str) needs { bs.sys.Host } {
+    let base = std.path.join(std.path.join(dir, "src"), set)
+    let more = if set.starts_with("test") || set.starts_with("androidTest") { " test=\"true\"" } else { "" }
+    code(mut out, std.path.join(base, "java"), more)
+    code(mut out, std.path.join(base, "kotlin"), more)
+}
+
+fn resources(mut out: std.bytes.Bytes, dir: str, set: str) needs { bs.sys.Host } {
+    let base = std.path.join(std.path.join(dir, "src"), set)
+    if bs.sys.is_dir(std.path.join(base, "res")) { entry(mut out, "resource", "file", std.path.join(base, "res"), "") }
+}
+
+fn setting(android: Option<std.json.Cursor>, key: str) -> str {
+    let .Some(a) = android else { return "" }
+    bs.test_json.text(a, key)
+}
+
+fn attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(" $name=\"")
+    escape(mut out, value)
+    out.push_byte('"')
+}
+
+// The namespace, SDK levels and version live in the build file. Lint reads them from the
+// manifest, so it gets a copy that has them, line for line.
+fn staged(read: [u8], android: Option<std.json.Cursor>) -> std.bytes.Bytes {
+    let none = b"<manifest/>"
+    let found = read.find(0, read.len(), "<manifest")
+    let text = if found < read.len() { read } else { none[..] }
+    let at = if found < read.len() { found } else { 0 }
+    let close = bs.test_xml.tag_end(text, at)
+    let whole = bs.test_xml.part(text, at, close)
+    let single = whole.ends_with("/")
+    let tag = bs.test_xml.part(whole, 9, if single { whole.len() - 1 } else { whole.len() })
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
+    out.push_bytes(bs.test_xml.part(text, 0, at + 9))
+    if !bs.test_xml.has(tag, "xmlns:android=") { out.push_str(" xmlns:android=\"http://schemas.android.com/apk/res/android\"") }
+    let space = setting(android, "namespace")
+    if !bs.test_xml.has(tag, "package=") && !space.is_empty() { attr(mut out, "package", space) }
+    if !bs.test_xml.has(tag, "android:versionCode") { out.push_str(" android:versionCode=\"1\"") }
+    if !bs.test_xml.has(tag, "android:versionName") { out.push_str(" android:versionName=\"1\"") }
+    out.push_bytes(tag)
+    out.push_byte('>')
+    if !bs.test_xml.has(text, "<uses-sdk") {
+        let min = setting(android, "minSdk")
+        let target = setting(android, "targetSdk")
+        out.push_str("<uses-sdk")
+        attr(mut out, "android:minSdkVersion", if min.is_empty() { "21" } else { min })
+        if !target.is_empty() { attr(mut out, "android:targetSdkVersion", target) }
+        out.push_str("/>")
+    }
+    if single { out.push_str("</manifest>") } else { out.push_bytes(bs.test_xml.part(text, close + 1, text.len())) }
+    out
+}
+
+// Where the copy of a module's manifest goes.
+fn stage(work: str, path: str) -> str { std.path.join(std.path.join(work, "manifests"), std.text.replace(path, ":", "_")) }
+
+fn manifest(work: str, path: str, android: Option<std.json.Cursor>, dir: str) -> str needs { bs.sys.Host } {
+    let home = stage(work, path)
+    let file = std.path.join(home, "AndroidManifest.xml")
+    let text = staged(bs.sys.read(std.path.join(dir, "src/main/AndroidManifest.xml"), 4194304), android)
+    if !bs.sys.mkdirs(home) || !bs.sys.write(file, text) { return "" }
+    file
+}
+
+// The values of one `lint { }` option of the module.
+fn option(android: Option<std.json.Cursor>, name: str, separator: str) -> str {
+    let out = ""
+    let .Some(a) = android else { return out }
+    let .Some(rows) = bs.test_json.field(a, "settings") else { return out }
+    let key = "lint.$name"
+    while bs.test_json.next(mut rows) is .Some(row) {
+        if bs.test_json.text(row, "key") == key {
+            if !out.is_empty() { out.push(separator) }
+            out.push(bs.test_json.text(row, "value"))
+        }
+    }
+    out
+}
+
+fn listed(mut args: Vec<str>, flag: str, value: str) {
+    if value.is_empty() { return }
+    args.push(flag.clone())
+    args.push(value.clone())
+}
+
+fn both(mut args: Vec<str>, flag: str, value: str) {
+    args.push(flag.clone())
+    args.push(value.clone())
+}
+
+// The `<module>` elements of the project description: the checked module, then what it uses.
+fn describe(mut xml: std.bytes.Bytes, work: str, plan: std.json.Cursor, all: std.json.Cursor, m: std.json.Cursor, dir: str) needs { bs.sys.Host } {
+    let android = bs.test_json.field(m, "android")
+    let name = bs.test_json.text(m, "path")
+    let compile = setting(android, "compileSdk")
+    // The command line tool reports nothing for a module marked as a library, so each module
+    // is described as an app, without the checks only an app needs.
+    xml.push_str("  <module")
+    attr(mut xml, "name", name)
+    xml.push_str(" android=\"true\" library=\"false\"")
+    if !compile.is_empty() { xml.push_str(" compile-sdk-version=\"android-$compile\"") }
+    xml.push_str(">\n")
+    for set in ["main", "debug", "test", "androidTest"] {
+        source_set(mut xml, dir, set)
+        if set == "main" || set == "debug" { resources(mut xml, dir, set) }
+    }
+    entry(mut xml, "manifest", "file", manifest(work, name, android, dir), "")
+    for jar in bs.test_json.strings(plan, "classpath") { entry(mut xml, "classpath", "jar", jar, "") }
+    if bs.test_json.field(plan, "aars") is .Some(found) {
+        let aars = found
+        while bs.test_json.next(mut aars) is .Some(aar) {
+            let more = std.bytes.Bytes.new()
+            attr(mut more, "extracted", bs.test_json.text(aar, "dir"))
+            entry(mut xml, "aar", "file", bs.test_json.text(aar, "file"), more)
+        }
+    }
+    let others = std.bytes.Bytes.new()
+    if bs.test_json.field(plan, "modules") is .Some(found) {
+        let modules = found
+        while bs.test_json.next(mut modules) is .Some(other) {
+            let path = bs.test_json.text(other, "path")
+            let home = bs.test_json.text(other, "dir")
+            let is_android = bs.test_json.flag(other, "android")
+            entry(mut xml, "dep", "module", path, "")
+            others.push_str("  <module")
+            attr(mut others, "name", path)
+            others.push_str(" android=\"$is_android\" library=\"true\">\n")
+            // The standalone Kotlin analyzer assigns overlapping source roots to
+            // inconsistent FIR sessions. Resolve all sources together, retaining
+            // each library's resource namespace, manifest and SDK levels.
+            source_set(mut xml, home, "main")
+            resources(mut others, home, "main")
+            if is_android {
+                let its = if bs.test_json.find(all, "path", path) is .Some(found) { bs.test_json.field(found, "android") } else { Option<std.json.Cursor>.None }
+                entry(mut others, "manifest", "file", manifest(work, path, its, home), "")
+            }
+            others.push_str("  </module>\n")
+        }
+    }
+    xml.push_str("  </module>\n")
+    xml.push_bytes(others)
+}
+
+fn first_file(a: str, b: str, c: str) -> str needs { bs.sys.Host } {
+    if bs.sys.is_file(a) { return a.clone() }
+    if bs.sys.is_file(b) { return b.clone() }
+    if bs.sys.is_file(c) { return c.clone() }
+    ""
+}
+
+/// Checks one module. Returns "" or why it could not run. `all` is the `modules` array of the
+/// project model and `m` the module in it.
+pub fn check(req: str, all: std.json.Cursor, m: std.json.Cursor, dir: str, java: str) -> str
+    needs { bs.sys.Host }
+{
+    let root = bs.sys.env("BS_PROJECT")
+    let android = bs.test_json.field(m, "android")
+    if !bs.test_json.has_object(m, "android") { return "Android Lint checks Android modules. Select one." }
+    let wanted = version(setting(android, "agp"))
+    bs.test_events.note("Android Lint $wanted")
+    let jars = libraries(wanted)
+    if jars.is_empty() { return "Android Lint $wanted could not be downloaded. Check the connection and retry." }
+    // The builder knows the class path, including that of modules it cannot build.
+    let ask = tool("builder")
+    ask.push("tests")
+    let built = bs.sys.run(ask, root, req, HALF_HOUR_MS, 67108864)
+    if built.code != 0 || !bs.test_json.valid(built.out) { return "The build worker stopped" }
+    let plan = std.json.Cursor.new(std.bytes.trim_ascii(built.out))
+    if !bs.test_json.flag(plan, "ok") {
+        bs.test_events.note("Checking without the class path: ${bs.test_json.text(plan, "reason")}. Some checks need types and stay silent.")
+    }
+    let work = std.path.join(bs.sys.env("BS_SESSION"), "lint")
+    if !bs.sys.mkdirs(work) { return "Cannot create the lint directory" }
+    let name = bs.test_json.text(m, "path")
+    let xml = std.bytes.Bytes.with_capacity(65536)
+    xml.push_str("<project client=\"bloodroid\">\n")
+    entry(mut xml, "root", "dir", root, "")
+    describe(mut xml, work, plan, all, m, dir)
+    xml.push_str("</project>\n")
+    let descriptor = std.path.join(work, "project.xml")
+    let report = std.path.join(work, "report.xml")
+    let _ = bs.sys.remove(report)
+    if !bs.sys.write(descriptor, xml) { return "Cannot write the lint request" }
+    let cache = std.path.join(bs.sys.env("BS_DATA"), "lint-cache")
+    let _ = bs.sys.mkdirs(cache)
+    let args: Vec<str> = []
+    // Lint gets a fresh JVM per run. Start small and compile hot methods sooner.
+    for a in [java.clone(), "-Xms32m", "-Xmx1024m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+        "-XX:CompileThresholdScaling=0.5", "-XX:MaxMetaspaceSize=384m",
+        "-Djava.awt.headless=true", "-cp", jars, "com.android.tools.lint.Main", "--project", descriptor,
+        "--xml", report.clone(), "--cache-dir", cache, "--client-id", "bloodroid", "--client-name", "Bloodroid Studio",
+        "--client-version", wanted, "--offline", "--fullpath"] { args.push(a.clone()) }
+    let sdk = bs.sys.env("ANDROID_HOME")
+    if sdk.starts_with("/") { both(mut args, "--sdk-home", sdk) }
+    both(mut args, "--jdk-home", std.path.parent(std.path.parent(java) ?? "") ?? "")
+    let named = option(android, "lintConfig", "\n")
+    let chosen = if named.is_empty() || named.starts_with("/") { named } else { std.path.join(dir, named) }
+    listed(mut args, "--config", first_file(chosen, std.path.join(dir, "lint.xml"), std.path.join(root, "lint.xml")))
+    listed(mut args, "--disable", option(android, "disable", ","))
+    let app = bs.test_json.field(m, "plugins") is .Some(plugins) && bs.test_xml.has(plugins.raw() ?? "", "com.android.application")
+    if !app { both(mut args, "--disable", "MissingApplicationIcon,AllowBackup,OldTargetApi,RtlEnabled,UnusedResources,UnusedIds") }
+    listed(mut args, "--enable", option(android, "enable", ","))
+    listed(mut args, "--check", option(android, "checkOnly", ","))
+    let base = option(android, "baseline", "\n")
+    if !base.is_empty() && !base.contains("\n") {
+        let file = if base.starts_with("/") { base } else { std.path.join(dir, base) }
+        if bs.sys.is_file(file) { both(mut args, "--baseline", file) }
+    }
+    let begin = bs.sys.now_ms()
+    bs.test_events.note("Checking $name")
+    let r = bs.sys.run(args, work, "", HALF_HOUR_MS, 65536)
+    let text = bs.sys.read(report, 67108864)
+    if text.is_empty() {
+        let why = if r.code == 137 { "Android Lint was killed, probably for lack of memory.\n" } else { "Android Lint stopped.\n" }
+        return "$why${std.text.from_utf8_lossy(r.err)}${std.text.from_utf8_lossy(r.out)}"
+    }
+    let deps: Vec<Library> = []
+    if option(android, "checkDependencies", ",") == "true" && bs.test_json.field(plan, "modules") is .Some(found) {
+        let list = found
+        while bs.test_json.next(mut list) is .Some(dep) {
+            let home = bs.test_json.text(dep, "dir")
+            if !home.starts_with("$root/") { continue }
+            let path = bs.test_json.text(dep, "path")
+            let settings = if bs.test_json.find(all, "path", path) is .Some(found) { bs.test_json.field(found, "android") } else { Option<std.json.Cursor>.None }
+            deps.push(library(home, stage(work, path), settings))
+        }
+    }
+    let found_issues = issues(text, root, dir, stage(work, name), deps)
+    let error = report_error(text, found_issues)
+    if !error.is_empty() { return error }
+    for found in found_issues {
+        bs.test_events.issue(found.id, found.severity, found.message, found.summary, found.explanation, found.file, found.line, found.column)
+    }
+    bs.test_events.time(bs.sys.now_ms() - begin)
+    ""
+}
+
+/// One finding of a report, with its file relative to the project.
+pub struct Issue {
+    pub id: str
+    pub severity: str
+    pub message: str
+    pub summary: str
+    pub explanation: str
+    pub file: str
+    pub line: i32
+    pub column: i32
+}
+
+// Lint can write XML even when its analysis failed. An incomplete run must
+// never replace the previous editor diagnostics with an empty result.
+fn report_error(text: str, found: [Issue]) -> str {
+    if !text.contains("</issues>") { return "Android Lint wrote an incomplete report." }
+    for issue in found {
+        if issue.id == "LintError" { return "Android Lint could not finish analysis. ${issue.message}" }
+    }
+    ""
+}
+
+// Sources are analyzed together, but a library can suppress an issue in
+// its own files without hiding the same issue in other modules.
+struct Library {
+    dir: str
+    manifest: str
+    disabled: str
+    only: str
+}
+
+fn library(dir: str, staged_dir: str, android: Option<std.json.Cursor>) -> Library {
+    let disabled = option(android, "disable", ",")
+    let only = option(android, "checkOnly", ",")
+    Library {
+        dir: "$dir/", manifest: std.path.join(staged_dir, "AndroidManifest.xml"),
+        disabled: ",$disabled,", only: if only.is_empty() { "" } else { ",$only," },
+    }
+}
+
+fn issues(text: [u8], root: str, dir: str, staged_dir: str, deps: [Library]) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let n = text.len()
+    let under = "$root/"
+    let mine = "$dir/"
+    let at = text.find(0, n, "<issue")
+    while at + 6 < n {
+        if text[at + 6] > ' ' {
+            at = text.find(at + 6, n, "<issue")
+            continue
+        }
+        let close = bs.test_xml.tag_end(text, at)
+        let tag = bs.test_xml.part(text, at, close)
+        let end = text.find(std.num.min(close, n), n, "</issue>")
+        let place = text.find(std.num.min(close, n), n, "<location")
+        let file = ""
+        let line: i32 = 0
+        let column: i32 = 0
+        if place < end {
+            let spot = bs.test_xml.part(text, place, bs.test_xml.tag_end(text, place))
+            file = bs.test_xml.attribute(spot, "file")
+            line = bs.test_xml.number(bs.test_xml.attribute(spot, "line"))
+            column = bs.test_xml.number(bs.test_xml.attribute(spot, "column"))
+        }
+        if file == std.path.join(staged_dir, "AndroidManifest.xml") { file = std.path.join(dir, "src/main/AndroidManifest.xml") }
+        let id = bs.test_xml.attribute(tag, "id")
+        let report = file.starts_with(mine) || (!file.starts_with("/") && !file.is_empty()) || file == dir
+        let prefix = if report { mine.len() } else { 0 }
+        for dep in deps {
+            if file == dep.manifest { file = "${dep.dir}src/main/AndroidManifest.xml" }
+            if file.starts_with(dep.dir) && dep.dir.len() > prefix {
+                let key = ",$id,"
+                report = !dep.disabled.contains(key) && (dep.only.is_empty() || dep.only.contains(key))
+                prefix = dep.dir.len()
+            }
+        }
+        if id == "LintError" || report {
+            if file.starts_with(under) { file = file[under.len()..].clone() }
+            out.push(Issue {
+                id: move id, severity: bs.test_xml.attribute(tag, "severity"),
+                message: bs.test_xml.attribute(tag, "message"), summary: bs.test_xml.attribute(tag, "summary"),
+                explanation: bs.test_xml.attribute(tag, "explanation"), file: move file, line, column,
+            })
+        }
+        at = text.find(end, n, "<issue")
+    }
+    out
+}

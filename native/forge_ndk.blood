@@ -1,0 +1,921 @@
+/// BloodForge native code: CMake and ndk-build for the modules of an app, prefab packages of
+/// AARs and modules, and the .so files that go into the APK. CMake configures once per module
+/// and ABI, and ninja decides what compiles. Nothing stays in memory: every tool is a child
+/// that ends with the build. See docs/native-builds.md.
+namespace bs.forge_ndk
+
+/// What one module asks for, for one build type.
+pub struct Plan {
+    pub path: str
+    pub dir: str
+    pub state: str
+    pub build: str
+    pub release: bool = false
+    pub system: str = ""
+    pub script: str = ""
+    pub version: str = ""
+    pub ndk: str = ""
+    pub min: str = ""
+    pub args: Vec<str> = []
+    pub cflags: Vec<str> = []
+    pub cppflags: Vec<str> = []
+    pub targets: Vec<str> = []
+    pub abis: Vec<str> = []
+    pub prefab: bool = false
+    pub publish: Vec<str> = []
+    pub settings: str = ""
+    /// Unpacked AARs and the states of modules whose native code this one uses.
+    pub aars: Vec<str> = []
+    pub modules: Vec<str> = []
+}
+
+pub struct Packing {
+    pub filters: Vec<str>
+    pub keep: Vec<str>
+    pub first: Vec<str>
+    pub drop: Vec<str>
+    pub testonly: Vec<str>
+    pub legacy: bool
+}
+
+fn has(list: Vec<str>, s: str) -> bool {
+    for item in list { if item == s { return true } }
+    false
+}
+
+fn unique(mut list: Vec<str>, s: str) { if !has(list, s) { list.push(s.clone()) } }
+
+fn joined(list: Vec<str>, by: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(by) }
+        out.push(list[i])
+    }
+    out
+}
+
+fn number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(text.len(), 15) {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+// What follows the last `mark` in a path.
+fn after_last(path: str, mark: u8) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != mark { at -= 1 }
+    path[at..].clone()
+}
+
+fn base(path: str) -> str { after_last(path, '/') }
+
+fn put(path: str, text: str) -> bool needs { bs.sys.Host } { bs.sys.mkdirs(bs.sys.parent(path)) && bs.sys.atomic(path, text) }
+
+// Writes a file unless it holds `text` already, so that its date stays.
+fn keep(path: str, text: str) -> bool needs { bs.sys.Host } {
+    (bs.sys.is_file(path) && bs.sys.read(path, text.len() + 1) == text) || put(path, text)
+}
+
+// --- Settings ---
+
+// Whether a row of `settings` applies to this variant.
+fn applies(scope: str, build: str, flavors: Vec<str>) -> bool {
+    if scope.is_empty() || scope == "defaultConfig" || scope == "buildType:$build" { return true }
+    scope.starts_with("flavor:") && has(flavors, scope[7..])
+}
+
+fn rank(scope: str) -> u64 {
+    if scope.is_empty() { return 0 }
+    if scope == "defaultConfig" { return 1 }
+    if scope.starts_with("flavor:") { 2 } else { 3 }
+}
+
+/// Every value of a list, in the order the Android plugin merges them: default config,
+/// flavors, build type.
+pub fn list(settings: str, key: str, build: str, flavors: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !settings.contains(key) { return out }
+    let rows = bs.json.items(settings)
+    for r in 0..4 {
+        for row in rows {
+            if bs.json.get(row, "key") != key { continue }
+            let scope = bs.json.get(row, "scope")
+            if rank(scope) == r && applies(scope, build, flavors) { out.push(bs.json.get(row, "value")) }
+        }
+    }
+    out
+}
+
+/// A single value: the build type wins over flavors, and those over the rest.
+pub fn one(settings: str, key: str, build: str, flavors: Vec<str>) -> str {
+    let all = list(settings, key, build, flavors)
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+}
+
+/// The NDK a module names: the directory of `ndkPath`, or a version, or "".
+pub fn named_ndk(settings: str, build: str, flavors: Vec<str>) -> str {
+    let path = one(settings, "ndkPath", build, flavors)
+    if path.is_empty() { one(settings, "ndkVersion", build, flavors) } else { path }
+}
+
+pub fn uses(settings: str) -> bool { settings.contains("\"cmake.path\"") || settings.contains("\"ndkBuild.path\"") }
+
+// --- NDK and CMake ---
+
+fn ninja(cmake_dir: str) -> str needs { bs.sys.Host } {
+    let own = bs.sys.join(cmake_dir, "bin/ninja")
+    if bs.sys.is_file(own) { own } else { bs.sys.which("ninja") }
+}
+
+fn host() -> str { if bs.sys.mac() { "darwin-x86_64" } else { "linux-x86_64" } }
+
+fn prebuilt(ndk_dir: str) -> str { bs.sys.join(ndk_dir, "toolchains/llvm/prebuilt/${host()}") }
+
+pub fn glslc(version: str) -> str needs { bs.sys.Host } {
+    let dir = bs.ndk_tools.ndk(version)
+    let file = bs.sys.join(dir, "shader-tools/${host()}/glslc")
+    if !dir.is_empty() && bs.sys.is_file(file) { file } else { "" }
+}
+
+fn triple(abi: str) -> str {
+    if abi == "arm64-v8a" { return "aarch64-linux-android" }
+    if abi == "armeabi-v7a" { return "arm-linux-androideabi" }
+    if abi == "x86" { return "i686-linux-android" }
+    if abi == "riscv64" { return "riscv64-linux-android" }
+    if abi == "x86_64" { "x86_64-linux-android" } else { "" }
+}
+
+fn known_abi(abi: str) -> bool { !triple(abi).is_empty() }
+
+// The ABIs an NDK builds when a project names none, from its meta/abis.json.
+fn default_abis(meta: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in bs.json.keys(meta) {
+        let row = bs.json.field(meta, name)
+        if known_abi(name) && bs.json.field(row, "default") != "false" && !bs.json.boolval(row, "deprecated") { out.push(name.clone()) }
+    }
+    if out.is_empty() { for name in ["armeabi-v7a", "arm64-v8a", "x86", "x86_64"] { out.push(name.clone()) } }
+    out
+}
+
+/// Reads what a module asks for. `system` is "" when it has no native code.
+pub fn plan(path: str, dir: str, state: str, android: str, min: str, build: str, flavors: Vec<str>) -> Plan {
+    let settings = bs.json.field(android, "settings")
+    let features = bs.json.field(android, "buildFeatures")
+    let p = Plan { path: path.clone(), dir: dir.clone(), state: state.clone(), build: build.clone(), min: min.clone() }
+    p.release = build != "debug"
+    let kind_list = bs.json.field(android, "buildTypes").to_owned()
+    for kind in bs.json.items(kind_list) {
+        if bs.json.get(kind, "name") == build { p.release = !bs.json.boolval(kind, "debuggable") }
+    }
+    p.prefab = bs.json.boolval(features, "prefab")
+    if bs.json.boolval(features, "prefabPublishing") { p.publish = list(settings, "prefab", build, flavors) }
+    p.ndk = named_ndk(settings, build, flavors)
+    if p.ndk.is_empty() { p.ndk = bs.ndk_tools.default_ndk(bs.json.get(android, "agp")) }
+    let script = one(settings, "cmake.path", build, flavors)
+    let system = "cmake"
+    if script.is_empty() {
+        script = one(settings, "ndkBuild.path", build, flavors)
+        system = "ndkBuild"
+    }
+    if !script.is_empty() {
+        p.script = bs.sys.join(dir, script)
+        p.version = one(settings, "cmake.version", build, flavors)
+        p.args = list(settings, "$system.arguments", build, flavors)
+        p.cflags = list(settings, "$system.cFlags", build, flavors)
+        p.cppflags = list(settings, "$system.cppFlags", build, flavors)
+        p.targets = list(settings, "$system.targets", build, flavors)
+        for abi in list(settings, "$system.abiFilters", build, flavors) { unique(mut p.abis, abi) }
+        for abi in list(settings, "ndk.abiFilters", build, flavors) { unique(mut p.abis, abi) }
+        p.system = move system
+    }
+    p.settings = settings.to_owned()
+    p
+}
+
+/// What Setup has to install before this plan can build, or "".
+pub fn missing(p: Plan) -> str needs { bs.sys.Host } {
+    if p.system.is_empty() { return "" }
+    if bs.ndk_tools.ndk(p.ndk).is_empty() {
+        if p.ndk.contains("/") { return "ndkPath names no NDK: ${p.ndk}" }
+        return "NDK ${p.ndk} is not installed. Open Setup and install Native code (NDK and CMake)"
+    }
+    if p.system == "cmake" {
+        let found = bs.ndk_tools.cmake(p.version)
+        if found.is_empty() { return "CMake ${bs.ndk_tools.least_cmake(p.version)} is not installed. Open Setup and install Native code (NDK and CMake)" }
+        if ninja(found).is_empty() { return "ninja is not installed" }
+    }
+    ""
+}
+
+// --- Prefab ---
+
+fn stl(p: Plan) -> str {
+    let out = if p.system == "cmake" { "c++_static" } else { "none" }
+    for arg in p.args {
+        if arg.starts_with("-DANDROID_STL=") { out = arg[14..].clone() }
+        if arg.starts_with("APP_STL=") || arg.starts_with("APP_STL:=") { out = arg[bs.scaffold.find(arg, 0, "=") + 1..].clone() }
+    }
+    out
+}
+
+// The value Application.mk gives APP_STL, or "".
+fn app_stl(made: [u8]) -> str {
+    let n = made.len()
+    let at = made.find(0, n, "APP_STL")
+    if at == n { return "" }
+    at += 7
+    while at < n && made[at] is ' ' | '\t' | ':' | '=' { at += 1 }
+    let end = at
+    while end < n && made[end] > ' ' { end += 1 }
+    std.text.from_utf8_lossy(made[at..end])
+}
+
+fn stl_of(p: Plan) -> str needs { bs.sys.Host } {
+    let named = stl(p)
+    if p.system == "ndkBuild" && named == "none" {
+        // Application.mk beside Android.mk usually names it.
+        let made = bs.sys.read(bs.sys.join(bs.sys.parent(p.script), "Application.mk"), 262144)
+        if made.contains("APP_STL") { return app_stl(made) }
+    }
+    named
+}
+
+// Whether a library built with one C++ runtime can be used with another.
+fn fits(theirs: str, ours: str, shared: bool) -> bool {
+    if theirs.is_empty() || theirs == "none" || theirs == "system" { return true }
+    // One runtime in a process: libc++ with libc++, and nothing else.
+    if !theirs.starts_with("c++_") || !ours.starts_with("c++_") { return theirs == ours }
+    // A static library takes the runtime of what it is linked into.
+    !shared || (theirs == "c++_shared" && ours == "c++_shared")
+}
+
+struct Library { file: str = "", shared: bool = false, error: str = "" }
+
+// The build of a prefab module for an ABI: the highest API that the app still supports, then
+// the newest NDK.
+fn choose(part: str, abi: str, name: str, api: u64, runtime: str) -> Library needs { bs.sys.Host } {
+    let libs = bs.sys.join(part, "libs")
+    let found = Library {}
+    let level: u64 = 0
+    let made: u64 = 0
+    let why = "no library for $abi"
+    for entry in bs.sys.list(libs) {
+        let dir = bs.sys.join(libs, entry)
+        let info = bs.sys.read(bs.sys.join(dir, "abi.json"), 65536)
+        if bs.json.get(info, "abi") != abi { continue }
+        let shared = bs.sys.is_file(bs.sys.join(dir, "$name.so"))
+        let file = bs.sys.join(dir, if shared { "$name.so" } else { "$name.a" })
+        if !bs.sys.is_file(file) { continue }
+        let wanted = number(bs.json.get(info, "api"))
+        // 64-bit ABIs start at API 21, and riscv64 at 35, whatever the app says.
+        let floor: u64 = if abi == "riscv64" { 35 } else if abi == "arm64-v8a" || abi == "x86_64" { 21 } else { 0 }
+        if wanted > std.num.max(api, floor) {
+            why = "needs a minimum SDK of $wanted"
+            continue
+        }
+        let theirs = bs.json.get(info, "stl")
+        if !fits(theirs, runtime, shared) {
+            why = "is built with $theirs and this module uses $runtime"
+            continue
+        }
+        let build = number(bs.json.get(info, "ndk"))
+        if found.file.is_empty() || wanted > level || (wanted == level && build > made) {
+            found.file = file
+            found.shared = shared
+            level = wanted
+            made = build
+        }
+    }
+    if found.file.is_empty() { found.error = why }
+    found
+}
+
+// The CMake target an exported library of package `pkg` names.
+fn target(pkg: str, name: str) -> str {
+    if name.starts_with(":") { return "$pkg::${name[1..]}" }
+    if name.starts_with("//") {
+        let rest = name[2..].clone()
+        let at = bs.scaffold.find(rest, 0, ":")
+        return if at < rest.len() { "${rest[..at]}::${rest[at + 1..]}" } else { "$rest::$rest" }
+    }
+    // "-landroid"
+    name.clone()
+}
+
+// Adds one module of a prefab package to what CMake or ndk-build reads.
+fn declare(mut text: str, cmake_file: bool, name: str, part: str, library: Library, only: bool, headers: str, linked: Vec<str>) {
+    if cmake_file {
+        let full = "$name::$part"
+        let kind = if only { "INTERFACE" } else if library.shared { "SHARED" } else { "STATIC" }
+        text.push("if(NOT TARGET $full)\nadd_library($full $kind IMPORTED)\nset_target_properties($full PROPERTIES\n")
+        if !only { text.push("    IMPORTED_LOCATION \"${library.file}\"\n") }
+        if !headers.is_empty() { text.push("    INTERFACE_INCLUDE_DIRECTORIES \"$headers\"\n") }
+        text.push("    INTERFACE_LINK_LIBRARIES \"${joined(linked, ";")}\"\n)\nendif()\n\n")
+        return
+    }
+    text.push("include $(CLEAR_VARS)\nLOCAL_MODULE := $part\n")
+    if !only { text.push("LOCAL_SRC_FILES := ${library.file}\n") }
+    if !headers.is_empty() { text.push("LOCAL_EXPORT_C_INCLUDES := $headers\n") }
+    text.push("LOCAL_EXPORT_LDLIBS := ${bs.text.replace(joined(linked, " "), "::", "_")}\n")
+    text.push(if only { "include $(BUILD_STATIC_LIBRARY)\n\n" } else if library.shared { "include $(PREBUILT_SHARED_LIBRARY)\n\n" } else { "include $(PREBUILT_STATIC_LIBRARY)\n\n" })
+}
+
+fn version_check(version: str) -> str {
+    "set(PACKAGE_VERSION $version)\nif(\"$${PACKAGE_VERSION}\" VERSION_LESS \"$${PACKAGE_FIND_VERSION}\")\n    set(PACKAGE_VERSION_COMPATIBLE FALSE)\nelse()\n    set(PACKAGE_VERSION_COMPATIBLE TRUE)\n    if(\"$${PACKAGE_VERSION}\" VERSION_EQUAL \"$${PACKAGE_FIND_VERSION}\")\n        set(PACKAGE_VERSION_EXACT TRUE)\n    endif()\nendif()\n"
+}
+
+// Writes what find_package(x CONFIG) or import-module reads for one package and ABI. Returns
+// "" or why the package cannot be used.
+fn package(p: Plan, root: str, out: str, abi: str, mut seen: Vec<str>, mut notes: str) -> str needs { bs.sys.Host } {
+    let info = bs.sys.read(bs.sys.join(root, "prefab.json"), 262144)
+    let name = bs.json.get(info, "name")
+    if name.is_empty() || has(seen, name) { return "" }
+    seen.push(name.clone())
+    let cmake_file = p.system == "cmake"
+    let text = ""
+    for other in bs.json.strings(bs.json.field(info, "dependencies")) {
+        text.push(if cmake_file { "find_package($other REQUIRED CONFIG)\n" } else { "$(call import-module,prefab/$other)\n" })
+    }
+    let runtime = stl_of(p)
+    let home = bs.sys.join(root, "modules")
+    // Directory order varies by filesystem. Keep generated package files stable.
+    let modules = bs.sys.list(home)
+    modules.sort()
+    for part in modules {
+        let dir = bs.sys.join(home, part)
+        if !bs.sys.is_dir(dir) { continue }
+        let meta = bs.sys.read(bs.sys.join(dir, "module.json"), 262144)
+        let android = bs.json.field(meta, "android")
+        let exports = bs.json.field(android, "export_libraries")
+        if !exports.starts_with("[") { exports = bs.json.field(meta, "export_libraries") }
+        let file = bs.json.get(android, "library_name")
+        if file.is_empty() { file = bs.json.get(meta, "library_name") }
+        if file.is_empty() { file = "lib$part" }
+        let headers = bs.sys.join(dir, "include")
+        let only = bs.sys.list(bs.sys.join(dir, "libs")).is_empty()
+        let library = Library {}
+        if !only {
+            library = choose(dir, abi, file, number(p.min), runtime)
+            if !library.error.is_empty() {
+                // A package may skip an ABI that no target here uses. CMake then names the
+                // missing target, so this is only a note.
+                notes.push("Prefab $name/$part ($abi): ${library.error}.\n")
+                continue
+            }
+            let own = bs.sys.join(bs.sys.parent(library.file), "include")
+            if bs.sys.is_dir(own) { headers = own }
+        }
+        // Headers of a module of this project keep their own path, so errors and debug
+        // information name the file the user edits.
+        if bs.sys.is_link(headers) { headers = bs.sys.real(headers) }
+        if !bs.sys.is_dir(headers) { headers = "" }
+        let linked: Vec<str> = []
+        for exported in bs.json.strings(exports) { linked.push(target(name, exported)) }
+        declare(mut text, cmake_file, name, part, library, only, headers, linked)
+    }
+    let stem = if cmake_file { bs.sys.join(out, "lib/${triple(abi)}/cmake/$name/${name}Config") } else { "" }
+    let file = if cmake_file { "$stem.cmake" } else { bs.sys.join(out, "prefab/$name/Android.mk") }
+    if !keep(file, text) { return "cannot write $file" }
+    let version = bs.json.get(info, "version")
+    if cmake_file && !version.is_empty() && !keep("${stem}Version.cmake", version_check(version)) { return "cannot write ${stem}Version.cmake" }
+    ""
+}
+
+fn prefabs(p: Plan, out: str, abi: str, mut notes: str) -> str needs { bs.sys.Host } {
+    let seen: Vec<str> = []
+    for state in p.modules {
+        let error = package(p, bs.sys.join(state, "package"), out, abi, mut seen, mut notes)
+        if !error.is_empty() { return error }
+    }
+    for aar in p.aars {
+        let root = bs.sys.join(aar, "prefab")
+        if !bs.sys.is_file(bs.sys.join(root, "prefab.json")) { continue }
+        let error = package(p, root, out, abi, mut seen, mut notes)
+        if !error.is_empty() { return error }
+    }
+    ""
+}
+
+// --- Running CMake, ninja and ndk-build ---
+
+fn run(args: Vec<str>, dir: str) -> bs.sys.Output needs { bs.sys.Host } { bs.sys.run_tail(args, dir, "", 3600000, 60000) }
+
+fn failed(what: str, r: bs.sys.Output) -> str {
+    if r.timed_out { "$what timed out" } else { "$what failed with status ${r.code}\n${r.out}\n${r.err}" }
+}
+
+fn folder(p: Plan, abi: str) -> str { bs.sys.join(p.state, "cxx/$abi") }
+
+fn objects(p: Plan, abi: str) -> str { bs.sys.join(p.state, "obj/$abi") }
+
+// The API level native code is compiled for: what the app supports, and never less than the
+// first level that has the ABI.
+fn platform(p: Plan, abi: str) -> u64 { std.num.max(number(p.min), if abi == "riscv64" { 35 } else { 21 }) }
+
+fn cmake_args(p: Plan, abi: str, ndk_dir: str, cmake_dir: str) -> Vec<str> needs { bs.sys.Host } {
+    let a = bs.apk.command(bs.sys.join(cmake_dir, "bin/cmake"))
+    let level = platform(p, abi)
+    a.push("-H${bs.sys.parent(p.script)}")
+    a.push("-DCMAKE_SYSTEM_NAME=Android")
+    a.push("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+    a.push("-DCMAKE_SYSTEM_VERSION=$level")
+    a.push("-DANDROID_PLATFORM=android-$level")
+    a.push("-DANDROID_ABI=$abi")
+    a.push("-DCMAKE_ANDROID_ARCH_ABI=$abi")
+    a.push("-DANDROID_NDK=$ndk_dir")
+    a.push("-DCMAKE_ANDROID_NDK=$ndk_dir")
+    a.push("-DCMAKE_TOOLCHAIN_FILE=${bs.sys.join(ndk_dir, "build/cmake/android.toolchain.cmake")}")
+    a.push("-DCMAKE_MAKE_PROGRAM=${ninja(cmake_dir)}")
+    if !p.cflags.is_empty() { a.push("-DCMAKE_C_FLAGS=${joined(p.cflags, " ")}") }
+    if !p.cppflags.is_empty() { a.push("-DCMAKE_CXX_FLAGS=${joined(p.cppflags, " ")}") }
+    a.push("-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${objects(p, abi)}")
+    a.push("-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${objects(p, abi)}")
+    a.push(if p.release { "-DCMAKE_BUILD_TYPE=RelWithDebInfo" } else { "-DCMAKE_BUILD_TYPE=Debug" })
+    if p.prefab { a.push("-DCMAKE_FIND_ROOT_PATH=${bs.sys.join(p.state, "prefab/$abi")}") }
+    a.push("-B${folder(p, abi)}")
+    a.push("-GNinja")
+    for arg in p.args { a.push(arg.clone()) }
+    a
+}
+
+// Configures when the command line or the prefab packages changed. Ninja itself runs CMake
+// again after an edit of a CMakeLists.txt.
+fn configure(p: Plan, abi: str, ndk_dir: str, cmake_dir: str, mut log: str) -> str needs { bs.sys.Host } {
+    let dir = folder(p, abi)
+    let args = cmake_args(p, abi, ndk_dir, cmake_dir)
+    let key = "${joined(args, "\n")}\n${bs.forge_helper.stat_id(bs.sys.join(ndk_dir, "source.properties"))}"
+    for aar in p.aars { key.push("\n$aar") }
+    let mark = bs.sys.join(dir, "bloodroid.key")
+    if bs.sys.read(mark, 4194304) == key && bs.sys.is_file(bs.sys.join(dir, "build.ninja")) { return "" }
+    let start = bs.sys.now_ms()
+    // Another compiler or flag invalidates everything CMake cached.
+    let _ = bs.sys.remove(mark)
+    let _ = bs.sys.remove(bs.sys.join(dir, "CMakeCache.txt"))
+    if !put(bs.sys.join(dir, ".cmake/api/v1/query/client-bloodroid/codemodel-v2"), "") || !bs.sys.mkdirs(objects(p, abi)) { return "Cannot prepare the CMake directory" }
+    let r = run(args, dir)
+    if r.code != 0 { return failed("CMake ($abi)", r) }
+    let _ = bs.sys.write(mark, key)
+    bs.apk.timing(mut log, "${p.path} · configure $abi", start)
+    ""
+}
+
+/// Shared libraries, executables and linked prebuilt libraries of one ABI.
+pub struct Built {
+    pub targets: Vec<str> = []
+    pub libs: Vec<str> = []
+    pub archives: Vec<str> = []
+    pub extra: Vec<str> = []
+    pub error: str = ""
+}
+
+// Adds one target of CMake's file API. `cxx` is the build folder and `objs` the output folder.
+fn describe(mut out: Built, p: Plan, t: str, cxx: str, objs: str, ndk_dir: str) {
+    let kind = bs.json.get(t, "type")
+    let name = bs.json.get(t, "name")
+    let archive = kind == "STATIC_LIBRARY"
+    if !archive && kind != "SHARED_LIBRARY" && kind != "MODULE_LIBRARY" && kind != "EXECUTABLE" { return }
+    if !p.targets.is_empty() && !has(p.targets, name) { return }
+    let artifact = bs.json.at(bs.json.field(t, "artifacts"), 0)
+    if artifact.is_empty() { return }
+    let file = bs.sys.join(cxx, bs.json.get(artifact, "path"))
+    if archive { out.archives.push(file) } else { out.libs.push(file) }
+    // A static library is built when something links it, or when it is published.
+    if !archive || !p.publish.is_empty() || has(p.targets, name) { out.targets.push(name.clone()) }
+    let piece_list = bs.json.field(bs.json.field(t, "link"), "commandFragments").to_owned()
+    for piece in bs.json.items(piece_list) {
+        let text = bs.json.get(piece, "fragment")
+        if bs.json.get(piece, "role") == "libraries" && text.starts_with("/") && text.ends_with(".so") && !text.starts_with("$ndk_dir/") && !text.starts_with("$objs/") {
+            unique(mut out.extra, text)
+        }
+    }
+}
+
+// Reads CMake's own description of the targets (the file API).
+fn codemodel(p: Plan, abi: str, ndk_dir: str) -> Built needs { bs.sys.Host } {
+    let out = Built {}
+    let cxx = folder(p, abi)
+    let reply = bs.sys.join(cxx, ".cmake/api/v1/reply")
+    let index = ""
+    for name in bs.sys.list(reply) {
+        if name.starts_with("index-") && (index.is_empty() || std.bytes.cmp(name, index) is .Greater) { index = name.clone() }
+    }
+    let answer = bs.json.field(bs.json.field(bs.sys.read(bs.sys.join(reply, index), 4194304), "reply"), "client-bloodroid")
+    let model = bs.sys.read(bs.sys.join(reply, bs.json.get(bs.json.field(answer, "codemodel-v2"), "jsonFile")), 16777216)
+    let config = bs.json.at(bs.json.field(model, "configurations"), 0)
+    if index.is_empty() || config.is_empty() {
+        out.error = "CMake did not describe its targets"
+        return out
+    }
+    let objs = objects(p, abi)
+    let entry_list = bs.json.field(config, "targets").to_owned()
+    for entry in bs.json.items(entry_list) {
+        describe(mut out, p, bs.sys.read(bs.sys.join(reply, bs.json.get(entry, "jsonFile")), 16777216), cxx, objs, ndk_dir)
+    }
+    out
+}
+
+// The version in the source.properties of an NDK.
+fn revision(text: str) -> str {
+    let at = bs.scaffold.find(text, 0, "Pkg.Revision")
+    while at < text.len() && (text.byte(at) < '0' || text.byte(at) > '9') { at += 1 }
+    bs.sys.slice(text, at, bs.scaffold.find(text, at, "\n"))
+}
+
+fn same(a: Vec<str>, b: Vec<str>) -> bool { joined(a, "\n") == joined(b, "\n") }
+
+fn cmake_build(p: Plan, abi: str, ndk_dir: str, cmake_dir: str, jobs: u64, mut log: str) -> Built needs { bs.sys.Host } {
+    // Ninja runs CMake again after an edit of a CMakeLists.txt. That can add, rename or remove
+    // targets, so the ones asked for may be the old ones and the build is asked for again.
+    for _ in 0..8 {
+        let error = configure(p, abi, ndk_dir, cmake_dir, mut log)
+        if !error.is_empty() { return Built { error } }
+        let model = codemodel(p, abi, ndk_dir)
+        if !model.error.is_empty() || model.targets.is_empty() { return model }
+        let start = bs.sys.now_ms()
+        let dir = folder(p, abi)
+        let a = bs.apk.command(ninja(cmake_dir))
+        for arg in ["-C", dir.clone(), "-j", "$jobs"] { a.push(arg.clone()) }
+        for name in model.targets { a.push(name.clone()) }
+        let r = run(a, dir)
+        if r.code == 0 && r.out.contains("ninja: no work to do") { return model }
+        let now = codemodel(p, abi, ndk_dir)
+        if now.error.is_empty() && !same(now.targets, model.targets) { continue }
+        if r.code != 0 {
+            model.error = failed("${p.path} · native code ($abi)", r)
+            return model
+        }
+        bs.apk.timing(mut log, "${p.path} · compile and link $abi", start)
+        return now
+    }
+    Built { error: "${p.path}: the targets of CMakeLists.txt change with every build" }
+}
+
+fn ndk_args(p: Plan, abi: str, ndk_dir: str, objs: str) -> Vec<str> needs { bs.sys.Host } {
+    let a = bs.apk.command(bs.sys.join(ndk_dir, "ndk-build"))
+    a.push("NDK_PROJECT_PATH=null")
+    a.push("APP_BUILD_SCRIPT=${p.script}")
+    let application = bs.sys.join(bs.sys.parent(p.script), "Application.mk")
+    if bs.sys.is_file(application) { a.push("NDK_APPLICATION_MK=$application") }
+    a.push("APP_ABI=$abi")
+    a.push("NDK_ALL_ABIS=$abi")
+    a.push(if p.release { "NDK_DEBUG=0" } else { "NDK_DEBUG=1" })
+    a.push("APP_PLATFORM=android-${platform(p, abi)}")
+    a.push("NDK_OUT=$objs")
+    a.push("NDK_LIBS_OUT=${bs.sys.join(p.state, "libs")}")
+    if p.prefab { a.push("NDK_GRADLE_INJECTED_IMPORT_PATH=${bs.sys.join(p.state, "prefab/$abi")}") }
+    for flag in p.cflags { a.push("APP_CFLAGS+=$flag") }
+    for flag in p.cppflags { a.push("APP_CPPFLAGS+=$flag") }
+    for arg in p.args { a.push(arg.clone()) }
+    for name in p.targets { a.push(name.clone()) }
+    a
+}
+
+fn ndk_build(p: Plan, abi: str, ndk_dir: str, jobs: u64, mut log: str) -> Built needs { bs.sys.Host } {
+    let out = Built {}
+    let start = bs.sys.now_ms()
+    let objs = bs.sys.join(p.state, "obj")
+    let a = ndk_args(p, abi, ndk_dir, objs)
+    // ndk-build compares dates only, so another flag or NDK starts afresh.
+    let local = bs.sys.join(objs, "local/$abi")
+    let mark = bs.sys.join(objs, "$abi.key")
+    let key = "${joined(a, "\n")}\n${bs.forge_helper.stat_id(bs.sys.join(ndk_dir, "source.properties"))}"
+    if bs.sys.read(mark, 4194304) != key {
+        let _ = bs.sys.remove(mark)
+        bs.apk.cleanup(local)
+        if !put(mark, key) {
+            out.error = "Cannot prepare the native build"
+            return out
+        }
+    }
+    a.push("-j$jobs")
+    let r = run(a, bs.sys.parent(p.script))
+    if r.code != 0 {
+        out.error = failed("${p.path} · native code ($abi)", r)
+        return out
+    }
+    if r.out.contains("Compile") || r.out.contains("SharedLibrary") { bs.apk.timing(mut log, "${p.path} · ndk-build $abi", start) }
+    // The libraries with symbols. Packaging strips them as it does for CMake. ndk-build
+    // installs exactly the current modules, and leaves the objects of removed ones behind.
+    let installed = bs.sys.list(bs.sys.join(p.state, "libs/$abi"))
+    for name in bs.sys.list(local) {
+        if name.ends_with(".so") && (!p.targets.is_empty() || has(installed, name)) { out.libs.push(bs.sys.join(local, name)) }
+        if name.ends_with(".a") { out.archives.push(bs.sys.join(local, name)) }
+    }
+    out
+}
+
+// Copies a file unless `to` was copied from the same one.
+fn copy(from_file: str, to: str) -> bool needs { bs.sys.Host } {
+    let id = bs.forge_helper.stat_id(from_file)
+    let mark = "$to.from"
+    if bs.sys.is_file(to) && bs.sys.read(mark, 8192) == id { return true }
+    if !bs.sys.mkdirs(bs.sys.parent(to)) { return false }
+    let _ = bs.sys.remove(mark)
+    let copied = try {
+        std.sys.Fs.copy_file(from_file, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    copied && bs.sys.write(mark, id)
+}
+
+fn runtime_lib(ndk_dir: str, abi: str) -> str { bs.sys.join(prebuilt(ndk_dir), "sysroot/usr/lib/${triple(abi)}/libc++_shared.so") }
+
+// The first of `files` with this name, or "".
+fn named(files: Vec<str>, name: str) -> str {
+    for file in files { if base(file) == name { return file.clone() } }
+    ""
+}
+
+// The prefab package of a library module, for the modules that use it.
+fn publish(p: Plan, abis: Vec<str>, results: Vec<Built>, ndk_dir: str) -> str needs { bs.sys.Host } {
+    let cannot = "Cannot write the prefab package"
+    let root = bs.sys.join(p.state, "package")
+    if !keep(bs.sys.join(root, "prefab.json"), "{\"schema_version\":2,\"name\":${bs.json.quote(after_last(p.path, ':'))},\"dependencies\":[]}") { return cannot }
+    let made = number(revision(bs.sys.read(bs.sys.join(ndk_dir, "source.properties"), 65536)))
+    let none: Vec<str> = []
+    for part in p.publish {
+        let file = one(p.settings, "prefab:$part.libraryName", p.build, none)
+        if file.is_empty() { file = "lib$part" }
+        let headers = one(p.settings, "prefab:$part.headers", p.build, none)
+        let only = one(p.settings, "prefab:$part.headerOnly", p.build, none) == "true"
+        let dir = bs.sys.join(root, "modules/$part")
+        if !keep(bs.sys.join(dir, "module.json"), "{\"export_libraries\":[],\"library_name\":${bs.json.quote(file)}}") { return cannot }
+        if !headers.is_empty() {
+            // The module's own headers are read where they are.
+            let link = bs.sys.join(dir, "include")
+            let real = bs.sys.join(p.dir, headers)
+            if bs.sys.real(link) != bs.sys.real(real) {
+                let _ = bs.sys.remove(link)
+                std.os.symlink(real, link) catch { std.os.Errno { .. } => return "Cannot link the prefab headers" }
+            }
+        }
+        if only { continue }
+        for k in 0..abis.len() {
+            let found = named(results[k].libs, "$file.so")
+            if found.is_empty() { found = named(results[k].archives, "$file.a") }
+            if found.is_empty() { return "${p.path}: no target builds $file for the prefab module $part" }
+            let into = bs.sys.join(dir, "libs/android.${abis[k]}")
+            let meta = "{\"abi\":\"${abis[k]}\",\"api\":${platform(p, abis[k])},\"ndk\":$made,\"stl\":${bs.json.quote(stl_of(p))}}"
+            if !keep(bs.sys.join(into, "abi.json"), meta) { return cannot }
+            if !copy(found, bs.sys.join(into, base(found))) { return "Cannot copy a prefab library" }
+        }
+    }
+    ""
+}
+
+/// The ABIs this module builds.
+pub fn offers(p: Plan) -> Vec<str> needs { bs.sys.Host } {
+    if p.abis.is_empty() { default_abis(bs.sys.read(bs.sys.join(bs.ndk_tools.ndk(p.ndk), "meta/abis.json"), 65536)) } else { p.abis.clone() }
+}
+
+/// Builds the native code of one module and writes `libs.list`: one line "abi<TAB>file" per
+/// library that belongs in the APK. `only` limits the build to one ABI, as a run on a connected
+/// device needs. Returns "" or the reason it failed.
+pub fn build(p: Plan, only: str, jobs: u64, mut log: str) -> str needs { bs.sys.Host } {
+    let listed_file = bs.sys.join(p.state, "libs.list")
+    if p.system.is_empty() {
+        let _ = bs.sys.remove(listed_file)
+        return ""
+    }
+    if !bs.sys.is_file(p.script) { return "${p.path}: missing ${p.script}" }
+    let need = missing(p)
+    if !need.is_empty() { return "${p.path}: $need" }
+    let ndk_dir = bs.ndk_tools.ndk(p.ndk)
+    let cmake_dir = if p.system == "cmake" { bs.ndk_tools.cmake(p.version) } else { "" }
+    let abis: Vec<str> = []
+    for abi in offers(p) {
+        if !known_abi(abi) { return "${p.path}: unsupported ABI $abi" }
+        if only.is_empty() || only == abi { abis.push(abi.clone()) }
+    }
+    if abis.is_empty() { return "${p.path}: the app does not support the ABI of this device, $only" }
+    let siblings = "${bs.sys.parent(p.state)}/"
+    let results: Vec<Built> = []
+    let lines = ""
+    for abi in abis {
+        if p.prefab {
+            let notes = ""
+            let error = prefabs(p, bs.sys.join(p.state, "prefab/$abi"), abi, mut notes)
+            if !error.is_empty() { return "${p.path}: $error" }
+            // Only a first configuration says what a package leaves out.
+            if !bs.sys.is_file(bs.sys.join(folder(p, abi), "bloodroid.key")) { log.push(notes) }
+        }
+        let result = if cmake_dir.is_empty() { ndk_build(p, abi, ndk_dir, jobs, mut log) } else { cmake_build(p, abi, ndk_dir, cmake_dir, jobs, mut log) }
+        if !result.error.is_empty() { return result.error }
+        for file in result.libs { if file.ends_with(".so") { lines.push("$abi\t$file\n") } }
+        for file in result.extra {
+            // A library another module of this app builds is packaged by that module.
+            if !file.starts_with(siblings) || !file.contains("/package/modules/") { lines.push("$abi\t$file\n") }
+        }
+        if !cmake_dir.is_empty() && !result.libs.is_empty() && stl(p) == "c++_shared" { lines.push("$abi\t${runtime_lib(ndk_dir, abi)}\n") }
+        results.push(result)
+    }
+    if !p.publish.is_empty() {
+        let error = publish(p, abis, results, ndk_dir)
+        if !error.is_empty() { return error }
+    }
+    if keep(listed_file, lines) { "" } else { "Cannot save the native build" }
+}
+
+// --- Packaging ---
+
+/// `**/*.so`, `lib/x86/libfoo.so`, `*/arm64-v8a/*.so`: `*` stays inside a directory and `**`
+/// does not.
+pub fn glob(pattern: str, path: str) -> bool { matches(pattern, if pattern.starts_with("/") { 1 } else { 0 }, path, 0) }
+
+fn matches(p: str, start: u64, s: str, at: u64) -> bool {
+    let i = start
+    let j = at
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' {
+            let deep = i + 1 < p.len() && p.byte(i + 1) == '*'
+            let next = if deep { i + 2 } else { i + 1 }
+            // `**/` also matches no directory at all.
+            if deep && next < p.len() && p.byte(next) == '/' && matches(p, next + 1, s, j) { return true }
+            while true {
+                if matches(p, next, s, j) { return true }
+                if j >= s.len() || (!deep && s.byte(j) == '/') { return false }
+                j += 1
+            }
+        }
+        if j >= s.len() || (c != s.byte(j) && !(c == '?' && s.byte(j) != '/')) { return false }
+        i += 1
+        j += 1
+    }
+    j == s.len()
+}
+
+fn any(patterns: Vec<str>, path: str) -> bool {
+    for pattern in patterns { if glob(pattern, path) { return true } }
+    false
+}
+
+pub fn packing(android: str, min: str, build: str, flavors: Vec<str>) -> Packing {
+    let settings = bs.json.field(android, "settings")
+    let legacy = one(settings, "jniLibs.useLegacyPackaging", build, flavors)
+    Packing {
+        filters: list(settings, "ndk.abiFilters", build, flavors)
+        keep: list(settings, "jniLibs.keepDebugSymbols", build, flavors)
+        first: list(settings, "jniLibs.pickFirsts", build, flavors)
+        drop: list(settings, "jniLibs.excludes", build, flavors)
+        testonly: list(settings, "jniLibs.testOnly", build, flavors)
+        legacy: if legacy.is_empty() { number(min) < 23 } else { legacy == "true" }
+    }
+}
+
+/// The .so files of an app in the order that wins: the app's own, then other modules, then
+/// libraries. Each source is a directory of ABI directories or a `libs.list`.
+pub struct Found {
+    pub names: Vec<str> = []
+    pub files: Vec<str> = []
+    pub level: Vec<i32> = []
+    pub error: str = ""
+}
+
+pub fn found() -> Found { Found {} }
+
+fn add(mut f: Found, k: Packing, only: str, abi: str, file: str, level: i32) needs { bs.sys.Host } {
+    if !known_abi(abi) && abi != "armeabi" { return }
+    if !only.is_empty() && only != abi { return }
+    if !k.filters.is_empty() && !has(k.filters, abi) { return }
+    let name = "lib/$abi/${base(file)}"
+    if any(k.drop, name) || any(k.testonly, name) { return }
+    for i in 0..f.names.len() {
+        if f.names[i] != name { continue }
+        if f.files[i] == file || f.level[i] < level || any(k.first, name) { return }
+        // The same bytes from two places are one library.
+        if base(file) == "libc++_shared.so" && bs.artifact_digest.content(file) == bs.artifact_digest.content(f.files[i]) { return }
+        if f.error.is_empty() { f.error = "Two libraries provide $name:\n  ${f.files[i]}\n  $file\nAdd it to packaging.jniLibs.pickFirsts to keep the first." }
+        return
+    }
+    f.names.push(name)
+    f.files.push(file.clone())
+    f.level.push(level)
+}
+
+// The "abi<TAB>file" lines of a `libs.list`.
+fn rows(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in std.text.lines(text) {
+        let tab = bs.scaffold.find(line, 0, "\t")
+        if tab < line.len() { out.push((line[..tab].clone(), line[tab + 1..].clone())) }
+    }
+    out
+}
+
+/// The libraries an app builds for its tests. They go into the test APK alone.
+pub fn for_tests(mut f: Found, android: str, build: str, flavors: Vec<str>, only: str, file: str) needs { bs.sys.Host } {
+    let k = packing(android, "", build, flavors)
+    if k.testonly.is_empty() { return }
+    let wanted = std.mem.take(mut k.testonly)
+    for row in rows(bs.sys.read(file, 1048576)) {
+        if any(wanted, "lib/${row.0}/${base(row.1)}") { add(mut f, k, only, row.0, row.1, 1) }
+    }
+}
+
+pub fn from_list(mut f: Found, k: Packing, only: str, file: str, level: i32) needs { bs.sys.Host } {
+    for row in rows(bs.sys.read(file, 1048576)) { add(mut f, k, only, row.0, row.1, level) }
+}
+
+pub fn from_dir(mut f: Found, k: Packing, only: str, dir: str, level: i32) needs { bs.sys.Host } {
+    // Preserve caller precedence, sorting only within this source directory.
+    let abis = bs.sys.list(dir)
+    abis.sort()
+    for abi in abis {
+        let home = bs.sys.join(dir, abi)
+        if !bs.sys.is_dir(home) { continue }
+        let names = bs.sys.list(home)
+        names.sort()
+        for name in names {
+            if name.ends_with(".so") || name == "wrap.sh" || name == "gdbserver" { add(mut f, k, only, abi, bs.sys.join(home, name), level) }
+        }
+    }
+}
+
+/// What decides the packaged libraries, for the key of the APK.
+pub fn identity(f: Found, k: Packing) -> str needs { bs.sys.Host } {
+    let out = if k.legacy { "legacy\n" } else { "stored\n" }
+    for i in 0..f.names.len() {
+        out.push(f.names[i])
+        out.push(if any(k.keep, f.names[i]) { " keep " } else { " strip " })
+        out.push(bs.forge_helper.stat_id(f.files[i]))
+        out.push("\n")
+    }
+    out
+}
+
+// Gives a staged library the mode every archive records, whatever its source had.
+fn plain_mode(path: str) -> bool needs { bs.sys.Host } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 420)?
+        true
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => false }
+}
+
+// Strips one library and writes its archive. Returns "" or the reason.
+fn pack(home: str, name: str, file: str, strip: str, legacy: bool, mut log: str) -> str needs { bs.sys.Host } {
+    bs.apk.cleanup(home)
+    let staged = bs.sys.join(home, name)
+    if !bs.sys.mkdirs(bs.sys.parent(staged)) { return "Cannot stage native libraries" }
+    if !strip.is_empty() {
+        let a = bs.apk.command(strip)
+        for arg in ["--strip-unneeded", "-o", staged.clone(), file.clone()] { a.push(arg.clone()) }
+        // As the Android plugin: a file that cannot be stripped is packaged as it is.
+        if bs.sys.run(a, "", "", 120000, 16384).code != 0 {
+            let _ = bs.sys.remove(staged)
+            log.push("Packaged without stripping: $name\n")
+        }
+    }
+    if !bs.sys.is_file(staged) && !copy(file, staged) { return "Cannot read $file" }
+    if !plain_mode(staged) { return "Cannot stage native libraries" }
+    let a = bs.apk.command(bs.apk.tool("aapt"))
+    a.push("add")
+    if !legacy {
+        a.push("-0")
+        a.push("")
+    }
+    a.push(bs.sys.join(home, "lib.zip"))
+    a.push(name.clone())
+    let r = bs.sys.run(a, home, "", 300000, 16384)
+    if r.code != 0 { return "Cannot package $name\n${r.err}${r.out}" }
+    bs.apk.cleanup(bs.sys.join(home, "lib"))
+    ""
+}
+
+/// Strips the libraries that changed and writes one archive per library. An archive is kept
+/// until its library changes, so an edit in one library rewrites one archive. Returns "" and the
+/// archives, or the reason.
+pub fn archive(f: Found, k: Packing, ndk_version: str, dir: str, mut out: Vec<str>, mut log: str) -> str needs { bs.sys.Host } {
+    if f.names.is_empty() { return "" }
+    let start = bs.sys.now_ms()
+    let ndk_dir = bs.ndk_tools.ndk(ndk_version)
+    let strip = if ndk_dir.is_empty() { "" } else { bs.sys.join(prebuilt(ndk_dir), "bin/llvm-strip") }
+    let made: u64 = 0
+    let unstripped: u64 = 0
+    for i in 0..f.names.len() {
+        let name = f.names[i].clone()
+        let keeps = any(k.keep, name)
+        let home = bs.sys.join(dir, bs.text.replace(name, "/", "-"))
+        let zip = bs.sys.join(home, "lib.zip")
+        let mark = bs.sys.join(home, "key")
+        let key = "${bs.forge_helper.stat_id(f.files[i])}${if keeps { " keep " } else { " strip " }}$strip${if k.legacy { " deflated" } else { " stored" }}"
+        if !keeps && strip.is_empty() { unstripped += 1 }
+        if bs.sys.read(mark, 8192) != key || !bs.sys.is_file(zip) {
+            made += 1
+            let error = pack(home, name, f.files[i], if keeps || !name.ends_with(".so") { "" } else { strip }, k.legacy, mut log)
+            if !error.is_empty() { return error }
+            if !bs.sys.write(mark, key) { return "Cannot save a native library" }
+        }
+        out.push(zip)
+    }
+    if unstripped > 0 { log.push("Packaged $unstripped native libraries with their symbols, because no NDK is installed to strip them.\n") }
+    if made > 0 { bs.apk.timing(mut log, "Package $made of ${f.names.len()} native libraries", start) }
+    ""
+}

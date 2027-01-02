@@ -1,255 +1,211 @@
 // A single, bounded snapshot. No resident process, log stream or privileged agent.
-mod sys;
-mod json;
-mod device_text;
-mod avd;
-mod device_target;
+namespace bs.profiler
 
-fn state(name: &str) -> &str { sys.join(sys.env("BS_SESSION"), name) }
+fn state(name: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_SESSION"), name) }
 
 // Keep counters exact through JSON. -1 denotes missing/invalid, never idle.
-fn number(s: &str) -> i64 {
-    let bytes = s.as_bytes();
-    if bytes.len() == 0 || bytes.len() > 15 { return -1; }
-    let mut n: i64 = 0;
-    for i in 0..bytes.len() {
-        if bytes[i] < 48 || bytes[i] > 57 { return -1; }
-        n = n * 10 + bytes[i] as i64 - 48;
+fn number(s: [u8]) -> i64 {
+    if s.len() == 0 || s.len() > 15 { return -1 }
+    let n: i64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return -1 }
+        n = n * 10 + (c - '0').to_i64()
     }
     n
 }
 
-fn decimal(n: i64) -> &str {
-    if n < 0 { return "null"; }
-    if n < 10 { return int_to_string(n as i32); }
-    str_concat(decimal(n / 10), int_to_string((n % 10) as i32))
-}
+fn decimal(n: i64) -> str { if n < 0 { "null" } else { "$n" } }
 
-fn centiseconds(s: &str) -> i64 {
-    let n = s.as_bytes().len();
-    if n < 4 || n > 13 || s.as_bytes()[n-3] != 46 { return -1; }
-    let sec = number(sys.slice(s, 0, n-3));
-    let fraction = number(sys.slice(s, n-2, n));
-    if sec < 0 || fraction < 0 { return -1; }
-    sec * 100 + fraction
+fn centiseconds(s: [u8]) -> i64 {
+    let n = s.len()
+    if n < 4 || n > 13 || s[n - 3] != '.' { return -1 }
+    let sec = number(s[..n - 3])
+    let fraction = number(s[n - 2..])
+    if sec < 0 || fraction < 0 { -1 } else { sec * 100 + fraction }
 }
 
 struct Sample {
-    count: i32,
-    uid: &str,
-    processes: &str,
-    up: i64,
-    hz: i64,
-    ticks: i64,
-    rss: i64,
-    network: &str,
-    rx: i64,
-    tx: i64,
+    count: i32
+    uid: str
+    processes: str
+    up: i64
+    hz: i64
+    ticks: i64
+    rss: i64
+    network: str
+    rx: i64
+    tx: i64
 }
 
 fn plus(total: i64, value: i64) -> i64 {
-    if total < 0 || value < 0 || total + value >= 1000000000000000 { return -1; }
-    total + value
+    if total < 0 || value < 0 || total + value >= 1000000000000000 { -1 } else { total + value }
 }
 
-fn parse(output: &str, package: &str) -> Sample {
-    let mut data = Sample { count: 0, uid: "", processes: "", up: -1, hz: -1,
-        ticks: 0, rss: 0, network: "", rx: 0, tx: 0 };
-    let mut identity = String.new();
-    let mut pid = "";
-    let mut measured = 0;
-    let mut invalid_net = false;
-    let prefix = str_concat(package, ":");
-    let lines = device_text.split(output, true);
-    for i in 0..lines.len() {
-        let f = device_text.split(lines[i], false);
-        if f.len() == 0 { continue; }
-        if f[0] == "up" && f.len() == 2 { data.up = centiseconds(f[1]); }
-        if f[0] == "hz" && f.len() == 2 { data.hz = number(f[1]); }
+fn parse(output: str, package: str) -> Sample {
+    let data = Sample { count: 0, uid: "", processes: "", up: -1, hz: -1, ticks: 0, rss: 0, network: "", rx: 0, tx: 0 }
+    let pid = ""
+    let measured: i32 = 0
+    let invalid_net = false
+    for line in bs.device_text.split(output, true) {
+        let f = bs.device_text.split(line, false)
+        if f[0] == "up" && f.len() == 2 { data.up = centiseconds(f[1]) }
+        if f[0] == "hz" && f.len() == 2 { data.hz = number(f[1]) }
         if f[0] == "proc" {
-            pid = "";
-            if f.len() != 5 || (f[4] != package && !f[4].starts_with(prefix)) { continue; }
-            if !device_text.number(f[1],2147483647,false) || !device_text.number(f[2],2147483647,false) ||
-               (!data.uid.is_empty() && data.uid != f[2]) || data.count >= 64 {
-                data.count = -1;
-                return data;
+            pid = ""
+            if f.len() != 5 || (f[4] != package && !f[4].starts_with("$package:")) { continue }
+            if !bs.device_text.number(f[1], 2147483647, false) || !bs.device_text.number(f[2], 2147483647, false) || (data.uid.len() > 0 && data.uid != f[2]) || data.count >= 64 {
+                data.count = -1
+                return data
             }
-            pid = f[1];
-            data.uid = f[2];
-            data.count += 1;
-            let rss = number(f[3]);
-            data.rss = if rss > 0 { plus(data.rss, rss) } else { -1 };
-            identity.push_str(str_concat("/", pid));
+            pid = f[1].clone()
+            data.uid = f[2].clone()
+            data.count += 1
+            let rss = number(f[3])
+            data.rss = if rss > 0 { plus(data.rss, rss) } else { -1 }
+            data.processes.push("/$pid")
         }
         // The stat line starts at field 3 (state), after removing (comm).
         // Fields 14/15 count user/system ticks, field 22 disambiguates PID reuse.
-        if f[0] == "stat" && f.len() >= 22 && !pid.is_empty() && f[1] == pid && number(f[21]) >= 0 {
-            data.ticks = plus(data.ticks, plus(number(f[13]), number(f[14])));
-            identity.push_str(str_concat(":", f[21]));
-            measured += 1;
-            pid = "";
+        if f[0] == "stat" && f.len() >= 22 && pid.len() > 0 && f[1] == pid && number(f[21]) >= 0 {
+            data.ticks = plus(data.ticks, plus(number(f[13]), number(f[14])))
+            data.processes.push(":${f[21]}")
+            measured += 1
+            pid = ""
         }
-        if data.uid.is_empty() { continue; }
+        if data.uid.len() == 0 { continue }
         if f[0] == "bpf" && f.len() == 6 && f[1] == data.uid {
-            if !data.network.is_empty() { invalid_net = true; }
-            data.network = "bpf";
-            data.rx = number(f[2]);
-            data.tx = number(f[4]);
+            if data.network.len() > 0 { invalid_net = true }
+            data.network = "bpf"
+            data.rx = number(f[2])
+            data.tx = number(f[4])
         }
         // Sum only untagged totals across interfaces and counter sets.
         if f[0] == "qtag" && f.len() >= 5 && f[3] == "0x0" && f[4] == data.uid {
-            if f.len() < 10 || data.network == "bpf" { invalid_net = true; continue; }
-            data.network = "xt_qtaguid";
-            data.rx = plus(data.rx, number(f[6]));
-            data.tx = plus(data.tx, number(f[8]));
+            if f.len() < 10 || data.network == "bpf" {
+                invalid_net = true
+                continue
+            }
+            data.network = "xt_qtaguid"
+            data.rx = plus(data.rx, number(f[6]))
+            data.tx = plus(data.tx, number(f[8]))
         }
     }
-    if data.network.is_empty() || invalid_net || data.rx < 0 || data.tx < 0 {
-        data.rx = -1;
-        data.tx = -1;
-        data.network = "";
+    if data.network.len() == 0 || invalid_net || data.rx < 0 || data.tx < 0 {
+        data.rx = -1
+        data.tx = -1
+        data.network = ""
     }
-    data.processes = identity.as_str();
-    if measured != data.count || data.hz <= 0 || data.hz > 1000000 { data.ticks = -1; }
+    if measured != data.count || data.hz <= 0 || data.hz > 1000000 { data.ticks = -1 }
     data
 }
 
-fn baseline(data: &Sample, target: &str) -> &str {
-    let mut out = String.new();
-    out.push_str(str_concat("{\"target\":",json.quote(target)));
-    out.push_str(str_concat(",\"processes\":",json.quote(data.processes)));
-    out.push_str(str_concat(",\"up\":",decimal(data.up)));
-    out.push_str(str_concat(",\"hz\":",decimal(data.hz)));
-    out.push_str(str_concat(",\"ticks\":",decimal(data.ticks)));
-    out.push_str(str_concat(",\"network\":",json.quote(data.network)));
-    out.push_str(str_concat(",\"rx\":",decimal(data.rx)));
-    out.push_str(str_concat(",\"tx\":",decimal(data.tx)));
-    out.push('}');
-    out.as_str()
+fn baseline(data: Sample, target: str) -> str {
+    "{\"target\":${bs.json.quote(target)},\"processes\":${bs.json.quote(data.processes)},\"up\":${decimal(data.up)},\"hz\":${decimal(data.hz)},\"ticks\":${decimal(data.ticks)},\"network\":${bs.json.quote(data.network)},\"rx\":${decimal(data.rx)},\"tx\":${decimal(data.tx)}}"
 }
 
 fn rate(value: i64, before: i64, elapsed: i64) -> i64 {
-    if before < 0 || value < before || elapsed < 1 { return -1; }
-    (value - before) * 100 / elapsed
+    if before < 0 || value < before || elapsed < 1 { -1 } else { (value - before) * 100 / elapsed }
 }
 
-fn response(data: &Sample, package: &str, old: &str) -> &str {
-    let mut cpu: i64 = -1;
-    let mut rx: i64 = -1;
-    let mut tx: i64 = -1;
-    let previous = number(json.field(old,"up"));
-    let elapsed = data.up - previous;
+fn response(data: Sample, package: str, old: str) -> str {
+    let cpu: i64 = -1
+    let rx: i64 = -1
+    let tx: i64 = -1
+    let previous = number(bs.json.field(old, "up"))
+    let elapsed = data.up - previous
     if previous >= 0 && elapsed >= 50 && elapsed <= 3000 {
-        let ticks = number(json.field(old,"ticks"));
-        if ticks >= 0 && data.ticks >= ticks && data.ticks - ticks < 10000000000 &&
-           data.hz == number(json.field(old,"hz")) && data.processes == json.get(old,"processes") {
-            cpu = (data.ticks - ticks) * 100000 / (elapsed * data.hz);
+        let ticks = number(bs.json.field(old, "ticks"))
+        if ticks >= 0 && data.ticks >= ticks && data.ticks - ticks < 10000000000 && data.hz == number(bs.json.field(old, "hz")) && data.processes == bs.json.get(old, "processes") {
+            cpu = (data.ticks - ticks) * 100000 / (elapsed * data.hz)
         }
-        if data.network == json.get(old,"network") {
-            rx = rate(data.rx,number(json.field(old,"rx")),elapsed);
-            tx = rate(data.tx,number(json.field(old,"tx")),elapsed);
-            if rx < 0 || tx < 0 { rx = -1; tx = -1; }
+        if data.network == bs.json.get(old, "network") {
+            rx = rate(data.rx, number(bs.json.field(old, "rx")), elapsed)
+            tx = rate(data.tx, number(bs.json.field(old, "tx")), elapsed)
+            if rx < 0 || tx < 0 {
+                rx = -1
+                tx = -1
+            }
         }
     }
-    let mut out = String.new();
-    out.push_str(str_concat("{\"package\":",json.quote(package)));
-    out.push_str(str_concat(",\"uid\":",data.uid));
-    out.push_str(str_concat(",\"processes\":",int_to_string(data.count)));
-    out.push_str(str_concat(",\"uptimeCs\":",decimal(data.up)));
-    out.push_str(str_concat(",\"rssKiB\":",decimal(data.rss)));
-    out.push_str(str_concat(",\"cpuPermille\":",decimal(cpu)));
-    if data.ticks >= 0 && data.up >= 0 { out.push_str(",\"cpuSource\":\"proc\""); }
-    if !data.network.is_empty() && data.up >= 0 {
-        out.push_str(str_concat(",\"networkSource\":",json.quote(data.network)));
-    }
-    out.push_str(str_concat(",\"rxBps\":",decimal(rx)));
-    out.push_str(str_concat(",\"txBps\":",decimal(tx)));
-    out.push('}');
-    out.as_str()
+    let out = "{\"package\":${bs.json.quote(package)},\"uid\":${data.uid},\"processes\":${data.count},\"uptimeCs\":${decimal(data.up)},\"rssKiB\":${decimal(data.rss)},\"cpuPermille\":${decimal(cpu)}"
+    if data.ticks >= 0 && data.up >= 0 { out.push(",\"cpuSource\":\"proc\"") }
+    if data.network.len() > 0 && data.up >= 0 { out.push(",\"networkSource\":${bs.json.quote(data.network)}") }
+    out.push(",\"rxBps\":${decimal(rx)},\"txBps\":${decimal(tx)}}")
+    out
 }
 
 // Only a validated Java package is substituted. Filter at the device so that
 // unrelated process names and counters never travel over ADB. Use shell
 // builtins for proc reads, including removal of stat's free-form comm field.
-fn snapshot(package: &str) -> &str {
-    let mut script = String.new();
-    script.push_str("read -r up idle </proc/uptime && echo up \"$up\"\n");
-    // Android 9 may lack getconf. Android Linux exposes proc ticks in USER_HZ (100).
-    script.push_str("hz=$(getconf CLK_TCK 2>/dev/null) || hz=100\necho hz \"$hz\"\n");
-    script.push_str(json.cat("ps -A -o PID,UID,RSS,NAME | grep -F '",package,"' | while read -r pid uid rss name; do\n"));
-    script.push_str(json.cat("case \"$name\" in ",package,str_concat("|",package)));
-    script.push_str(":*) ;; *) continue;; esac\n");
-    script.push_str("case \"$pid$uid\" in *[!0-9]*|'') continue;; esac\n");
-    script.push_str("echo proc \"$pid\" \"$uid\" \"$rss\" \"$name\"\n");
-    script.push_str("if read -r line 2>/dev/null </proc/\"$pid\"/stat; then echo stat \"$pid\" \"${line##*) }\"; fi\n");
-    script.push_str("if [ -z \"$sampled\" ]; then sampled=1\n");
-    script.push_str("if [ -r /proc/net/xt_qtaguid/stats ]; then\n");
-    script.push_str("sed -n \"/ 0x0 $uid /s/^/qtag /p\" /proc/net/xt_qtaguid/stats\n");
-    script.push_str("else service=netd; if [ \"$(getprop ro.build.version.sdk)\" -ge 33 ]; then service=connectivity; fi\n");
-    script.push_str("dumpsys -t 2 \"$service\" trafficcontroller 2>/dev/null | sed -n \"/mAppUidStatsMap:/,/^[[:space:]]*$/s/^[[:space:]]*$uid[[:space:]]/bpf $uid /p\"\n");
-    script.push_str("fi\nfi\ndone\n");
-    script.as_str()
+// Android 9 may lack getconf. Android Linux exposes proc ticks in USER_HZ (100).
+fn snapshot(package: str) -> str {
+    """
+    read -r up idle </proc/uptime && echo up "$$up"
+    hz=$$(getconf CLK_TCK 2>/dev/null) || hz=100
+    echo hz "$$hz"
+    ps -A -o PID,UID,RSS,NAME | grep -F '$package' | while read -r pid uid rss name; do
+    case "$$name" in $package|$package:*) ;; *) continue;; esac
+    case "$$pid$$uid" in *[!0-9]*|'') continue;; esac
+    echo proc "$$pid" "$$uid" "$$rss" "$$name"
+    if read -r line 2>/dev/null </proc/"$$pid"/stat; then echo stat "$$pid" "$${line##*) }"; fi
+    if [ -z "$$sampled" ]; then sampled=1
+    if [ -r /proc/net/xt_qtaguid/stats ]; then
+    sed -n "/ 0x0 $$uid /s/^/qtag /p" /proc/net/xt_qtaguid/stats
+    else service=netd; if [ "$$(getprop ro.build.version.sdk)" -ge 33 ]; then service=connectivity; fi
+    dumpsys -t 2 "$$service" trafficcontroller 2>/dev/null | sed -n "/mAppUidStatsMap:/,/^[[:space:]]*$$/s/^[[:space:]]*$$uid[[:space:]]/bpf $$uid /p"
+    fi
+    fi
+    done
+
+    """
 }
 
-fn sample(req: &str) -> &str {
-    if str_len(req) > 2048 || !json.request(req) || !json.field(req,"serial").starts_with("\"") {
-        return json.error("Invalid profiler request");
+fn sample(req: str) -> str needs { bs.sys.Host } {
+    if req.len() > 2048 || !bs.json.request(req) || !bs.json.field(req, "serial").starts_with("\"") { return bs.json.error("Invalid profiler request") }
+    let serial = bs.json.get(req, "serial")
+    if serial != "@studio" && !bs.device_text.serial(serial) { return bs.json.error("Select a connected device.") }
+    let package = bs.json.get(req, "package")
+    if bs.json.field(req, "package").len() > 0 && !bs.json.field(req, "package").starts_with("\"") { return bs.json.error("Invalid application package.") }
+    if package.len() == 0 {
+        let artifact = bs.sys.read(state("artifact.json"), 4194304)
+        if !bs.json.valid(artifact) || !bs.json.boolval(artifact, "ok") { return bs.json.error("Enter a running app's package or run your project first.") }
+        package = bs.json.get(artifact, "package")
     }
-    let serial = json.get(req,"serial");
-    if serial != "@studio" && !device_text.serial(serial) { return json.error("Select a connected device."); }
-    let mut package = json.get(req,"package");
-    if !json.field(req,"package").is_empty() && !json.field(req,"package").starts_with("\"") {
-        return json.error("Invalid application package.");
-    }
-    if package.is_empty() {
-        let artifact = sys.read(state("artifact.json"),4194304);
-        if !json.valid(artifact) || !json.boolval(artifact,"ok") {
-            return json.error("Enter a running app's package or run your project first.");
-        }
-        package = json.get(artifact,"package");
-    }
-    if str_len(package) > 255 || !device_text.java_name(package,true) {
-        return json.error("Invalid application package.");
-    }
-    if sys.lock(state("profiler.lock"),true,false) < 0 { return json.error("Profiler is busy."); }
-    let now = sys.now_ms();
-    let last = number(sys.read(state("profiler.time"),32));
-    if last >= 0 && now >= last && now - last < 2000 {
-        return json.cat("{\"retryMs\":",decimal(2000 - (now - last)),"}");
-    }
-    if !sys.write(state("profiler.time"),decimal(now)) { return json.error("Cannot record profiler time."); }
-    let path = state("profiler.json");
-    let old = sys.read(path,8192);
-    sys.remove(path);
-    let target = device_target.select_target(serial);
-    if !target.error.is_empty() { return json.error(target.error); }
-    let mut args: Vec<&str> = Vec.new();
-    args.push(target.adb);
-    args.push("-s");
-    args.push(target.serial);
-    args.push("shell");
-    args.push(snapshot(package));
-    let output = sys.run(&args,target.cwd,"",6000,65536);
-    if output.timed_out { return json.error("Profiler timed out. Check the selected device."); }
-    if output.truncated || output.code != 0 { return json.error("ADB could not read app counters."); }
-    let data = parse(output.out,package);
-    if data.count == 0 { return json.error("App not running or process list unavailable. Check the package and device."); }
-    if data.count < 0 { return json.error("Ambiguous app processes. Check Android users and profiles."); }
-    let key = json.cat(sys.env("BS_KEY"),"/",serial);
-    let identity = json.cat(key,"/",json.cat(package,"/",data.uid));
-    if !sys.atomic(path,baseline(&data,identity)) { return json.error("Cannot save profiler baseline."); }
-    if !json.boolval(req,"reset") && json.valid(old) && json.get(old,"target") == identity {
-        return response(&data,package,old);
-    }
-    response(&data,package,"")
+    if package.len() > 255 || !bs.device_text.java_name(package, true) { return bs.json.error("Invalid application package.") }
+    // The lock dies with this worker.
+    if bs.sys.lock(state("profiler.lock"), true, false) < 0 { return bs.json.error("Profiler is busy.") }
+    let now = bs.sys.now_ms()
+    let last = number(bs.sys.read(state("profiler.time"), 32))
+    if last >= 0 && now >= last && now - last < 2000 { return "{\"retryMs\":${2000 - (now - last)}}" }
+    if !bs.sys.write(state("profiler.time"), decimal(now)) { return bs.json.error("Cannot record profiler time.") }
+    let path = state("profiler.json")
+    let old = bs.sys.read(path, 8192)
+    bs.sys.remove(path)
+    let target = bs.device_target.select_target(serial)
+    if target.error.len() > 0 { return bs.json.error(target.error) }
+    let args = bs.device_target.argv(target.adb, target.serial)
+    args.push("shell")
+    args.push(snapshot(package))
+    let output = bs.sys.run(args, target.cwd, "", 6000, 65536)
+    if output.timed_out { return bs.json.error("Profiler timed out. Check the selected device.") }
+    if output.truncated || output.code != 0 { return bs.json.error("ADB could not read app counters.") }
+    let data = parse(output.out, package)
+    if data.count == 0 { return bs.json.error("App not running or process list unavailable. Check the package and device.") }
+    if data.count < 0 { return bs.json.error("Ambiguous app processes. Check Android users and profiles.") }
+    let identity = "${bs.sys.env("BS_KEY")}/$serial/$package/${data.uid}"
+    if !bs.sys.atomic(path, baseline(data, identity)) { return bs.json.error("Cannot save profiler baseline.") }
+    let known = !bs.json.boolval(req, "reset") && bs.json.valid(old) && bs.json.get(old, "target") == identity
+    response(data, package, if known { old } else { "" })
 }
 
-fn main() -> i32 {
-    let req = sys.read_fd(0,2049);
-    if args_count() != 2 || args_get(1) != "profileSample" || !sys.env("BS_SESSION").starts_with("/") {
-        println_str(json.error("Invalid profiler session or operation"));
-    } else {
-        println_str(sample(req));
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let req = bs.sys.read_fd(0, 2049)
+        let ready = args.len() == 1 && args[0] == "profileSample" && bs.sys.env("BS_SESSION").starts_with("/")
+        let out = if ready { sample(req) } else { bs.json.error("Invalid profiler session or operation") }
+        out.push("\n")
+        bs.sys.write_fd(1, out)
+        0
     }
-    0
 }

@@ -2,87 +2,108 @@
 // entries are compressed once into dex.zip and reused until the code changes.
 // The two archives are joined and aligned natively, then signed and verified
 // by the helper JVM. Each step falls back to the SDK command it replaces.
-fn key_lines(op: &str) -> Vec<&str> {
-    let mut lines = apk.command(op);
-    lines.push(str_concat("ks=", apk.key_path()));
-    lines.push("alias=androiddebugkey");
-    lines.push("pass=android");
-    lines
-}
+namespace bs.forge_pack
 
 // The helper leaves before compilers run and as soon as a build has signed,
 // so its memory never adds to theirs and nothing stays behind a build.
-pub fn rest() {
-    let lines = apk.command("quit");
-    forge_helper.request(&lines, forge_helper.id(), 2000);
-}
+pub fn rest() needs { bs.sys.Host } { let _ = bs.forge_helper.request(["quit"], bs.forge_helper.id(), 2000) }
 
-pub fn dex_zip(work: &str) -> &str {
-    let mut add = apk.command(apk.tool("aapt"));
-    add.push("add"); add.push("dex.zip"); add.push("classes.dex");
-    let mut i = 2;
-    loop {
-        let extra = json.cat("classes", int_to_string(i), ".dex");
-        if !sys.is_file(sys.join(work, extra)) { break; }
-        add.push(extra);
-        i += 1;
-    }
-    apk.step(&add, work)
-}
+pub fn dex_zip(work: str) -> str needs { bs.sys.Host } { bs.apk.add_dex("dex.zip", work) }
 
 // Returns "" and the digest the helper verified in `attested`, or an error.
 // An empty digest means the command-line signer ran and nothing is attested.
 pub struct Packed {
-    pub error: &str,
-    pub attested: &str,
+    pub error: str
+    pub attested: str
 }
 
-pub fn pack(work: &str, log: &mut String) -> Packed {
-    let start = sys.now_ms();
-    let archive = sys.join(work, "dex.zip");
-    if !sys.is_file(archive) { return Packed { error:apk.pack(work, log), attested:"" }; }
-    let mut inputs = apk.command(sys.join(work, "unsigned.apk"));
-    inputs.push(archive);
-    let aligned = sys.join(work, "aligned.apk");
-    let joined = forge_zip.join(&inputs, aligned);
-    if str_len(joined) > 0 {
+pub fn pack(work: str, mut log: str) -> Packed needs { bs.sys.Host } {
+    let start = bs.sys.now_ms()
+    let archive = bs.sys.join(work, "dex.zip")
+    if !bs.sys.is_file(archive) { return Packed { error: bs.apk.pack(work, mut log), attested: "" } }
+    let aligned = bs.sys.join(work, "aligned.apk")
+    let joined = bs.forge_zip.join([bs.sys.join(work, "unsigned.apk"), archive], aligned)
+    if joined.len() > 0 {
         // Unusual archives take the SDK tools.
-        sys.remove(aligned);
-        log.push_str(json.cat("Native packaging skipped. ", joined, "\n"));
-        return Packed { error:apk.pack(work, log), attested:"" };
+        bs.sys.remove(aligned)
+        log.push("Native packaging skipped. $joined\n")
+        return Packed { error: bs.apk.pack(work, mut log), attested: "" }
     }
-    apk.timing(log, "Package and align", start);
-    sign(work, log)
+    bs.apk.timing(mut log, "Package and align", start)
+    sign(work, mut log)
 }
 
 // Signs and verifies `aligned.apk` in `work` into `signed.apk`.
-pub fn sign(work: &str, log: &mut String) -> Packed {
-    let aligned = sys.join(work, "aligned.apk");
-    let signing = sys.now_ms();
-    let mut lines = key_lines("sign");
-    lines.push(str_concat("in=", aligned));
-    lines.push(str_concat("out=", sys.join(work, "signed.apk")));
-    let id = forge_helper.id();
+pub fn sign(work: str, mut log: str) -> Packed needs { bs.sys.Host } {
+    let signing = bs.sys.now_ms()
+    let lines: Vec<str> = [
+        "sign", "ks=${bs.apk.key_path()}", "alias=androiddebugkey", "pass=android",
+        "in=${bs.sys.join(work, "aligned.apk")}", "out=${bs.sys.join(work, "signed.apk")}",
+    ]
+    let id = bs.forge_helper.id()
     // Start the helper and wait for its socket. That is quicker than the two
     // JVM starts of the command-line tools. Its classes are compiled after
     // the first build has signed, never next to another JVM.
-    let end = signing + 1500;
-    let ready = forge_helper.compiled(id);
-    let mut reply = forge_helper.request(&lines, id, 120000);
-    if reply.state == 2 && ready { forge_helper.start(); }
-    while reply.state == 2 && sys.now_ms() < end && ready {
-        forge_helper.pause(10);
-        reply = forge_helper.request(&lines, id, 120000);
+    let end = signing + 1500
+    let ready = bs.forge_helper.compiled(id)
+    let reply = bs.forge_helper.request(lines, id, 120000)
+    if reply.state == 2 && ready { bs.forge_helper.start() }
+    while reply.state == 2 && bs.sys.now_ms() < end && ready {
+        bs.sys.sleep_ms(10)
+        reply = bs.forge_helper.request(lines, id, 120000)
     }
-    if reply.state == 0 && reply.text.starts_with("sha256=") && str_len(reply.text) >= 71 {
-        if !forge_helper.warm() { rest(); }
-        apk.timing(log, "Sign and verify", signing);
-        return Packed { error:"", attested:sys.slice(reply.text, 7, 71) };
+    if reply.state == 0 && reply.text.starts_with("sha256=") && reply.text.len() >= 71 {
+        if !bs.forge_helper.warm() { rest() }
+        bs.apk.timing(mut log, "Sign and verify", signing)
+        return Packed { error: "", attested: bs.sys.slice(reply.text, 7, 71).to_owned() }
     }
-    if reply.state == 1 { log.push_str(json.cat("Helper could not sign. ", scaffold.trim(reply.text), "\n")); }
-    sys.remove(sys.join(work, "signed.apk"));
-    let signed = apk.sign(work);
-    apk.timing(log, "Sign", signing);
-    if !ready { forge_helper.stage(); }
-    Packed { error:signed, attested:"" }
+    if reply.state == 1 { log.push("Helper could not sign. ${bs.scaffold.trim(reply.text)}\n") }
+    bs.sys.remove(bs.sys.join(work, "signed.apk"))
+    let signed = bs.apk.sign(work)
+    bs.apk.timing(mut log, "Sign", signing)
+    if !ready { bs.forge_helper.stage() }
+    Packed { error: signed, attested: "" }
+}
+/// What the signing helper is told for a key. It goes over the helper's
+/// private socket and holds the passwords.
+pub fn sign_lines(work: str, key: bs.forge_sign.Key) -> Vec<str> {
+    let lines: Vec<str> = ["sign", "ks=${key.store}", "alias=${key.alias}", "pass=${key.pass}", "keypass=${key.key_pass}"]
+    if !key.v1.is_empty() { lines.push("v1=${key.v1}") }
+    lines.push("v2=${if key.v2.is_empty() { "true" } else { key.v2 }}")
+    lines.push("v3=${if key.v3.is_empty() { "false" } else { key.v3 }}")
+    if !key.v4.is_empty() { lines.push("v4=${key.v4}") }
+    lines.push("in=${bs.sys.join(work, "aligned.apk")}")
+    lines.push("out=${bs.sys.join(work, "signed.apk")}")
+    lines
+}
+
+
+/// Signs and verifies `aligned.apk` in `work` into `signed.apk` and returns
+/// the digest the helper verified. Nothing falls back to a command line here,
+/// where a password would be visible to other programs.
+pub fn sign_with(work: str, key: bs.forge_sign.Key, mut log: str) -> str needs { bs.sys.Host } fails { bs.forge_release.Failed } {
+    let start = bs.sys.now_ms()
+    let lines = sign_lines(work, key)
+    let sdk = bs.sys.join(work, "sdk.pb")
+    if bs.sys.is_file(sdk) { lines.push("sdk=$sdk") }
+    let id = bs.forge_helper.id()
+    let end = start + 60000
+    let begun = false
+    let reply = bs.forge_helper.request(lines, id, 300000)
+    while reply.state == 2 && bs.sys.now_ms() < end {
+        if !begun {
+            bs.forge_helper.start()
+            begun = true
+        }
+        bs.sys.sleep_ms(20)
+        reply = bs.forge_helper.request(lines, id, 300000)
+    }
+    // The helper leaves at once, and the key with it.
+    rest()
+    if reply.state == 2 { fail bs.forge_release.Failed { message: "The signing helper is unavailable. It needs a JDK and Android build tools." } }
+    if reply.state != 0 || !reply.text.starts_with("sha256=") || reply.text.len() < 71 {
+        fail bs.forge_release.Failed { message: "Cannot sign the APK. ${reply.text.trim()}" }
+    }
+    bs.apk.timing(mut log, "Sign and verify", start)
+    bs.sys.slice(reply.text, 7, 71).to_owned()
 }

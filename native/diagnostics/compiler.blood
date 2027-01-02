@@ -1,0 +1,64 @@
+/// Stages one editor snapshot and runs javac or kotlinc on it.
+namespace bs.diagnostics.compiler
+
+pub struct Result { pub code: i32, pub output: Vec<u8> }
+
+/// A refusal to show to the user.
+pub struct Refused { pub message: str }
+
+pub extern service Environ { fn unset(name: std.ffi.CStr) -> i32 = "unsetenv" }
+
+/// A file that can stand alone on a class path.
+pub fn is_jar(path: str) -> bool needs { bs.sys.Host } { path.starts_with("/") && !path.contains(":") && bs.sys.is_file(path) }
+
+fn arguments(tool: str, s: bs.diagnostics.report.Snapshot, source: str) -> Vec<str> needs { bs.sys.Host } fails { Refused } {
+    let kotlin = s.path.ends_with(".kt")
+    let android = bs.sys.env("BS_ANDROID_JAR")
+    let cp = bs.sys.env("BS_KOTLIN_CP")
+    let stdlib = bs.sys.env("BS_KOTLIN_STDLIB")
+    if kotlin && (!cp.starts_with("/") || !is_jar(stdlib)) { fail Refused { message: "Set up the Kotlin compiler to check this file" } }
+    let args = ["$tool"]
+    for flag in ["-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC", "-Xmx256m",
+        "-Duser.language=en", "-Duser.country=US", "-Dfile.encoding=UTF-8", "-Djava.io.tmpdir=${s.work}"] {
+        args.push(if kotlin { "$flag" } else { "-J$flag" })
+    }
+    if kotlin {
+        for flag in ["-cp", cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
+            "-Xdisable-default-scripting-plugin", "-jvm-target", "1.8"] { args.push("$flag") }
+        if s.android { args.push("-no-jdk") }
+        args.push("-classpath")
+        args.push(if s.android { "$android:$stdlib" } else { stdlib })
+    } else {
+        for flag in ["-encoding", "UTF-8", "-proc:none", "-implicit:none", "-classpath", "classes",
+            "-Xmaxerrs", "50", "-Xmaxwarns", "50"] { args.push("$flag") }
+        if s.android { for flag in ["-source", "8", "-target", "8", "-bootclasspath", android] { args.push("$flag") } }
+    }
+    // A fixed relative prefix also prevents @argfile and option expansion.
+    for last in ["-d", "classes", "$source"] { args.push("$last") }
+    args
+}
+
+/// Checks the snapshot in its empty scratch folder.
+pub fn run(s: bs.diagnostics.report.Snapshot) -> Result needs { Environ, bs.sys.Host } fails { Refused } {
+    let home = bs.sys.env("JAVA_HOME")
+    let tool = bs.sys.join(home, if s.path.ends_with(".kt") { "bin/java" } else { "bin/javac" })
+    if !home.starts_with("/") || bs.sys.which(tool).len() == 0 { fail Refused { message: "Set up a JDK to check this file" } }
+    let source = "source/${bs.files.basename(s.path)}"
+    let args = arguments(tool, s, source)?
+    for name in [c"JDK_JAVAC_OPTIONS", c"JAVA_TOOL_OPTIONS", c"JDK_JAVA_OPTIONS", c"_JAVA_OPTIONS", c"CLASSPATH"] {
+        if Environ.unset(name) != 0 { fail Refused { message: "Cannot isolate compiler options" } }
+    }
+    if !bs.sys.mkdirs("${s.work}/source") || !bs.sys.mkdirs("${s.work}/classes") || !bs.sys.create("${s.work}/$source", s.text) {
+        fail Refused { message: "Cannot stage the editor buffer" }
+    }
+    // Studio cancels a check by stopping the process group of this session.
+    let r = bs.sys.run_bytes(args, s.work, "", 15000, 262144)
+    if r.timed_out { fail Refused { message: "Compiler check timed out" } }
+    if r.truncated { fail Refused { message: "Compiler output too large" } }
+    if r.code > 1 { fail Refused { message: "Compiler check failed. Check local tools." } }
+    let output = r.err.clone()
+    output.push('\n')
+    output.push_bytes(r.out)
+    if bs.mem.utf8(output) != 0 { fail Refused { message: "Invalid compiler output" } }
+    Result { code: r.code, output }
+}

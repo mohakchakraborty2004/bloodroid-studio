@@ -1,56 +1,56 @@
 // All public positions are 1-based lines and UTF-16 columns, while the
 // native scanners use byte offsets. Maintain both in a single pass.
+namespace bs.coordinates
+
+@derive(Copy)
 pub struct Cursor {
-    pub byte: usize,
-    pub units: usize,
-    pub line: usize,
-    pub column: usize,
+    pub byte: u64 = 0
+    pub units: u64 = 0
+    pub line: u64 = 1
+    pub column: u64 = 1
 }
 
-pub fn origin() -> Cursor {
-    Cursor { byte: 0, units: 0, line: 1, column: 1 }
+pub fn origin() -> Cursor { Cursor {} }
+
+// UTF-16 units that start at this UTF-8 byte.
+@inline
+fn width(b: u8) -> u64 { if b >= 240 { 2 } else if b < 128 || b >= 192 { 1 } else { 0 } }
+
+pub fn units(data: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in data { n += width(b) }
+    n
 }
 
-pub fn advance(c: &mut Cursor, data: &[u8], end: usize) {
-    let mut i = c.byte;
-    let mut units = c.units;
-    let mut line = c.line;
-    let mut column = c.column;
-    // Unclosed delimiters arrive in reverse order and XML symbols share
-    // a span with an element. Walk back only the intervening bytes.
-    while i > end {
-        i -= 1;
-        let b = data[i];
-        if b == 10 { line -= 1; }
-        if b < 128 || b >= 192 { units -= if b >= 240 { 2 } else { 1 }; }
-    }
-    if line != c.line {
-        column = 1;
-        let mut j = end;
-        while j > 0 && data[j - 1] != 10 {
-            j -= 1;
-            if data[j] < 128 || data[j] >= 192 { column += if data[j] >= 240 { 2 } else { 1 }; }
+pub fn advance(mut c: Cursor, data: [u8], end: u64) {
+    if end < c.byte {
+        // Unclosed delimiters arrive in reverse order and XML symbols share
+        // a span with an element. Walk back only the intervening bytes.
+        let passed: [u8] = data[end..c.byte]
+        c.units -= units(passed)
+        c.byte = end
+        let lines = std.bytes.count_byte(passed, '\n')
+        if lines == 0 { c.column -= units(passed) } else {
+            c.line -= lines
+            let start = end
+            while start > 0 && data[start - 1] != '\n' { start -= 1 }
+            c.column = 1 + units(data[start..end])
         }
-    } else if c.units > units { column -= c.units - units; }
-    while i < end {
-        let b = data[i];
-        if b < 128 || b >= 192 {
-            let width: usize = if b >= 240 { 2 } else { 1 };
-            units += width;
-            column += width;
-            if b == 10 { line += 1; column = 1; }
-        }
-        i += 1;
+        return
     }
-    c.byte = i;
-    c.units = units;
-    c.line = line;
-    c.column = column;
+    let units = c.units
+    let line = c.line
+    let column = c.column
+    for b in data[c.byte..end] {
+        let n = width(b)
+        units += n
+        column += n
+        if b == '\n' {
+            line += 1
+            column = 1
+        }
+    }
+    c = Cursor { byte: end, units, line, column }
 }
 
-pub fn position(out: &mut String, c: &Cursor) {
-    out.push_str("\"line\":");
-    out.push_str(int_to_string(c.line as i32));
-    out.push_str(",\"column\":");
-    out.push_str(int_to_string(c.column as i32));
-}
+pub fn position(mut out: str, c: Cursor) { out.push("\"line\":${c.line},\"column\":${c.column}") }

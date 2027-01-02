@@ -95,17 +95,37 @@ function project(t, language = 'java') {
   return {env, dir, tools, file, read, write, apk, run, build, verified, rejected, inspect}
 }
 
-test('trust and custom Gradle projects take precedence over existing build outputs', t => {
-  const {write, file, rejected, read} = project(t)
+test('trust and unsupported plugins prevent wrapper execution and stale output reuse', t => {
+  const {write, file, rejected, read, env} = project(t)
   write('app/build/outputs/apk/debug/app-debug.apk', 'old')
   write('gradlew', 'printf "%s\\n" "$PWD" "$@" > called\nexit 27\n')
   for (const trust of [false, 'true', 1]) rejected(/trust/, trust)
   assert.ok(!fs.existsSync(file('called')))
-  rejected(/Gradle exited with 27/)
-  assert.equal(read('called'), file('') + '\n--console=plain\n:app:assembleDebug\n')
-  fs.unlinkSync(file('gradlew'))
-  write('app/build.gradle', read('app/build.gradle') + '\nandroid { buildFeatures { compose true } }\n')
-  rejected(/requires Gradle/)
+  write('app/build.gradle', read('app/build.gradle').replace('plugins {', "plugins {\n    id 'com.example.unhandled'"))
+  rejected(/com\.example\.unhandled/)
+  assert.ok(!fs.existsSync(file('called')))
+  fs.renameSync(file('gradlew'), file('launcher'))
+  fs.chmodSync(file('launcher'), 0o700)
+  env.BS_GRADLE = file('launcher')
+  rejected(/com\.example\.unhandled/)
+  assert.ok(!fs.existsSync(file('called')))
+})
+
+test('a generated app with an Android library builds through the graph', {
+  skip:process.env.BS_GRAPH_APK !== '1' && 'Set BS_GRAPH_APK=1 with Android tools',
+}, t => {
+  const {env, file, write, read, build, run} = project(t)
+  for (const key of ['BS_MERGER_DIR', 'GRADLE_USER_HOME', 'GRADLE_RO_DEP_CACHE', 'BS_R8']) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  write('gradlew', 'touch ran-wrapper\nexit 7\n')
+  write('app/build.gradle', read('app/build.gradle') +
+    '\ndependencies { implementation "androidx.annotation:annotation-experimental:1.4.1" }\n')
+  const result = build()
+  assert.equal(result.ok, true, result.log)
+  assert.match(result.log, /Module graph of 1 module from the project model/)
+  assert.ok(run('unzip', '-p', result.apk, 'classes*.dex').includes('Landroidx/annotation/experimental/Experimental;'))
+  assert.ok(!fs.existsSync(file('ran-wrapper')))
 })
 
 test('Java edits, generated resource IDs, assets and deleted classes reach the signed APK', sdk, t => {
@@ -243,14 +263,13 @@ test('tampered APK, missing output, corrupt DEX and malformed private record fai
   fs.truncateSync(record, 8)
   assert.doesNotMatch(verified(), /APK cache hit/)
   const good = fs.readFileSync(apk)
-  // A custom project must still take the Gradle path even with a valid cached APK.
-  write('gradlew', 'echo custom >&2; exit 14\n')
-  rejected(/Gradle exited with 14/)
+  // Adding a wrapper never authorizes a script to publish an APK.
+  write('gradlew', 'touch ran-wrapper\nexit 14\n')
+  assert.match(verified(), /APK cache hit/)
   fs.copyFileSync(apk, file('fixture.apk'))
   fs.unlinkSync(apk)
-  write('gradlew', 'cp fixture.apk app/build/outputs/apk/debug/app-debug.apk\n')
-  assert.match(verified(), /Gradle :app:assembleDebug/)
-  assert.deepEqual(fs.readFileSync(apk), good)
+  assert.doesNotMatch(verified(), /Gradle :app:assembleDebug/)
+  assert.ok(!fs.existsSync(file('ran-wrapper')))
   fs.unlinkSync(file('gradlew'))
   fs.unlinkSync(apk)
   fs.symlinkSync(file('fixture.apk'), apk)

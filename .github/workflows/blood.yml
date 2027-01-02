@@ -1,0 +1,71 @@
+# Builds and tests the native workers with the one compiler the project accepts,
+# the official Anomaly Blood 0.0.30 release. packaging/toolchain.sh holds the
+# checksums and refuses everything else.
+name: Anomaly Blood
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: Run the macOS worker build and tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify the signed upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release verify v0.0.30 --repo anomalyco/blood
+      # The pinned checksums must be the ones the official release publishes.
+      - name: Compare the pin with the official release
+        run: packaging/toolchain.sh release
+      # Downloaded fresh on every run, never from a cache.
+      - name: Fetch and verify the compiler
+        run: packaging/toolchain.sh
+      - name: Build the workers
+        run: sh build.sh
+      - name: Refuse substituted compilers and workers
+        run: node --test tests/toolchain.test.cjs
+      - name: Check and test the Blood sources
+        run: packaging/check.sh
+      - run: npm ci
+      - run: npm test
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify the official Apple Silicon release
+        run: packaging/toolchain.sh
+      - name: Build all desktop workers for macOS 13
+        run: sh build.sh
+      - name: Verify worker hashes and execute native fixtures
+        run: node --test tests/toolchain.test.cjs native/analysis.test.cjs native/index.test.cjs tests/workspace.test.cjs

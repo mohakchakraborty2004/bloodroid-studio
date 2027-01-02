@@ -11,8 +11,8 @@ project. Creation works offline. Use the setup panel to install any missing
 tools. Kotlin compilation requires the Kotlin tools. Review the SDK license
 before installing Android SDK components.
 
-Only build projects you trust. A Gradle build can execute project code and
-download dependencies. A direct build with declared Maven dependencies may
+Only build projects you trust. Compiler plugins, processors and supported
+generators can execute project code. A direct build with declared Maven dependencies may
 contact Google Maven and Maven Central. After a successful build, Studio can deploy the signed
 APK from `app/build/outputs/apk/debug/app-debug.apk`.
 
@@ -36,13 +36,15 @@ this exact line.
 dependencies { implementation fileTree(dir: 'libs', include: ['*.jar']) }
 ```
 
-A project wrapper takes precedence. For custom scripts, extra debug sources,
-native libraries or unsupported dependencies, Studio uses the wrapper or
-the managed Gradle launcher. It requests `:app:assembleDebug` and expects the
-standard debug output path. If Gradle is unavailable, install it in Studio
-or supply a compatible project wrapper. A failed build returns the error
-without trying another build system. Projects with alternate modules,
-flavor-specific tasks or renamed APK outputs require their own Gradle workflow.
+Studio ignores project wrappers and managed Gradle launchers. It builds
+a custom project through the module graph, including a single app. The
+graph also handles Android libraries declared in a template dependency
+block. If Studio cannot describe the requested build, the log identifies
+the unsupported feature and the build returns no artifact.
+
+Other variants of a project, release APKs and App Bundles are built by the
+module graph as well, with the project's own version of R8 and its signing
+key. See [Build variants, release APKs and App Bundles](release-builds.md).
 
 Studio reads the Gradle build files of every project without running Gradle
 and shows the result in the status bar. See [Project model](project-model.md).
@@ -53,7 +55,11 @@ all of it, even when the project has a wrapper. Each module compiles on its
 own, in parallel within the cores and memory of the machine, and only again
 when its sources or the ABI of a module below it change. See [Module
 builds](module-builds.md). When the project uses something that build does
-not cover, Studio runs Gradle and the log starts with the reason.
+not cover, Studio stops and reports the reason.
+
+C and C++ code is part of the same build: see [Native code](native-builds.md).
+Unit tests, device tests and Android Lint run from the **Tests** panel: see
+[Tests and Android Lint](tests.md).
 
 ## Direct compilation and reuse
 
@@ -71,7 +77,8 @@ not cover, Studio runs Gradle and the log starts with the reason.
 3. Studio joins the linked resources and the compressed DEX files into one
    aligned archive and signs it with `~/.android/debug.keystore`. On first
    use it creates this debug key outside the project. Keep signing keys out
-   of version control. This key is for development only.
+   of version control. This key is for development only. [Release
+   builds](release-builds.md) sign with the key the project names.
 4. The worker verifies the signature and reads the application ID and launcher
    from the APK before replacing the previous direct build. A failed build
    may leave an older APK on disk. Deploy only the latest successful result.
@@ -97,8 +104,7 @@ A clean build can be forced by removing the project's generated `app/build`
 directory. Cache records are stored under `$BS_DATA/build-cache`, compiled
 resources under `$BS_DATA/forge-res` and compiled classes with the
 compilers' incremental state under `$BS_DATA/forge-code`. Tool files outside the project are
-hashed once and checked again by size, timestamps and inode. Gradle manages
-its own incremental work.
+hashed once and checked again by size, timestamps and inode.
 
 ## Native worker and verification
 
@@ -108,8 +114,7 @@ UTF-8 JSON object on stdin. Creation accepts `root`, `name`, `package` and
 router's absolute `BS_PROJECT` and tool environment. The worker returns
 `ok`, `log`, `apk`, `package` and `activity`. Successful APK paths are absolute.
 Activities are fully qualified or empty when no launcher is declared.
-Failures return empty artifact fields. Gradle gets ten minutes and individual
-build tools get up to two minutes. Diagnostics retain bounded tails of stdout
+Failures return empty artifact fields. Individual tools have separate time limits. Diagnostics retain bounded tails of stdout
 and stderr.
 
 From a complete checkout, compile the workers and run the focused tests.

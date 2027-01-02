@@ -1,280 +1,237 @@
 // Lightweight well-formedness checks for Android XML. Never load a DTD or
 // expand user-defined entities. Keep source offsets for editor diagnostics.
+namespace bs.xml_check
+
+// An empty message means the document is fine.
 pub struct Problem {
-    pub offset: usize,
-    pub message: &str,
+    pub offset: u64
+    pub message: str
 }
 
-fn issue(offset: usize, message: &str) -> Problem {
-    Problem { offset, message }
-}
+fn issue(offset: u64, message: str) -> Problem { Problem { offset, message: "$message" } }
 
-fn at(s: &[u8], i: usize) -> u8 {
-    if i < s.len() { return s[i]; }
-    0
-}
+@inline
+fn at(s: [u8], i: u64) -> u8 { bs.mem.byte(s, i) }
 
-fn space(s: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < s.len() && (s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13) { i += 1; }
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn space(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() && blank(s[i]) { i += 1 }
     i
 }
 
-fn matches(s: &[u8], start: usize, text: &str) -> bool {
-    let word = text.as_bytes();
-    let mut i: usize = 0;
-    while i < word.len() {
-        if start + i >= s.len() || s[start + i] != word[i] { return false; }
-        i += 1;
-    }
-    true
-}
+fn initial(c: u8) -> bool { c == '_' || c == ':' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 128 }
 
-fn find(s: &[u8], start: usize, text: &str) -> usize {
-    let first = text.as_bytes()[0];
-    let mut i = start;
-    while i < s.len() {
-        if s[i] == first && matches(s, i, text) { return i; }
-        i += 1;
-    }
-    s.len()
-}
-
-fn initial(c: u8) -> bool {
-    c == 95 || c == 58 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
-}
-
-fn name_end(s: &[u8], start: usize) -> usize {
-    let mut i = start;
-    if !initial(at(s, i)) { return i; }
-    while i < s.len() {
-        let c = s[i];
-        if !initial(c) && c != 45 && c != 46 && (c < 48 || c > 57) { break; }
-        i += 1;
-    }
+fn name_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    if !initial(at(s, i)) { return i }
+    while i < s.len() && (initial(s[i]) || s[i] == '-' || s[i] == '.' || (s[i] >= '0' && s[i] <= '9')) { i += 1 }
     i
 }
 
-fn same_name(s: &[u8], first: usize, second: usize, end: usize) -> bool {
-    let mut i = second;
-    if name_end(s, first) - first != end - second { return false; }
-    while i < end {
-        if s[first + i - second] != s[i] { return false; }
-        i += 1;
-    }
-    true
+fn same_name(s: [u8], first: u64, second: u64, end: u64) -> bool {
+    std.bytes.eq(s[first..name_end(s, first)], s[second..end])
 }
 
 // Link names sharing a bucket. Offsets before the current opening tag
 // belong to an earlier element and terminate the chain immediately.
-struct Attribute { offset: usize, previous: usize }
+@derive(Copy)
+struct Attribute { offset: u64, previous: u64 }
 
-fn bucket(s: &[u8], start: usize, end: usize) -> usize {
-    let mut h: usize = 0;
-    let mut i = start;
-    while i < end {
-        h = (h * 131 + s[i] as usize) % 256;
-        i += 1;
-    }
+fn bucket(name: [u8]) -> u64 {
+    let h: u64 = 0
+    for c in name { h = (h * 131 + c.to_u64()) % 256 }
     h
 }
 
-fn entity(s: &[u8], pos: usize) -> usize {
-    let mut i = pos + 1;
-    if at(s, i) == 35 {
-        i += 1;
-        let hex = at(s, i) == 120;
-        if hex { i += 1; }
-        let start = i;
-        let mut cp: i32 = 0;
-        let base: i32 = if hex { 16 } else { 10 };
-        while i < s.len() {
-            let c = s[i] as i32;
-            if c >= 48 && c <= 57 { cp = cp * base + c - 48; }
-            else if hex && c >= 65 && c <= 70 { cp = cp * base + c - 55; }
-            else if hex && c >= 97 && c <= 102 { cp = cp * base + c - 87; }
-            else { break; }
-            if cp > 1114111 { return pos; }
-            i += 1;
+// The end of the entity at pos, or pos itself if it is not one.
+fn entity(s: [u8], pos: u64) -> u64 {
+    let i = pos + 1
+    if at(s, i) != '#' {
+        for known in ["amp;", "lt;", "gt;", "quot;", "apos;"] {
+            if bs.mem.at(s, i, known) { return i + known.len() }
         }
-        if i == start || at(s, i) != 59 { return pos; }
-        if cp < 32 && cp != 9 && cp != 10 && cp != 13 { return pos; }
-        if (cp >= 55296 && cp <= 57343) || cp == 65534 || cp == 65535 { return pos; }
-        return i + 1;
+        return pos
     }
-    if matches(s, i, "amp;") { return i + 4; }
-    if matches(s, i, "lt;") || matches(s, i, "gt;") { return i + 3; }
-    if matches(s, i, "quot;") || matches(s, i, "apos;") { return i + 5; }
-    pos
+    i += 1
+    let hex = at(s, i) == 'x'
+    if hex { i += 1 }
+    let start = i
+    let cp: u32 = 0
+    let base: u32 = if hex { 16 } else { 10 }
+    while i < s.len() {
+        let c = s[i].to_u32()
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if hex && c >= 'A' && c <= 'F' { c - 55 } else if hex && c >= 'a' && c <= 'f' { c - 87 } else { break }
+        cp = cp * base + digit
+        if cp > 1114111 { return pos }
+        i += 1
+    }
+    if i == start || at(s, i) != ';' { return pos }
+    if cp < ' ' && cp != '\t' && cp != '\n' && cp != '\r' { return pos }
+    if (cp >= 55296 && cp <= 57343) || cp == 65534 || cp == 65535 { return pos }
+    i + 1
 }
 
-fn encoding(s: &[u8], start: usize, end: usize) -> bool {
-    let mut i = start;
-    while i < end && !(s[i] == 101 && matches(s, i, "encoding")) { i += 1; }
-    if i >= end { return true; }
-    i = space(s, i + 8);
-    if at(s, i) != 61 { return false; }
-    i = space(s, i + 1);
-    let quote = at(s, i);
-    if quote != 34 && quote != 39 { return false; }
-    i += 1;
-    let mut value = String.new();
-    while i < end && s[i] != quote {
-        let c = s[i];
-        if c >= 65 && c <= 90 { value.push((c + 32) as char); }
-        else { value.push(c as char); }
-        i += 1;
-    }
-    str_eq(value.as_str(), "utf-8") || str_eq(value.as_str(), "utf8") || str_eq(value.as_str(), "us-ascii")
-}
-
-// Only the editor checks prefixes. The resource scanner also accepts
-// fragments without the surrounding namespace declarations.
-struct Binding { name: usize, depth: usize }
-
-fn bound(s: &[u8], name: usize, bindings: &Vec<Binding>, count: usize) -> bool {
-    let end = name_end(s, name);
-    let mut colon = name;
-    while colon < end && s[colon] != 58 { colon += 1; }
-    if colon == end || matches(s, name, "xml:") { return true; }
-    let mut i = count;
-    while i > 0 {
-        i -= 1;
-        if same_name(s, bindings[i].name, name, colon) { return true; }
+// Whether the XML declaration names an encoding that is UTF-8 on disk.
+fn encoding(s: [u8], start: u64, end: u64) -> bool {
+    let i = bs.mem.find(s, start, "encoding")
+    if i >= end { return true }
+    i = space(s, i + 8)
+    if at(s, i) != '=' { return false }
+    i = space(s, i + 1)
+    let quote = at(s, i)
+    if quote != '"' && quote != '\'' { return false }
+    let stop = bs.mem.until(s, i + 1, quote)
+    let value = bs.mem.part(s, i + 1, if stop < end { stop } else { end })
+    for known in ["utf-8", "utf8", "us-ascii"] {
+        if std.bytes.eq_ignore_ascii_case(value, 0, value.len(), known) { return true }
     }
     false
 }
 
-pub fn validate(s: &[u8]) -> Problem { check(s, false) }
+// Only the editor checks prefixes. The resource scanner also accepts
+// fragments without the surrounding namespace declarations.
+@derive(Copy)
+struct Binding { name: u64, depth: u64 }
 
-pub fn editor(s: &[u8]) -> Problem { check(s, true) }
+fn bound(s: [u8], name: u64, bindings: [Binding]) -> bool {
+    let end = name_end(s, name)
+    let colon = std.bytes.find_byte(s, name, end, ':')
+    if colon == end || bs.mem.at(s, name, "xml:") { return true }
+    for i in 0..bindings.len() {
+        if same_name(s, bindings[bindings.len() - 1 - i].name, name, colon) { return true }
+    }
+    false
+}
 
-fn check(s: &[u8], namespaces: bool) -> Problem {
-    let mut bindings: Vec<Binding> = Vec.new();
-    let mut count: usize = 0;
-    let mut tags: Vec<usize> = Vec.new();
-    let mut attrs: Vec<Attribute> = Vec.new();
-    let mut heads = [0usize; 256];
-    let mut depth: usize = 0;
-    let mut root = false;
-    let mut i: usize = 0;
-    if at(s, 0) == 239 && at(s, 1) == 187 && at(s, 2) == 191 { i = 3; }
+pub fn validate(s: [u8]) -> Problem { check(s, false) }
+
+pub fn editor(s: [u8]) -> Problem { check(s, true) }
+
+fn control(c: u8) -> bool { c < ' ' && !blank(c) }
+
+fn check(s: [u8], namespaces: bool) -> Problem {
+    let bindings: Vec<Binding> = []
+    let tags: Vec<u64> = []
+    let attrs: Vec<Attribute> = []
+    let heads: [u64; 256] = [0; 256]
+    let root = false
+    let i: u64 = if bs.mem.at(s, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
     while i < s.len() {
-        if depth == 0 {
-            i = space(s, i);
-            if i == s.len() { break; }
-            if s[i] != 60 { return issue(i, "Text outside XML root"); }
+        if tags.len() == 0 {
+            i = space(s, i)
+            if i == s.len() { break }
+            if s[i] != '<' { return issue(i, "Text outside XML root") }
         }
-        if s[i] == 38 {
-            let end = entity(s, i);
-            if end == i { return issue(i, "Invalid or unknown XML entity"); }
-            i = end;
-            continue;
+        if s[i] == '&' {
+            let end = entity(s, i)
+            if end == i { return issue(i, "Invalid or unknown XML entity") }
+            i = end
+            continue
         }
-        if s[i] != 60 {
-            if s[i] < 32 && s[i] != 9 && s[i] != 10 && s[i] != 13 { return issue(i, "Invalid XML character"); }
-            i += 1;
-            continue;
+        if s[i] != '<' {
+            if control(s[i]) { return issue(i, "Invalid XML character") }
+            i += 1
+            continue
         }
-        let start = i;
-        i += 1;
-        if at(s, i) == 33 {
-            if matches(s, i, "!--") {
-                let end = find(s, i + 3, "--");
-                if end == s.len() || at(s, end + 2) != 62 { return issue(start, "Invalid XML comment"); }
-                i = end + 3;
-                continue;
+        let start = i
+        i += 1
+        if at(s, i) == '!' {
+            if bs.mem.at(s, i, "!--") {
+                let end = bs.mem.find(s, i + 3, "--")
+                if end == s.len() || at(s, end + 2) != '>' { return issue(start, "Invalid XML comment") }
+                i = end + 3
+                continue
             }
-            if depth > 0 && matches(s, i, "![CDATA[") {
-                let end = find(s, i + 8, "]]>");
-                if end == s.len() { return issue(start, "Unclosed CDATA"); }
-                i = end + 3;
-                continue;
+            if tags.len() > 0 && bs.mem.at(s, i, "![CDATA[") {
+                let end = bs.mem.find(s, i + 8, "]]>")
+                if end == s.len() { return issue(start, "Unclosed CDATA") }
+                i = end + 3
+                continue
             }
-            return issue(start, "Unsupported XML document type");
+            return issue(start, "Unsupported XML document type")
         }
-        if at(s, i) == 63 {
-            let end = find(s, i + 1, "?>");
-            if end == s.len() { return issue(start, "Unclosed XML instruction"); }
-            if matches(s, i, "?xml") && !encoding(s, i + 4, end) { return issue(start, "Unsupported XML encoding"); }
-            i = end + 2;
-            continue;
+        if at(s, i) == '?' {
+            let end = bs.mem.find(s, i + 1, "?>")
+            if end == s.len() { return issue(start, "Unclosed XML instruction") }
+            if bs.mem.at(s, i, "?xml") && !encoding(s, i + 4, end) { return issue(start, "Unsupported XML encoding") }
+            i = end + 2
+            continue
         }
-        if at(s, i) == 47 {
-            i += 1;
-            let end = name_end(s, i);
-            if depth == 0 || !same_name(s, tags[depth - 1], i, end) { return issue(i, "mismatched tag"); }
-            depth -= 1;
-            i = space(s, end);
-            if at(s, i) != 62 { return issue(i, "Expected >"); }
-            i += 1;
-            continue;
+        if at(s, i) == '/' {
+            i += 1
+            let end = name_end(s, i)
+            if tags.len() == 0 || !same_name(s, tags[tags.len() - 1], i, end) { return issue(i, "mismatched tag") }
+            tags.truncate(tags.len() - 1)
+            i = space(s, end)
+            if at(s, i) != '>' { return issue(i, "Expected >") }
+            i += 1
+            continue
         }
-        if root && depth == 0 { return issue(start, "Multiple XML roots"); }
-        let end = name_end(s, i);
-        if end == i { return issue(start, "Expected XML element name"); }
-        root = true;
-        if depth == tags.len() { tags.push(i); }
-        else { tags[depth] = i; }
+        if root && tags.len() == 0 { return issue(start, "Multiple XML roots") }
+        let end = name_end(s, i)
+        if end == i { return issue(start, "Expected XML element name") }
+        root = true
         // Previous siblings and their descendants are out of scope.
-        while count > 0 && bindings[count - 1].depth > depth { count -= 1; }
-        depth += 1;
-        let first = attrs.len();
-        i = end;
+        while bindings.len() > 0 && bindings[bindings.len() - 1].depth > tags.len() { bindings.truncate(bindings.len() - 1) }
+        tags.push(i)
+        let first = attrs.len()
+        i = end
         loop {
-            let previous = i;
-            i = space(s, i);
-            if at(s, i) == 62 { i += 1; break; }
-            if at(s, i) == 47 && at(s, i + 1) == 62 { depth -= 1; i += 2; break; }
-            let key = name_end(s, i);
-            if previous == i || key == i { return issue(i, "Expected attribute or >"); }
-            let attr = i;
-            let slot = bucket(s, i, key);
-            let mut k = heads[slot];
-            while k > 0 && attrs[k - 1].offset > start {
-                if same_name(s, attrs[k - 1].offset, i, key) { return issue(i, "Duplicate attribute"); }
-                k = attrs[k - 1].previous;
+            let previous = i
+            i = space(s, i)
+            if at(s, i) == '>' {
+                i += 1
+                break
             }
-            attrs.push(Attribute { offset: i, previous: heads[slot] });
-            heads[slot] = attrs.len();
-            i = space(s, key);
-            if at(s, i) != 61 { return issue(i, "Expected ="); }
-            i = space(s, i + 1);
-            let quote = at(s, i);
-            if quote != 34 && quote != 39 { return issue(i, "Expected quoted attribute"); }
-            i += 1;
-            if namespaces && matches(s, attr, "xmlns:") {
-                if at(s, i) == quote { return issue(start, "must not undeclare prefix"); }
-                let binding = Binding { name: attr + 6, depth };
-                if count == bindings.len() { bindings.push(binding); }
-                else { bindings[count] = binding; }
-                count += 1;
+            if at(s, i) == '/' && at(s, i + 1) == '>' {
+                tags.truncate(tags.len() - 1)
+                i += 2
+                break
+            }
+            let key = name_end(s, i)
+            if previous == i || key == i { return issue(i, "Expected attribute or >") }
+            let attr = i
+            let slot = bucket(s[attr..key])
+            let k = heads[slot]
+            while k > 0 && attrs[k - 1].offset > start {
+                if same_name(s, attrs[k - 1].offset, attr, key) { return issue(attr, "Duplicate attribute") }
+                k = attrs[k - 1].previous
+            }
+            attrs.push(Attribute { offset: attr, previous: heads[slot] })
+            heads[slot] = attrs.len()
+            i = space(s, key)
+            if at(s, i) != '=' { return issue(i, "Expected =") }
+            i = space(s, i + 1)
+            let quote = at(s, i)
+            if quote != '"' && quote != '\'' { return issue(i, "Expected quoted attribute") }
+            i += 1
+            if namespaces && bs.mem.at(s, attr, "xmlns:") {
+                if at(s, i) == quote { return issue(start, "must not undeclare prefix") }
+                bindings.push(Binding { name: attr + 6, depth: tags.len() })
             }
             while i < s.len() && s[i] != quote {
-                if s[i] == 60 { return issue(i, "Unexpected < in attribute"); }
-                if s[i] < 32 && s[i] != 9 && s[i] != 10 && s[i] != 13 { return issue(i, "Invalid XML character"); }
-                if s[i] == 38 {
-                    let next = entity(s, i);
-                    if next == i { return issue(i, "Invalid or unknown XML entity"); }
-                    i = next;
-                } else { i += 1; }
+                if s[i] == '<' { return issue(i, "Unexpected < in attribute") }
+                if control(s[i]) { return issue(i, "Invalid XML character") }
+                if s[i] == '&' {
+                    let next = entity(s, i)
+                    if next == i { return issue(i, "Invalid or unknown XML entity") }
+                    i = next
+                } else { i += 1 }
             }
-            if i >= s.len() { return issue(start, "Unclosed XML attribute"); }
-            i += 1;
+            if i >= s.len() { return issue(start, "Unclosed XML attribute") }
+            i += 1
         }
         // A declaration applies to the entire start tag regardless of order.
         if namespaces {
-            if !bound(s, start + 1, &bindings, count) { return issue(start, "unbound prefix"); }
-            let mut a = first;
-            while a < attrs.len() {
-                let attr = attrs[a].offset;
-                if !matches(s, attr, "xmlns:") && !bound(s, attr, &bindings, count) {
-                    return issue(start, "unbound prefix");
-                }
-                a += 1;
+            if !bound(s, start + 1, bindings) { return issue(start, "unbound prefix") }
+            for a in first..attrs.len() {
+                let attr = attrs[a].offset
+                if !bs.mem.at(s, attr, "xmlns:") && !bound(s, attr, bindings) { return issue(start, "unbound prefix") }
             }
         }
     }
-    if !root || depth > 0 { return issue(s.len(), "Missing or unclosed XML element"); }
+    if !root || tags.len() > 0 { return issue(s.len(), "Missing or unclosed XML element") }
     issue(0, "")
 }

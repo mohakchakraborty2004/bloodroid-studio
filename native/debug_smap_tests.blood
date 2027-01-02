@@ -1,0 +1,17 @@
+namespace bs.debug_smap
+
+test "Kotlin SMAP maps repeated inline sites and steps back to the source" {
+    let map = "SMAP\r\nMain.kt\r\nKotlin\r\n*S Kotlin\r\n*F\r\n1 Main.kt\r\n+ 2 Inline.kt\r\npkg/InlineKt\r\n*L\r\n1#1,10:1\r\n20#2,2:11,3\r\n21:17\r\n*S KotlinDebug\r\n*L\r\n9#1:11,7\r\n*E"
+    let hit = source(map, 16)
+    assert hit.file == "Inline.kt" && hit.path == "pkg/InlineKt" && hit.line == 21
+    let sites = targets(map, "Inline.kt", 21)
+    assert sites.len() == 2 && sites[0] == 14 && sites[1] == 17
+    assert source(map, 18).line == 0 && targets(map, "Other.kt", 21).len() == 0
+}
+
+test "truncated SMAP sections and zero strides are ignored" {
+    for map in ["", "SMAP\nMain.kt\nKotlin\n*S Kotlin\n*F\n+ 1 Main.kt", "SMAP\nM\nKotlin\n*S Kotlin\n*F\n1 Main.kt\n*L\n1#1:1,0\n*E"] {
+        assert source(map, 1).line == 0
+        assert targets(map, "Main.kt", 1).len() == 0
+    }
+}

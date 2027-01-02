@@ -1,208 +1,42 @@
-// Interned strings and integer maps for the dependency resolver. The Blood
-// runtime never releases a String or a slice, so graph data is kept as
-// identifiers into chunks that never move. An identifier is the address of a
-// NUL-terminated copy, equal identifiers are equal strings and 0 is "".
-bridge "C" PoolOS {
-    fn malloc(n: i64) -> *mut u8;
-    fn memcpy(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
-}
+// Interned text for the dependency resolver. A name is a small integer: its
+// index in the pool. Equal identifiers are equal strings and 0 is "".
+namespace bs.deps_pool
 
-pub struct Pool {
-    pub chunk: *mut u8,
-    pub used: usize,
-    pub cap: usize,
-    pub table: Vec<usize>,
-    pub count: usize,
-    pub scratch: mem.Buf,
-}
+pub struct Pool { priv names: Map<str, ()> }
 
 pub fn new() -> Pool {
-    let mut table: Vec<usize> = Vec.new();
-    while table.len() < 4096 { table.push(0); }
-    Pool { chunk: PoolOS.malloc(262144), used: 0, cap: 262144, table: table, count: 0, scratch: mem.new(256) }
+    let names: Map<str, ()> = Map.new()
+    names.insert("", ())
+    Pool { names }
 }
 
-pub fn ptr(id: usize) -> *mut u8 { @unsafe { id as *mut u8 } }
+pub fn id(mut p: Pool, s: str) -> u64 { p.names.ensure_str(s, ()) }
 
-pub fn len(id: usize) -> usize {
-    if id == 0 { return 0; }
-    mem.length(ptr(id))
+pub fn text(p: Pool, id: u64) -> view str { p.names.keys_view()[id] }
+
+pub fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+pub fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+pub fn alnum(c: u8) -> bool { digit(c) || upper(c) || (c >= 'a' && c <= 'z') }
+
+// True for size lower-case hex digits at start.
+pub fn hex(s: [u8], start: u64, size: u64) -> bool {
+    if start + size > s.len() { return false }
+    for c in s[start..start + size] { if !digit(c) && (c < 'a' || c > 'f') { return false } }
+    true
 }
-
-pub fn text(id: usize) -> &str {
-    if id == 0 { return ""; }
-    mem.view(ptr(id), mem.length(ptr(id)))
-}
-
-fn store(p: &mut Pool, src: *mut u8, n: usize) -> usize {
-    if p.used + n + 1 > p.cap {
-        let size: usize = if n + 1 > 262144 { n + 1 } else { 262144 };
-        p.chunk = PoolOS.malloc(size as i64);
-        p.used = 0;
-        p.cap = size;
-    }
-    let dst = mem.at(p.chunk, p.used);
-    PoolOS.memcpy(dst, src as *const u8, n as i64);
-    mem.set(dst, n, 0);
-    p.used += n + 1;
-    @unsafe { dst as usize }
-}
-
-fn hash(src: *mut u8, n: usize) -> usize {
-    let mut h: usize = 5381;
-    let mut i: usize = 0;
-    while i < n {
-        h = (h * 33 + (mem.byte(src, i) as usize)) % 4294967291;
-        i += 1;
-    }
-    h
-}
-
-fn slot(table: &Vec<usize>, src: *mut u8, n: usize) -> usize {
-    let size = table.len();
-    let mut index = hash(src, n) % size;
-    loop {
-        let entry = table[index];
-        if entry == 0 { return index; }
-        let stored = ptr(entry);
-        if mem.same(stored, mem.length(stored), src, n) { return index; }
-        index = (index + 1) % size;
-    }
-}
-
-fn grow(p: &mut Pool) {
-    let size = p.table.len() * 2;
-    let mut bigger: Vec<usize> = Vec.new();
-    while bigger.len() < size { bigger.push(0); }
-    let mut i: usize = 0;
-    while i < p.table.len() {
-        let entry = p.table[i];
-        if entry != 0 {
-            let index = slot(&bigger, ptr(entry), mem.length(ptr(entry)));
-            bigger[index] = entry;
-        }
-        i += 1;
-    }
-    p.table = bigger;
-}
-
-pub fn intern(p: &mut Pool, src: *mut u8, n: usize) -> usize {
-    if n == 0 { return 0; }
-    let index = slot(&p.table, src, n);
-    if p.table[index] != 0 { return p.table[index]; }
-    let id = store(p, src, n);
-    p.table[index] = id;
-    p.count += 1;
-    if p.count * 2 > p.table.len() { grow(p); }
-    id
-}
-
-pub fn id(p: &mut Pool, s: &str) -> usize {
-    intern(p, mem.ptr(s), str_len(s) as usize)
-}
-
-// The identifier of a + sep + b, for composite keys such as group:name.
-pub fn pair(p: &mut Pool, a: usize, sep: u8, b: usize) -> usize {
-    p.scratch.len = 0;
-    mem.copy(&mut p.scratch, ptr(a), len(a));
-    mem.push(&mut p.scratch, sep);
-    mem.copy(&mut p.scratch, ptr(b), len(b));
-    let src = p.scratch.p;
-    let n = p.scratch.len;
-    intern(p, src, n)
-}
-
-pub fn triple(p: &mut Pool, a: usize, b: usize, c: usize) -> usize {
-    let ab = pair(p, a, 58, b);
-    pair(p, ab, 58, c)
-}
-
-// Open addressing from a nonzero key to a value. Absent keys read as 0, so
-// callers store index+1 when 0 is a valid index.
-pub struct Map { pub keys: Vec<usize>, pub vals: Vec<usize>, pub count: usize }
-
-pub fn map() -> Map {
-    let mut keys: Vec<usize> = Vec.new();
-    let mut vals: Vec<usize> = Vec.new();
-    while keys.len() < 1024 { keys.push(0); vals.push(0); }
-    Map { keys: keys, vals: vals, count: 0 }
-}
-
-fn find(keys: &Vec<usize>, key: usize) -> usize {
-    let size = keys.len();
-    let mut index = ((key / 8) * 2654435761) % size;
-    loop {
-        if keys[index] == 0 || keys[index] == key { return index; }
-        index = (index + 1) % size;
-    }
-}
-
-pub fn get(m: &Map, key: usize) -> usize {
-    if key == 0 { return 0; }
-    m.vals[find(&m.keys, key)]
-}
-
-pub fn put(m: &mut Map, key: usize, value: usize) {
-    if key == 0 { return; }
-    let index = find(&m.keys, key);
-    if m.keys[index] == 0 {
-        m.keys[index] = key;
-        m.count += 1;
-    }
-    m.vals[index] = value;
-    if m.count * 2 > m.keys.len() {
-        let size = m.keys.len() * 2;
-        let mut keys: Vec<usize> = Vec.new();
-        let mut vals: Vec<usize> = Vec.new();
-        while keys.len() < size { keys.push(0); vals.push(0); }
-        let mut i: usize = 0;
-        while i < m.keys.len() {
-            if m.keys[i] != 0 {
-                let at = find(&keys, m.keys[i]);
-                keys[at] = m.keys[i];
-                vals[at] = m.vals[i];
-            }
-            i += 1;
-        }
-        m.keys = keys;
-        m.vals = vals;
-    }
-}
-
-pub fn clear(m: &mut Map) {
-    let mut i: usize = 0;
-    while i < m.keys.len() {
-        m.keys[i] = 0;
-        m.vals[i] = 0;
-        i += 1;
-    }
-    m.count = 0;
-}
-
-// Byte at i, or -1 past the end.
-pub fn byte(p: *mut u8, n: usize, i: usize) -> i32 {
-    if i >= n { return -1; }
-    mem.byte(p, i) as i32
-}
-
-pub fn space(c: i32) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
-pub fn digit(c: i32) -> bool { c >= 48 && c <= 57 }
-pub fn upper(c: i32) -> bool { c >= 65 && c <= 90 }
-pub fn alnum(c: i32) -> bool { digit(c) || upper(c) || (c >= 97 && c <= 122) }
 
 // A Maven group, artifact or version segment that is also a safe file name
 // and URL path segment: no slash, percent, query, control or shell syntax.
-pub fn segment(p: *mut u8, n: usize) -> bool {
-    if n == 0 || n > 200 || !alnum(byte(p, n, 0)) { return false; }
-    let mut i: usize = 1;
-    while i < n {
-        let c = byte(p, n, i);
-        if c == 46 {
-            if byte(p, n, i + 1) == 46 { return false; }
-        } else if !alnum(c) && c != 45 && c != 95 && c != 43 { return false; }
-        i += 1;
+pub fn segment(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 200 || !alnum(s[0]) { return false }
+    for i in 1..s.len() {
+        let c = s[i]
+        if c == '.' {
+            if bs.mem.byte(s, i + 1) == '.' { return false }
+        } else if !alnum(c) && c != '-' && c != '_' && c != '+' { return false }
     }
     true
 }
 
-pub fn safe(id: usize) -> bool { segment(ptr(id), len(id)) }
+pub fn safe(p: Pool, id: u64) -> bool { segment(text(p, id)) }

@@ -1,270 +1,271 @@
-// The stream's two message formats, read and written without allocating.
-// Commands are flat JSON objects on one line. Log text leaves as JSON strings
-// that are always valid UTF-8 and never carry a control character.
+// The stream's two message formats. Commands are flat JSON objects on one
+// line. Log text leaves as JSON strings that are always valid UTF-8 and never
+// carry a control character.
+namespace bs.logcat_wire
 
-fn blank(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
-fn spaces(t: *mut u8, n: usize, start: usize) -> usize {
-    let mut i = start;
-    while i < n && blank(mem.byte(t, i)) { i += 1; }
+fn spaces(t: [u8], start: u64) -> u64 {
+    let i = start
+    while i < t.len() && blank(t[i]) { i += 1 }
     i
 }
 
-// The index after a string's closing quote, or n + 1 if it never closes.
-fn closing(t: *mut u8, n: usize, start: usize) -> usize {
-    let mut i = start + 1;
-    while i < n {
-        let c = mem.byte(t, i);
-        if c == 34 { return i + 1; }
-        if c == 92 { i += 1; }
-        i += 1;
+// The index after a string's closing quote, or past the end if it never closes.
+fn closing(t: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < t.len() {
+        if t[i] == '"' { return i + 1 }
+        i += if t[i] == '\\' { 2 } else { 1 }
     }
-    n + 1
+    t.len() + 1
 }
 
-// Where a member's value starts, or n. Members hold strings, numbers and
-// booleans only, so a value never contains a brace or a comma outside quotes.
-pub fn member(t: *mut u8, n: usize, key: &str) -> usize {
-    let mut i = spaces(t, n, 0);
-    if i >= n || mem.byte(t, i) != 123 { return n; }
-    i = spaces(t, n, i + 1);
-    while i < n && mem.byte(t, i) == 34 {
-        let end = closing(t, n, i);
-        if end > n { return n; }
-        let same = mem.is(mem.at(t, i + 1), end - i - 2, key);
-        i = spaces(t, n, end);
-        if i >= n || mem.byte(t, i) != 58 { return n; }
-        i = spaces(t, n, i + 1);
-        if same { return i; }
-        if i < n && mem.byte(t, i) == 34 {
-            i = closing(t, n, i);
-            if i > n { return n; }
-        } else {
-            while i < n && mem.byte(t, i) != 44 && mem.byte(t, i) != 125 { i += 1; }
-        }
-        i = spaces(t, n, i);
-        if i >= n || mem.byte(t, i) != 44 { return n; }
-        i = spaces(t, n, i + 1);
-    }
-    n
+// Offsets into one command, with the length denoting an absent member.
+// Read the line once, retaining the first occurrence of each key.
+pub struct Command {
+    pub op: u64
+    pub from: u64
+    pub count: u64
+    pub seen: u64
+    pub wait: u64
+    pub tail: u64
+    pub row: u64
+    pub query: u64
+    pub since: u64
+    pub on: u64
+    pub paused: u64
+    pub back: u64
 }
 
-pub fn integer(t: *mut u8, n: usize, key: &str, fallback: i64) -> i64 {
-    let mut i = member(t, n, key);
-    if i >= n { return fallback; }
-    let negative = mem.byte(t, i) == 45;
-    if negative { i += 1; }
-    let start = i;
-    let mut value: i64 = 0;
-    while i < n && i < start + 17 && mem.byte(t, i) >= 48 && mem.byte(t, i) <= 57 {
-        value = value * 10 + (mem.byte(t, i) as i64) - 48;
-        i += 1;
+pub fn parse(t: [u8]) -> Command {
+    let n = t.len()
+    let cmd = Command {
+        op: n, from: n, count: n, seen: n, wait: n, tail: n,
+        row: n, query: n, since: n, on: n, paused: n, back: n,
     }
-    if i == start { return fallback; }
-    if negative { return 0 - value; }
+    let i = spaces(t, 0)
+    if i >= n || t[i] != '{' { return cmd }
+    i = spaces(t, i + 1)
+    while i < n && t[i] == '"' {
+        let end = closing(t, i)
+        if end > n { break }
+        let key = t[i + 1..end - 1]
+        i = spaces(t, end)
+        if i >= n || t[i] != ':' { break }
+        i = spaces(t, i + 1)
+        if cmd.op == n && bs.mem.is(key, "op") { cmd.op = i } else
+        if cmd.from == n && bs.mem.is(key, "from") { cmd.from = i } else
+        if cmd.count == n && bs.mem.is(key, "count") { cmd.count = i } else
+        if cmd.seen == n && bs.mem.is(key, "seen") { cmd.seen = i } else
+        if cmd.wait == n && bs.mem.is(key, "wait") { cmd.wait = i } else
+        if cmd.tail == n && bs.mem.is(key, "tail") { cmd.tail = i } else
+        if cmd.row == n && bs.mem.is(key, "row") { cmd.row = i } else
+        if cmd.query == n && bs.mem.is(key, "query") { cmd.query = i } else
+        if cmd.since == n && bs.mem.is(key, "since") { cmd.since = i } else
+        if cmd.on == n && bs.mem.is(key, "on") { cmd.on = i } else
+        if cmd.paused == n && bs.mem.is(key, "paused") { cmd.paused = i } else
+        if cmd.back == n && bs.mem.is(key, "back") { cmd.back = i }
+        if i < n && t[i] == '"' {
+            i = closing(t, i)
+            if i > n { break }
+        } else { while i < n && t[i] != ',' && t[i] != '}' { i += 1 } }
+        i = spaces(t, i)
+        if i >= n || t[i] != ',' { break }
+        i = spaces(t, i + 1)
+    }
+    cmd
+}
+
+pub fn integer(t: [u8], start_at: u64, fallback: i64) -> i64 {
+    let i = start_at
+    let negative = i < t.len() && t[i] == '-'
+    if negative { i += 1 }
+    let start = i
+    let value: i64 = 0
+    while i < t.len() && i < start + 17 && t[i] >= '0' && t[i] <= '9' {
+        value = value * 10 + (t[i] - '0').to_i64()
+        i += 1
+    }
+    if i == start { return fallback }
+    if negative { -value } else { value }
+}
+
+pub fn truth(t: [u8], i: u64) -> bool { bs.mem.starts(t[i..], "true") }
+
+pub fn word(t: [u8], i: u64, name: str) -> bool {
+    if i >= t.len() || t[i] != '"' { return false }
+    let end = closing(t, i)
+    end <= t.len() && bs.mem.is(t[i + 1..end - 1], name)
+}
+
+// Four hex digits, or -1.
+fn unit(t: [u8], start: u64) -> i64 {
+    if start + 4 > t.len() { return -1 }
+    let value: i64 = 0
+    for c in t[start..start + 4] {
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { return -1 }
+        value = value * 16 + digit.to_i64()
+    }
     value
 }
 
-pub fn truth(t: *mut u8, n: usize, key: &str) -> bool {
-    let i = member(t, n, key);
-    i + 4 <= n && mem.starts(mem.at(t, i), 4, "true")
-}
-
-pub fn word(t: *mut u8, n: usize, key: &str, name: &str) -> bool {
-    let i = member(t, n, key);
-    if i >= n || mem.byte(t, i) != 34 { return false; }
-    let end = closing(t, n, i);
-    end <= n && mem.is(mem.at(t, i + 1), end - i - 2, name)
-}
-
-fn hex(c: u8) -> i64 {
-    if c >= 48 && c <= 57 { return (c as i64) - 48; }
-    if c >= 97 && c <= 102 { return (c as i64) - 87; }
-    if c >= 65 && c <= 70 { return (c as i64) - 55; }
-    -1
-}
-
-fn unit(t: *mut u8, n: usize, i: usize) -> i64 {
-    if i + 4 > n { return -1; }
-    let a = hex(mem.byte(t, i));
-    let b = hex(mem.byte(t, i + 1));
-    let c = hex(mem.byte(t, i + 2));
-    let d = hex(mem.byte(t, i + 3));
-    if a < 0 || b < 0 || c < 0 || d < 0 { return -1; }
-    ((a * 16 + b) * 16 + c) * 16 + d
-}
-
-// Decodes a string member into dst. Returns its byte length, or -1 when the
-// member is missing, not a string, malformed or longer than cap.
-pub fn string(t: *mut u8, n: usize, key: &str, dst: *mut u8, cap: usize) -> i64 {
-    let start = member(t, n, key);
-    if start >= n || mem.byte(t, start) != 34 { return -1; }
-    let mut i = start + 1;
-    let mut size: usize = 0;
-    while i < n {
-        let mut c = mem.byte(t, i) as i64;
-        i += 1;
-        if c == 34 { return size as i64; }
-        if c < 32 { return -1; }
-        if c == 92 {
-            if i >= n { return -1; }
-            let e = mem.byte(t, i);
-            i += 1;
-            if e == 117 {
-                c = unit(t, n, i);
-                i += 4;
-                if c >= 55296 && c < 56320 {
-                    if i + 6 > n || mem.byte(t, i) != 92 || mem.byte(t, i + 1) != 117 { return -1; }
-                    let low = unit(t, n, i + 2);
-                    if low < 56320 || low > 57343 { return -1; }
-                    c = 65536 + (c - 55296) * 1024 + low - 56320;
-                    i += 6;
-                } else if c < 0 || (c >= 56320 && c <= 57343) { return -1; }
-            } else if e == 110 { c = 10; }
-            else if e == 116 { c = 9; }
-            else if e == 114 { c = 13; }
-            else if e == 98 { c = 8; }
-            else if e == 102 { c = 12; }
-            else if e == 34 || e == 92 || e == 47 { c = e as i64; }
-            else { return -1; }
-            if size + 4 > cap { return -1; }
-            if c < 128 { mem.set(dst, size, c as u8); size += 1; }
-            else if c < 2048 {
-                mem.set(dst, size, (192 + c / 64) as u8);
-                mem.set(dst, size + 1, (128 + c % 64) as u8);
-                size += 2;
-            } else if c < 65536 {
-                mem.set(dst, size, (224 + c / 4096) as u8);
-                mem.set(dst, size + 1, (128 + (c / 64) % 64) as u8);
-                mem.set(dst, size + 2, (128 + c % 64) as u8);
-                size += 3;
-            } else {
-                mem.set(dst, size, (240 + c / 262144) as u8);
-                mem.set(dst, size + 1, (128 + (c / 4096) % 64) as u8);
-                mem.set(dst, size + 2, (128 + (c / 64) % 64) as u8);
-                mem.set(dst, size + 3, (128 + c % 64) as u8);
-                size += 4;
-            }
-            continue;
+// Replaces dst with a decoded string member. False when the member is
+// missing, not a string, malformed or longer than cap.
+pub fn string(t: [u8], start: u64, mut dst: std.bytes.Bytes, cap: u64) -> bool {
+    dst.clear()
+    if start >= t.len() || t[start] != '"' { return false }
+    let i = start + 1
+    while i < t.len() {
+        let c = t[i]
+        i += 1
+        if c == '"' { return true }
+        if c < ' ' { return false }
+        if c != '\\' {
+            if dst.len() >= cap { return false }
+            dst.push_byte(c)
+            continue
         }
-        if size >= cap { return -1; }
-        mem.set(dst, size, c as u8);
-        size += 1;
+        if i >= t.len() { return false }
+        let e = t[i]
+        i += 1
+        let code: i64 = match e {
+            '"' | '\\' | '/' => e.to_i64()
+            'n' => 10
+            't' => 9
+            'r' => 13
+            'b' => 8
+            'f' => 12
+            'u' => unit(t, i)
+            _ => -1
+        }
+        if e == 'u' {
+            i += 4
+            if code >= 0xd800 && code < 0xdc00 {
+                if i + 6 > t.len() || t[i] != '\\' || t[i + 1] != 'u' { return false }
+                let low = unit(t, i + 2)
+                if low < 0xdc00 || low > 0xdfff { return false }
+                code = 65536 + (code - 0xd800) * 1024 + low - 0xdc00
+                i += 6
+            } else if code >= 0xdc00 && code <= 0xdfff { return false }
+        }
+        if code < 0 || dst.len() + 4 > cap { return false }
+        dst.push_scalar(code.to_u32())
     }
-    -1
-}
-
-fn w(out: &mut mem.Buf, c: u8) {
-    mem.set(out.p, out.len, c);
-    out.len += 1;
+    false
 }
 
 fn tail(c: u8) -> bool { c >= 128 && c < 192 }
 
 // Bytes of the UTF-8 sequence at i, or 0 if it is not well formed.
-fn sequence(t: *mut u8, n: usize, i: usize) -> usize {
-    let c = mem.byte(t, i);
-    if c < 194 || c > 244 { return 0; }
-    let size: usize = if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
-    if i + size > n { return 0; }
-    let d = mem.byte(t, i + 1);
-    if !tail(d) || (c == 224 && d < 160) || (c == 237 && d >= 160) || (c == 240 && d < 144) ||
-       (c == 244 && d >= 144) { return 0; }
-    if size > 2 && !tail(mem.byte(t, i + 2)) { return 0; }
-    if size > 3 && !tail(mem.byte(t, i + 3)) { return 0; }
+fn sequence(t: [u8], i: u64) -> u64 {
+    let c = t[i]
+    if c < 194 || c > 244 { return 0 }
+    let size: u64 = if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    if i + size > t.len() { return 0 }
+    let d = t[i + 1]
+    if !tail(d) || (c == 224 && d < 160) || (c == 237 && d >= 160) || (c == 240 && d < 144) || (c == 244 && d >= 144) { return 0 }
+    if size > 2 && !tail(t[i + 2]) { return 0 }
+    if size > 3 && !tail(t[i + 3]) { return 0 }
     size
+}
+
+// C1 controls, embeddings and overrides, isolates.
+fn hidden(t: [u8], i: u64, size: u64) -> bool {
+    let c = t[i]
+    if size == 2 { return c == 194 && t[i + 1] < 160 }
+    if size != 3 || c != 226 { return false }
+    let d = t[i + 1]
+    let e = t[i + 2]
+    (d == 128 && e >= 170 && e <= 174) || (d == 129 && e >= 166 && e <= 169)
 }
 
 // A JSON string of arbitrary bytes. Control characters become their visible
 // pictures, broken UTF-8 and characters that reorder text become U+FFFD.
-pub fn text(out: &mut mem.Buf, t: *mut u8, n: usize) { quote(out, t, n, false); }
+pub fn text(mut out: std.bytes.Bytes, t: [u8]) { quote(mut out, t, false) }
 
 // The same for a whole message, whose line breaks are kept.
-pub fn lines(out: &mut mem.Buf, t: *mut u8, n: usize) { quote(out, t, n, true); }
+pub fn lines(mut out: std.bytes.Bytes, t: [u8]) { quote(mut out, t, true) }
 
-fn quote(out: &mut mem.Buf, t: *mut u8, n: usize, breaks: bool) {
-    mem.reserve(out, n * 3 + 2);
-    w(out, 34);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(t, i);
-        if c == 34 || c == 92 { w(out, 92); w(out, c); i += 1; }
-        else if c == 9 { w(out, 92); w(out, 116); i += 1; }
-        else if c == 10 && breaks { w(out, 92); w(out, 110); i += 1; }
-        else if c < 32 { w(out, 226); w(out, 144); w(out, 128 + c); i += 1; }
-        else if c == 127 { w(out, 226); w(out, 144); w(out, 161); i += 1; }
-        else if c < 128 { w(out, c); i += 1; }
-        else {
-            let size = sequence(t, n, i);
-            let d = if size > 1 { mem.byte(t, i + 1) } else { 0 };
-            let e = if size > 2 { mem.byte(t, i + 2) } else { 0 };
-            // C1 controls, embeddings and overrides, isolates.
-            let hidden = (c == 194 && d < 160) || (c == 226 && d == 128 && e >= 170 && e <= 174) ||
-                (c == 226 && d == 129 && e >= 166 && e <= 169);
-            if size == 0 || hidden {
-                w(out, 239); w(out, 191); w(out, 189);
-                i += if size == 0 { 1 } else { size };
-            } else {
-                let mut k: usize = 0;
-                while k < size { w(out, mem.byte(t, i + k)); k += 1; }
-                i += size;
-            }
+fn quote(mut out: std.bytes.Bytes, t: [u8], breaks: bool) {
+    out.push_byte('"')
+    // Bytes from start to i are copied as they are.
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c >= ' ' && c < 127 && c != '"' && c != '\\' {
+            i += 1
+            continue
         }
+        let size: u64 = 1
+        if c >= 128 {
+            size = sequence(t, i)
+            if size > 0 && !hidden(t, i, size) {
+                i += size
+                continue
+            }
+            if size == 0 { size = 1 }
+        }
+        out.push_bytes(t[start..i])
+        if c >= 128 { out.push_str("\u{fffd}") } else if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\t' { out.push_str("\\t") } else if c == '\n' && breaks { out.push_str("\\n") } else {
+            out.push_scalar(0x2400 + if c == 127 { 33 } else { c.to_u32() })
+        }
+        i += size
+        start = i
     }
-    w(out, 34);
+    out.push_bytes(t[start..])
+    out.push_byte('"')
 }
 
-fn two(out: &mut mem.Buf, value: i64) {
-    mem.push(out, (48 + (value / 10) % 10) as u8);
-    mem.push(out, (48 + value % 10) as u8);
+// Clock fields have fixed widths. Emit their digits without a divisor loop.
+fn two(mut out: std.bytes.Bytes, field: u32) {
+    out.push_byte('0' + (field / 10).to_u8())
+    out.push_byte('0' + (field % 10).to_u8())
 }
 
 // "12-31 21:59:01.123" as the device printed it, without quotes.
-pub fn clock(out: &mut mem.Buf, stamp: i64) {
-    if stamp >= logcat_parse.counter() {
-        let value = stamp - logcat_parse.counter();
-        mem.number(out, (value / 1000) as usize);
-        mem.push(out, 46);
-        mem.push(out, (48 + (value / 100) % 10) as u8);
-        two(out, value % 100);
-        return;
+pub fn clock(mut out: std.bytes.Bytes, stamp: i64) {
+    let value = stamp
+    if stamp >= bs.logcat_parse.COUNTER {
+        value -= bs.logcat_parse.COUNTER
+        out.push_i64(value / 1000)
+    } else {
+        // Calendar stamps contain month and day only, so seconds fit in u32.
+        let seconds = (value / 1000).to_u32()
+        let date = seconds / 86400
+        two(mut out, date / 32)
+        out.push_byte('-')
+        two(mut out, date % 32)
+        out.push_byte(' ')
+        two(mut out, seconds / 3600 % 24)
+        out.push_byte(':')
+        two(mut out, seconds / 60 % 60)
+        out.push_byte(':')
+        two(mut out, seconds % 60)
     }
-    let ms = stamp % 1000;
-    let seconds = stamp / 1000;
-    let date = seconds / 86400;
-    two(out, date / 32);
-    mem.push(out, 45);
-    two(out, date % 32);
-    mem.push(out, 32);
-    two(out, (seconds / 3600) % 24);
-    mem.push(out, 58);
-    two(out, (seconds / 60) % 60);
-    mem.push(out, 58);
-    two(out, seconds % 60);
-    mem.push(out, 46);
-    mem.push(out, (48 + ms / 100) as u8);
-    two(out, ms % 100);
+    let ms = (value % 1000).to_u32()
+    out.push_byte('.')
+    out.push_byte('0' + (ms / 100).to_u8())
+    two(mut out, ms % 100)
 }
 
 // The reverse, for a time given back by the panel. -1 if it is not one.
-pub fn stamp(t: *mut u8, n: usize) -> i64 {
-    if n != 18 || mem.byte(t, 2) != 45 || mem.byte(t, 5) != 32 || mem.byte(t, 8) != 58 ||
-       mem.byte(t, 11) != 58 || mem.byte(t, 14) != 46 { return -1; }
-    let mut parts = 0;
-    let mut i: usize = 0;
-    while i < 18 {
-        let c = mem.byte(t, i);
-        if i != 2 && i != 5 && i != 8 && i != 11 && i != 14 {
-            if c < 48 || c > 57 { return -1; }
-            parts += 1;
-        }
-        i += 1;
+pub fn stamp(t: [u8]) -> i64 {
+    let shape = "00-00 00:00:00.000"
+    if t.len() != shape.len() { return -1 }
+    for i in 0..t.len() {
+        let wanted = shape.byte(i)
+        if wanted == '0' { if t[i] < '0' || t[i] > '9' { return -1 } } else if t[i] != wanted { return -1 }
     }
-    let month = mem.decimal(t, 0, 2) as i64;
-    let day = mem.decimal(t, 3, 5) as i64;
-    let hour = mem.decimal(t, 6, 8) as i64;
-    let minute = mem.decimal(t, 9, 11) as i64;
-    let second = mem.decimal(t, 12, 14) as i64;
-    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return -1; }
-    ((((month * 32 + day) * 24 + hour) * 60 + minute) * 60 + second) * 1000 + (mem.decimal(t, 15, 18) as i64)
+    let month = bs.mem.decimal(t, 0, 2).to_i64()
+    let day = bs.mem.decimal(t, 3, 5).to_i64()
+    let hour = bs.mem.decimal(t, 6, 8).to_i64()
+    let minute = bs.mem.decimal(t, 9, 11).to_i64()
+    let second = bs.mem.decimal(t, 12, 14).to_i64()
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return -1 }
+    ((((month * 32 + day) * 24 + hour) * 60 + minute) * 60 + second) * 1000 + bs.mem.decimal(t, 15, 18).to_i64()
 }

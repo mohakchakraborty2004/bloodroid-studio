@@ -1,297 +1,180 @@
-// Tables shared by the dependency resolver. Everything is a column of
-// interned string identifiers or small integers, so a graph of thousands of
-// libraries costs a few bytes per fact and no per-string allocation.
+// Tables shared by the dependency resolver. Names are identifiers of the
+// pool, so a graph of thousands of libraries costs a few bytes per fact.
+namespace bs.deps_data
 
 // Dependency row flags.
-pub fn RUNTIME() -> usize { 1 }       // on the owner's runtime classpath
-pub fn COMPILE() -> usize { 2 }       // on the owner's own compile classpath
-pub fn EXPORT() -> usize { 4 }        // on the compile classpath of consumers (api)
-pub fn CONSTRAINT() -> usize { 8 }    // a version constraint, not an edge
-pub fn PLATFORM() -> usize { 16 }     // targets the platform (BOM) variant
-pub fn ENFORCED() -> usize { 32 }     // enforced platform, or a forced version
-pub fn FLAT() -> usize { 64 }         // transitive = false
-pub fn PROJECT() -> usize { 128 }     // name is a project path
-pub fn LOCAL() -> usize { 256 }       // name is a local file path
+pub const RUNTIME: u64 = 1       // on the owner's runtime classpath
+pub const COMPILE: u64 = 2       // on the owner's own compile classpath
+pub const EXPORT: u64 = 4        // on the compile classpath of consumers (api)
+pub const CONSTRAINT: u64 = 8    // a version constraint, not an edge
+pub const PLATFORM: u64 = 16     // targets the platform (BOM) variant
+pub const ENFORCED: u64 = 32     // enforced platform, or a forced version
+pub const FLAT: u64 = 64         // transitive = false
+pub const PROJECT: u64 = 128     // name is a project path
+pub const TYPED_AAR: u64 = 512   // a POM requests this AAR explicitly
+pub const API: u64 = 7           // RUNTIME | COMPILE | EXPORT
 
-// Component states.
-pub fn NEW() -> usize { 0 }
-pub fn PENDING() -> usize { 1 }
-pub fn LOADED() -> usize { 2 }
-pub fn FAILED() -> usize { 3 }
+@derive(Copy, Eq)
+pub enum State { New, Pending, Loaded, Failed }
 
-// Artifact kinds.
-pub fn NONE() -> usize { 0 }
-pub fn JAR() -> usize { 1 }
-pub fn AAR() -> usize { 2 }
+@derive(Copy, Eq)
+pub enum Kind { None, Jar, Aar }
+
+@derive(Copy)
+pub struct Row { pub group: u64, pub name: u64, pub version: u64, pub strict: u64, pub flags: u64, pub excl: u64 }
+
+// One group:name:version. Row ranges are half open.
+@derive(Copy)
+pub struct Component {
+    pub group: u64
+    pub name: u64
+    pub version: u64
+    pub state: State = .New
+    pub row: u64 = 0
+    pub row_end: u64 = 0
+    // Rows that count when the component is used as a platform.
+    pub plat: u64 = 0
+    pub plat_end: u64 = 0
+    pub kind: Kind = .None
+    // The artifact: cache directory, file name and expected SHA-256.
+    pub dir: u64 = 0
+    pub file: u64 = 0
+    pub sha: u64 = 0
+    pub error: u64 = 0
+    // Read from Gradle module metadata, not from a POM.
+    pub module: bool = false
+    pub variant: u64 = 0
+    pub pom: u64 = 0
+}
+
+// A local project.
+@derive(Copy)
+pub struct Project { pub path: u64, pub row: u64 = 0, pub row_end: u64 = 0, pub excl: u64 = 0 }
+
+// A file to download. sha is its expected SHA-256, or 0.
+@derive(Copy)
+pub struct Wanted { pub dir: u64, pub file: u64, pub group: u64, pub sha: u64, pub done: bool = false }
 
 pub struct World {
-    pub pool: deps_pool.Pool,
-    pub buf: mem.Buf,
-    pub tmp: mem.Buf,
-    pub log: mem.Buf,
-    pub error: mem.Buf,
-    pub dir: &str,
-    pub offline: bool,
-    pub kotlin: bool,
-    pub deadline: i64,
-    // Dependency rows.
-    pub rg: Vec<usize>,
-    pub rn: Vec<usize>,
-    pub rv: Vec<usize>,
-    pub rs: Vec<usize>,
-    pub rf: Vec<usize>,
-    pub rx: Vec<usize>,
-    // Exclusion sets: start and length into the sorted item list.
-    pub xs: Vec<usize>,
-    pub xl: Vec<usize>,
-    pub xi: Vec<usize>,
-    // Components, one per group:name:version.
-    pub cg: Vec<usize>,
-    pub cn: Vec<usize>,
-    pub cv: Vec<usize>,
-    pub cstate: Vec<usize>,
-    pub crow: Vec<usize>,
-    pub crow_end: Vec<usize>,
-    pub cplat: Vec<usize>,
-    pub cplat_end: Vec<usize>,
-    pub ckind: Vec<usize>,
-    pub cfile: Vec<usize>,
-    pub cfdir: Vec<usize>,
-    pub csha: Vec<usize>,
-    pub cerr: Vec<usize>,
-    pub cmeta: Vec<usize>,
-    pub cvariant: Vec<usize>,
-    pub by_gav: deps_pool.Map,
-    // Modules, one per group:name.
-    pub mg: Vec<usize>,
-    pub mn: Vec<usize>,
-    pub by_ga: deps_pool.Map,
-    // Local projects.
-    pub pk: Vec<usize>,
-    pub prow: Vec<usize>,
-    pub prow_end: Vec<usize>,
-    pub pexcl: Vec<usize>,
-    pub by_path: deps_pool.Map,
-    // Download queue.
-    pub qdir: Vec<usize>,
-    pub qfile: Vec<usize>,
-    pub qgroup: Vec<usize>,
-    pub qsha: Vec<usize>,
-    pub qstate: Vec<usize>,
-    pub queued: deps_pool.Map,
-    // Files read from the cache in this run, checked against their pins.
-    pub ud: Vec<usize>,
-    pub uf: Vec<usize>,
-    pub used: deps_pool.Map,
-    pub downloads: usize,
-    pub hits: usize,
-    pub star: usize,
+    pub pool: bs.deps_pool.Pool
+    pub log: str = ""
+    pub error: str = ""
+    pub dir: str
+    pub offline: bool
+    pub kotlin: bool = true
+    pub jvm: bool = false
+    pub jitpack: bool = false
+    pub mozilla: bool = false
+    pub deadline: i64
+    pub rows: Vec<Row> = []
+    // Exclusion sets: sorted (group, name) pairs where either side can be
+    // "*". Equal sets share one index, so contexts compare by index, and set
+    // 0 is the empty one.
+    pub sets: Map<Vec<(u64, u64)>, ()>
+    pub components: Vec<Component> = []
+    pub by_gav: Map<(u64, u64, u64), u64>
+    // Libraries, one per group:name.
+    pub units: Vec<(u64, u64)> = []
+    pub by_ga: Map<(u64, u64), u64>
+    pub projects: Vec<Project> = []
+    pub by_path: Map<u64, u64>
+    pub queue: Vec<Wanted> = []
+    pub queued: Map<(u64, u64), u64>
+    // Directory and file of each cached file this run read or returns, in
+    // order. They are checked against their pins.
+    pub used: Map<(u64, u64), ()>
+    pub downloads: u64 = 0
+    pub hits: u64 = 0
+    pub star: u64
 }
 
-fn column() -> Vec<usize> {
-    let v: Vec<usize> = Vec.new();
-    v
-}
-
-pub fn world(dir: &str, offline: bool, deadline: i64) -> World {
-    let mut pool = deps_pool.new();
-    let star = deps_pool.id(&mut pool, "*");
-    let mut w = World {
-        pool: pool, buf: mem.new(65536), tmp: mem.new(1024), log: mem.new(4096), error: mem.new(256),
-        dir: dir, offline: offline, kotlin: true, deadline: deadline,
-        rg: column(), rn: column(), rv: column(), rs: column(), rf: column(), rx: column(),
-        xs: column(), xl: column(), xi: column(),
-        cg: column(), cn: column(), cv: column(), cstate: column(), crow: column(), crow_end: column(),
-        cplat: column(), cplat_end: column(), ckind: column(), cfile: column(), cfdir: column(), csha: column(),
-        cerr: column(), cmeta: column(), cvariant: column(), by_gav: deps_pool.map(),
-        mg: column(), mn: column(), by_ga: deps_pool.map(),
-        pk: column(), prow: column(), prow_end: column(), pexcl: column(), by_path: deps_pool.map(),
-        qdir: column(), qfile: column(), qgroup: column(), qsha: column(), qstate: column(), queued: deps_pool.map(),
-        ud: column(), uf: column(), used: deps_pool.map(), downloads: 0, hits: 0, star: star,
-    };
-    // Set 0 is the empty exclusion set.
-    w.xs.push(0);
-    w.xl.push(0);
-    w
-}
-
-pub fn id(w: &mut World, s: &str) -> usize { deps_pool.id(&mut w.pool, s) }
-pub fn text(id: usize) -> &str { deps_pool.text(id) }
-
-pub fn fail(w: &mut World, a: &str, b: &str) {
-    if w.error.len > 0 { return; }
-    mem.put(&mut w.error, a);
-    mem.put(&mut w.error, b);
-}
-
-pub fn failed(w: &mut World) -> bool { w.error.len > 0 }
-
-pub fn note(w: &mut World, a: &str, b: &str) {
-    if w.log.len > 262144 { return; }
-    mem.put(&mut w.log, a);
-    mem.put(&mut w.log, b);
-    mem.push(&mut w.log, 10);
-}
-
-pub fn row(w: &mut World, group: usize, name: usize, version: usize, strict: usize, flags: usize, excl: usize) -> usize {
-    w.rg.push(group);
-    w.rn.push(name);
-    w.rv.push(version);
-    w.rs.push(strict);
-    w.rf.push(flags);
-    w.rx.push(excl);
-    w.rg.len() - 1
-}
-
-// Exclusion sets are sorted lists of "group:name" identifiers where either
-// side can be "*". Equal sets share one index, so contexts compare by index.
-fn set_find(w: &mut World, items: &Vec<usize>) -> usize {
-    let mut s: usize = 0;
-    while s < w.xs.len() {
-        if w.xl[s] == items.len() {
-            let mut k: usize = 0;
-            while k < items.len() && w.xi[w.xs[s] + k] == items[k] { k += 1; }
-            if k == items.len() { return s; }
-        }
-        s += 1;
+pub fn world(dir: str, offline: bool, deadline: i64) -> World {
+    let pool = bs.deps_pool.new()
+    let star = bs.deps_pool.id(mut pool, "*")
+    let sets: Map<Vec<(u64, u64)>, ()> = Map.new()
+    sets.insert([], ())
+    World {
+        pool, dir: "$dir", offline, deadline, sets, star, by_gav: Map.new(), by_ga: Map.new(), by_path: Map.new(),
+        queued: Map.new(), used: Map.new(),
     }
-    w.xs.len()
 }
 
-pub fn set_of(w: &mut World, items: &mut Vec<usize>) -> usize {
-    // Insertion sort and drop duplicates. Sets hold a handful of entries.
-    let mut i: usize = 1;
-    while i < items.len() {
-        let v = items[i];
-        let mut j = i;
-        while j > 0 && items[j - 1] > v {
-            items[j] = items[j - 1];
-            j -= 1;
-        }
-        items[j] = v;
-        i += 1;
-    }
-    let mut unique: Vec<usize> = Vec.new();
-    i = 0;
-    while i < items.len() {
-        if i == 0 || items[i] != items[i - 1] { unique.push(items[i]); }
-        i += 1;
-    }
-    let found = set_find(w, &unique);
-    if found < w.xs.len() { return found; }
-    w.xs.push(w.xi.len());
-    w.xl.push(unique.len());
-    i = 0;
-    while i < unique.len() {
-        w.xi.push(unique[i]);
-        i += 1;
-    }
-    w.xs.len() - 1
+pub fn id(mut w: World, s: str) -> u64 { bs.deps_pool.id(mut w.pool, s) }
+pub fn text(w: World, id: u64) -> view str { bs.deps_pool.text(w.pool, id) }
+
+// The first failure is the one that is reported.
+pub fn fail(mut w: World, message: str) { if w.error.len() == 0 { w.error = "$message" } }
+
+pub fn failed(w: World) -> bool { w.error.len() > 0 }
+
+pub fn note(mut w: World, line: str) { if w.log.len() <= 262144 { w.log.push("$line\n") } }
+
+pub fn set_of(mut w: World, move items: Vec<(u64, u64)>) -> u64 {
+    items.sort()
+    items.dedup()
+    w.sets.ensure(move items, ())
 }
 
-pub fn exclusion(w: &mut World, group: usize, name: usize) -> usize {
-    let g = if group == 0 { w.star } else { group };
-    let n = if name == 0 { w.star } else { name };
-    deps_pool.pair(&mut w.pool, g, 58, n)
+pub fn set(w: World, s: u64) -> [(u64, u64)] { w.sets.keys_view()[s] }
+
+pub fn exclusion(w: World, group: u64, name: u64) -> (u64, u64) {
+    (if group == 0 { w.star } else { group }, if name == 0 { w.star } else { name })
 }
 
-pub fn set_union(w: &mut World, a: usize, b: usize) -> usize {
-    if a == b || b == 0 { return a; }
-    if a == 0 { return b; }
-    let mut items: Vec<usize> = Vec.new();
-    let mut i: usize = 0;
-    while i < w.xl[a] { items.push(w.xi[w.xs[a] + i]); i += 1; }
-    i = 0;
-    while i < w.xl[b] { items.push(w.xi[w.xs[b] + i]); i += 1; }
-    set_of(w, &mut items)
+pub fn set_union(mut w: World, a: u64, b: u64) -> u64 {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    let items = set(w, a).to_vec()
+    for item in set(w, b) { items.push(item) }
+    set_of(mut w, move items)
 }
 
-fn set_has(w: &mut World, s: usize, item: usize) -> bool {
-    let mut i: usize = 0;
-    while i < w.xl[s] {
-        if w.xi[w.xs[s] + i] == item { return true; }
-        i += 1;
-    }
+fn set_has(s: [(u64, u64)], item: (u64, u64)) -> bool {
+    for i in s { if i == item { return true } }
     false
 }
 
 // A library stays excluded only if every path to it excludes it.
-pub fn set_common(w: &mut World, a: usize, b: usize) -> usize {
-    if a == b { return a; }
-    if a == 0 || b == 0 { return 0; }
-    let mut items: Vec<usize> = Vec.new();
-    let mut i: usize = 0;
-    while i < w.xl[a] {
-        let item = w.xi[w.xs[a] + i];
-        if set_has(w, b, item) { items.push(item); }
-        i += 1;
-    }
-    set_of(w, &mut items)
+pub fn set_common(mut w: World, a: u64, b: u64) -> u64 {
+    if a == b { return a }
+    if a == 0 || b == 0 { return 0 }
+    let other = set(w, b)
+    let items = [item for item in set(w, a) if set_has(other, item)]
+    set_of(mut w, move items)
 }
 
-pub fn excluded(w: &mut World, s: usize, group: usize, name: usize) -> bool {
-    if s == 0 { return false; }
-    let star = w.star;
-    let exact = deps_pool.pair(&mut w.pool, group, 58, name);
-    if set_has(w, s, exact) { return true; }
-    let any_name = deps_pool.pair(&mut w.pool, group, 58, star);
-    if set_has(w, s, any_name) { return true; }
-    let any_group = deps_pool.pair(&mut w.pool, star, 58, name);
-    if set_has(w, s, any_group) { return true; }
-    let all = deps_pool.pair(&mut w.pool, star, 58, star);
-    set_has(w, s, all)
+pub fn excluded(w: World, s: u64, group: u64, name: u64) -> bool {
+    for (g, n) in set(w, s) { if (g == group || g == w.star) && (n == name || n == w.star) { return true } }
+    false
 }
 
-pub fn unit(w: &mut World, group: usize, name: usize) -> usize {
-    let key = deps_pool.pair(&mut w.pool, group, 58, name);
-    let found = deps_pool.get(&w.by_ga, key);
-    if found > 0 { return found - 1; }
-    w.mg.push(group);
-    w.mn.push(name);
-    deps_pool.put(&mut w.by_ga, key, w.mg.len());
-    w.mg.len() - 1
+pub fn unit(mut w: World, group: u64, name: u64) -> u64 {
+    if w.by_ga.lookup((group, name)) is .Some(found) { return found }
+    w.units.push((group, name))
+    w.by_ga.insert((group, name), w.units.len() - 1)
+    w.units.len() - 1
 }
 
-pub fn component(w: &mut World, group: usize, name: usize, version: usize) -> usize {
-    let key = deps_pool.triple(&mut w.pool, group, name, version);
-    let found = deps_pool.get(&w.by_gav, key);
-    if found > 0 { return found - 1; }
-    w.cg.push(group);
-    w.cn.push(name);
-    w.cv.push(version);
-    w.cstate.push(0);
-    w.crow.push(0);
-    w.crow_end.push(0);
-    w.cplat.push(0);
-    w.cplat_end.push(0);
-    w.ckind.push(0);
-    w.cfile.push(0);
-    w.cfdir.push(0);
-    w.csha.push(0);
-    w.cerr.push(0);
-    w.cmeta.push(0);
-    w.cvariant.push(0);
-    deps_pool.put(&mut w.by_gav, key, w.cg.len());
-    w.cg.len() - 1
+pub fn component(mut w: World, group: u64, name: u64, version: u64) -> u64 {
+    if w.by_gav.lookup((group, name, version)) is .Some(found) { return found }
+    w.components.push(Component { group, name, version })
+    w.by_gav.insert((group, name, version), w.components.len() - 1)
+    w.components.len() - 1
 }
 
-pub fn project(w: &mut World, path: usize) -> usize {
-    let found = deps_pool.get(&w.by_path, path);
-    if found > 0 { return found - 1; }
-    w.pk.push(path);
-    w.prow.push(0);
-    w.prow_end.push(0);
-    w.pexcl.push(0);
-    deps_pool.put(&mut w.by_path, path, w.pk.len());
-    w.pk.len() - 1
+pub fn project(mut w: World, path: u64) -> u64 {
+    if w.by_path.lookup(path) is .Some(found) { return found }
+    w.projects.push(Project { path })
+    w.by_path.insert(path, w.projects.len() - 1)
+    w.projects.len() - 1
 }
 
-pub fn coordinate(w: &mut World, c: usize) -> &str {
-    let key = deps_pool.triple(&mut w.pool, w.cg[c], w.cn[c], w.cv[c]);
-    deps_pool.text(key)
+pub fn coordinate(w: World, c: u64) -> str {
+    let it = w.components[c]
+    "${text(w, it.group)}:${text(w, it.name)}:${text(w, it.version)}"
 }
 
-pub fn component_error(w: &mut World, c: usize, reason: &str) {
-    w.cstate[c] = 3;
-    w.cerr[c] = id(w, reason);
+pub fn component_error(mut w: World, c: u64, reason: str) {
+    w.components[c].state = .Failed
+    w.components[c].error = id(mut w, reason)
 }

@@ -15,6 +15,8 @@ Build the Blood workers from the repository root first. Run `npm test` for the N
 | Gradle build files read without Gradle, import reasons, model cache and the one-time Gradle import | `project-model.test.cjs` |
 | Dependency graphs: versions, platforms, exclusions, module metadata, catalogs, Android libraries, pre-dexing | `deps-graph.test.cjs`, `../native/deps_tests.blood` |
 | Module builds: fallback reasons, parallel nodes, ABI-based skipping, per-module DEX, memory bound | `forge-graph.test.cjs` |
+| Native code: CMake, ndk-build, prefab modules, ABI filters, packaging, Ninja after an edit | `native-build.test.cjs` |
+| Unit tests, device tests and Android Lint: worker, fallback results, Tests panel | `tester.test.cjs`, `tests-panel.test.cjs` |
 | Device selection, screen input, PID filtering, AVDs and cleanup | `native-device.test.cjs`, `native-deploy.test.cjs` |
 | Debugger: JDWP client on a live JVM, breakpoints, conditions, exceptions, stepping, variables, evaluation | `native-debugger.test.cjs` (set `BS_TEST_ANDROID_JAR` and `BS_TEST_R8` to include compiled expressions) |
 | Debug panel: gutter breakpoints, waiting instead of polling, lazy trees | `p3-debug.test.cjs` |
@@ -26,7 +28,7 @@ The desktop boundary is now IPC. The router suites launch native executables wit
 
 ## Optional offline checks
 
-Set `PLAYWRIGHT_CORE` to an absolute path to an existing `playwright-core` module with matching Chromium, or make it resolvable by Node. Set `BLOOD_ROOT` to the pinned Blood source checkout for the terms fixtures.
+Set `PLAYWRIGHT_CORE` to an absolute path to an existing `playwright-core` module with matching Chromium, or make it resolvable by Node. The Linux terms fixtures use the same verified Anomaly Blood release as `sh build.sh`. Run `npm run check:native` for the Blood unit and offline guest tests.
 
 For a Linux development machine with a local JDK and Android SDK, including aapt, zipalign and apksigner, run the following from the repository root. Adjust the example paths to match existing installations.
 

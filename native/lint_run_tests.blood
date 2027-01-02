@@ -1,0 +1,113 @@
+namespace bs.lint_run
+
+test "the lint release follows the plugin" {
+    assert version("8.13.0") == "31.13.0"
+    assert version("9.1.0") == "32.1.0"
+    assert version("8.4.1") == "31.4.1"
+    assert version("8.3.2") == "31.13.0"
+    assert version("8.5.0-alpha01") == "31.13.0"
+    assert version("7.4.2") == "31.13.0"
+    assert version("21.0.0") == "31.13.0"
+    assert version("9") == "31.13.0"
+    assert version("") == "31.13.0"
+}
+
+test "a manifest copy gains what the build file holds" {
+    let android = std.json.Cursor.new(b"{\"namespace\":\"a.b\",\"minSdk\":23,\"targetSdk\":\"34\"}")
+    let plain = b"<?xml version=\"1.0\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n  <application a=\">\"/>\n</manifest>\n"
+    assert std.bytes.eq(staged(plain, .Some(android)),
+        "<?xml version=\"1.0\"?>\n<manifest package=\"a.b\" android:versionCode=\"1\" android:versionName=\"1\" xmlns:android=\"http://schemas.android.com/apk/res/android\"><uses-sdk android:minSdkVersion=\"23\" android:targetSdkVersion=\"34\"/>\n  <application a=\">\"/>\n</manifest>\n")
+    assert std.bytes.eq(staged("", .None),
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" android:versionCode=\"1\" android:versionName=\"1\"><uses-sdk android:minSdkVersion=\"21\"/></manifest>")
+    let whole = b"<manifest xmlns:android=\"u\" package=\"x\" android:versionCode=\"2\" android:versionName=\"n\">\n<uses-sdk android:minSdkVersion=\"19\"/>\n</manifest>"
+    assert std.bytes.eq(staged(whole, .Some(android)), whole)
+    let single = b"<manifest package=\"x\"/>"
+    assert std.bytes.eq(staged(single, .Some(std.json.Cursor.new(b"{\"namespace\":\"a<b\"}"))),
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" android:versionCode=\"1\" android:versionName=\"1\" package=\"x\"><uses-sdk android:minSdkVersion=\"21\"/></manifest>")
+}
+
+test "options of the lint block are joined" {
+    let android = std.json.Cursor.new(b"{\"settings\":[{\"key\":\"lint.disable\",\"value\":\"A\"},{\"key\":\"minSdk\",\"value\":\"21\"},{\"key\":\"lint.disable\",\"value\":\"B\"},{\"key\":\"lint.baseline\",\"value\":\"base.xml\"}]}")
+    assert option(.Some(android), "disable", ",") == "A,B"
+    assert option(.Some(android), "baseline", "\n") == "base.xml"
+    assert option(.Some(android), "enable", ",") == ""
+    assert option(.None, "disable", ",") == ""
+    assert option(.Some(std.json.Cursor.new(b"{}")), "disable", ",") == ""
+}
+
+test "only findings of the checked module become problems" {
+    let report = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<issues format=\"6\" by=\"lint 31.13.0\">\n\n    <issue\n        id=\"ObsoleteSdkInt\"\n        severity=\"Warning\"\n        message=\"Unnecessary; `SDK_INT` is always &gt;= 21\"\n        category=\"Performance\"\n        summary=\"Obsolete SDK_INT Version Check\"\n        explanation=\"Long &quot;text&quot;\"\n        errorLine1=\"x\">\n        <location\n            file=\"/p/app/src/main/java/A.kt\"\n            line=\"12\"\n            column=\"9\"/>\n    </issue>\n\n    <issue id=\"X\" severity=\"Error\" message=\"other module\" summary=\"s\" explanation=\"e\">\n        <location file=\"/p/lib/src/B.kt\" line=\"1\" column=\"2\"/>\n    </issue>\n\n    <issue id=\"M\" severity=\"Error\" message=\"staged\" summary=\"s\" explanation=\"e\">\n        <location file=\"/s/lint/manifests/_app/AndroidManifest.xml\" line=\"3\" column=\"4\"/>\n    </issue>\n\n    <issue id=\"N\" severity=\"Information\" message=\"no place\" summary=\"s\" explanation=\"e\">\n    </issue>\n\n    <issue id=\"R\" severity=\"Warning\" message=\"relative\" summary=\"s\" explanation=\"e\">\n        <location file=\"build.gradle\"/>\n    </issue>\n</issues>\n"
+    let found = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", [])
+    let deps = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", [library("/p/lib", "/s/lint/manifests/_lib", .None)])
+    assert deps.len() == 4 && deps[1].file == "lib/src/B.kt"
+    assert found.len() == 3
+    assert found[0].id == "ObsoleteSdkInt" && found[0].severity == "Warning"
+    assert found[0].message == "Unnecessary; `SDK_INT` is always >= 21"
+    assert found[0].summary == "Obsolete SDK_INT Version Check" && found[0].explanation == "Long \"text\""
+    assert found[0].file == "app/src/main/java/A.kt" && found[0].line == 12 && found[0].column == 9
+    assert found[1].id == "M" && found[1].file == "app/src/main/AndroidManifest.xml" && found[1].line == 3 && found[1].column == 4
+    assert found[2].id == "R" && found[2].file == "build.gradle" && found[2].line == 0 && found[2].column == 0
+    assert issues(b"<issues format=\"6\">\n</issues>\n", "/p", "/p/app", "/s", []).is_empty()
+    assert issues("", "/p", "/p/app", "/s", []).is_empty()
+}
+
+test "a module is described with its sources, libraries and the modules it uses" {
+    provide { bs.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tester-lint")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let app = "$root/app"
+        let lib = "$root/lib"
+        let work = "$root/work"
+        for dir in ["$app/src/main/java/a", "$app/src/main/res", "$app/src/test/java", "$lib/src/main/kotlin", "$lib/src/main/assets"] {
+            assert bs.sys.mkdirs(dir)
+        }
+        assert bs.sys.write("$app/src/main/java/a/A.java", "class A {}")
+        assert bs.sys.write("$app/src/test/java/T.kt", "class T")
+        assert bs.sys.write("$app/src/main/AndroidManifest.xml", "<manifest package=\"x\"><application/></manifest>")
+        assert bs.sys.write("$lib/src/main/kotlin/L.kt", "class L")
+        let plan_text = "{\"ok\":true,\"classpath\":[\"/c/a&b.jar\"],\"aars\":[{\"file\":\"/c/x.aar\",\"dir\":\"/c/x\"}],\"modules\":[{\"path\":\":lib\",\"dir\":\"$lib\",\"android\":true},{\"path\":\":core\",\"dir\":\"$root/core\",\"android\":false}]}"
+        let all = std.json.Cursor.new(b"[{\"path\":\":app\",\"android\":{\"compileSdk\":34}},{\"path\":\":lib\",\"android\":{\"namespace\":\"l.b\",\"minSdk\":24}}]")
+        let .Some(m) = bs.test_json.find(all, "path", ":app") else { fail std.NotFound {} }
+        let xml = std.bytes.Bytes.new()
+        describe(mut xml, work, std.json.Cursor.new(plan_text), all, m, app)
+        assert std.text.from_utf8_lossy(xml) == "  <module name=\":app\" android=\"true\" library=\"false\" compile-sdk-version=\"android-34\">\n    <src file=\"$app/src/main/java/a/A.java\"/>\n    <resource file=\"$app/src/main/res\"/>\n    <src file=\"$app/src/test/java/T.kt\" test=\"true\"/>\n    <manifest file=\"$work/manifests/_app/AndroidManifest.xml\"/>\n    <classpath jar=\"/c/a&amp;b.jar\"/>\n    <aar file=\"/c/x.aar\" extracted=\"/c/x\"/>\n    <dep module=\":lib\"/>\n    <src file=\"$lib/src/main/kotlin/L.kt\"/>\n    <dep module=\":core\"/>\n  </module>\n  <module name=\":lib\" android=\"true\" library=\"true\">\n    <manifest file=\"$work/manifests/_lib/AndroidManifest.xml\"/>\n  </module>\n  <module name=\":core\" android=\"false\" library=\"true\">\n  </module>\n"
+        assert std.bytes.eq(bs.sys.read("$work/manifests/_app/AndroidManifest.xml", 4096),
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" android:versionCode=\"1\" android:versionName=\"1\" package=\"x\"><uses-sdk android:minSdkVersion=\"21\"/><application/></manifest>")
+        assert std.bytes.eq(bs.sys.read("$work/manifests/_lib/AndroidManifest.xml", 4096),
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"l.b\" android:versionCode=\"1\" android:versionName=\"1\"><uses-sdk android:minSdkVersion=\"24\"/></manifest>")
+    }
+}
+
+test "incomplete reports and internal errors cannot clear diagnostics" {
+    let report = """
+        <issues format="6">
+            <issue id="LintError" message="Kotlin analysis failed"></issue>
+            <issue
+                id="R" severity="Warning" message="relative">
+                <location file="build.gradle"/>
+            </issue>
+        </issues>
+        """
+    let found = issues(report, "/p", "/p/app", "/s", [])
+    assert found.len() == 2 && found[1].file == "build.gradle"
+    assert report_error(report, found).contains("Kotlin analysis failed")
+    assert !report_error("<issues>", []).is_empty()
+    assert report_error("<issues></issues>", []).is_empty()
+}
+
+test "each dependency keeps its own suppressions and manifest location" {
+    let android = std.json.Cursor.new(b"{\"settings\":[{\"key\":\"lint.disable\",\"value\":\"ParcelClassLoader\"},{\"key\":\"lint.checkOnly\",\"value\":\"Parcel\"},{\"key\":\"lint.checkOnly\",\"value\":\"ParcelClassLoader\"}]}")
+    let report = """
+        <issues>
+            <issue id="ParcelClassLoader"><location file="/p/model/src/Model.java"/></issue>
+            <issue id="ParcelClassLoader"><location file="/p/app/src/App.java"/></issue>
+            <issue id="Other"><location file="/p/model/src/Model.java"/></issue>
+            <issue id="Parcel"><location file="/s/model/AndroidManifest.xml" line="4"/></issue>
+        </issues>
+        """
+    let found = issues(report, "/p", "/p/app", "/s/app", [library("/p/model", "/s/model", .Some(android))])
+    assert found.len() == 2
+    assert found[0].id == "ParcelClassLoader" && found[0].file == "app/src/App.java"
+    assert found[1].file == "model/src/main/AndroidManifest.xml" && found[1].line == 4
+}

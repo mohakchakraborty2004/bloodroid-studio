@@ -1,0 +1,119 @@
+/// How R8 and the other release tools are run: which version, how much
+/// memory, and where Gradle would put the output.
+namespace bs.forge_r8
+
+/// The plugin version decides which R8 runs. Only plain releases are fetched.
+pub fn release_version(v: str) -> bool {
+    if v.len() < 5 || v.len() > 24 { return false }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '.' || c == '-') { return false }
+    }
+    v.byte(0) >= '0' && v.byte(0) <= '9'
+}
+
+/// The number a version starts with.
+pub fn major(version: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(version.len(), 9) {
+        let c = version.byte(i)
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// A whole number of up to six digits, or 0.
+pub fn number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(text.len(), 6) {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Leave about 310 MiB of the 1.5 GB budget for Studio, the builder and
+/// non-heap JVM allocations, even when a large shrink needs another try.
+pub const AUTO_LIMIT: u64 = 1120
+
+/// MiB of heap R8 gets first. What it holds grows with the code it reads:
+/// about 20 times the class files of a small app, less for a large one. The
+/// run is repeated with more only if that was not enough. `asked` is what the
+/// user set, `free` the memory the computer has available.
+pub fn heap(bytes: u64, asked: u64, free: u64, minify: bool, bundle: bool) -> u64 {
+    if asked >= 256 { return asked }
+    let want = 384 + bytes / 1048576 * 17
+    // A large bundle can spend most of its first run collecting garbage
+    // just below 1000 MiB. Give it room up front without raising APK peaks.
+    // With over 96 MiB of runtime libraries the live R8 graph alone can
+    // exceed 1 GiB. Skip the attempt that cannot hold it.
+    let top: u64 = if minify && bytes >= 96 * 1048576 { AUTO_LIMIT }
+        else if minify && bundle { 1088 } else { 1000 }
+    let available = if free < 768 { 512 } else { free - 256 }
+    std.num.clamp(want, 512, std.num.min(top, available))
+}
+
+/// The heap for another try after R8 ran out, or nothing when the computer
+/// has too little free for it. One step up at a time.
+pub fn more(mb: u64, free: u64) -> Option<u64> {
+    if mb >= AUTO_LIMIT { return .None }
+    let next = std.num.min(AUTO_LIMIT, mb + mb / 4)
+    if next + 256 > free { .None } else { .Some(next) }
+}
+
+/// R8 keeps nearly everything it allocates until it ends. A small young
+/// generation leaves that heap to the old one, where it is needed. One malloc
+/// arena and the first compiler keep what the JVM needs beside the heap small.
+/// The optimizing compiler never earns back its time in a run of two minutes.
+pub fn java(mb: u64, classpath: str, main: str) -> Vec<str> {
+    // At the last automatic attempt the live graph can exceed 1 GiB.
+    // Reserve less for new objects so the graph can survive a full GC.
+    let young = if mb == AUTO_LIMIT { 32 } else if mb >= 576 { 96 } else { mb / 6 }
+    [
+        "/usr/bin/env", "MALLOC_ARENA_MAX=1", "java", "-Xmx${mb}m", "-Xms64m", "-XX:+UseSerialGC",
+        "-XX:MaxNewSize=${young}m", "-XX:TieredStopAtLevel=1", "-XX:MaxMetaspaceSize=192m",
+        "-XX:ReservedCodeCacheSize=96m", "-XX:-UsePerfData", "-cp", classpath.clone(), main.clone(),
+    ]
+}
+
+/// Where Gradle puts the output of a variant, relative to the module.
+/// `name` is the folder name of the module.
+pub fn output(name: str, build_type: str, flavors: str, bundle: bool, signed: bool) -> str {
+    let file = name.clone()
+    if !flavors.is_empty() {
+        file.push("-")
+        file.push(flavors.replace(" ", "-"))
+    }
+    file.push("-")
+    file.push(build_type)
+    if bundle {
+        let variant = bs.forge_variant.name(build_type, flavors)
+        return "build/outputs/bundle/$variant/$file.aab"
+    }
+    let all = bs.forge_variant.combined(flavors)
+    let dir = if all.is_empty() { "build/outputs/apk" } else { "build/outputs/apk/$all" }
+    let end = if signed { ".apk" } else { "-unsigned.apk" }
+    "$dir/$build_type/$file$end"
+}
+
+/// Since 9.0 the plugin lets R8 follow references between code and resources.
+/// `properties` is the text of gradle.properties, `shrinks` whether the build
+/// type removes unused resources.
+pub fn traced(shrinks: bool, agp: str, properties: str) -> bool {
+    if !shrinks { return false }
+    if properties.contains("android.r8.optimizedResourceShrinking=true") { return true }
+    major(agp) >= 9 && !properties.contains("android.r8.optimizedResourceShrinking=false")
+}
+
+/// Which rules aapt2 writes for the classes named in the manifest and the
+/// layouts, as the plugin asks for them: none when R8 reads both itself.
+pub fn aapt_rules(minify: bool, shrinks: bool, agp: str, properties: str) -> str {
+    if !minify || traced(shrinks, agp, properties) { return "" }
+    let out = if properties.contains("android.useConditionalKeepRules=true") {
+        "--no-proguard-location-reference --proguard-conditional-keep-rules"
+    } else { "--no-proguard-location-reference" }
+    if !properties.contains("android.useMinimalKeepRules=false") { out.push(" --proguard-minimal-keep-rules") }
+    out
+}

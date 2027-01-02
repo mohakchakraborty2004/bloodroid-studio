@@ -1,1085 +1,1019 @@
 // Expressions the debugger answers by itself: names, fields, array items,
 // method calls, arithmetic and comparisons. Anything else asks for the
 // compiled path, which the user starts explicitly.
-bridge "C" EvalOS {
-    fn strtod(text: *const u8, end: *mut u8) -> f64;
-    fn strtoll(text: *const u8, end: *mut u8, base: i32) -> i64;
-}
+namespace bs.debug_eval
 
-// tag 0 failed, 1 class (bits is the type), 2 unresolved name, 104 host text.
+// A value in the app has its JDWP tag. The others are ours: 0 failed, 1 a
+// class whose type is in bits, 2 a name not resolved yet, 'h' text held here.
 pub struct Val {
-    pub tag: i32,
-    pub bits: i64,
-    pub text: &str,
+    pub tag: i32
+    pub bits: i64
+    pub text: str
 }
 
-struct Tok {
-    kind: i32,
-    text: &str,
-}
+priv const CLASS: i32 = 1
+priv const NAME: i32 = 2
+priv const HOST: i32 = 104
+
+@derive(Copy, Eq)
+enum Sort { End, Word, Number, Text, Char, Symbol }
+
+struct Tok { sort: Sort, text: str }
 
 pub struct Run {
-    toks: Vec<Tok>,
-    pos: usize,
-    skip: i32,
-    pub thread: i64,
-    pub index: i32,
-    pub frame: debug_inspect.Frame,
-    pub stale: bool,
-    locals: Vec<debug_inspect.Local>,
-    have_locals: bool,
-    me: i64,
-    have_me: bool,
-    pub kotlin: bool,
-    pub fail: &str,
-    pub complex: bool,
+    toks: Vec<Tok>
+    pos: u64
+    // Above zero while reading a part whose value is not wanted.
+    skip: i32
+    pub thread: i64
+    pub index: i32
+    pub frame: bs.debug_inspect.Frame
+    pub stale: bool
+    pub locals: Vec<bs.debug_inspect.Local>
+    have_locals: bool
+    me: i64
+    have_me: bool
+    pub kotlin: bool
+    pub problem: str
+    pub complex: bool
 }
 
-pub struct Found {
-    pub class: i64,
-    pub method: i64,
-    pub sig: &str,
-    pub fixed: bool,
-    pub ok: bool,
-    pub score: i32,
+struct Found {
+    class: i64
+    method: i64
+    sig: str
+    fixed: bool
+    ok: bool
+    score: i32
 }
 
-fn val(tag: i32, bits: i64) -> Val { Val { tag:tag, bits:bits, text:"" } }
-fn truth(b: bool) -> Val { val(90,if b { 1 } else { 0 }) }
+fn val(tag: i32, bits: i64) -> Val { Val { tag, bits, text: "" } }
+fn of(v: bs.jdwp.Value) -> Val { val(v.tag, v.bits) }
+fn truth(b: bool) -> Val { val('Z', if b { 1 } else { 0 }) }
+fn host(move text: str) -> Val { Val { tag: HOST, bits: 0, text } }
 
-fn fail(p: &mut Run, message: &str) -> Val {
-    if p.fail.is_empty() { p.fail = message; }
-    Val { tag:0, bits:0, text:message }
+// The first problem is the one to show.
+fn refuse(mut p: Run, message: str) -> Val {
+    if p.problem.len() == 0 { p.problem = message.clone() }
+    val(0, 0)
 }
 
-fn complex(p: &mut Run) -> Val {
-    p.complex = true;
-    fail(p,"This expression needs the compiler")
+fn complex(mut p: Run) -> Val {
+    p.complex = true
+    refuse(mut p, "This expression needs the compiler")
 }
 
-fn to_f64(bits: i64) -> f64 { let cell = [bits]; @unsafe { *(&cell as *const f64) } }
-fn from_f64(x: f64) -> i64 { let cell = [x]; @unsafe { *(&cell as *const i64) } }
-fn f32_to_f64(bits: i64) -> f64 { let cell = [bits as i32]; (@unsafe { *(&cell as *const f32) }) as f64 }
-fn f32_bits(x: f64) -> i64 {
-    let cell = [x as f32];
-    let b = @unsafe { *(&cell as *const i32) };
-    (b as i64) & 4294967295
-}
-fn wrap32(x: i64) -> i64 { ((x & 4294967295) ^ 2147483648) - 2147483648 }
+fn from_f64(x: f64) -> i64 { x.to_bits().to_i64() }
+fn from_f32(x: f64) -> i64 { x.to_f32().to_bits().to_i64() }
 
 // ---- tokens --------------------------------------------------------------
-fn letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128 }
-fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-fn unescape(p: &mut Run, s: &str) -> &str {
-    let src = mem.ptr(s);
-    let n = str_len(s) as usize;
-    let mut out = mem.new(n + 1);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(src,i);
-        if c == 36 && p.kotlin { p.complex = true; }
-        if c == 92 && i + 1 < n {
-            i += 1;
-            let e = mem.byte(src,i);
-            if e == 110 { mem.push(&mut out,10); }
-            else if e == 116 { mem.push(&mut out,9); }
-            else if e == 114 { mem.push(&mut out,13); }
-            else if e == 48 { mem.push(&mut out,0); }
-            else if e == 117 { p.complex = true; }
-            else { mem.push(&mut out,e); }
-        } else { mem.push(&mut out,c); }
-        i += 1;
+fn unescape(mut p: Run, s: [u8]) -> str {
+    let out = bs.mem.new(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '$' && p.kotlin { p.complex = true }
+        if c == '\\' && i + 1 < s.len() {
+            i += 1
+            match s[i] {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '0' => out.push_byte(0)
+                'u' => p.complex = true
+                e => out.push_byte(e)
+            }
+        } else { out.push_byte(c) }
+        i += 1
     }
-    mem.keep(out.p,out.len)
+    out.into_str_lossy()
 }
 
-fn scan(p: &mut Run, text: &str) -> bool {
-    let src = mem.ptr(text);
-    let n = str_len(text) as usize;
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(src,i);
-        if c == 32 || c == 9 || c == 10 || c == 13 { i += 1; continue; }
-        let start = i;
-        if letter(c) {
-            while i < n && (letter(mem.byte(src,i)) || digit(mem.byte(src,i))) { i += 1; }
-            p.toks.push(Tok { kind:1, text:sys.slice(text,start,i) });
-        } else if digit(c) {
-            let hex = c == 48 && i + 1 < n && (mem.byte(src,i + 1) == 120 || mem.byte(src,i + 1) == 88);
-            if hex { i += 2; }
-            while i < n {
-                let d = mem.byte(src,i);
-                let exponent = !hex && (d == 43 || d == 45) && (mem.byte(src,i - 1) == 101 || mem.byte(src,i - 1) == 69);
-                let point = d == 46 && i + 1 < n && digit(mem.byte(src,i + 1));
-                if !(digit(d) || letter(d) || point || exponent) || d == 36 { break; }
-                i += 1;
-            }
-            p.toks.push(Tok { kind:2, text:sys.slice(text,start,i) });
-        } else if c == 34 || c == 39 {
-            i += 1;
-            while i < n && mem.byte(src,i) != c {
-                if mem.byte(src,i) == 92 { i += 1; }
-                i += 1;
-            }
-            if i >= n { return false; }
-            let body = unescape(p,sys.slice(text,start + 1,i));
-            i += 1;
-            p.toks.push(Tok { kind:if c == 34 { 3 } else { 4 }, text:body });
-        } else {
-            let two = if i + 1 < n { sys.slice(text,i,i + 2) } else { "" };
-            let three = if i + 2 < n { sys.slice(text,i,i + 3) } else { "" };
-            if three == "===" || three == "!==" { i += 3; }
-            else if two == "&&" || two == "||" || two == "==" || two == "!=" || two == "<=" || two == ">=" ||
-                    two == "?." || two == "?:" || two == "!!" || two == "->" || two == "::" || two == "++" ||
-                    two == "--" || two == "+=" || two == "-=" || two == ".." { i += 2; }
-            else { i += 1; }
-            p.toks.push(Tok { kind:5, text:sys.slice(text,start,i) });
+priv const SYMBOLS: [str; 17] = [
+    "===", "!==", "&&", "||", "==", "!=", "<=", ">=", "?.", "?:", "!!", "->", "::", "++", "--", "+=", "-=",
+]
+
+fn symbol(b: [u8]) -> u64 {
+    for s in SYMBOLS { if std.bytes.starts_with(b, s) { return s.len() } }
+    if std.bytes.starts_with(b, "..") { 2 } else { 1 }
+}
+
+fn scan(mut p: Run, text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c is ' ' | '\t' | '\n' | '\r' {
+            i += 1
+            continue
         }
-        if p.toks.len() > 512 { return false; }
+        let start = i
+        if letter(c) {
+            while i < b.len() && (letter(b[i]) || digit(b[i])) { i += 1 }
+            p.toks.push(Tok { sort: .Word, text: text[start..i].clone() })
+        } else if digit(c) {
+            let hex = c == '0' && bs.mem.byte(b, i + 1) is 'x' | 'X'
+            if hex { i += 2 }
+            while i < b.len() {
+                let d = b[i]
+                let exponent = !hex && d is '+' | '-' && b[i - 1] is 'e' | 'E'
+                let point = d == '.' && digit(bs.mem.byte(b, i + 1))
+                if !(digit(d) || letter(d) || point || exponent) || d == '$' { break }
+                i += 1
+            }
+            p.toks.push(Tok { sort: .Number, text: text[start..i].clone() })
+        } else if c is '"' | '\'' {
+            i += 1
+            while i < b.len() && b[i] != c { i += if b[i] == '\\' { 2 } else { 1 } }
+            if i >= b.len() { return false }
+            let body = unescape(mut p, b[start + 1..i])
+            i += 1
+            p.toks.push(Tok { sort: if c == '"' { .Text } else { .Char }, text: body })
+        } else {
+            i += symbol(b[i..])
+            p.toks.push(Tok { sort: .Symbol, text: text[start..i].clone() })
+        }
+        if p.toks.len() > 512 { return false }
     }
     true
 }
 
-fn peek(p: &mut Run) -> &str {
-    if p.pos < p.toks.len() && p.toks[p.pos].kind == 5 { return p.toks[p.pos].text; }
-    ""
-}
-fn kind(p: &mut Run) -> i32 { if p.pos < p.toks.len() { p.toks[p.pos].kind } else { 0 } }
-fn word(p: &mut Run) -> &str { if p.pos < p.toks.len() { p.toks[p.pos].text } else { "" } }
-fn take(p: &mut Run, symbol: &str) -> bool {
-    if peek(p) == symbol { p.pos += 1; return true; }
-    false
+fn sort(p: Run) -> Sort { if p.pos < p.toks.len() { p.toks[p.pos].sort } else { .End } }
+fn word(p: Run) -> str { if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" } }
+// The symbol that comes next, or "".
+fn peek(p: Run) -> str { if sort(p) == .Symbol { word(p) } else { "" } }
+fn next(p: Run, symbol: str) -> bool { sort(p) == .Symbol && p.toks[p.pos].text == symbol }
+fn take(mut p: Run, symbol: str) -> bool {
+    if !next(p, symbol) { return false }
+    p.pos += 1
+    true
 }
 
 // ---- frame access --------------------------------------------------------
 // Invoking a method invalidates frame identifiers.
-fn frame_now(c: &mut debug_core.Ctx, p: &mut Run) {
-    if !p.stale { return; }
-    p.frame = debug_inspect.frame(c,p.thread,p.index);
-    p.stale = false;
+fn frame_now(mut c: bs.debug_core.Ctx, mut p: Run) needs { bs.sys.C } {
+    if !p.stale { return }
+    p.frame = bs.debug_inspect.frame(mut c, p.thread, p.index)
+    p.stale = false
 }
 
-pub fn this_now(c: &mut debug_core.Ctx, p: &mut Run) -> i64 {
+pub fn this_now(mut c: bs.debug_core.Ctx, mut p: Run) -> i64 needs { bs.sys.C } {
     if !p.have_me {
-        frame_now(c,p);
-        p.me = debug_inspect.this_object(c,p.thread,&p.frame);
-        p.have_me = true;
+        frame_now(mut c, mut p)
+        p.me = bs.debug_inspect.this_object(mut c, p.thread, p.frame)
+        p.have_me = true
     }
     p.me
 }
 
-pub fn locals_now(c: &mut debug_core.Ctx, p: &mut Run) {
-    if p.have_locals { return; }
-    p.locals = debug_inspect.visible(c,&p.frame);
-    p.have_locals = true;
+pub fn locals_now(mut c: bs.debug_core.Ctx, mut p: Run) needs { bs.sys.C } {
+    if p.have_locals { return }
+    p.locals = bs.debug_inspect.visible(mut c, p.frame)
+    p.have_locals = true
 }
 
-pub fn local_count(p: &mut Run) -> usize { p.locals.len() }
-pub fn local_name(p: &mut Run, i: usize) -> &str { p.locals[i].name }
-pub fn local_sig(p: &mut Run, i: usize) -> &str { p.locals[i].sig }
-pub fn local_generic(p: &mut Run, i: usize) -> &str { p.locals[i].generic }
-pub fn local_at(c: &mut debug_core.Ctx, p: &mut Run, i: usize) -> jdwp.Value {
-    frame_now(c,p);
-    let l = debug_inspect.Local { name:p.locals[i].name, sig:p.locals[i].sig, generic:"", slot:p.locals[i].slot };
-    debug_inspect.local_value(c,p.thread,&p.frame,&l)
+pub fn local_at(mut c: bs.debug_core.Ctx, mut p: Run, i: u64) -> bs.jdwp.Value needs { bs.sys.C } {
+    frame_now(mut c, mut p)
+    bs.debug_inspect.local_value(mut c, p.thread, p.frame, p.locals[i])
 }
 
-fn from_value(v: &jdwp.Value) -> Val {
-    if v.tag == 0 { return Val { tag:0, bits:0, text:"Value is not available here" }; }
-    val(v.tag,v.bits)
+fn available(mut p: Run, v: bs.jdwp.Value) -> Val {
+    if v.tag == 0 { refuse(mut p, "Value is not available here") } else { of(v) }
 }
 
-fn lookup_field(c: &mut debug_core.Ctx, object: i64, class: i64, name: &str, fixed_only: bool) -> Val {
-    let list = debug_inspect.fields(c,class);
-    let mut i: usize = 0;
-    while i < list.len() {
-        let fixed = (list[i].mods & 8) != 0;
-        if list[i].name == name && (fixed || !fixed_only) && (fixed || object != 0) {
-            let v = debug_inspect.field_value(c,object,&list[i]);
-            if v.tag != 0 { return val(v.tag,v.bits); }
-        }
-        i += 1;
+fn lookup_field(mut c: bs.debug_core.Ctx, object: i64, class: i64, name: str, fixed_only: bool) -> Val needs { bs.sys.C } {
+    for f in bs.debug_inspect.fields(mut c, class) {
+        let fixed = bs.debug_inspect.fixed(f)
+        if f.name != name || !(fixed || (!fixed_only && object != 0)) { continue }
+        let v = bs.debug_inspect.field_value(mut c, object, f)
+        if v.tag != 0 { return of(v) }
     }
-    val(0,0)
+    val(0, 0)
 }
 
 // ---- numbers -------------------------------------------------------------
 fn rank(tag: i32) -> i32 {
-    if tag == 68 || tag == 70 { return 3; }
-    if tag == 74 { return 2; }
-    if tag == 73 || tag == 83 || tag == 66 || tag == 67 { return 1; }
-    0
+    match tag {
+        'D' | 'F' => 3
+        'J' => 2
+        'I' | 'S' | 'B' | 'C' => 1
+        _ => 0
+    }
 }
-fn real(v: &Val) -> f64 {
-    if v.tag == 68 { return to_f64(v.bits); }
-    if v.tag == 70 { return f32_to_f64(v.bits); }
-    v.bits as f64
+fn real(v: Val) -> f64 {
+    match v.tag {
+        'D' => bs.debug_inspect.f64_value(v.bits)
+        'F' => bs.debug_inspect.f32_value(v.bits)
+        _ => v.bits.to_f64()
+    }
 }
-fn whole(v: &Val) -> i64 {
-    if v.tag == 68 || v.tag == 70 { return real(v) as i64; }
-    v.bits
+fn whole(v: Val) -> i64 { if v.tag is 'D' | 'F' { real(v).to_i64() } else { v.bits } }
+
+fn unbox(mut c: bs.debug_core.Ctx, p: Run, v: Val) -> Val needs { bs.sys.C } {
+    if v.tag != 'L' || v.bits == 0 || p.skip > 0 { return v.clone() }
+    if bs.debug_core.object_class(mut c, v.bits) is .Some(ci) {
+        let inner = bs.debug_inspect.unboxed(mut c, v.bits, ci)
+        if inner.tag != 0 { return of(inner) }
+    }
+    v.clone()
 }
 
-fn unbox(c: &mut debug_core.Ctx, p: &mut Run, v: Val) -> Val {
-    if v.tag != 76 || v.bits == 0 || p.skip > 0 { return v; }
-    let ci = debug_core.object_class(c,v.bits);
-    if ci < 0 { return v; }
-    let inner = debug_inspect.unboxed(c,v.bits,ci as usize);
-    if inner.tag == 0 { return v; }
-    val(inner.tag,inner.bits)
+// Leading digits as far as an i64 holds them.
+fn integer(s: [u8], base: u64) -> i64 {
+    let n: u64 = 0
+    for c in s {
+        let d: u64 = if digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 87).to_u64() } else if c >= 'A' && c <= 'F' { (c - 55).to_u64() } else { 16 }
+        if d >= base { break }
+        if n > (0x7fffffffffffffff - d) / base { return 0x7fffffffffffffff }
+        n = n * base + d
+    }
+    n.to_i64()
 }
 
-fn number(p: &mut Run, text: &str) -> Val {
-    let n = str_len(text) as usize;
-    let src = mem.ptr(text);
-    let mut clean = mem.new(n + 1);
-    let mut i: usize = 0;
-    while i < n { if mem.byte(src,i) != 95 { mem.push(&mut clean,mem.byte(src,i)); } i += 1; }
-    let last = mem.byte(clean.p,clean.len - 1);
-    let hex = clean.len > 2 && mem.byte(clean.p,0) == 48 && (mem.byte(clean.p,1) == 120 || mem.byte(clean.p,1) == 88);
-    let mut float = false;
-    i = 0;
-    while i < clean.len {
-        let d = mem.byte(clean.p,i);
-        if !hex && (d == 46 || d == 101 || d == 69) { float = true; }
-        i += 1;
+// Leading digits with a fraction and an exponent.
+fn decimal(s: str) -> f64 {
+    let end = s.len()
+    while end > 0 {
+        try { return std.num.parse_f64(s[..end])? } catch { std.Malformed { .. } => end -= 1 }
     }
-    let single = !hex && (last == 102 || last == 70);
-    let double = !hex && (last == 100 || last == 68);
-    let long = last == 76 || last == 108;
-    if single || double || long || last == 117 || last == 85 { clean.len -= 1; }
-    let cstr = mem.cstr(&mut clean);
-    let none = @unsafe { 0 as *mut u8 };
-    if float || single || double {
-        let x = EvalOS.strtod(cstr,none);
-        if single { return val(70,f32_bits(x)); }
-        return val(68,from_f64(x));
-    }
-    let v = EvalOS.strtoll(cstr,none,if hex { 16 } else { 10 });
-    if long || v > 2147483647 || v < -2147483648 { return val(74,v); }
-    val(73,v)
+    0.0
+}
+
+fn number(text: str) -> Val {
+    let clean = text.replace("_", "")
+    let b: [u8] = clean
+    let last = b[b.len() - 1]
+    let hex = clean.len() > 2 && (clean.starts_with("0x") || clean.starts_with("0X"))
+    let single = !hex && last is 'f' | 'F'
+    let double = !hex && (last is 'd' | 'D' || clean.contains(".") || clean.contains("e") || clean.contains("E"))
+    let long = last is 'L' | 'l'
+    if single { return val('F', from_f32(decimal(clean))) }
+    if double { return val('D', from_f64(decimal(clean))) }
+    let n = if hex { integer(b[2..], 16) } else { integer(b, 10) }
+    val(if long || n > 2147483647 { 'J' } else { 'I' }, n)
 }
 
 // ---- methods -------------------------------------------------------------
-pub fn params(sig: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec.new();
-    let src = mem.ptr(sig);
-    let n = str_len(sig) as usize;
-    let mut i: usize = 1;
-    while i < n && mem.byte(src,i) != 41 {
-        let start = i;
-        while i < n && mem.byte(src,i) == 91 { i += 1; }
-        if i < n && mem.byte(src,i) == 76 {
-            while i < n && mem.byte(src,i) != 59 { i += 1; }
-        }
-        i += 1;
-        out.push(sys.slice(sig,start,i));
+fn params(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = sig
+    let i: u64 = 1
+    while i < b.len() && b[i] != ')' {
+        let start = i
+        while bs.mem.byte(b, i) == '[' { i += 1 }
+        i = if bs.mem.byte(b, i) == 'L' { bs.mem.until(b, i, ';') + 1 } else { i + 1 }
+        out.push(bs.sys.slice(sig, start, i).to_owned())
     }
     out
 }
 
-fn tag_of(sig: &str) -> i32 { mem.byte(mem.ptr(sig),0) as i32 }
+fn tag_of(sig: str) -> i32 { bs.mem.byte(sig, 0).to_i32() }
 
-fn texty(sig: &str) -> bool {
-    sig == "Ljava/lang/String;" || sig == "Ljava/lang/CharSequence;" || sig == "Ljava/lang/Object;" ||
-    sig == "Ljava/lang/Comparable;" || sig == "Ljava/io/Serializable;"
-}
-
-fn score(arg: &Val, sig: &str) -> i32 {
-    let want = tag_of(sig);
-    let object = want == 76 || want == 91;
-    if arg.tag == 104 || arg.tag == 115 { return if !object { 0 } else if sig == "Ljava/lang/String;" { 4 } else if texty(sig) { 3 } else { 0 }; }
-    if debug_inspect.is_object(arg.tag) {
-        if !object { return if arg.bits != 0 && rank(want) > 0 { 1 } else { 0 }; }
-        return 2;
+// How well an argument fits a parameter type. 0 is not at all.
+fn score(arg: Val, sig: str) -> i32 {
+    let want = tag_of(sig)
+    let object = want is 'L' | '['
+    if arg.tag == HOST || arg.tag == 's' {
+        return match sig {
+            "Ljava/lang/String;" => 4
+            "Ljava/lang/CharSequence;" | "Ljava/lang/Object;" | "Ljava/lang/Comparable;" | "Ljava/io/Serializable;" => 3
+            _ => 0
+        }
     }
-    if arg.tag == 90 { return if want == 90 { 4 } else if sig == "Ljava/lang/Object;" || sig == "Ljava/lang/Boolean;" { 2 } else { 0 }; }
-    let have = rank(arg.tag);
-    if have == 0 { return 0; }
-    if object {
-        return if sig == "Ljava/lang/Object;" || sig == "Ljava/lang/Number;" || sig.starts_with("Ljava/lang/") { 1 } else { 0 };
+    if bs.debug_inspect.is_object(arg.tag) { return if object { 2 } else if arg.bits != 0 && rank(want) > 0 { 1 } else { 0 } }
+    if arg.tag == 'Z' {
+        return if want == 'Z' { 4 } else if sig is "Ljava/lang/Object;" | "Ljava/lang/Boolean;" { 2 } else { 0 }
     }
-    if want == arg.tag { return 4; }
-    let need = rank(want);
-    if need == 0 { return 0; }
-    if need >= have { return 3; }
+    let have = rank(arg.tag)
+    if have == 0 { return 0 }
+    if object { return if sig.starts_with("Ljava/lang/") { 1 } else { 0 } }
+    if want == arg.tag { return 4 }
+    let need = rank(want)
+    if need == 0 { return 0 }
+    if need >= have { return 3 }
     // An int literal may stand for a narrower type.
-    if have == 1 { return 2; }
-    0
+    if have == 1 { 2 } else { 0 }
 }
 
-fn interfaces(c: &mut debug_core.Ctx, class: i64) -> Vec<i64> {
-    let mut out: Vec<i64> = Vec.new();
-    let mut body = mem.new(16);
-    jdwp.wtype(&mut c.vm,&mut body,class);
-    let mut r = jdwp.call(&mut c.vm,2,10,&mut body);
-    if r.bad { return out; }
-    let n = jdwp.r32(&mut r);
-    let mut i = 0;
-    while i < n && !r.bad {
-        let id = jdwp.rtype(&mut c.vm,&mut r);
-        if !r.bad { out.push(id); }
-        i += 1;
+fn interfaces(mut c: bs.debug_core.Ctx, class: i64) -> Vec<i64> needs { bs.sys.C } {
+    let out: Vec<i64> = []
+    let r = bs.debug_core.ask(mut c, 2, 10, class)
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let id = bs.jdwp.rtype(c.vm, mut r)
+        if r.bad { break }
+        out.push(id)
     }
     out
 }
 
-fn best_in(c: &mut debug_core.Ctx, class: i64, tag: i32, name: &str, args: &Vec<Val>, fixed_only: bool, found: &mut Found) {
-    let ci = debug_core.class_of(c,class,tag);
-    debug_core.methods(c,ci);
-    let mut i: usize = 0;
-    while i < c.classes[ci].methods.len() {
-        let mods = c.classes[ci].methods[i].mods;
-        let fixed = (mods & 8) != 0;
-        if c.classes[ci].methods[i].name == name && (fixed || !fixed_only) && (mods & 0x400) == 0 {
-            let list = params(c.classes[ci].methods[i].sig);
-            if list.len() == args.len() {
-                let mut total = 1;
-                let mut k: usize = 0;
-                while k < list.len() {
-                    let s = score(&args[k],list[k]);
-                    if s == 0 { total = 0; break; }
-                    total += s;
-                    k += 1;
-                }
-                if total > found.score {
-                    found.score = total;
-                    found.class = class; found.method = c.classes[ci].methods[i].id;
-                    found.sig = c.classes[ci].methods[i].sig; found.fixed = fixed; found.ok = true;
-                }
+fn best_in(mut c: bs.debug_core.Ctx, class: i64, tag: i32, name: str, args: [Val], fixed_only: bool, mut found: Found) needs { bs.sys.C } {
+    let ci = bs.debug_core.class_of(mut c, class, tag)
+    bs.debug_core.methods(mut c, ci)
+    for m in c.classes[ci].methods {
+        let fixed = (m.mods & 8) != 0
+        if m.name != name || (fixed_only && !fixed) || (m.mods & 0x400) != 0 { continue }
+        let list = params(m.sig)
+        if list.len() != args.len() { continue }
+        let total: i32 = 1
+        for k in 0..list.len() {
+            let s = score(args[k], list[k])
+            if s == 0 {
+                total = 0
+                break
             }
+            total += s
         }
-        i += 1;
+        if total > found.score { found = Found { class, method: m.id, sig: m.sig.clone(), fixed, ok: true, score: total } }
     }
 }
 
-pub fn find(c: &mut debug_core.Ctx, class: i64, name: &str, args: &Vec<Val>, fixed_only: bool) -> Found {
-    let mut found = Found { class:0, method:0, sig:"", fixed:false, ok:false, score:0 };
-    let mut chain: Vec<i64> = Vec.new();
-    let mut id = class;
+fn find(mut c: bs.debug_core.Ctx, class: i64, name: str, args: [Val], fixed_only: bool) -> Found needs { bs.sys.C } {
+    let found = Found { class: 0, method: 0, sig: "", fixed: false, ok: false, score: 0 }
+    let chain: Vec<i64> = []
+    let id = class
     while id != 0 && chain.len() < 32 {
-        chain.push(id);
-        best_in(c,id,1,name,args,fixed_only,&mut found);
-        if found.ok { return found; }
-        id = debug_core.superclass(c,id);
+        chain.push(id)
+        best_in(mut c, id, 1, name, args, fixed_only, mut found)
+        if found.ok { return found }
+        id = bs.debug_core.superclass(mut c, id)
     }
     // Default methods live on interfaces.
-    let mut queue: Vec<i64> = Vec.new();
-    let mut i: usize = 0;
-    while i < chain.len() {
-        let more = interfaces(c,chain[i]);
-        let mut k: usize = 0;
-        while k < more.len() { queue.push(more[k]); k += 1; }
-        i += 1;
-    }
-    i = 0;
+    let queue: Vec<i64> = []
+    for class in chain { for more in interfaces(mut c, class) { queue.push(more) } }
+    let i: u64 = 0
     while i < queue.len() && i < 64 {
-        best_in(c,queue[i],2,name,args,fixed_only,&mut found);
-        if found.ok { return found; }
-        let more = interfaces(c,queue[i]);
-        let mut k: usize = 0;
-        while k < more.len() && queue.len() < 64 { queue.push(more[k]); k += 1; }
-        i += 1;
+        best_in(mut c, queue[i], 2, name, args, fixed_only, mut found)
+        if found.ok { return found }
+        for more in interfaces(mut c, queue[i]) { if queue.len() < 64 { queue.push(more) } }
+        i += 1
     }
     found
 }
 
-pub fn exception_text(c: &mut debug_core.Ctx, id: i64) -> &str {
-    let ci = debug_core.object_class(c,id);
-    if ci < 0 { return "an exception"; }
-    let name = debug_core.type_name(c.classes[ci as usize].sig);
-    let message = lookup_field(c,id,c.classes[ci as usize].id,"detailMessage",false);
-    if message.tag == 115 && message.bits != 0 { return json.cat(name,": ",debug_core.string_value(c,message.bits)); }
-    name
+pub fn exception_text(mut c: bs.debug_core.Ctx, id: i64) -> str needs { bs.sys.C } {
+    let .Some(ci) = bs.debug_core.object_class(mut c, id) else { return "an exception" }
+    let name = bs.debug_core.type_name(c.classes[ci].sig)
+    let class = c.classes[ci].id
+    let message = lookup_field(mut c, id, class, "detailMessage", false)
+    if message.tag != 's' || message.bits == 0 { return name }
+    "$name: ${bs.debug_core.string_value(mut c, message.bits)}"
 }
+
+priv const STOP_NEEDED: str = "Method calls need a thread stopped at a breakpoint or step"
 
 // object 0 calls a static method. creating calls a constructor.
-pub fn invoke(c: &mut debug_core.Ctx, p: &mut Run, object: i64, class: i64, method: i64, args: &Vec<jdwp.Value>, creating: bool) -> Val {
-    if p.thread == 0 || class == 0 || method == 0 { return fail(p,"Method calls need a thread stopped at a breakpoint or step"); }
-    let mut body = mem.new(64 + args.len() * 9);
-    if object != 0 { jdwp.wobj(&mut c.vm,&mut body,object); }
-    if object == 0 { jdwp.wtype(&mut c.vm,&mut body,class); }
-    jdwp.wobj(&mut c.vm,&mut body,p.thread);
-    if object != 0 { jdwp.wtype(&mut c.vm,&mut body,class); }
-    jdwp.wmethod(&mut c.vm,&mut body,method);
-    jdwp.w32(&mut body,args.len() as i32);
-    let mut i: usize = 0;
-    while i < args.len() { jdwp.wvalue(&mut c.vm,&mut body,&args[i]); i += 1; }
-    jdwp.w32(&mut body,1);
-    let before = c.vm.wait;
-    c.vm.wait = 30000;
-    c.vm.calling = true;
-    let mut r = if object != 0 { jdwp.call(&mut c.vm,9,6,&mut body) }
-        else if creating { jdwp.call(&mut c.vm,3,4,&mut body) } else { jdwp.call(&mut c.vm,3,3,&mut body) };
-    c.vm.wait = before;
-    c.vm.calling = false;
-    p.stale = true;
-    p.have_me = false;
+pub fn invoke(mut c: bs.debug_core.Ctx, mut p: Run, object: i64, class: i64, method: i64, args: [bs.jdwp.Value], creating: bool) -> Val needs { bs.sys.C } {
+    if p.thread == 0 || class == 0 || method == 0 { return refuse(mut p, STOP_NEEDED) }
+    let body = bs.mem.new(48 + args.len() * 9)
+    if object != 0 { bs.jdwp.wobj(c.vm, mut body, object) } else { bs.jdwp.wtype(c.vm, mut body, class) }
+    bs.jdwp.wobj(c.vm, mut body, p.thread)
+    if object != 0 { bs.jdwp.wtype(c.vm, mut body, class) }
+    bs.jdwp.wmethod(c.vm, mut body, method)
+    bs.jdwp.w32(mut body, args.len().to_i32())
+    for arg in args { bs.jdwp.wvalue(c.vm, mut body, arg) }
+    // Run only the stopped thread.
+    bs.jdwp.w32(mut body, 1)
+    let before = c.vm.wait
+    c.vm.wait = 30000
+    c.vm.calling = true
+    let r = if object != 0 { bs.jdwp.call(mut c.vm, 9, 6, body) } else { bs.jdwp.call(mut c.vm, 3, if creating { 4 } else { 3 }, body) }
+    c.vm.wait = before
+    c.vm.calling = false
+    p.stale = true
+    p.have_me = false
     if r.bad {
-        if c.vm.err == 13 || c.vm.err == 10 { return fail(p,"Method calls need a thread stopped at a breakpoint or step"); }
-        if c.vm.err == -1 { return fail(p,"The call did not return in time"); }
-        return fail(p,jdwp.problem(c.vm.err));
+        return refuse(mut p, match c.vm.err {
+            10 | 13 => STOP_NEEDED
+            -1 => "The call did not return in time"
+            _ => bs.jdwp.problem(c.vm.err)
+        })
     }
-    let result = jdwp.rvalue(&mut c.vm,&mut r);
-    let thrown = jdwp.rvalue(&mut c.vm,&mut r);
-    if thrown.bits != 0 { return fail(p,str_concat("Threw ",exception_text(c,thrown.bits))); }
-    val(result.tag,result.bits)
+    let result = bs.jdwp.rvalue(c.vm, mut r)
+    let thrown = bs.jdwp.rvalue(c.vm, mut r)
+    if thrown.bits != 0 { return refuse(mut p, "Threw ${exception_text(mut c, thrown.bits)}") }
+    of(result)
 }
 
-pub fn make_string(c: &mut debug_core.Ctx, text: &str) -> i64 {
-    let mut body = mem.new(str_len(text) as usize + 8);
-    jdwp.wstr(&mut body,text);
-    let mut r = jdwp.call(&mut c.vm,1,11,&mut body);
-    if r.bad { return 0; }
-    jdwp.robj(&mut c.vm,&mut r)
+// A new string in the app, or 0.
+pub fn make_string(mut c: bs.debug_core.Ctx, text: str) -> i64 needs { bs.sys.C } {
+    let body = bs.mem.new(text.len() + 4)
+    bs.jdwp.wstr(mut body, text)
+    let r = bs.jdwp.call(mut c.vm, 1, 11, body)
+    bs.jdwp.robj(c.vm, mut r)
 }
 
-fn box_class(tag: i32) -> &str {
-    if tag == 73 { return "Ljava/lang/Integer;"; }
-    if tag == 74 { return "Ljava/lang/Long;"; }
-    if tag == 90 { return "Ljava/lang/Boolean;"; }
-    if tag == 68 { return "Ljava/lang/Double;"; }
-    if tag == 70 { return "Ljava/lang/Float;"; }
-    if tag == 67 { return "Ljava/lang/Character;"; }
-    if tag == 83 { return "Ljava/lang/Short;"; }
-    "Ljava/lang/Byte;"
-}
-
-fn tag_text(tag: i32) -> &str {
-    let mut b = mem.new(2);
-    mem.push(&mut b,tag as u8);
-    mem.keep(b.p,1)
-}
-
-fn retag(v: &Val, want: i32) -> jdwp.Value {
-    if want == v.tag { return jdwp.Value { tag:want, bits:v.bits }; }
-    if want == 68 { return jdwp.Value { tag:68, bits:from_f64(real(v)) }; }
-    if want == 70 { return jdwp.Value { tag:70, bits:f32_bits(real(v)) }; }
-    jdwp.Value { tag:want, bits:whole(v) }
-}
-
-pub fn box_value(c: &mut debug_core.Ctx, p: &mut Run, v: &Val, tag: i32) -> jdwp.Value {
-    let sig = box_class(tag);
-    let ids = debug_core.classes_by_signature(c,sig);
-    if ids.len() == 0 { return debug_inspect.none(); }
-    let wanted = json.cat("(",tag_text(tag),str_concat(")",sig));
-    let ci = debug_core.class_of(c,ids[0],1);
-    debug_core.methods(c,ci);
-    let mut i: usize = 0;
-    while i < c.classes[ci].methods.len() {
-        if c.classes[ci].methods[i].name == "valueOf" && c.classes[ci].methods[i].sig == wanted {
-            let mut args: Vec<jdwp.Value> = Vec.new();
-            args.push(retag(v,tag));
-            let made = invoke(c,p,0,ids[0],c.classes[ci].methods[i].id,&args,false);
-            return jdwp.Value { tag:made.tag, bits:made.bits };
-        }
-        i += 1;
+fn box_class(tag: i32) -> str {
+    match tag {
+        'I' => "Ljava/lang/Integer;"
+        'J' => "Ljava/lang/Long;"
+        'Z' => "Ljava/lang/Boolean;"
+        'D' => "Ljava/lang/Double;"
+        'F' => "Ljava/lang/Float;"
+        'C' => "Ljava/lang/Character;"
+        'S' => "Ljava/lang/Short;"
+        _ => "Ljava/lang/Byte;"
     }
-    debug_inspect.none()
 }
 
-fn unbox_tag(sig: &str) -> i32 {
-    if sig == "Ljava/lang/Long;" { return 74; }
-    if sig == "Ljava/lang/Double;" { return 68; }
-    if sig == "Ljava/lang/Float;" { return 70; }
-    if sig == "Ljava/lang/Short;" { return 83; }
-    if sig == "Ljava/lang/Byte;" { return 66; }
-    if sig == "Ljava/lang/Character;" { return 67; }
+fn unbox_tag(sig: str) -> i32 {
+    match sig {
+        "Ljava/lang/Long;" => 'J'
+        "Ljava/lang/Double;" => 'D'
+        "Ljava/lang/Float;" => 'F'
+        "Ljava/lang/Short;" => 'S'
+        "Ljava/lang/Byte;" => 'B'
+        "Ljava/lang/Character;" => 'C'
+        _ => 0
+    }
+}
+
+fn retag(v: Val, want: i32) -> bs.jdwp.Value {
+    let bits = if want == v.tag { v.bits } else if want == 'D' { from_f64(real(v)) } else if want == 'F' { from_f32(real(v)) } else { whole(v) }
+    bs.jdwp.Value { tag: want, bits }
+}
+
+// Id of a method, or 0. Any signature matches "".
+pub fn method_id(mut c: bs.debug_core.Ctx, class: i64, name: str, sig: str) -> i64 needs { bs.sys.C } {
+    let ci = bs.debug_core.class_of(mut c, class, 1)
+    bs.debug_core.methods(mut c, ci)
+    for m in c.classes[ci].methods { if m.name == name && (sig.len() == 0 || m.sig == sig) { return m.id } }
     0
+}
+
+fn box_value(mut c: bs.debug_core.Ctx, mut p: Run, v: Val, tag: i32) -> bs.jdwp.Value needs { bs.sys.C } {
+    let sig = box_class(tag)
+    let ids = bs.debug_core.classes_by_signature(mut c, sig)
+    if ids.len() == 0 { return bs.debug_inspect.none() }
+    let make = method_id(mut c, ids[0], "valueOf", "(${std.text.from_scalar(tag.to_u32())})$sig")
+    if make == 0 { return bs.debug_inspect.none() }
+    let made = invoke(mut c, mut p, 0, ids[0], make, [retag(v, tag)], false)
+    bs.jdwp.Value { tag: made.tag, bits: made.bits }
 }
 
 // The value a parameter of this type receives.
-pub fn convert(c: &mut debug_core.Ctx, p: &mut Run, arg: Val, sig: &str) -> jdwp.Value {
-    let want = tag_of(sig);
-    let object = want == 76 || want == 91;
-    if arg.tag == 104 { return jdwp.Value { tag:115, bits:make_string(c,arg.text) }; }
-    if debug_inspect.is_object(arg.tag) {
-        if object { return jdwp.Value { tag:arg.tag, bits:arg.bits }; }
-        let inner = unbox(c,p,arg);
-        return retag(&inner,want);
+fn convert(mut c: bs.debug_core.Ctx, mut p: Run, arg: Val, sig: str) -> bs.jdwp.Value needs { bs.sys.C } {
+    let want = tag_of(sig)
+    let object = want is 'L' | '['
+    if arg.tag == HOST { return bs.jdwp.Value { tag: 's', bits: make_string(mut c, arg.text) } }
+    if bs.debug_inspect.is_object(arg.tag) {
+        if object { return bs.jdwp.Value { tag: arg.tag, bits: arg.bits } }
+        return retag(unbox(mut c, p, arg), want)
     }
-    if !object { return retag(&arg,want); }
-    let narrow = unbox_tag(sig);
-    box_value(c,p,&arg,if arg.tag == 90 { 90 } else if narrow != 0 { narrow } else { arg.tag })
+    if !object { return retag(arg, want) }
+    let narrow = unbox_tag(sig)
+    box_value(mut c, mut p, arg, if arg.tag == 'Z' || narrow == 0 { arg.tag } else { narrow })
 }
 
-fn call(c: &mut debug_core.Ctx, p: &mut Run, target: &Val, name: &str, args: &Vec<Val>) -> Val {
-    let fixed_only = target.tag == 1;
-    let mut class = target.bits;
-    let mut object: i64 = 0;
+fn call(mut c: bs.debug_core.Ctx, mut p: Run, target: Val, name: str, args: [Val]) -> Val needs { bs.sys.C } {
+    let fixed_only = target.tag == CLASS
+    let class = target.bits
+    let object: i64 = 0
     if !fixed_only {
-        if target.bits == 0 { return fail(p,str_concat("Cannot call ",str_concat(name,"() on null"))); }
-        let ci = debug_core.object_class(c,target.bits);
-        if ci < 0 { return fail(p,jdwp.problem(c.vm.err)); }
-        class = c.classes[ci as usize].id;
-        object = target.bits;
+        if target.bits == 0 { return refuse(mut p, "Cannot call $name() on null") }
+        let .Some(ci) = bs.debug_core.object_class(mut c, target.bits) else { return refuse(mut p, bs.jdwp.problem(c.vm.err)) }
+        class = c.classes[ci].id
+        object = target.bits
     }
-    let found = find(c,class,name,args,fixed_only);
-    if !found.ok { return fail(p,json.cat("No method ",name,str_concat(" takes these ",str_concat(int_to_string(args.len() as i32)," arguments")))); }
-    let list = params(found.sig);
-    let mut values: Vec<jdwp.Value> = Vec.new();
-    let mut i: usize = 0;
-    while i < args.len() {
-        let v = convert(c,p,Val { tag:args[i].tag, bits:args[i].bits, text:args[i].text },list[i]);
-        if v.tag == 0 { return fail(p,"Could not pass an argument"); }
-        values.push(v);
-        i += 1;
+    let found = find(mut c, class, name, args, fixed_only)
+    if !found.ok { return refuse(mut p, "No method $name takes these ${args.len()} arguments") }
+    let list = params(found.sig)
+    let values: Vec<bs.jdwp.Value> = []
+    for i in 0..args.len() {
+        let v = convert(mut c, mut p, args[i], list[i])
+        if v.tag == 0 { return refuse(mut p, "Could not pass an argument") }
+        values.push(v)
     }
-    invoke(c,p,if found.fixed { 0 } else { object },found.class,found.method,&values,false)
+    invoke(mut c, mut p, if found.fixed { 0 } else { object }, found.class, found.method, values, false)
 }
 
-fn as_object(c: &mut debug_core.Ctx, v: &Val) -> Val {
-    if v.tag == 104 { return val(115,make_string(c,v.text)); }
-    val(v.tag,v.bits)
+fn as_object(mut c: bs.debug_core.Ctx, v: Val) -> Val needs { bs.sys.C } {
+    if v.tag == HOST { val('s', make_string(mut c, v.text)) } else { val(v.tag, v.bits) }
 }
 
-pub fn text_of(c: &mut debug_core.Ctx, p: &mut Run, v: &Val) -> &str {
-    if v.tag == 104 { return v.text; }
-    if v.tag == 115 && v.bits != 0 { return debug_core.string_value(c,v.bits); }
-    if debug_inspect.is_object(v.tag) {
-        if v.bits == 0 { return "null"; }
-        let none: Vec<Val> = Vec.new();
-        let made = call(c,p,v,"toString",&none);
-        if made.tag == 115 && made.bits != 0 { return debug_core.string_value(c,made.bits); }
-        return "null";
+fn text_of(mut c: bs.debug_core.Ctx, mut p: Run, v: Val) -> str needs { bs.sys.C } {
+    if v.tag == HOST { return v.text.clone() }
+    if v.tag == 's' && v.bits != 0 { return bs.debug_core.string_value(mut c, v.bits) }
+    if bs.debug_inspect.is_object(v.tag) {
+        if v.bits == 0 { return "null" }
+        let made = call(mut c, mut p, v, "toString", [])
+        return if made.tag == 's' && made.bits != 0 { bs.debug_core.string_value(mut c, made.bits) } else { "null" }
     }
-    let raw_value = jdwp.Value { tag:v.tag, bits:v.bits };
-    let shown = debug_inspect.primitive_text(&raw_value);
-    if v.tag == 67 { return sys.slice(shown,1,str_len(shown) as usize - 1); }
-    shown
+    let shown = bs.debug_inspect.primitive_text(bs.jdwp.Value { tag: v.tag, bits: v.bits })
+    if v.tag == 'C' { shown[1..shown.len() - 1].clone() } else { shown }
 }
 
 // ---- names ---------------------------------------------------------------
-fn class_named(c: &mut debug_core.Ctx, name: &str) -> i64 {
-    let ids = debug_core.classes_by_signature(c,debug_core.signature(name));
-    if ids.len() > 0 { return ids[0]; }
+// A class as the source of this frame would name it, or 0.
+fn resolve_class(mut c: bs.debug_core.Ctx, p: Run, name: str) -> i64 needs { bs.sys.C } {
+    if name.contains(".") {
+        let direct = bs.debug_core.class_named(mut c, name)
+        if direct != 0 { return direct }
+    }
+    let ci = bs.debug_core.class_of(mut c, p.frame.class, p.frame.tag)
+    let own = bs.debug_core.type_name(c.classes[ci].sig)
+    let dot = (bs.debug_core.last(own, '.') + 1).to_u64()
+    let cut = bs.mem.until(own, dot, '$')
+    let outer = own[..cut].clone()
+    if own[dot..cut] == name { return bs.debug_core.class_named(mut c, outer) }
+    for full in ["${own[..dot]}$name", "$outer$$$name", "java.lang.$name", "java.util.$name", "kotlin.$name"] {
+        let id = bs.debug_core.class_named(mut c, full)
+        if id != 0 { return id }
+    }
     0
 }
 
-fn resolve_class(c: &mut debug_core.Ctx, p: &mut Run, name: &str) -> i64 {
-    if name.contains(".") {
-        let direct = class_named(c,name);
-        if direct != 0 { return direct; }
-    }
-    let ci = debug_core.class_of(c,p.frame.class,p.frame.tag);
-    let own = debug_core.type_name(c.classes[ci].sig);
-    let n = str_len(own) as usize;
-    let src = mem.ptr(own);
-    let mut dot = n;
-    while dot > 0 && mem.byte(src,dot - 1) != 46 { dot -= 1; }
-    let mut cut = dot;
-    while cut < n && mem.byte(src,cut) != 36 { cut += 1; }
-    let outer = sys.slice(own,0,cut);
-    if sys.slice(own,dot,cut) == name { return class_named(c,outer); }
-    let mut id = class_named(c,str_concat(sys.slice(own,0,dot),name));
-    if id == 0 { id = class_named(c,json.cat(outer,"$",name)); }
-    if id == 0 { id = class_named(c,str_concat("java.lang.",name)); }
-    if id == 0 { id = class_named(c,str_concat("java.util.",name)); }
-    if id == 0 { id = class_named(c,str_concat("kotlin.",name)); }
-    id
-}
-
-fn name(c: &mut debug_core.Ctx, p: &mut Run, id: &str) -> Val {
-    if p.skip > 0 { return val(73,0); }
-    locals_now(c,p);
-    let mut i: usize = 0;
-    while i < p.locals.len() {
+fn named(mut c: bs.debug_core.Ctx, mut p: Run, id: str) -> Val needs { bs.sys.C } {
+    if p.skip > 0 { return val('I', 0) }
+    locals_now(mut c, mut p)
+    for i in 0..p.locals.len() {
         if p.locals[i].name == id {
-            let v = local_at(c,p,i);
-            return from_value(&v);
+            let v = local_at(mut c, mut p, i)
+            return available(mut p, v)
         }
-        i += 1;
     }
-    let me = this_now(c,p);
-    let ci = debug_core.class_of(c,p.frame.class,p.frame.tag);
-    let own = c.classes[ci].id;
+    let me = this_now(mut c, mut p)
     if me != 0 {
-        let mine = debug_core.object_class(c,me);
-        if mine >= 0 {
-            let v = lookup_field(c,me,c.classes[mine as usize].id,id,false);
-            if v.tag != 0 { return v; }
+        if bs.debug_core.object_class(mut c, me) is .Some(ci) {
+            let class = c.classes[ci].id
+            let v = lookup_field(mut c, me, class, id, false)
+            if v.tag != 0 { return v }
             // Kotlin lambdas and local classes capture variables as $name.
-            let captured = lookup_field(c,me,c.classes[mine as usize].id,str_concat("$",id),false);
-            if captured.tag != 0 { return captured; }
+            let captured = lookup_field(mut c, me, class, "$$$id", false)
+            if captured.tag != 0 { return captured }
         }
     } else {
-        let v = lookup_field(c,0,own,id,true);
-        if v.tag != 0 { return v; }
+        let v = lookup_field(mut c, 0, p.frame.class, id, true)
+        if v.tag != 0 { return v }
     }
-    Val { tag:2, bits:0, text:id }
+    Val { tag: NAME, bits: 0, text: id.clone() }
 }
 
-fn settle(c: &mut debug_core.Ctx, p: &mut Run, v: Val) -> Val {
-    if v.tag != 2 { return v; }
-    let class = resolve_class(c,p,v.text);
-    if class != 0 { return Val { tag:1, bits:class, text:v.text }; }
-    let parts = debug_core.split(v.text,46);
-    fail(p,str_concat("Unknown name ",if parts.len() > 0 { parts[0] } else { v.text }))
+fn settle(mut c: bs.debug_core.Ctx, mut p: Run, v: Val) -> Val needs { bs.sys.C } {
+    if v.tag != NAME { return v.clone() }
+    let class = resolve_class(mut c, p, v.text)
+    if class != 0 { return Val { tag: CLASS, bits: class, text: v.text.clone() } }
+    refuse(mut p, "Unknown name ${v.text[..bs.mem.until(v.text, 0, '.')]}")
 }
 
-fn getter(prefix: &str, id: &str) -> &str {
-    let n = str_len(id) as usize;
-    let first = mem.byte(mem.ptr(id),0);
-    let mut b = mem.new(n + 4);
-    mem.put(&mut b,prefix);
-    mem.push(&mut b,if first >= 97 && first <= 122 { first - 32 } else { first });
-    mem.put(&mut b,sys.slice(id,1,n));
-    mem.keep(b.p,b.len)
+fn getter(prefix: str, id: str) -> str {
+    let first = bs.mem.byte(id, 0)
+    if first < 'a' || first > 'z' { return "$prefix$id" }
+    "$prefix${std.text.from_scalar((first - 32).to_u32())}${id[1..]}"
 }
 
-fn member(c: &mut debug_core.Ctx, p: &mut Run, target: Val, id: &str) -> Val {
-    if target.tag == 2 {
+// The instance that holds the members of a Kotlin object or companion.
+fn instance(mut c: bs.debug_core.Ctx, class: i64) -> Val needs { bs.sys.C } {
+    for name in ["INSTANCE", "Companion"] {
+        let v = lookup_field(mut c, 0, class, name, true)
+        if v.tag != 0 && v.bits != 0 { return v }
+    }
+    val(0, 0)
+}
+
+fn member(mut c: bs.debug_core.Ctx, mut p: Run, target: Val, id: str) -> Val needs { bs.sys.C } {
+    if target.tag == NAME {
         // A dotted class or package name is still being spelled out.
-        let longer = json.cat(target.text,".",id);
-        let class = resolve_class(c,p,target.text);
-        if class == 0 { return Val { tag:2, bits:0, text:longer }; }
-        return member(c,p,Val { tag:1, bits:class, text:target.text },id);
+        let class = resolve_class(mut c, p, target.text)
+        if class == 0 { return Val { tag: NAME, bits: 0, text: "${target.text}.$id" } }
+        return member(mut c, mut p, Val { tag: CLASS, bits: class, text: target.text.clone() }, id)
     }
-    let none: Vec<Val> = Vec.new();
-    if target.tag == 1 {
-        let v = lookup_field(c,0,target.bits,id,true);
-        if v.tag != 0 { return v; }
-        let nested = class_named(c,json.cat(debug_core.type_name(c.classes[debug_core.class_of(c,target.bits,1)].sig),"$",id));
-        if nested != 0 { return Val { tag:1, bits:nested, text:id }; }
-        // Kotlin objects and companions hold their members on an instance.
-        let single = lookup_field(c,0,target.bits,"INSTANCE",true);
-        if single.tag != 0 && single.bits != 0 { return member(c,p,single,id); }
-        let companion = lookup_field(c,0,target.bits,"Companion",true);
-        if companion.tag != 0 && companion.bits != 0 { return member(c,p,companion,id); }
-        let found = find(c,target.bits,getter("get",id),&none,true);
-        if found.ok { return call(c,p,&target,getter("get",id),&none); }
-        return fail(p,str_concat("Unknown member ",id));
+    if target.tag == CLASS {
+        let v = lookup_field(mut c, 0, target.bits, id, true)
+        if v.tag != 0 { return v }
+        let ci = bs.debug_core.class_of(mut c, target.bits, 1)
+        let nested = bs.debug_core.class_named(mut c, "${bs.debug_core.type_name(c.classes[ci].sig)}$$$id")
+        if nested != 0 { return Val { tag: CLASS, bits: nested, text: id.clone() } }
+        let single = instance(mut c, target.bits)
+        if single.tag != 0 { return member(mut c, mut p, single, id) }
+        if find(mut c, target.bits, getter("get", id), [], true).ok { return call(mut c, mut p, target, getter("get", id), []) }
+        return refuse(mut p, "Unknown member $id")
     }
-    let object = as_object(c,&target);
-    if !debug_inspect.is_object(object.tag) { return fail(p,str_concat("A primitive value has no member ",id)); }
-    if object.bits == 0 { return fail(p,json.cat("Cannot read ",id," of null")); }
-    if object.tag == 91 {
-        if id == "length" || id == "size" { return val(73,debug_inspect.array_length(c,object.bits) as i64); }
-        return fail(p,str_concat("An array has no member ",id));
+    let object = as_object(mut c, target)
+    if !bs.debug_inspect.is_object(object.tag) { return refuse(mut p, "A primitive value has no member $id") }
+    if object.bits == 0 { return refuse(mut p, "Cannot read $id of null") }
+    if object.tag == '[' {
+        if id == "length" || id == "size" { return val('I', bs.debug_inspect.array_length(mut c, object.bits).to_i64()) }
+        return refuse(mut p, "An array has no member $id")
     }
-    let ci = debug_core.object_class(c,object.bits);
-    if ci < 0 { return fail(p,jdwp.problem(c.vm.err)); }
-    let class = c.classes[ci as usize].id;
-    let v = lookup_field(c,object.bits,class,id,false);
-    if v.tag != 0 { return v; }
-    if find(c,class,getter("get",id),&none,false).ok { return call(c,p,&object,getter("get",id),&none); }
-    if find(c,class,getter("is",id),&none,false).ok { return call(c,p,&object,getter("is",id),&none); }
-    if find(c,class,id,&none,false).ok { return call(c,p,&object,id,&none); }
-    fail(p,str_concat("Unknown member ",id))
+    let .Some(ci) = bs.debug_core.object_class(mut c, object.bits) else { return refuse(mut p, bs.jdwp.problem(c.vm.err)) }
+    let class = c.classes[ci].id
+    let v = lookup_field(mut c, object.bits, class, id, false)
+    if v.tag != 0 { return v }
+    for name in [getter("get", id), getter("is", id), id.clone()] {
+        if find(mut c, class, name, [], false).ok { return call(mut c, mut p, object, name, []) }
+    }
+    refuse(mut p, "Unknown member $id")
 }
 
-fn arguments(c: &mut debug_core.Ctx, p: &mut Run) -> Vec<Val> {
-    let mut args: Vec<Val> = Vec.new();
-    if take(p,")") { return args; }
-    loop {
-        let v = ternary(c,p);
-        args.push(v);
-        if take(p,")") { break; }
-        if !take(p,",") { complex(p); break; }
-        if args.len() > 16 { fail(p,"Too many arguments"); break; }
+fn item(mut c: bs.debug_core.Ctx, mut p: Run, target: Val, at: Val) -> Val needs { bs.sys.C } {
+    if p.skip > 0 { return val('I', 0) }
+    let object = as_object(mut c, target)
+    if object.bits == 0 || !bs.debug_inspect.is_object(object.tag) { return refuse(mut p, "Cannot index this value") }
+    if object.tag == '[' {
+        let i = unbox(mut c, p, at)
+        if rank(i.tag) != 1 && rank(i.tag) != 2 { return refuse(mut p, "An array index must be a whole number") }
+        let size = bs.debug_inspect.array_length(mut c, object.bits).to_i64()
+        if i.bits < 0 || i.bits >= size { return refuse(mut p, "Index ${i.bits} is outside 0..${size - 1}") }
+        let v = bs.debug_inspect.array_item(mut c, object.bits, i.bits.to_i32())
+        return available(mut p, v)
+    }
+    call(mut c, mut p, object, if object.tag == 's' { "charAt" } else { "get" }, [at.clone()])
+}
+
+// ---- grammar -------------------------------------------------------------
+fn arguments(mut c: bs.debug_core.Ctx, mut p: Run) -> Vec<Val> needs { bs.sys.C } {
+    let args: Vec<Val> = []
+    if take(mut p, ")") { return args }
+    while true {
+        args.push(ternary(mut c, mut p))
+        if take(mut p, ")") { break }
+        if !take(mut p, ",") {
+            complex(mut p)
+            break
+        }
+        if args.len() > 16 {
+            refuse(mut p, "Too many arguments")
+            break
+        }
     }
     args
 }
 
-fn index(c: &mut debug_core.Ctx, p: &mut Run, target: Val, at: Val) -> Val {
-    if p.skip > 0 { return val(73,0); }
-    let object = as_object(c,&target);
-    if object.bits == 0 || !debug_inspect.is_object(object.tag) { return fail(p,"Cannot index this value"); }
-    if object.tag == 91 {
-        let i = unbox(c,p,at);
-        if rank(i.tag) == 0 || rank(i.tag) == 3 { return fail(p,"An array index must be a whole number"); }
-        let size = debug_inspect.array_length(c,object.bits) as i64;
-        if i.bits < 0 || i.bits >= size { return fail(p,json.cat("Index ",debug_core.dec(i.bits),str_concat(" is outside 0..",debug_core.dec(size - 1)))); }
-        let v = debug_inspect.array_item(c,object.bits,i.bits as i32);
-        return from_value(&v);
+// One character of up to three UTF-8 bytes is one UTF-16 unit.
+fn character(mut p: Run, text: str) -> Val {
+    let b: [u8] = text
+    let size: u64 = match bs.mem.byte(b, 0) {
+        c if c < 0x80 => 1
+        c if c < 0xe0 => 2
+        c if c < 0xf0 => 3
+        _ => 4
     }
-    let mut args: Vec<Val> = Vec.new();
-    args.push(at);
-    if object.tag == 115 { return call(c,p,&object,"charAt",&args); }
-    call(c,p,&object,"get",&args)
+    if b.len() != size || size > 3 { return refuse(mut p, "A character literal holds one character") }
+    let code = b[0].to_i64() & (if size == 1 { 127 } else if size == 2 { 31 } else { 15 })
+    for i in 1..size { code = code * 64 + (b[i].to_i64() & 63) }
+    val('C', code)
 }
 
-fn primary(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let k = kind(p);
-    let text = word(p);
-    if k == 0 { return fail(p,"Expression ended early"); }
-    p.pos += 1;
-    if k == 2 { return number(p,text); }
-    if k == 3 { return Val { tag:104, bits:0, text:text }; }
-    if k == 4 {
-        // One UTF-8 character of up to three bytes is one UTF-16 unit.
-        let b = mem.ptr(text);
-        let n = str_len(text) as usize;
-        if n == 1 { return val(67,mem.byte(b,0) as i64); }
-        if n == 2 { return val(67,((mem.byte(b,0) as i64) & 31) * 64 + ((mem.byte(b,1) as i64) & 63)); }
-        if n == 3 { return val(67,((mem.byte(b,0) as i64) & 15) * 4096 + ((mem.byte(b,1) as i64) & 63) * 64 + ((mem.byte(b,2) as i64) & 63)); }
-        return fail(p,"A character literal holds one character");
+fn primary(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let kind = sort(p)
+    let text = word(p)
+    if kind == .End { return refuse(mut p, "Expression ended early") }
+    p.pos += 1
+    if kind == .Number { return number(text) }
+    if kind == .Text { return host(text) }
+    if kind == .Char { return character(mut p, text) }
+    if kind == .Symbol {
+        if text != "(" { return complex(mut p) }
+        let v = ternary(mut c, mut p)
+        return if take(mut p, ")") { v } else { complex(mut p) }
     }
-    if k == 5 {
-        if text == "(" {
-            let v = ternary(c,p);
-            if !take(p,")") { return complex(p); }
-            return v;
+    match text {
+        "true" => return truth(true)
+        "false" => return truth(false)
+        "null" => return val('L', 0)
+        "new" | "if" | "when" | "object" | "fun" | "try" | "switch" | "super" | "return" | "val" | "var" => return complex(mut p)
+        "this" => {
+            if p.skip > 0 { return val('L', 0) }
+            let me = this_now(mut c, mut p)
+            return if me == 0 { refuse(mut p, "There is no this in a static method") } else { val('L', me) }
         }
-        return complex(p);
+        _ => ()
     }
-    if text == "true" { return truth(true); }
-    if text == "false" { return truth(false); }
-    if text == "null" { return val(76,0); }
-    if text == "new" || text == "if" || text == "when" || text == "object" || text == "fun" || text == "try" ||
-       text == "switch" || text == "super" || text == "return" || text == "val" || text == "var" { return complex(p); }
-    if text == "this" {
-        if p.skip > 0 { return val(76,0); }
-        let me = this_now(c,p);
-        if me == 0 { return fail(p,"There is no this in a static method"); }
-        return val(76,me);
+    if take(mut p, "(") {
+        let args = arguments(mut c, mut p)
+        if p.problem.len() > 0 { return val(0, 0) }
+        if p.skip > 0 { return val('I', 0) }
+        let me = this_now(mut c, mut p)
+        return call(mut c, mut p, if me != 0 { val('L', me) } else { val(CLASS, p.frame.class) }, text, args)
     }
-    if peek(p) == "(" {
-        p.pos += 1;
-        let args = arguments(c,p);
-        if !p.fail.is_empty() { return val(0,0); }
-        if p.skip > 0 { return val(73,0); }
-        let me = this_now(c,p);
-        if me != 0 {
-            let on = val(76,me);
-            return call(c,p,&on,text,&args);
-        }
-        let ci = debug_core.class_of(c,p.frame.class,p.frame.tag);
-        let on = val(1,c.classes[ci].id);
-        return call(c,p,&on,text,&args);
-    }
-    name(c,p,text)
+    named(mut c, mut p, text)
 }
 
-fn postfix(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = primary(c,p);
-    loop {
-        if v.tag == 0 { return v; }
-        let safe = peek(p) == "?.";
-        if safe || peek(p) == "." {
-            p.pos += 1;
-            if kind(p) != 1 { return complex(p); }
-            let id = word(p);
-            p.pos += 1;
-            let calling = take(p,"(");
-            let mut args: Vec<Val> = Vec.new();
-            if calling { args = arguments(c,p); }
-            if !p.fail.is_empty() { return val(0,0); }
-            if p.skip > 0 { continue; }
-            if safe && debug_inspect.is_object(v.tag) && v.bits == 0 { continue; }
+// The object or class that receives a call.
+fn receiver(mut c: bs.debug_core.Ctx, mut p: Run, v: Val, id: str, args: [Val]) -> Val needs { bs.sys.C } {
+    let target = settle(mut c, mut p, v)
+    if target.tag == CLASS && !find(mut c, target.bits, id, args, true).ok {
+        // Calls on a Kotlin object go to its single instance.
+        let single = instance(mut c, target.bits)
+        if single.tag != 0 { return single }
+    }
+    if target.tag == CLASS { target } else { as_object(mut c, target) }
+}
+
+fn postfix(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = primary(mut c, mut p)
+    while true {
+        if v.tag == 0 { return v }
+        let safe = next(p, "?.")
+        if safe || next(p, ".") {
+            p.pos += 1
+            if sort(p) != .Word { return complex(mut p) }
+            let id = word(p)
+            p.pos += 1
+            let calling = take(mut p, "(")
+            let args: Vec<Val> = if calling { arguments(mut c, mut p) } else { [] }
+            if p.problem.len() > 0 { return val(0, 0) }
+            if p.skip > 0 || (safe && bs.debug_inspect.is_object(v.tag) && v.bits == 0) { continue }
             if calling {
-                let mut target = settle(c,p,v);
-                if target.tag == 0 { return target; }
-                if target.tag == 1 && !find(c,target.bits,id,&args,true).ok {
-                    // Calls on a Kotlin object go to its single instance.
-                    let single = lookup_field(c,0,target.bits,"INSTANCE",true);
-                    let companion = lookup_field(c,0,target.bits,"Companion",true);
-                    if single.tag != 0 && single.bits != 0 { target = single; }
-                    else if companion.tag != 0 && companion.bits != 0 { target = companion; }
-                }
-                let on = as_object(c,&target);
-                let receiver = if target.tag == 1 { target } else { on };
-                v = call(c,p,&receiver,id,&args);
-            } else { v = member(c,p,v,id); }
-        } else if peek(p) == "[" {
-            p.pos += 1;
-            let at = ternary(c,p);
-            if !take(p,"]") { return complex(p); }
-            if at.tag == 0 { return at; }
-            let target = settle(c,p,v);
-            if target.tag == 0 { return target; }
-            v = index(c,p,target,at);
-        } else if peek(p) == "!!" { p.pos += 1; }
-        else { break; }
+                let on = receiver(mut c, mut p, v, id, args)
+                if on.tag == 0 { return on }
+                v = call(mut c, mut p, on, id, args)
+            } else { v = member(mut c, mut p, v, id) }
+        } else if take(mut p, "[") {
+            let at = ternary(mut c, mut p)
+            if !take(mut p, "]") { return complex(mut p) }
+            if at.tag == 0 { return at }
+            let target = settle(mut c, mut p, v)
+            if target.tag == 0 { return target }
+            v = item(mut c, mut p, target, at)
+        } else if !take(mut p, "!!") { break }
     }
-    if p.skip > 0 { return v; }
-    let done = settle(c,p,v);
-    if done.tag == 1 { return fail(p,str_concat(done.text," is a class")); }
-    done
+    if p.skip > 0 { return v }
+    let done = settle(mut c, mut p, v)
+    if done.tag == CLASS { refuse(mut p, "${done.text} is a class") } else { done }
 }
 
-fn unary(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    if take(p,"!") {
-        let v = unary(c,p);
-        if v.tag == 0 || p.skip > 0 { return v; }
-        let b = unbox(c,p,v);
-        if b.tag != 90 { return fail(p,"! needs a boolean"); }
-        return truth(b.bits == 0);
+@overflow(wrap)
+fn negated(x: i64) -> i64 { 0 - x }
+
+fn unary(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    if take(mut p, "!") {
+        let v = unary(mut c, mut p)
+        if v.tag == 0 || p.skip > 0 { return v }
+        let b = unbox(mut c, p, v)
+        return if b.tag == 'Z' { truth(b.bits == 0) } else { refuse(mut p, "! needs a boolean") }
     }
-    if take(p,"-") {
-        let v = unary(c,p);
-        if v.tag == 0 || p.skip > 0 { return v; }
-        let n = unbox(c,p,v);
-        if rank(n.tag) == 3 { return val(68,from_f64(0.0 - real(&n))); }
-        if rank(n.tag) == 2 { return val(74,0 - n.bits); }
-        if rank(n.tag) == 1 { return val(73,wrap32(0 - n.bits)); }
-        return fail(p,"- needs a number");
+    if take(mut p, "-") {
+        let v = unary(mut c, mut p)
+        if v.tag == 0 || p.skip > 0 { return v }
+        let n = unbox(mut c, p, v)
+        return match rank(n.tag) {
+            3 => val('D', from_f64(0.0 - real(n)))
+            2 => val('J', negated(n.bits))
+            1 => val('I', negated(n.bits).to_i32().to_i64())
+            _ => refuse(mut p, "- needs a number")
+        }
     }
-    if take(p,"+") { return unary(c,p); }
-    postfix(c,p)
+    if take(mut p, "+") { return unary(mut c, mut p) }
+    postfix(mut c, mut p)
 }
 
-fn arithmetic(c: &mut debug_core.Ctx, p: &mut Run, sign: &str, left: Val, right: Val) -> Val {
-    if p.skip > 0 { return val(73,0); }
-    let texts = left.tag == 104 || left.tag == 115 || right.tag == 104 || right.tag == 115;
-    if sign == "+" && texts {
-        return Val { tag:104, bits:0, text:str_concat(text_of(c,p,&left),text_of(c,p,&right)) };
+fn compute_real(sign: str, x: f64, y: f64) -> f64 {
+    match sign {
+        "-" => x - y
+        "*" => x * y
+        "/" => x / y
+        "%" => x - y * (x / y).to_i64().to_f64()
+        _ => x + y
     }
-    let a = unbox(c,p,left);
-    let b = unbox(c,p,right);
-    let level = if rank(a.tag) > rank(b.tag) { rank(a.tag) } else { rank(b.tag) };
-    if rank(a.tag) == 0 || rank(b.tag) == 0 { return fail(p,json.cat("",sign," needs numbers")); }
-    if level == 3 {
-        let x = real(&a);
-        let y = real(&b);
-        let mut z = x + y;
-        if sign == "-" { z = x - y; }
-        if sign == "*" { z = x * y; }
-        if sign == "/" { z = x / y; }
-        if sign == "%" { z = x - y * ((x / y) as i64 as f64); }
-        return val(68,from_f64(z));
-    }
-    let x = a.bits;
-    let y = b.bits;
-    if (sign == "/" || sign == "%") && y == 0 { return fail(p,"Division by zero"); }
-    let mut z = x + y;
-    if sign == "-" { z = x - y; }
-    if sign == "*" { z = x * y; }
-    if sign == "/" { z = x / y; }
-    if sign == "%" { z = x % y; }
-    if level == 2 { return val(74,z); }
-    val(73,wrap32(z))
 }
 
-fn product(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = unary(c,p);
-    loop {
-        if v.tag == 0 { return v; }
-        let sign = peek(p);
-        if sign != "*" && sign != "/" && sign != "%" { break; }
-        p.pos += 1;
-        let right = unary(c,p);
-        if right.tag == 0 { return right; }
-        v = arithmetic(c,p,sign,v,right);
+// Java arithmetic wraps around. y is not 0 for / and %.
+@overflow(wrap)
+fn compute(sign: str, x: i64, y: i64) -> i64 {
+    match sign {
+        "-" => x - y
+        "*" => x * y
+        "/" => if y == -1 { 0 - x } else { x / y }
+        "%" => if y == -1 { 0 } else { x % y }
+        _ => x + y
+    }
+}
+
+fn arithmetic(mut c: bs.debug_core.Ctx, mut p: Run, sign: str, left: Val, right: Val) -> Val needs { bs.sys.C } {
+    if p.skip > 0 { return val('I', 0) }
+    if sign == "+" && (left.tag == HOST || left.tag == 's' || right.tag == HOST || right.tag == 's') {
+        let first = text_of(mut c, mut p, left)
+        first.push(text_of(mut c, mut p, right))
+        return host(first)
+    }
+    let a = unbox(mut c, p, left)
+    let b = unbox(mut c, p, right)
+    if rank(a.tag) == 0 || rank(b.tag) == 0 { return refuse(mut p, "$sign needs numbers") }
+    let level = std.num.max(rank(a.tag), rank(b.tag))
+    if level == 3 { return val('D', from_f64(compute_real(sign, real(a), real(b)))) }
+    if sign is "/" | "%" && b.bits == 0 { return refuse(mut p, "Division by zero") }
+    let z = compute(sign, a.bits, b.bits)
+    if level == 2 { val('J', z) } else { val('I', z.to_i32().to_i64()) }
+}
+
+fn product(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = unary(mut c, mut p)
+    while v.tag != 0 {
+        let sign = peek(p)
+        if !(sign is "*" | "/" | "%") { break }
+        p.pos += 1
+        let right = unary(mut c, mut p)
+        if right.tag == 0 { return right }
+        v = arithmetic(mut c, mut p, sign, v, right)
     }
     v
 }
 
-fn sum(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = product(c,p);
-    loop {
-        if v.tag == 0 { return v; }
-        let sign = peek(p);
-        if sign != "+" && sign != "-" { break; }
-        p.pos += 1;
-        let right = product(c,p);
-        if right.tag == 0 { return right; }
-        v = arithmetic(c,p,sign,v,right);
+fn sum(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = product(mut c, mut p)
+    while v.tag != 0 {
+        let sign = peek(p)
+        if !(sign is "+" | "-") { break }
+        p.pos += 1
+        let right = product(mut c, mut p)
+        if right.tag == 0 { return right }
+        v = arithmetic(mut c, mut p, sign, v, right)
     }
     v
 }
 
-fn relation(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = sum(c,p);
-    loop {
-        if v.tag == 0 { return v; }
-        let sign = peek(p);
-        if sign != "<" && sign != ">" && sign != "<=" && sign != ">=" { break; }
-        p.pos += 1;
-        let right = sum(c,p);
-        if right.tag == 0 { return right; }
-        if p.skip > 0 { v = truth(false); continue; }
-        let a = unbox(c,p,v);
-        let b = unbox(c,p,right);
-        if rank(a.tag) == 0 || rank(b.tag) == 0 { return fail(p,json.cat("",sign," needs numbers")); }
-        let x = real(&a);
-        let y = real(&b);
-        let exact = rank(a.tag) < 3 && rank(b.tag) < 3;
-        let less = if exact { a.bits < b.bits } else { x < y };
-        let more = if exact { a.bits > b.bits } else { x > y };
-        v = truth(if sign == "<" { less } else if sign == ">" { more } else if sign == "<=" { !more } else { !less });
+fn relation(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = sum(mut c, mut p)
+    while v.tag != 0 {
+        let sign = peek(p)
+        if !(sign is "<" | ">" | "<=" | ">=") { break }
+        p.pos += 1
+        let right = sum(mut c, mut p)
+        if right.tag == 0 { return right }
+        if p.skip > 0 {
+            v = truth(false)
+            continue
+        }
+        let a = unbox(mut c, p, v)
+        let b = unbox(mut c, p, right)
+        if rank(a.tag) == 0 || rank(b.tag) == 0 { return refuse(mut p, "$sign needs numbers") }
+        let exact = rank(a.tag) < 3 && rank(b.tag) < 3
+        let less = if exact { a.bits < b.bits } else { real(a) < real(b) }
+        let same = if exact { a.bits == b.bits } else { real(a) == real(b) }
+        let more = if exact { a.bits > b.bits } else { real(a) > real(b) }
+        v = truth(match sign {
+            "<" => less
+            ">" => more
+            "<=" => less || same
+            _ => more || same
+        })
     }
     v
 }
 
-fn same(c: &mut debug_core.Ctx, p: &mut Run, left: Val, right: Val, identity: bool) -> Val {
-    let a_text = left.tag == 104 || (left.tag == 115 && left.bits != 0);
-    let b_text = right.tag == 104 || (right.tag == 115 && right.bits != 0);
-    let a_object = debug_inspect.is_object(left.tag);
-    let b_object = debug_inspect.is_object(right.tag);
+fn same(mut c: bs.debug_core.Ctx, mut p: Run, left: Val, right: Val, identity: bool) -> Val needs { bs.sys.C } {
+    let a_text = left.tag == HOST || (left.tag == 's' && left.bits != 0)
+    let b_text = right.tag == HOST || (right.tag == 's' && right.bits != 0)
+    let a_object = bs.debug_inspect.is_object(left.tag)
+    let b_object = bs.debug_inspect.is_object(right.tag)
     if (a_object && left.bits == 0) || (b_object && right.bits == 0) {
-        if left.tag == 104 || right.tag == 104 { return truth(false); }
-        return truth(a_object && b_object && left.bits == right.bits);
+        return truth(a_object && b_object && left.bits == right.bits)
     }
     // A literal can only be compared by content.
-    if a_text && b_text && (p.kotlin || left.tag == 104 || right.tag == 104) && !identity {
-        return truth(text_of(c,p,&left) == text_of(c,p,&right));
+    if a_text && b_text && (p.kotlin || left.tag == HOST || right.tag == HOST) && !identity {
+        let first = text_of(mut c, mut p, left)
+        return truth(first == text_of(mut c, mut p, right))
     }
     if a_object && b_object {
-        if left.bits == right.bits { return truth(true); }
-        if !p.kotlin || identity { return truth(false); }
-        let mut args: Vec<Val> = Vec.new();
-        args.push(right);
-        let answer = call(c,p,&left,"equals",&args);
-        if answer.tag == 0 { return answer; }
-        return truth(answer.bits != 0);
+        if left.bits == right.bits { return truth(true) }
+        if !p.kotlin || identity { return truth(false) }
+        let answer = call(mut c, mut p, left, "equals", [right.clone()])
+        return if answer.tag == 0 { answer } else { truth(answer.bits != 0) }
     }
-    let a = unbox(c,p,left);
-    let b = unbox(c,p,right);
-    if a.tag == 90 && b.tag == 90 { return truth((a.bits != 0) == (b.bits != 0)); }
-    if rank(a.tag) == 0 || rank(b.tag) == 0 { return truth(false); }
-    if rank(a.tag) == 3 || rank(b.tag) == 3 { return truth(real(&a) == real(&b)); }
+    let a = unbox(mut c, p, left)
+    let b = unbox(mut c, p, right)
+    if a.tag == 'Z' && b.tag == 'Z' { return truth((a.bits != 0) == (b.bits != 0)) }
+    if rank(a.tag) == 0 || rank(b.tag) == 0 { return truth(false) }
+    if rank(a.tag) == 3 || rank(b.tag) == 3 { return truth(real(a) == real(b)) }
     truth(a.bits == b.bits)
 }
 
-fn equality(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = relation(c,p);
-    loop {
-        if v.tag == 0 { return v; }
-        let sign = peek(p);
-        if sign != "==" && sign != "!=" && sign != "===" && sign != "!==" { break; }
-        p.pos += 1;
-        let right = relation(c,p);
-        if right.tag == 0 { return right; }
-        if p.skip > 0 { v = truth(false); continue; }
-        let answer = same(c,p,v,right,sign == "===" || sign == "!==");
-        if answer.tag == 0 { return answer; }
-        v = truth((answer.bits != 0) == (sign == "==" || sign == "==="));
+fn equality(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = relation(mut c, mut p)
+    while v.tag != 0 {
+        let sign = peek(p)
+        if !(sign is "==" | "!=" | "===" | "!==") { break }
+        p.pos += 1
+        let right = relation(mut c, mut p)
+        if right.tag == 0 { return right }
+        if p.skip > 0 {
+            v = truth(false)
+            continue
+        }
+        let answer = same(mut c, mut p, v, right, sign is "===" | "!==")
+        if answer.tag == 0 { return answer }
+        v = truth((answer.bits != 0) == (sign is "==" | "==="))
     }
     v
 }
 
-fn boolean(c: &mut debug_core.Ctx, p: &mut Run, v: Val) -> Val {
-    if p.skip > 0 || v.tag == 0 { return v; }
-    let b = unbox(c,p,v);
-    if b.tag != 90 { return fail(p,"&& and || need booleans"); }
-    b
+fn boolean(mut c: bs.debug_core.Ctx, mut p: Run, v: Val) -> Val needs { bs.sys.C } {
+    if p.skip > 0 || v.tag == 0 { return v.clone() }
+    let b = unbox(mut c, p, v)
+    if b.tag == 'Z' { b } else { refuse(mut p, "&& and || need booleans") }
 }
 
-fn conjunction(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let first = equality(c,p);
-    if peek(p) != "&&" { return first; }
-    let mut v = boolean(c,p,first);
-    while take(p,"&&") {
-        if v.tag == 0 { return v; }
-        let short = p.skip == 0 && v.bits == 0;
-        if short { p.skip += 1; }
-        let right = equality(c,p);
-        let r = boolean(c,p,right);
-        if short { p.skip -= 1; }
-        if r.tag == 0 { return r; }
-        if !short { v = r; }
+fn conjunction(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = equality(mut c, mut p)
+    if !next(p, "&&") { return v }
+    v = boolean(mut c, mut p, v)
+    while v.tag != 0 && take(mut p, "&&") {
+        let short = p.skip == 0 && v.bits == 0
+        if short { p.skip += 1 }
+        let right = equality(mut c, mut p)
+        right = boolean(mut c, mut p, right)
+        if short { p.skip -= 1 }
+        if right.tag == 0 { return right }
+        if !short { v = right }
     }
     v
 }
 
-fn disjunction(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let first = conjunction(c,p);
-    if peek(p) != "||" { return first; }
-    let mut v = boolean(c,p,first);
-    while take(p,"||") {
-        if v.tag == 0 { return v; }
-        let short = p.skip == 0 && v.bits != 0;
-        if short { p.skip += 1; }
-        let right = conjunction(c,p);
-        let r = boolean(c,p,right);
-        if short { p.skip -= 1; }
-        if r.tag == 0 { return r; }
-        if !short { v = r; }
+fn disjunction(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = conjunction(mut c, mut p)
+    if !next(p, "||") { return v }
+    v = boolean(mut c, mut p, v)
+    while v.tag != 0 && take(mut p, "||") {
+        let short = p.skip == 0 && v.bits != 0
+        if short { p.skip += 1 }
+        let right = conjunction(mut c, mut p)
+        right = boolean(mut c, mut p, right)
+        if short { p.skip -= 1 }
+        if right.tag == 0 { return right }
+        if !short { v = right }
     }
     v
 }
 
-fn elvis(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let mut v = disjunction(c,p);
-    while take(p,"?:") {
-        if v.tag == 0 { return v; }
-        let keep = p.skip == 0 && !(debug_inspect.is_object(v.tag) && v.bits == 0);
-        if keep { p.skip += 1; }
-        let right = disjunction(c,p);
-        if keep { p.skip -= 1; }
-        if right.tag == 0 { return right; }
-        if !keep { v = right; }
+fn elvis(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let v = disjunction(mut c, mut p)
+    while v.tag != 0 && take(mut p, "?:") {
+        let keep = p.skip == 0 && !(bs.debug_inspect.is_object(v.tag) && v.bits == 0)
+        if keep { p.skip += 1 }
+        let right = disjunction(mut c, mut p)
+        if keep { p.skip -= 1 }
+        if right.tag == 0 { return right }
+        if !keep { v = right }
     }
     v
 }
 
-fn ternary(c: &mut debug_core.Ctx, p: &mut Run) -> Val {
-    let test = elvis(c,p);
-    if test.tag == 0 || !take(p,"?") { return test; }
-    let b = boolean(c,p,test);
-    if b.tag == 0 { return b; }
-    let first = p.skip > 0 || b.bits != 0;
-    if !first { p.skip += 1; }
-    let yes = ternary(c,p);
-    if !first { p.skip -= 1; }
-    if yes.tag == 0 { return yes; }
-    if !take(p,":") { return complex(p); }
-    if first { p.skip += 1; }
-    let no = ternary(c,p);
-    if first { p.skip -= 1; }
-    if no.tag == 0 { return no; }
-    if first { yes } else { no }
+fn ternary(mut c: bs.debug_core.Ctx, mut p: Run) -> Val needs { bs.sys.C } {
+    let test_value = elvis(mut c, mut p)
+    if test_value.tag == 0 || !take(mut p, "?") { return test_value }
+    let b = boolean(mut c, mut p, test_value)
+    if b.tag == 0 { return b }
+    let first = p.skip > 0 || b.bits != 0
+    if !first { p.skip += 1 }
+    let yes = ternary(mut c, mut p)
+    if !first { p.skip -= 1 }
+    if yes.tag == 0 { return yes }
+    if !take(mut p, ":") { return complex(mut p) }
+    if first { p.skip += 1 }
+    let no = ternary(mut c, mut p)
+    if first { p.skip -= 1 }
+    if no.tag == 0 || !first { no } else { yes }
 }
 
-pub fn start(c: &mut debug_core.Ctx, thread: i64, index: i32) -> Run {
-    let frame = debug_inspect.frame(c,thread,index);
-    let mut kotlin = false;
+pub fn start(mut c: bs.debug_core.Ctx, thread: i64, index: i32) -> Run needs { bs.sys.C } {
+    let frame = bs.debug_inspect.frame(mut c, thread, index)
+    let kotlin = false
     if frame.ok {
-        let ci = debug_core.class_of(c,frame.class,frame.tag);
-        kotlin = debug_core.source(c,ci).ends_with(".kt");
+        let ci = bs.debug_core.class_of(mut c, frame.class, frame.tag)
+        kotlin = bs.debug_core.source(mut c, ci).ends_with(".kt")
     }
-    Run { toks:Vec.new(), pos:0, skip:0, thread:thread, index:index, frame:frame, stale:false,
-        locals:Vec.new(), have_locals:false, me:0, have_me:false, kotlin:kotlin, fail:"", complex:false }
+    Run {
+        toks: [], pos: 0, skip: 0, thread, index, frame, stale: false,
+        locals: [], have_locals: false, me: 0, have_me: false, kotlin, problem: "", complex: false,
+    }
 }
 
-pub fn run(c: &mut debug_core.Ctx, p: &mut Run, text: &str) -> Val {
-    if !p.frame.ok { return fail(p,"Select a stopped thread first"); }
-    if str_len(text) > 4096 { return fail(p,"Expression is too long"); }
-    if !scan(p,text) { return fail(p,"Unfinished text in the expression"); }
-    if p.complex { return complex(p); }
-    if p.toks.len() == 0 { return fail(p,"Enter an expression"); }
-    let v = ternary(c,p);
-    if v.tag == 0 { return Val { tag:0, bits:0, text:p.fail }; }
-    if p.pos < p.toks.len() { return complex(p); }
+fn run(mut c: bs.debug_core.Ctx, mut p: Run, text: str) -> Val needs { bs.sys.C } {
+    if !p.frame.ok { return refuse(mut p, "Select a stopped thread first") }
+    if text.len() > 4096 { return refuse(mut p, "Expression is too long") }
+    if !scan(mut p, text) { return refuse(mut p, "Unfinished text in the expression") }
+    if p.complex { return complex(mut p) }
+    if p.toks.len() == 0 { return refuse(mut p, "Enter an expression") }
+    let v = ternary(mut c, mut p)
+    if v.tag != 0 && p.pos < p.toks.len() { return complex(mut p) }
     v
 }
 
 // One row for the watches and evaluate panels.
-pub fn shown(c: &mut debug_core.Ctx, label: &str, v: &Val) -> &str {
-    if v.tag == 104 {
-        let mut out = String.new();
-        out.push_str("{\"name\":"); out.push_str(json.quote(label));
-        out.push_str(",\"type\":\"java.lang.String\",\"value\":");
-        out.push_str(json.quote(debug_inspect.clip(v.text,1000)));
-        out.push_str(",\"kind\":\"string\"}");
-        return out.as_str();
-    }
-    let value = jdwp.Value { tag:v.tag, bits:v.bits };
-    debug_inspect.render(c,label,&value,"",true)
+pub fn shown(mut c: bs.debug_core.Ctx, label: str, v: Val) -> str needs { bs.sys.C } {
+    if v.tag != HOST { return bs.debug_inspect.render(mut c, label, bs.jdwp.Value { tag: v.tag, bits: v.bits }, "") }
+    let text = bs.json.quote(bs.debug_inspect.clip(v.text, 1000))
+    "{\"name\":${bs.json.quote(label)},\"type\":\"java.lang.String\",\"value\":$text,\"kind\":\"string\"}"
 }
 
-pub fn evaluate(c: &mut debug_core.Ctx, thread: i64, index: i32, text: &str) -> &str {
-    let mut p = start(c,thread,index);
-    let v = run(c,&mut p,text);
-    if v.tag == 0 {
-        let mut out = String.new();
-        out.push_str("{\"failed\":"); out.push_str(json.quote(p.fail));
-        if p.complex { out.push_str(",\"complex\":true"); }
-        out.push_str("}");
-        return out.as_str();
-    }
-    shown(c,text,&v)
+pub fn evaluate(mut c: bs.debug_core.Ctx, thread: i64, index: i32, text: str) -> str needs { bs.sys.C } {
+    let p = start(mut c, thread, index)
+    let v = run(mut c, mut p, text)
+    if v.tag != 0 { return shown(mut c, text, v) }
+    "{\"failed\":${bs.json.quote(p.problem)}${if p.complex { ",\"complex\":true" } else { "" }}}"
 }
 
-// A breakpoint condition. Anything but a clear false stops the app.
-pub fn holds(c: &mut debug_core.Ctx, thread: i64, text: &str) -> &str {
-    let mut p = start(c,thread,0);
-    let v = run(c,&mut p,text);
-    if v.tag == 0 { return p.fail; }
-    let b = unbox(c,&mut p,v);
-    if b.tag != 90 { return "The condition is not a boolean"; }
-    if b.bits == 0 { return "false"; }
-    ""
+// A breakpoint condition. Anything but a clear false stops the app: the
+// answer is "false", "" for true, or what went wrong.
+pub fn holds(mut c: bs.debug_core.Ctx, thread: i64, text: str) -> str needs { bs.sys.C } {
+    let p = start(mut c, thread, 0)
+    let v = run(mut c, mut p, text)
+    if v.tag == 0 { return p.problem }
+    let b = unbox(mut c, p, v)
+    if b.tag != 'Z' { return "The condition is not a boolean" }
+    if b.bits == 0 { "false" } else { "" }
 }

@@ -1,419 +1,306 @@
-// Owned byte buffers for work that scales with the project. The runtime
-// never releases a String, slice or byte view, so loops over files and index
-// rows read and write through these buffers and index raw bytes instead.
-bridge "C" Mem {
-    fn malloc(n: i64) -> *mut u8;
-    fn realloc(p: *mut u8, n: i64) -> *mut u8;
-    fn free(p: *mut u8);
-    fn memcpy(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
-    fn memcmp(a: *const u8, b: *const u8, n: i64) -> i32;
-    fn memmove(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
-    fn memmem(text: *const u8, n: i64, word: *const u8, m: i64) -> *mut u8;
-    fn strlen(s: *const u8) -> i64;
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn read(fd: i32, dst: *mut u8, n: i64) -> i64;
-    fn write(fd: i32, src: *const u8, n: i64) -> i64;
-    fn close(fd: i32) -> i32;
-    fn pread(fd: i32, dst: *mut u8, n: i64, offset: i64) -> i64;
-    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
-    fn ftruncate(fd: i32, size: i64) -> i32;
-    fn getrusage(who: i32, usage: *mut i64) -> i32;
-    fn rename(a: *const u8, b: *const u8) -> i32;
-    fn unlink(path: *const u8) -> i32;
-    fn mkdir(path: *const u8, mode: i32) -> i32;
-    fn rmdir(path: *const u8) -> i32;
+// Byte buffers and byte scans for work that scales with the project: files,
+// index rows, class files. A buffer is std.bytes.Bytes and lends itself as
+// [u8], so ranges are written b[from..to]. Reads past the end give 0.
+namespace bs.mem
+
+pub fn new(cap: u64) -> std.bytes.Bytes { std.bytes.Bytes.with_capacity(cap) }
+
+// Give the memory back and start empty.
+pub fn release(mut b: std.bytes.Bytes) { b = std.bytes.Bytes.new() }
+
+@inline
+pub fn byte(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+@inline
+pub fn push(mut b: std.bytes.Bytes, c: u8) { b.push_byte(c) }
+
+pub fn copy(mut b: std.bytes.Bytes, src: [u8]) { b.push_bytes(src) }
+pub fn put(mut b: std.bytes.Bytes, s: str) { b.push_str(s) }
+pub fn number(mut b: std.bytes.Bytes, value: u64) { b.push_u64(value) }
+
+// The bytes from start to end, clipped to what is there.
+pub fn part(s: [u8], start: u64, end: u64) -> [u8] {
+    let stop = if end < s.len() { end } else { s.len() }
+    if start >= stop { s[0..0] } else { s[start..stop] }
 }
 
-pub struct Buf { pub p: *mut u8, pub len: usize, pub cap: usize }
+pub fn text(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
 
-pub fn at(p: *mut u8, i: usize) -> *mut u8 { @unsafe { ((p as usize) + i) as *mut u8 } }
-pub fn ptr(s: &str) -> *mut u8 { @unsafe { ((s as *const u8) as usize) as *mut u8 } }
-pub fn byte(p: *mut u8, i: usize) -> u8 { @unsafe { *at(p, i) } }
-pub fn set(p: *mut u8, i: usize, c: u8) { @unsafe { *at(p, i) = c; } }
-pub fn null(p: *mut u8) -> bool { @unsafe { p as usize } == 0 }
-pub fn length(p: *mut u8) -> usize { Mem.strlen(p as *const u8) as usize }
-
-bridge "C" Borrow {
-    fn bs_view(data: *mut u8, size: i64) -> &str;
-}
-
-// Borrowed text. It is valid only while the bytes stay in place.
-pub fn view(p: *mut u8, n: usize) -> &str {
-    if n == 0 { return ""; }
-    Borrow.bs_view(p, n as i64)
-}
-
-pub fn new(cap: usize) -> Buf {
-    let size = if cap < 64 { 64 } else { cap };
-    Buf { p: Mem.malloc(size as i64), len: 0, cap: size }
-}
-
-pub fn release(b: &mut Buf) {
-    Mem.free(b.p);
-    b.p = Mem.malloc(64);
-    b.len = 0;
-    b.cap = 64;
-}
-
-// Always leaves room for a terminating NUL after len.
-pub fn reserve(b: &mut Buf, extra: usize) {
-    if b.len + extra + 1 <= b.cap { return; }
-    let mut cap = b.cap * 2;
-    while cap < b.len + extra + 1 { cap = cap * 2; }
-    b.p = Mem.realloc(b.p, cap as i64);
-    b.cap = cap;
-}
-
-pub fn push(b: &mut Buf, c: u8) {
-    reserve(b, 1);
-    set(b.p, b.len, c);
-    b.len += 1;
-}
-
-pub fn copy(b: &mut Buf, src: *mut u8, n: usize) {
-    if n == 0 { return; }
-    reserve(b, n);
-    Mem.memcpy(at(b.p, b.len), src as *const u8, n as i64);
-    b.len += n;
-}
-
-pub fn put(b: &mut Buf, s: &str) { copy(b, ptr(s), str_len(s) as usize); }
-
-pub fn number(b: &mut Buf, value: usize) {
-    let mut digits = [0u8; 24];
-    let mut n = value;
-    let mut i: usize = 24;
-    loop {
-        i -= 1;
-        digits[i] = (48 + n % 10) as u8;
-        n = n / 10;
-        if n == 0 { break; }
-    }
-    while i < 24 { push(b, digits[i]); i += 1; }
-}
+fn hex(d: u8) -> u8 { if d < 10 { '0' + d } else { 87 + d } }
 
 // The same escapes as json.quote, so stored and rendered paths agree.
-pub fn quoted(b: &mut Buf, src: *mut u8, n: usize) {
-    push(b, 34);
-    let mut i: usize = 0;
-    while i < n {
-        let c = byte(src, i);
-        if c == 34 || c == 92 { push(b, 92); push(b, c); }
-        else if c < 32 {
-            put(b, "\\u00");
-            push(b, if c >= 16 { 49 } else { 48 });
-            let low = c % 16;
-            push(b, if low < 10 { 48 + low } else { 87 + low });
-        } else { push(b, c); }
-        i += 1;
+pub fn quoted(mut b: std.bytes.Bytes, src: [u8]) {
+    b.push_byte('"')
+    let start: u64 = 0
+    for i in 0..src.len() {
+        let c = src[i]
+        if c != '"' && c != '\\' && c >= ' ' { continue }
+        b.push_bytes(src[start..i])
+        start = i + 1
+        b.push_byte('\\')
+        if c < ' ' {
+            b.push_str("u00")
+            b.push_byte(hex(c / 16))
+            b.push_byte(hex(c % 16))
+        } else { b.push_byte(c) }
     }
-    push(b, 34);
+    b.push_bytes(src[start..])
+    b.push_byte('"')
 }
 
-// Reverse of quoted for the escapes above. Returns the end of the token.
-pub fn unquote(b: &mut Buf, src: *mut u8, start: usize, end: usize) -> usize {
-    let mut i = start + 1;
+// Reverse of quoted for the escapes above, from the opening quote at start.
+// Returns the end of the token.
+pub fn unquote(mut b: std.bytes.Bytes, src: [u8], start: u64, end: u64) -> u64 {
+    let i = start + 1
     while i < end {
-        let c = byte(src, i);
-        if c == 34 { return i + 1; }
-        if c == 92 && i + 1 < end {
-            i += 1;
-            let e = byte(src, i);
-            if e == 117 && i + 4 < end {
-                let hi = byte(src, i + 3);
-                let lo = byte(src, i + 4);
-                let a = if hi >= 97 { hi - 87 } else { hi - 48 };
-                let d = if lo >= 97 { lo - 87 } else { lo - 48 };
-                push(b, a * 16 + d);
-                i += 4;
-            } else { push(b, e); }
-        } else { push(b, c); }
-        i += 1;
+        let c = byte(src, i)
+        if c == '"' { return i + 1 }
+        if c == '\\' && i + 1 < end {
+            i += 1
+            let e = byte(src, i)
+            if e == 'u' && i + 4 < end {
+                b.push_byte(nibble(byte(src, i + 3)) * 16 + nibble(byte(src, i + 4)))
+                i += 4
+            } else { b.push_byte(e) }
+        } else { b.push_byte(c) }
+        i += 1
     }
     end
 }
 
-pub fn cstr(b: &mut Buf) -> *const u8 {
-    reserve(b, 0);
-    set(b.p, b.len, 0);
-    b.p as *const u8
-}
+fn nibble(c: u8) -> u8 { if c >= 'a' && c <= 'f' { c - 87 } else if c >= '0' && c <= '9' { c - '0' } else { 0 } }
 
-pub fn text(b: &mut Buf) -> &str { view(b.p, b.len) }
+pub fn is(a: [u8], word: [u8]) -> bool { std.bytes.eq(a, word) }
+pub fn starts(a: [u8], word: [u8]) -> bool { std.bytes.starts_with(a, word) }
+pub fn ends(a: [u8], word: [u8]) -> bool { std.bytes.ends_with(a, word) }
 
-// A copy that outlives the buffer, for the few values a response keeps.
-pub fn keep(p: *mut u8, n: usize) -> &str {
-    if n == 0 { return ""; }
-    let copy = Mem.malloc((n + 1) as i64);
-    Mem.memcpy(copy, p as *const u8, n as i64);
-    set(copy, n, 0);
-    view(copy, n)
-}
+// Whether word is in s at offset i.
+@inline
+pub fn at(s: [u8], i: u64, word: [u8]) -> bool { i < s.len() && word.len() <= s.len() - i && s[i] == word[0] && std.bytes.eq(s[i..i + word.len()], word) }
 
-pub fn same(a: *mut u8, n: usize, b: *mut u8, m: usize) -> bool {
-    n == m && (n == 0 || Mem.memcmp(a as *const u8, b as *const u8, n as i64) == 0)
-}
-
-pub fn is(a: *mut u8, n: usize, word: &str) -> bool { same(a, n, ptr(word), str_len(word) as usize) }
-
-pub fn starts(a: *mut u8, n: usize, word: &str) -> bool {
-    let m = str_len(word) as usize;
-    m <= n && (m == 0 || Mem.memcmp(a as *const u8, ptr(word) as *const u8, m as i64) == 0)
-}
-
-pub fn ends(a: *mut u8, n: usize, word: &str) -> bool {
-    let m = str_len(word) as usize;
-    m <= n && (m == 0 || Mem.memcmp(at(a, n - m) as *const u8, ptr(word) as *const u8, m as i64) == 0)
+// Whether word is somewhere in s. ASCII letters match in either case.
+pub fn has_fold(s: [u8], word: str) -> bool {
+    let n = word.len()
+    if n == 0 { return true }
+    let first = std.text.ascii_lower(word.byte(0))
+    let i: u64 = 0
+    while i + n <= s.len() {
+        if std.text.ascii_lower(s[i]) == first && std.bytes.eq_ignore_ascii_case(s, i, i + n, word) { return true }
+        i += 1
+    }
+    false
 }
 
 // Byte order with the shorter of two equal prefixes first, as in strcmp.
-pub fn order(a: *mut u8, n: usize, b: *mut u8, m: usize) -> i32 {
-    let common = if n < m { n } else { m };
-    let c = if common == 0 { 0 } else { Mem.memcmp(a as *const u8, b as *const u8, common as i64) };
-    if c != 0 { return c; }
-    if n < m { return -1; }
-    if n > m { return 1; }
-    0
+pub fn order(a: [u8], b: [u8]) -> i32 {
+    match std.bytes.cmp(a, b) {
+        .Less => -1
+        .Equal => 0
+        .Greater => 1
+    }
 }
 
-// Offset of word at or after start, or n if absent.
-pub fn find(text: *mut u8, n: usize, start: usize, word: *mut u8, m: usize) -> usize {
-    if m == 0 || start + m > n { return n; }
-    let hit = Mem.memmem(at(text, start) as *const u8, (n - start) as i64, word as *const u8, m as i64);
-    if null(hit) { return n; }
-    @unsafe { (hit as usize) - (text as usize) }
+// Offset of word at or after start, or the length if absent.
+pub fn find(s: [u8], start: u64, word: [u8]) -> u64 {
+    if word.len() == 0 || start + word.len() > s.len() { return s.len() }
+    std.bytes.find(s, start, s.len(), word)
 }
 
-pub fn seek(text: *mut u8, n: usize, start: usize, word: &str) -> usize {
-    find(text, n, start, ptr(word), str_len(word) as usize)
+// Offset of a byte at or after start, or the length if absent.
+pub fn until(s: [u8], start: u64, stop: u8) -> u64 {
+    if start >= s.len() { return start }
+    std.bytes.find_byte(s, start, s.len(), stop)
 }
 
-pub fn until(text: *mut u8, n: usize, start: usize, stop: u8) -> usize {
-    let mut i = start;
-    while i < n && byte(text, i) != stop { i += 1; }
-    i
-}
-
-pub fn decimal(text: *mut u8, start: usize, end: usize) -> usize {
-    let mut n: usize = 0;
-    let mut i = start;
+pub fn decimal(s: [u8], start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    let i = start
     while i < end && i < start + 18 {
-        let c = byte(text, i);
-        if c < 48 || c > 57 { break; }
-        n = n * 10 + (c as usize) - 48;
-        i += 1;
+        let c = byte(s, i)
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+        i += 1
     }
     n
 }
 
-// 0 valid, 1 contains NUL, 2 malformed. The same rules as files.checked.
-pub fn utf8(b: *mut u8, n: usize) -> i32 {
-    let mut i: usize = 0;
-    while i < n {
-        let c = byte(b, i);
-        i += 1;
-        if c == 0 { return 1; }
-        if c < 128 { continue; }
-        if c < 194 || c > 244 { return 2; }
-        let more: usize = if c < 224 { 1 } else if c < 240 { 2 } else { 3 };
-        if i + more > n { return 2; }
-        let d = byte(b, i);
-        if (c == 224 && d < 160) || (c == 237 && d >= 160) ||
-           (c == 240 && d < 144) || (c == 244 && d >= 144) { return 2; }
-        let end = i + more;
-        while i < end {
-            let t = byte(b, i);
-            if t < 128 || t >= 192 { return 2; }
-            i += 1;
-        }
+// 0 valid, 1 contains NUL, 2 malformed. The same rules as files.checked:
+// whichever comes first decides.
+pub fn utf8(s: [u8]) -> i32 {
+    // A truncated character can report an error at the end of the input.
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { at } => return if std.bytes.find_byte(s, 0, at, 0) < at { 1 } else { 2 }
     }
-    0
-}
-
-fn hex8(b: &mut Buf, value: usize) {
-    let mut digits = [0u8; 8];
-    let mut n = value;
-    let mut i: usize = 8;
-    while i > 0 {
-        i -= 1;
-        let d = (n % 16) as u8;
-        digits[i] = if d < 10 { 48 + d } else { 87 + d };
-        n = n / 16;
-    }
-    while i < 8 { push(b, digits[i]); i += 1; }
+    if std.bytes.find_byte(s, 0, s.len(), 0) < s.len() { 1 } else { 0 }
 }
 
 // Two 31-bit polynomial hashes as 16 lower-case hex digits.
-pub fn hash(b: &mut Buf, p: *mut u8, n: usize) {
-    let mut h1: usize = 7;
-    let mut h2: usize = 11;
-    let mut i: usize = 0;
-    while i < n {
-        let c = byte(p, i) as usize;
-        h1 = (h1 * 131 + c) % 2147483647;
-        h2 = (h2 * 257 + c + 1) % 2147483629;
-        i += 1;
+pub fn hash(mut b: std.bytes.Bytes, s: [u8]) {
+    let h1: u64 = 7
+    let h2: u64 = 11
+    for c in s {
+        h1 = (h1 * 131 + c.to_u64()) % 2147483647
+        h2 = (h2 * 257 + c.to_u64() + 1) % 2147483629
     }
-    hex8(b, h1);
-    hex8(b, h2);
+    b.push_hex(h1, 8, .Lower)
+    b.push_hex(h2, 8, .Lower)
 }
 
 // Append up to limit bytes from fd. Returns the count, or -1 on failure.
-pub fn fill(b: &mut Buf, fd: i32, limit: usize) -> i64 {
-    let mut total: usize = 0;
+pub fn fill(mut b: std.bytes.Bytes, fd: i32, limit: u64) -> i64 needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
+    let total: u64 = 0
+    let failed = false
     while total < limit {
-        let want = if limit - total < 262144 { limit - total } else { 262144 };
-        reserve(b, want);
-        let n = Mem.read(fd, at(b.p, b.len), want as i64);
-        if n < 0 { return -1; }
-        if n == 0 { break; }
-        b.len += n as usize;
-        total += n as usize;
+        let want = if limit - total < 262144 { limit - total } else { 262144 }
+        let n = b.read_from_fd_upto(file, want) catch { std.os.Errno { .. } => {
+            failed = true
+            0
+        } }
+        if n == 0 { break }
+        total += n
     }
-    total as i64
+    std.os.into_raw(move file)
+    if failed { -1 } else { total.to_i64() }
+}
+
+// Read-only descriptor of a private store file, or -1.
+pub fn source(path: str) -> i32 needs { bs.sys.Host } { bs.sys.open(path, std.os.O_RDONLY | std.os.o_nofollow()) }
+
+pub fn size(fd: i32) -> u64 needs { bs.sys.C } {
+    let n = bs.sys.seek(fd, 0, 2)
+    if n < 0 { 0 } else { n.to_u64() }
 }
 
 // Replace the buffer with a small file. A missing file is an empty buffer.
-pub fn load(b: &mut Buf, path: *const u8, limit: usize) -> bool {
-    b.len = 0;
-    // O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-    let flags = if sys.mac() { 0x1000100 } else { 0xa0000 };
-    let fd = Mem.open(path, flags, 0);
-    if fd < 0 { return false; }
-    let n = fill(b, fd, limit + 1);
-    Mem.close(fd);
-    if n < 0 || n as usize > limit { b.len = 0; return false; }
-    true
-}
-
-pub fn flush(fd: i32, p: *mut u8, n: usize) -> bool {
-    let mut pos: usize = 0;
-    while pos < n {
-        let w = Mem.write(fd, at(p, pos) as *const u8, (n - pos) as i64);
-        if w <= 0 { return false; }
-        pos += w as usize;
+pub fn load(mut b: std.bytes.Bytes, path: str, limit: u64) -> bool needs { bs.sys.Host } {
+    b.clear()
+    let fd = source(path)
+    if fd < 0 { return false }
+    // Size the buffer once. The file may still grow or shrink while it is read.
+    let known = size(fd)
+    bs.sys.seek(fd, 0, 0)
+    if known <= limit { b.reserve(known + 1) }
+    let n: i64 = 0
+    loop {
+        let room = limit + 1 - b.len()
+        let want = if b.len() <= known && known + 1 - b.len() < room { known + 1 - b.len() } else { room }
+        n = if want == 0 { 0 } else { fill(mut b, fd, if want < 262144 { want } else { 262144 }) }
+        if n <= 0 { break }
+    }
+    close(fd)
+    if n < 0 || b.len() > limit {
+        b.clear()
+        return false
     }
     true
 }
 
-pub fn remove(path: *const u8) -> bool { Mem.unlink(path) == 0 }
-pub fn mkdir(path: *const u8) -> bool { Mem.mkdir(path, 448) == 0 }
-pub fn rmdir(path: &str) -> bool { Mem.rmdir(sys.c(path)) == 0 }
+pub fn flush(fd: i32, data: [u8]) -> bool needs { bs.sys.C } { bs.sys.write_fd(fd, data) }
 
-// Private replace-by-rename. tmp and path are NUL-terminated.
-pub fn publish(tmp: *const u8, path: *const u8, p: *mut u8, n: usize) -> bool {
-    // O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW
-    let flags = if sys.mac() { 0x701 } else { 131649 };
-    let fd = Mem.open(tmp, flags, 384);
-    if fd < 0 { return false; }
-    let ok = flush(fd, p, n);
-    if Mem.close(fd) == 0 && ok && Mem.rename(tmp, path) == 0 { return true; }
-    Mem.unlink(tmp);
+pub fn close(fd: i32) needs { bs.sys.C } { if fd >= 0 { let _ = bs.sys.close(fd) } }
+
+pub fn mkdir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.mkdir_bytes(path, 448)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn rmdir(path: str) -> bool needs { std.os.Libc } {
+    try { std.os.rmdir_bytes(path)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn create(path: str) -> i32 needs { bs.sys.Host } {
+    bs.sys.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.o_nofollow())
+}
+
+// Private replace-by-rename.
+pub fn publish(tmp: str, path: str, data: [u8]) -> bool needs { bs.sys.Host } {
+    let fd = create(tmp)
+    if fd < 0 { return false }
+    let ok = flush(fd, data)
+    if bs.sys.close(fd) == 0 && ok && bs.sys.rename(tmp, path) { return true }
+    bs.sys.remove(tmp)
     false
 }
 
-pub fn append(path: *const u8, p: *mut u8, n: usize) -> bool {
-    // O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW
-    let flags = if sys.mac() { 0x309 } else { 132161 };
-    let fd = Mem.open(path, flags, 384);
-    if fd < 0 { return false; }
-    let ok = flush(fd, p, n);
-    Mem.close(fd) == 0 && ok
-}
-
-pub fn close(fd: i32) { if fd >= 0 { Mem.close(fd); } }
-
-// Read-only descriptor and byte size of a private store file, or -1.
-pub fn source(path: *const u8) -> i32 {
-    let flags = if sys.mac() { 0x1000100 } else { 0xa0000 };
-    Mem.open(path, flags, 0)
-}
-pub fn size(fd: i32) -> usize {
-    let n = Mem.lseek(fd, 0, 2);
-    if n < 0 { return 0; }
-    n as usize
+pub fn append(path: str, data: [u8]) -> bool needs { bs.sys.Host } {
+    let fd = bs.sys.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow())
+    if fd < 0 { return false }
+    let ok = flush(fd, data)
+    bs.sys.close(fd) == 0 && ok
 }
 
 // Replace the buffer with up to n bytes at offset.
-pub fn window(b: &mut Buf, fd: i32, offset: usize, n: usize) -> bool {
-    b.len = 0;
-    reserve(b, n);
-    let mut total: usize = 0;
-    while total < n {
-        let got = Mem.pread(fd, at(b.p, total), (n - total) as i64, (offset + total) as i64);
-        if got < 0 { return false; }
-        if got == 0 { break; }
-        total += got as usize;
+pub fn window(mut b: std.bytes.Bytes, fd: i32, offset: u64, n: u64) -> bool needs { std.os.Libc } {
+    b.clear()
+    while b.len() < n {
+        let got = b.read_at(fd, offset + b.len(), n - b.len()) catch { std.os.Errno { .. } => return false }
+        if got == 0 { break }
     }
-    b.len = total;
     true
 }
 
-pub fn create(path: *const u8) -> i32 {
-    let flags = if sys.mac() { 0x701 } else { 131649 };
-    Mem.open(path, flags, 384)
-}
-
 // Keep the first size bytes of an append-only file.
-pub fn truncate(path: *const u8, size: usize) -> bool {
-    let flags = if sys.mac() { 0x301 } else { 131137 };
-    let fd = Mem.open(path, flags, 384);
-    if fd < 0 { return false; }
-    let ok = Mem.ftruncate(fd, size as i64) == 0;
-    Mem.close(fd) == 0 && ok
+pub fn truncate(path: str, size: u64) -> bool needs { bs.sys.Host } {
+    let fd = bs.sys.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.o_nofollow())
+    if fd < 0 { return false }
+    let ok = bs.sys.C.ftruncate(fd, size.to_i64()) == 0
+    bs.sys.close(fd) == 0 && ok
 }
-
-pub fn rename(a: *const u8, b: *const u8) -> bool { Mem.rename(a, b) == 0 }
 
 // Drop the first count bytes and keep the rest at the front.
-pub fn shift(b: &mut Buf, count: usize) {
-    if count >= b.len { b.len = 0; return; }
-    Mem.memmove(b.p, at(b.p, count) as *const u8, (b.len - count) as i64);
-    b.len -= count;
+pub fn shift(mut b: std.bytes.Bytes, count: u64) { b.consume(if count < b.len() { count } else { b.len() }) }
+
+// Sequential lines of a store file through one reused window. After line()
+// returns true the line is l.buf from l.start to l.end.
+pub struct Lines {
+    pub fd: i32
+    pub buf: std.bytes.Bytes
+    pub pos: u64
+    pub start: u64
+    pub end: u64
+    pub eof: bool
 }
 
-// Sequential lines of a store file through one reused window.
-pub struct Lines { pub fd: i32, pub buf: Buf, pub pos: usize, pub start: usize, pub end: usize, pub eof: bool }
-
-pub fn lines(path: *const u8) -> Lines {
-    let fd = source(path);
-    Lines { fd: fd, buf: new(65536), pos: 0, start: 0, end: 0, eof: fd < 0 }
+pub fn lines(path: str) -> Lines needs { bs.sys.Host } {
+    let fd = source(path)
+    Lines { fd, buf: new(65536), pos: 0, start: 0, end: 0, eof: fd < 0 }
 }
 
 // Sets start and end to the next line in buf. False at the end of the file.
-pub fn line(l: &mut Lines) -> bool {
+pub fn line(mut l: Lines) -> bool needs { std.os.Libc } {
+    let seen = l.pos
     loop {
-        let end = until(l.buf.p, l.buf.len, l.pos, 10);
-        if end < l.buf.len {
-            l.start = l.pos;
-            l.end = end;
-            l.pos = end + 1;
-            return true;
+        let end = until(l.buf, seen, '\n')
+        if end < l.buf.len() {
+            l.start = l.pos
+            l.end = end
+            l.pos = end + 1
+            return true
         }
         if l.eof {
-            if l.pos >= l.buf.len { return false; }
-            l.start = l.pos;
-            l.end = l.buf.len;
-            l.pos = l.buf.len;
-            return true;
+            if l.pos >= l.buf.len() { return false }
+            l.start = l.pos
+            l.end = l.buf.len()
+            l.pos = l.end
+            return true
         }
-        shift(&mut l.buf, l.pos);
-        l.pos = 0;
-        if fill(&mut l.buf, l.fd, 1048576) <= 0 { l.eof = true; }
+        shift(mut l.buf, l.pos)
+        l.pos = 0
+        seen = l.buf.len()
+        if fill(mut l.buf, l.fd, 1048576) <= 0 { l.eof = true }
     }
 }
 
-pub fn done(l: &mut Lines) {
-    close(l.fd);
-    release(&mut l.buf);
+pub fn done(mut l: Lines) needs { bs.sys.C } {
+    close(l.fd)
+    l.fd = -1
+    release(mut l.buf)
 }
 
-// Peak resident memory of this process in MiB. The scanners never release
-// what they allocate, so this is also what the next file starts from.
-pub fn resident() -> usize {
-    let mut usage = [0i64; 18];
-    if Mem.getrusage(0, &mut usage as *mut i64) != 0 || usage[4] < 0 { return 0; }
+// Peak resident memory of this process in MiB.
+pub fn resident() -> u64 needs { bs.sys.C } {
+    let usage: [i64; 18] = [0; 18]
+    if bs.sys.C.getrusage(0, mut usage) != 0 || usage[4] < 0 { return 0 }
     // Linux reports KiB and Darwin bytes.
-    if sys.mac() { return (usage[4] as usize) / 1048576; }
-    (usage[4] as usize) / 1024
+    usage[4].to_u64() / if bs.sys.mac() { 1048576 } else { 1024 }
 }

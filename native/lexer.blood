@@ -1,160 +1,98 @@
 // The document lexer works directly on the request's UTF-8 bytes. Ranges
 // are half-open. Symbols and diagnostics may overlap a highlighted token.
-pub struct Span {
-    pub kind: usize,
-    pub start: usize,
-    pub end: usize,
-}
-
-fn record(out: &mut Vec<Span>, kind: usize, start: usize, end: usize) {
-    out.push(Span { kind, start, end });
-}
-
-fn digit(c: i32) -> bool { c >= 48 && c <= 57 }
-
-fn letter(c: i32) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128
-}
-
-fn at(s: &[u8], i: usize) -> i32 {
-    if i >= s.len() { return 0; }
-    s[i] as i32
-}
-
-fn matches(s: &[u8], i: usize, word: &str) -> bool {
-    let bytes = word.as_bytes();
-    let mut j: usize = 0;
-    while j < bytes.len() {
-        if at(s, i + j) != bytes[j] as i32 { return false; }
-        j += 1;
-    }
-    true
-}
-
-fn keywords() -> &str {
-    " abstract as boolean break byte case catch char class const continue data default do double else enum extends false final finally float for fun if implements import in instanceof int interface internal is let long native new null object open override package private protected public return sealed short static super suspend switch synchronized this throw throws true try val var void when while String "
-}
-
-// The vocabulary groups words by their first ASCII letter. Build the
-// group offsets once instead of walking every keyword for every identifier.
-fn groups(list: &[u8]) -> Vec<usize> {
-    let mut offsets: Vec<usize> = Vec.new();
-    while offsets.len() < 128 { offsets.push(0); }
-    let mut i: usize = 1;
-    while i < list.len() {
-        let first = list[i] as usize;
-        if offsets[first] == 0 { offsets[first] = i; }
-        while i < list.len() && list[i] != 32 { i += 1; }
-        i += 1;
-    }
-    offsets
-}
-
-fn keyword(s: &[u8], start: usize, end: usize, list: &[u8], offsets: &Vec<usize>) -> bool {
-    let first = s[start] as usize;
-    if first >= 128 || offsets[first] == 0 { return false; }
-    let mut i = offsets[first];
-    while i < list.len() && list[i] == s[start] {
-        let mut k: usize = 0;
-        while start + k < end && i + k < list.len() && s[start + k] == list[i + k] {
-            k += 1;
-        }
-        if start + k == end && i + k < list.len() && list[i + k] == 32 { return true; }
-        while i < list.len() && list[i] != 32 { i += 1; }
-        i += 1;
-    }
-    false
-}
+namespace bs.lexer
 
 // 1 keyword, 2 type, 3 string, 4 comment, 5 number, 6 call,
 // 7 attribute/annotation, 8 element, 9 symbol, 10+ diagnostics.
-pub fn scan(s: &[u8], xml: bool) -> Vec<Span> {
-    let words = keywords().as_bytes();
-    let offsets = groups(words);
-    let mut out: Vec<Span> = Vec.new();
-    let mut stack: Vec<usize> = Vec.new();
-    let mut depth: usize = 0;
-    let mut i: usize = 0;
-    let mut declaration: bool = false;
-    let mut tag: bool = false;
-    let mut previous_type: bool = false;
+@derive(Copy)
+pub struct Span {
+    pub kind: u8
+    pub start: u64
+    pub end: u64
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128 }
+
+@inline
+fn at(s: [u8], i: u64) -> u8 { bs.mem.byte(s, i) }
+
+const KEYWORDS: str = "abstract as boolean break byte case catch char class const continue data default do double else enum extends false final finally float for fun if implements import in instanceof int interface internal is let long native new null object open override package private protected public return sealed short static super suspend switch synchronized this throw throws true try val var void when while String"
+
+pub fn scan(s: [u8], xml: bool) -> Vec<Span> {
+    let keywords: Set<str> = Set.new()
+    for word in KEYWORDS.split_views(" ") { keywords.insert_str_view(word) }
+    let out: Vec<Span> = []
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    let declaration = false
+    let tag = false
+    let previous_type = false
     while i < s.len() {
-        let start: usize = i;
-        let c: i32 = s[i] as i32;
-        i += 1;
-        if c <= 32 { continue; }
-        if (!xml && c == 47 && at(s, i) == 42) || (xml && c == 60 && matches(s, i, "!--")) {
-            let end: &str = if xml { "-->" } else { "*/" };
-            i += 1;
-            let first = end.as_bytes()[0];
-            while i < s.len() && (s[i] != first || !matches(s, i, end)) { i += 1; }
-            if i == s.len() { record(&mut out, 13, start, i); }
-            else { i += end.as_bytes().len(); }
-            record(&mut out, 4, start, i);
-        } else if !xml && c == 47 && at(s, i) == 47 {
-            while i < s.len() && s[i] != 10 { i += 1; }
-            record(&mut out, 4, start, i);
-        } else if c == 34 || c == 39 {
-            let triple: bool = !xml && c == 34 && matches(s, i, "\"\"");
-            if triple { i += 2; }
-            let mut closed: bool = false;
+        let start = i
+        let c = s[i]
+        i += 1
+        if c <= ' ' { continue }
+        if (!xml && c == '/' && at(s, i) == '*') || (xml && c == '<' && bs.mem.at(s, i, "!--")) {
+            let end = if xml { "-->" } else { "*/" }
+            i = bs.mem.find(s, i + 1, end)
+            if i == s.len() { out.push(Span { kind: 13, start, end: i }) } else { i += end.len() }
+            out.push(Span { kind: 4, start, end: i })
+        } else if !xml && c == '/' && at(s, i) == '/' {
+            i = bs.mem.until(s, i, '\n')
+            out.push(Span { kind: 4, start, end: i })
+        } else if c == '"' || c == '\'' {
+            let triple = !xml && c == '"' && bs.mem.at(s, i, "\"\"")
+            if triple { i += 2 }
+            let closed = false
             while i < s.len() {
-                if !xml && !triple && s[i] == 10 { break; }
-                if s[i] as i32 == c && (!triple || matches(s, i, "\"\"\"")) {
-                    i += 1;
-                    if triple { i += 2; }
-                    closed = true;
-                    break;
+                if !xml && !triple && s[i] == '\n' { break }
+                if s[i] == c && (!triple || bs.mem.at(s, i, "\"\"\"")) {
+                    i += if triple { 3 } else { 1 }
+                    closed = true
+                    break
                 }
-                if !xml && s[i] == 92 && i + 1 < s.len() { i += 1; }
-                i += 1;
+                if !xml && s[i] == '\\' && i + 1 < s.len() { i += 1 }
+                i += 1
             }
-            if !closed { record(&mut out, 12, start, i); }
-            record(&mut out, 3, start, i);
+            if !closed { out.push(Span { kind: 12, start, end: i }) }
+            out.push(Span { kind: 3, start, end: i })
         } else if xml {
-            if c == 60 { tag = true; }
+            if c == '<' { tag = true }
             if letter(c) {
-                while letter(at(s, i)) || digit(at(s, i)) || at(s, i) == 58 || at(s, i) == 46 || at(s, i) == 45 { i += 1; }
+                while letter(at(s, i)) || digit(at(s, i)) || at(s, i) == ':' || at(s, i) == '.' || at(s, i) == '-' { i += 1 }
                 if tag {
-                    record(&mut out, 8, start, i);
-                    if start > 0 && s[start - 1] == 60 { record(&mut out, 9, start, i); }
-                    tag = false;
-                } else if at(s, i) == 61 { record(&mut out, 7, start, i); }
+                    out.push(Span { kind: 8, start, end: i })
+                    if start > 0 && s[start - 1] == '<' { out.push(Span { kind: 9, start, end: i }) }
+                    tag = false
+                } else if at(s, i) == '=' { out.push(Span { kind: 7, start, end: i }) }
             }
-        } else if letter(c) || c == 64 {
-            while letter(at(s, i)) || digit(at(s, i)) { i += 1; }
-            let is_key: bool = keyword(s, start, i, words, &offsets);
-            let upper: bool = c >= 65 && c <= 90;
-            let mut next: usize = i;
-            while at(s, next) == 32 { next += 1; }
-            let call: bool = at(s, next) == 40;
-            if declaration || (call && previous_type && !is_key) { record(&mut out, 9, start, i); }
-            if is_key { record(&mut out, 1, start, i); }
-            else if upper { record(&mut out, 2, start, i); }
-            else if call { record(&mut out, 6, start, i); }
-            else if c == 64 { record(&mut out, 7, start, i); }
-            declaration = is_key && (matches(s, start, "class") || matches(s, start, "fun") || matches(s, start, "interface") || matches(s, start, "object"));
-            previous_type = upper || (is_key && (matches(s, start, "void") || matches(s, start, "int") || matches(s, start, "boolean") || matches(s, start, "long")));
+        } else if letter(c) || c == '@' {
+            while letter(at(s, i)) || digit(at(s, i)) { i += 1 }
+            let word: [u8] = s[start..i]
+            let keyword = keywords.contains_bytes(word)
+            let upper = c >= 'A' && c <= 'Z'
+            let next = i
+            while at(s, next) == ' ' { next += 1 }
+            let call = at(s, next) == '('
+            if declaration || (call && previous_type && !keyword) { out.push(Span { kind: 9, start, end: i }) }
+            let kind: u8 = if keyword { 1 } else if upper { 2 } else if call { 6 } else if c == '@' { 7 } else { 0 }
+            if kind > 0 { out.push(Span { kind, start, end: i }) }
+            declaration = keyword && (bs.mem.is(word, "class") || bs.mem.is(word, "fun") || bs.mem.is(word, "interface") || bs.mem.is(word, "object"))
+            // The prefix also covers the modifiers interface and internal.
+            previous_type = upper || (keyword && (bs.mem.is(word, "void") || bs.mem.starts(word, "int") || bs.mem.is(word, "boolean") || bs.mem.is(word, "long")))
         } else if digit(c) {
-            while digit(at(s, i)) || at(s, i) == 46 || letter(at(s, i)) { i += 1; }
-            record(&mut out, 5, start, i);
+            while digit(at(s, i)) || at(s, i) == '.' || letter(at(s, i)) { i += 1 }
+            out.push(Span { kind: 5, start, end: i })
         } else {
-            previous_type = false;
-            if c == 40 || c == 91 || c == 123 {
-                if depth == stack.len() { stack.push(start); }
-                else { stack[depth] = start; }
-                depth += 1;
-            } else if c == 41 || c == 93 || c == 125 {
-                let pair: i32 = if c == 41 { 40 } else { c - 2 };
-                if depth == 0 || s[stack[depth - 1]] as i32 != pair { record(&mut out, 10, start, i); }
-                else { depth -= 1; }
+            previous_type = false
+            if c == '(' || c == '[' || c == '{' { stack.push(start) } else if c == ')' || c == ']' || c == '}' {
+                let pair = if c == ')' { '(' } else { c - 2 }
+                if stack.len() == 0 || s[stack[stack.len() - 1]] != pair { out.push(Span { kind: 10, start, end: i }) } else { stack.truncate(stack.len() - 1) }
             }
         }
     }
-    while depth > 0 {
-        depth -= 1;
-        let pos: usize = stack[depth];
-        record(&mut out, 11, pos, pos + 1);
-    }
+    while stack.try_pop() is .Some(open) { out.push(Span { kind: 11, start: open, end: open + 1 }) }
     out
 }

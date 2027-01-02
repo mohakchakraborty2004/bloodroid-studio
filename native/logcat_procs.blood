@@ -2,204 +2,145 @@
 // restarts. Three sources, none of them polling: one process list when the
 // stream starts, the system's own "Start proc" lines, and a fresh process
 // list when a log arrives from a PID that is not known yet.
-bridge "C" ProcOS {
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn memcpy(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
-    fn memset(dst: *mut u8, value: i32, n: i64) -> *mut u8;
-}
+namespace bs.logcat_procs
+
+priv const MAX_NAMES: u64 = 2048
+priv const MAX_NAME: u64 = 95
+priv const MAX_PIDS: u64 = 8192
+priv const MAX_WAITING: u64 = 64
 
 pub struct Procs {
-    // 96 bytes per name: one length byte, then the text. Index 0 is "not
-    // known yet" and index 1 "looked up and not found".
-    pub names: *mut u8,
-    pub count: usize,
-    // Open addressing, 8 bytes per slot: PID (0 is free) and name index.
-    pub map: *mut u8,
-    pub used: usize,
-    pub pending: *mut u8,
-    pub waiting: usize,
+    // Index 0 is "not known yet" and index 1 "looked up and not found".
+    names: Vec<Vec<u8>>
+    pids: Map<i32, u16>
+    // PIDs that wait for a name.
+    waiting: Vec<i32>
 }
 
-fn names() -> usize { 2048 }
-fn slots() -> usize { 16384 }
+pub fn create() -> Procs { Procs { names: [[], []], pids: Map.new<i32, u16>(), waiting: [] } }
 
-pub fn create() -> Procs {
-    Procs { names: ProcOS.calloc(2048, 96), count: 2, map: ProcOS.calloc(16384, 8),
-        used: 0, pending: ProcOS.calloc(64, 4), waiting: 0 }
+pub fn Procs.name(p: Procs, index: u16) -> [u8] { p.names[index.to_u64()] }
+pub fn Procs.lookup(p: Procs, pid: i32) -> u16 { if p.pids.get_view(pid) is .Some(index) { index } else { 0 } }
+
+fn Procs.intern(mut p: Procs, text: [u8]) -> u16 {
+    let name = bs.mem.part(text, 0, MAX_NAME)
+    if name.len() == 0 { return 1 }
+    for i in 2..p.names.len() { if std.bytes.eq(p.names[i], name) { return i.to_u16() } }
+    if p.names.len() >= MAX_NAMES { return 1 }
+    p.names.push(name.to_vec())
+    (p.names.len() - 1).to_u16()
 }
 
-pub fn ready(p: &mut Procs) -> bool { !mem.null(p.names) && !mem.null(p.map) && !mem.null(p.pending) }
-
-pub fn name(p: &mut Procs, index: usize) -> *mut u8 { mem.at(p.names, index * 96 + 1) }
-pub fn name_length(p: &mut Procs, index: usize) -> usize { mem.byte(p.names, index * 96) as usize }
-
-fn probe(pid: i32) -> usize { ((pid as usize) * 40503) % slots() }
-
-fn search(map: *mut u8, pid: i32) -> usize {
-    if pid <= 0 { return 0; }
-    let mut i = probe(pid);
-    loop {
-        let found = logcat_ring.g32(map, i * 8);
-        if found == pid { return logcat_ring.g32(map, i * 8 + 4) as usize; }
-        if found == 0 { return 0; }
-        i = (i + 1) % slots();
-    }
-    0
-}
-
-pub fn lookup(p: &mut Procs, pid: i32) -> usize { search(p.map, pid) }
-
-fn intern(p: &mut Procs, text: *mut u8, n: usize) -> usize {
-    let size = if n > 95 { 95 } else { n };
-    if size == 0 { return 1; }
-    let mut i: usize = 2;
-    while i < p.count {
-        if mem.same(mem.at(p.names, i * 96 + 1), mem.byte(p.names, i * 96) as usize, text, size) { return i; }
-        i += 1;
-    }
-    if p.count >= names() { return 1; }
-    mem.set(p.names, i * 96, size as u8);
-    ProcOS.memcpy(mem.at(p.names, i * 96 + 1), text as *const u8, size as i64);
-    p.count += 1;
-    i
-}
-
-fn assign(p: &mut Procs, pid: i32, index: usize) {
-    if pid <= 0 { return; }
-    // PIDs are reused, so the table only grows. Start again when it is half
-    // full. Stored entries keep the name they were given.
-    if p.used >= slots() / 2 {
-        ProcOS.memset(p.map, 0, (slots() * 8) as i64);
-        p.used = 0;
-    }
-    let mut i = probe(pid);
-    loop {
-        let found = logcat_ring.g32(p.map, i * 8);
-        if found == 0 { p.used += 1; }
-        if found == 0 || found == pid { break; }
-        i = (i + 1) % slots();
-    }
-    logcat_ring.s32(p.map, i * 8, pid);
-    logcat_ring.s32(p.map, i * 8 + 4, index as i32);
+fn Procs.assign(mut p: Procs, pid: i32, index: u16) {
+    if pid <= 0 { return }
+    // PIDs are reused, so the table only grows. Start again when it is full.
+    // Stored entries keep the name they were given.
+    if p.pids.len() >= MAX_PIDS { p.pids.clear() }
+    p.pids.insert(pid, index)
 }
 
 // Remember a PID with no name. True when it is new, so a lookup is due.
-pub fn note(p: &mut Procs, pid: i32) -> bool {
-    let mut i: usize = 0;
-    while i < p.waiting {
-        if logcat_ring.g32(p.pending, i * 4) == pid { return false; }
-        i += 1;
-    }
-    if p.waiting >= 64 { return false; }
-    logcat_ring.s32(p.pending, p.waiting * 4, pid);
-    p.waiting += 1;
+pub fn Procs.note(mut p: Procs, pid: i32) -> bool {
+    if p.waiting.contains(pid) || p.waiting.len() >= MAX_WAITING { return false }
+    p.waiting.push(pid)
     true
 }
 
-fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
-fn number(text: *mut u8, start: usize, end: usize) -> i32 {
-    if end <= start || end - start > 9 { return 0; }
-    let mut i = start;
-    while i < end {
-        if !digit(mem.byte(text, i)) { return 0; }
-        i += 1;
-    }
-    mem.decimal(text, start, end) as i32
+fn number(text: [u8], start: u64, end: u64) -> i32 {
+    if end <= start || end - start > 9 { return 0 }
+    for c in text[start..end] { if !digit(c) { return 0 } }
+    bs.mem.decimal(text, start, end).to_i32()
 }
 
 // "Start proc 4321:com.example/u0a99 for ..." since Android 5, and
 // "Start proc com.example for activity ...: pid=4321 uid=..." before it.
-pub fn started(p: &mut Procs, text: *mut u8, n: usize) -> bool {
-    if !mem.starts(text, n, "Start proc ") { return false; }
-    let mut i: usize = 11;
-    let begin = i;
-    while i < n && digit(mem.byte(text, i)) { i += 1; }
-    if i > begin && i < n && mem.byte(text, i) == 58 {
-        let pid = number(text, begin, i);
-        let from = i + 1;
-        let mut end = from;
-        while end < n && mem.byte(text, end) != 47 && mem.byte(text, end) > 32 { end += 1; }
-        if pid <= 0 || end == from { return false; }
-        let index = intern(p, mem.at(text, from), end - from);
-        assign(p, pid, index);
-        return true;
+pub fn Procs.started(mut p: Procs, text: [u8]) {
+    let n = text.len()
+    if !bs.mem.starts(text, "Start proc ") { return }
+    let begin: u64 = 11
+    let i = begin
+    while i < n && digit(text[i]) { i += 1 }
+    if i > begin && i < n && text[i] == ':' {
+        let end = i + 1
+        while end < n && text[end] != '/' && text[end] > ' ' { end += 1 }
+        let pid = number(text, begin, i)
+        if pid <= 0 || end == i + 1 { return }
+        let index = p.intern(text[i + 1..end])
+        p.assign(pid, index)
+        return
     }
-    let mut end = begin;
-    while end < n && mem.byte(text, end) > 32 { end += 1; }
-    let at = mem.seek(text, n, end, "pid=");
-    if at >= n || end == begin { return false; }
-    let mut stop = at + 4;
-    while stop < n && digit(mem.byte(text, stop)) { stop += 1; }
-    let pid = number(text, at + 4, stop);
-    if pid <= 0 { return false; }
-    let index = intern(p, mem.at(text, begin), end - begin);
-    assign(p, pid, index);
-    true
+    let end = begin
+    while end < n && text[end] > ' ' { end += 1 }
+    let at = bs.mem.find(text, end, "pid=")
+    if at >= n || end == begin { return }
+    let stop = at + 4
+    while stop < n && digit(text[stop]) { stop += 1 }
+    let pid = number(text, at + 4, stop)
+    if pid <= 0 { return }
+    let index = p.intern(text[begin..end])
+    p.assign(pid, index)
 }
 
-fn space(c: u8) -> bool { c == 32 || c == 9 || c == 13 }
+fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
 
-// Offset of the wanted column in a line, or end when the line is shorter.
-fn column(text: *mut u8, start: usize, end: usize, wanted: usize) -> usize {
-    let mut i = start;
-    let mut k: usize = 0;
-    loop {
-        while i < end && space(mem.byte(text, i)) { i += 1; }
-        if i >= end || k == wanted { return i; }
-        while i < end && !space(mem.byte(text, i)) { i += 1; }
-        k += 1;
+// Offset of the wanted column in a line, or its length when it is shorter.
+fn column(line: [u8], wanted: u64) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    while true {
+        while i < line.len() && space(line[i]) { i += 1 }
+        if i >= line.len() || k == wanted { break }
+        while i < line.len() && !space(line[i]) { i += 1 }
+        k += 1
     }
-    end
+    i
+}
+
+// A header names the columns. Without one the PID is second.
+fn heading(line: [u8]) -> u64 {
+    let wanted: u64 = 1
+    for k: u64 in 0..8 {
+        let at = column(line, k)
+        if at >= line.len() { break }
+        let rest = line[at..]
+        if bs.mem.starts(rest, "PID") && (rest.len() == 3 || space(rest[3])) { wanted = k }
+    }
+    wanted
 }
 
 // Output of "ps -A -o PID,NAME", or of the older "ps" whose PID is the
 // second column. The name is always last. Every PID still waiting for a
 // name is settled, found or not, so one process is never asked for twice.
-pub fn snapshot(p: &mut Procs, text: *mut u8, n: usize) {
-    let mut start: usize = 0;
-    let mut wanted: usize = 0;
-    let mut first = true;
-    while start < n {
-        let end = mem.until(text, n, start, 10);
-        let mut stop = end;
-        while stop > start && space(mem.byte(text, stop - 1)) { stop -= 1; }
-        let begin = column(text, start, stop, 0);
-        if first && begin < stop {
-            first = false;
-            if !digit(mem.byte(text, begin)) {
-                // A header names the columns. Without one the PID is second.
-                let mut k: usize = 0;
-                wanted = 1;
-                while k < 8 {
-                    let at = column(text, start, stop, k);
-                    if at >= stop { break; }
-                    if mem.starts(mem.at(text, at), stop - at, "PID") && (at + 3 == stop || space(mem.byte(text, at + 3))) {
-                        wanted = k;
-                    }
-                    k += 1;
-                }
-                start = end + 1;
-                continue;
+pub fn Procs.snapshot(mut p: Procs, text: [u8]) {
+    let start: u64 = 0
+    let wanted: u64 = 0
+    let first = true
+    while start < text.len() {
+        let end = bs.mem.until(text, start, '\n')
+        let stop = end
+        while stop > start && space(text[stop - 1]) { stop -= 1 }
+        let line = text[start..stop]
+        start = end + 1
+        let begin = column(line, 0)
+        if first && begin < line.len() {
+            first = false
+            if !digit(line[begin]) {
+                wanted = heading(line)
+                continue
             }
         }
-        let at = column(text, start, stop, wanted);
-        let mut after = at;
-        while after < stop && !space(mem.byte(text, after)) { after += 1; }
-        let pid = number(text, at, after);
-        let mut from = stop;
-        while from > start && !space(mem.byte(text, from - 1)) { from -= 1; }
+        let at = column(line, wanted)
+        let after = at
+        while after < line.len() && !space(line[after]) { after += 1 }
+        let pid = number(line, at, after)
+        let from = line.len()
+        while from > 0 && !space(line[from - 1]) { from -= 1 }
         if pid > 0 && from > after {
-            let index = intern(p, mem.at(text, from), stop - from);
-            assign(p, pid, index);
+            let index = p.intern(line[from..])
+            p.assign(pid, index)
         }
-        start = end + 1;
     }
-    let mut i: usize = 0;
-    while i < p.waiting {
-        let pid = logcat_ring.g32(p.pending, i * 4);
-        if search(p.map, pid) == 0 { assign(p, pid, 1); }
-        i += 1;
-    }
-    p.waiting = 0;
+    for pid in std.mem.take(mut p.waiting) { if p.lookup(pid) == 0 { p.assign(pid, 1) } }
 }

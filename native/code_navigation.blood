@@ -1,188 +1,125 @@
 // All responses are previews. Source text is supplied only for files whose
 // edits must be validated together. No operation writes to the workspace.
-pub fn num(value: usize) -> &str { int_to_string(value as i32) }
+namespace bs.code_navigation
 
-pub fn range(path: &str, start: usize, end: usize) -> &str {
-    let mut out = String.new();
-    out.push_str("{\"path\":");
-    out.push_str(json.quote(path));
-    out.push_str(",\"start\":");
-    out.push_str(num(start));
-    out.push_str(",\"end\":");
-    out.push_str(num(end));
-    out.as_str()
+// An open JSON object that names a range.
+pub fn range(path: str, start: u64, end: u64) -> str { "{\"path\":${bs.json.quote(path)},\"start\":$start,\"end\":$end" }
+
+pub fn change(path: str, start: u64, end: u64, before: str, after: str) -> str {
+    "${range(path, start, end)},\"before\":${bs.json.quote(before)},\"text\":${bs.json.quote(after)}}"
 }
 
-pub fn change(path: &str, start: usize, end: usize, before: &str, after: &str) -> &str {
-    let mut out = String.new();
-    out.push_str(range(path,start,end));
-    out.push_str(",\"before\":");
-    out.push_str(json.quote(before));
-    out.push_str(",\"text\":");
-    out.push_str(json.quote(after));
-    out.push('}');
-    out.as_str()
+pub fn position(path: str, start: u64, end: u64, line: u64, column: u64) -> str {
+    "${range(path, start, end)},\"line\":$line,\"column\":$column"
 }
 
-pub fn preview(changes: &str, sources: &str) -> &str {
-    json.cat("{\"changes\":[",changes,json.cat("],\"sources\":{",sources,"}}"))
+pub fn add(mut out: str, entry: str) {
+    if out.len() != 0 { out.push(",") }
+    out.push(entry)
 }
 
-pub fn source(path: &str, text: &str) -> &str { json.cat(json.quote(path),":",json.quote(text)) }
-
-pub fn list(out: &mut String, entry: &str) {
-    if out.len() != 0 { out.push(','); }
-    out.push_str(entry);
+fn location(path: str, w: bs.code_scan.Word, kind: str) -> str {
+    "${position(path, w.start, w.end, w.line, w.column)},\"length\":${w.end - w.start},\"name\":${bs.json.quote(w.text)},\"kind\":${bs.json.quote(kind)}}"
 }
 
-pub fn position(path: &str, start: usize, end: usize, line: usize, column: usize) -> &str {
-    let mut out = String.new();
-    out.push_str(range(path,start,end));
-    out.push_str(",\"line\":");
-    out.push_str(num(line));
-    out.push_str(",\"column\":");
-    out.push_str(num(column));
-    out.as_str()
+fn declaration(s: bs.code_model.Symbol) -> str {
+    location(s.path, bs.code_scan.Word { text: s.name, start: s.start, end: s.end, line: s.line, column: s.column }, s.kind)
 }
 
-fn location(path: &str, start: usize, end: usize, line: usize, column: usize, name: &str, kind: &str) -> &str {
-    let mut out = String.new();
-    out.push_str(position(path,start,end,line,column));
-    out.push_str(",\"length\":");
-    out.push_str(num(end-start));
-    out.push_str(",\"name\":");
-    out.push_str(json.quote(name));
-    out.push_str(",\"kind\":");
-    out.push_str(json.quote(kind));
-    out.push('}');
-    out.as_str()
-}
-
-fn declaration(s: &code_model.Symbol) -> &str {
-    location(s.path,s.start,s.end,s.line,s.column,s.name,s.kind)
-}
-
-pub fn symbols(defs: &Vec<code_model.Symbol>) -> &str {
-    let mut out = String.new();
-    let mut i: usize = 0;
-    while i < defs.len() && out.len() < 1048576 {
-        if !code_model.local(&defs[i]) { list(&mut out,declaration(&defs[i])); }
-        i += 1;
+pub fn symbols(defs: [bs.code_model.Symbol]) -> str {
+    let out = ""
+    for s in defs {
+        if out.len() >= 1048576 { break }
+        if !bs.code_model.local(s) { add(mut out, declaration(s)) }
     }
-    json.cat("{\"symbols\":[",out.as_str(),"]}")
+    "{\"symbols\":[$out]}"
 }
 
-fn conflict(target: &code_model.Symbol, defs: &Vec<code_model.Symbol>, name: &str) -> &str {
-    if !code_scan.name_ok(name) || str_eq(name,target.name) { return "Choose a different, valid Java/Kotlin identifier"; }
-    if target.constrained || !code_scan.name_ok(target.name) {
-        return "Cannot rename a file-bound, nested, inherited or special declaration safely";
-    }
-    let mut i: usize = 0;
-    while i < defs.len() {
-        let s = defs[i];
-        i += 1;
-        if code_resolve.equal(target,&s) { continue; }
-        let same = str_eq(target.path,s.path);
-        if code_model.local(target) || code_model.local(&s) {
-            if same && str_eq(name,s.name) && s.lo < target.hi && target.lo < s.hi {
-                return "The new name conflicts with a visible declaration";
-            }
-        } else if str_eq(target.pkg,s.pkg) && str_eq(target.owner,s.owner) {
-            if str_eq(name,s.name) { return "The new name already exists in this scope"; }
-            if str_eq(target.name,s.name) { return "Cannot safely rename overloaded or duplicate declarations"; }
+fn conflict(id: u64, defs: [bs.code_model.Symbol], name: str) -> str {
+    let target = defs[id - 1]
+    if !bs.code_scan.name_ok(name) || name == target.name { return "Choose a different, valid Java/Kotlin identifier" }
+    if target.constrained || !bs.code_scan.name_ok(target.name) { return "Cannot rename a file-bound, nested, inherited or special declaration safely" }
+    for s in defs {
+        let same = target.path == s.path
+        if same && target.start == s.start { continue }
+        if bs.code_model.local(target) || bs.code_model.local(s) {
+            if same && name == s.name && s.lo < target.hi && target.lo < s.hi { return "The new name conflicts with a visible declaration" }
+        } else if target.pkg == s.pkg && target.owner == s.owner {
+            if name == s.name { return "The new name already exists in this scope" }
+            if target.name == s.name { return "Cannot safely rename overloaded or duplicate declarations" }
         }
     }
     ""
 }
 
-fn relevant(s: &code_model.Symbol, path: &str, at: usize) -> bool {
-    if code_model.local(s) { return str_eq(s.path,path) && s.lo <= at && at < s.hi; }
-    if s.private { return str_eq(s.path,path); }
-    true
+fn relevant(s: bs.code_model.Symbol, path: str, at: u64) -> bool {
+    if bs.code_model.local(s) { return s.path == path && s.lo <= at && at < s.hi }
+    !s.private || s.path == path
 }
 
-pub fn navigate(root: &str, action: &str, id: usize, name: &str,
-                defs: &Vec<code_model.Symbol>, docs: &Vec<code_index.Source>) -> &str {
-    let rename = str_eq(action,"rename");
-    if id > defs.len() { return json.error("Ambiguous reference. Select a unique declaration."); }
-    if id == 0 {
-        if rename { return json.error("No project declaration found"); }
-        return "{\"locations\":[]}";
-    }
-    let target = defs[id-1];
-    if str_eq(action,"definition") { return json.cat("{\"locations\":[",declaration(&target),"]}"); }
+pub fn navigate(root: str, action: str, id: u64, name: str, defs: [bs.code_model.Symbol], docs: [bs.code_index.Source]) -> str needs { bs.sys.Host } {
+    let rename = action == "rename"
+    if id > defs.len() { return bs.json.error("Ambiguous reference. Select a unique declaration.") }
+    if id == 0 { return if rename { bs.json.error("No project declaration found") } else { "{\"locations\":[]}" } }
+    let target = defs[id - 1]
+    if action == "definition" { return "{\"locations\":[${declaration(target)}]}" }
     if rename {
-        let reason = conflict(&target,defs,name);
-        if str_len(reason) != 0 { return json.error(reason); }
+        let reason = conflict(id, defs, name)
+        if reason.len() != 0 { return bs.json.error(reason) }
     }
-    let mut entries = String.new();
-    let qualified = code_model.full(&target);
-    let mut sources = String.new();
-    let mut count: usize = 0;
-    let mut checks: usize = 0;
-    let mut n: usize = 0;
-    while n < docs.len() {
-        let d = docs[n];
-        n += 1;
-        if (code_model.local(&target) || target.private) && !str_eq(d.path,target.path) { continue; }
-        let kt = d.path.ends_with(".kt");
-        if rename && !kt && d.text.contains("\\u") {
-            return json.error("Review Java Unicode escapes before renaming");
-        }
-        if !d.text.contains(target.name) { continue; }
-        let mut words: Vec<code_scan.Word> = Vec.new();
-        let mut imports: Vec<code_model.Import> = Vec.new();
-        let state = code_scan.scan(d.text,kt,0,&mut words);
-        let h = code_model.header(d.text,&words,&mut imports);
-        let mut changed = false;
-        let mut collision = false;
-        let mut i: usize = 1;
-        while i < words.len() {
-            let k = i;
-            let w = words[k];
-            i += 1;
-            if !relevant(&target,d.path,w.start) { continue; }
+    let entries = ""
+    let full = bs.code_model.full(target)
+    let single = bs.code_model.local(target) || target.private
+    let sources = ""
+    let count: u64 = 0
+    let checks: u64 = 0
+    for d in docs {
+        if single && d.path != target.path { continue }
+        let kt = d.path.ends_with(".kt")
+        if rename && !kt && d.text.contains("\\u") { return bs.json.error("Review Java Unicode escapes before renaming") }
+        if !d.text.contains(target.name) { continue }
+        let scan = bs.code_scan.scan(d.text, kt, 0)
+        let words: [bs.code_scan.Word] = scan.words
+        let h = bs.code_model.header(words)
+        let changed = false
+        let collision = false
+        for k in 1..words.len() {
+            let w = words[k]
+            if !relevant(target, d.path, w.start) { continue }
             if !w.id {
-                if rename && kt && (w.text.as_bytes()[0] == 96 || w.text.contains("$")) && w.text.contains(target.name) {
-                    return json.error("Review Kotlin templates and escaped identifiers before renaming");
+                if rename && kt && (w.text.starts_with("`") || w.text.contains("$")) && w.text.contains(target.name) {
+                    return bs.json.error("Review Kotlin templates and escaped identifiers before renaming")
                 }
-                continue;
+                continue
             }
-            if rename && str_eq(w.text,name) { collision = true; }
-            if !str_eq(w.text,target.name) && (imports.len() == 0 || !str_eq(code_resolve.alias(&imports,w.text),qualified)) { continue; }
-            checks += 1;
-            if checks * defs.len() > 12000000 { return json.error("Too many candidate references"); }
-            let bound = code_resolve.resolve(&words,k,d.path,&h,&imports,defs);
+            if rename && w.text == name { collision = true }
+            if w.text != target.name && bs.code_resolve.alias(h.imports, w.text) != full { continue }
+            checks += 1
+            if checks * defs.len() > 12000000 { return bs.json.error("Too many candidate references") }
+            let bound = bs.code_resolve.resolve(words, k, d.path, h, defs)
             if bound != id {
-                if rename && (bound > defs.len() || (bound == 0 && k >= h.first && !code_model.local(&target))) {
-                    return json.error(str_concat("Cannot safely resolve every use in ",d.path));
+                if rename && (bound > defs.len() || (bound == 0 && k >= h.first && !bs.code_model.local(target))) {
+                    return bs.json.error("Cannot safely resolve every use in ${d.path}")
                 }
-                continue;
+                continue
             }
-            if rename && !str_eq(w.text,target.name) { continue; }
-            count += 1;
-            if count > 2000 { return json.error("Too many references to preview"); }
-            changed = true;
-            if rename {
-                list(&mut entries,change(d.path,w.start,w.end,w.text,name));
-            } else {
-                list(&mut entries,location(d.path,w.start,w.end,w.line,w.column,w.text,target.kind));
-            }
+            if rename && w.text != target.name { continue }
+            count += 1
+            if count > 2000 { return bs.json.error("Too many references to preview") }
+            changed = true
+            add(mut entries, if rename { change(d.path, w.start, w.end, w.text, name) } else { location(d.path, w, target.kind) })
         }
         if rename && changed {
-            if state.broken { return json.error(str_concat("Fix incomplete syntax in ",d.path)); }
-            if collision { return json.error(str_concat("The new name may shadow an existing use in ",d.path)); }
-            list(&mut sources,source(d.path,d.text));
-            if sources.len() > 6000000 { return json.error("Rename preview is too large"); }
+            if scan.broken { return bs.json.error("Fix incomplete syntax in ${d.path}") }
+            if collision { return bs.json.error("The new name may shadow an existing use in ${d.path}") }
+            add(mut sources, "${bs.json.quote(d.path)}:${bs.json.quote(d.text)}")
+            if sources.len() > 6000000 { return bs.json.error("Rename preview is too large") }
         }
     }
-    if !rename { return json.cat("{\"locations\":[",entries.as_str(),"]}"); }
-    if count == 0 { return json.error("No safe changes"); }
-    n = 0;
-    while n < docs.len() {
-        let d = docs[n];
-        if !d.edited && !str_eq(d.stamp,files.stamp(root,d.path)) { return json.error("Project changed. Retry rename."); }
-        n += 1;
+    if !rename { return "{\"locations\":[$entries]}" }
+    if count == 0 { return bs.json.error("No safe changes") }
+    for d in docs {
+        if !d.edited && d.stamp != bs.files.stamp(root, d.path) { return bs.json.error("Project changed. Retry rename.") }
     }
-    preview(entries.as_str(),sources.as_str())
+    "{\"changes\":[$entries],\"sources\":{$sources}}"
 }

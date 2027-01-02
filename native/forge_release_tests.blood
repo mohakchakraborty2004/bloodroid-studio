@@ -1,0 +1,204 @@
+namespace bs.forge_release
+
+priv const STAGE: str = """
+{"bundle":true,"release":true,"minify":true,"elapsed":1234,"root":"/p","min":"23","variant":"paidPlayRelease",
+"kjars":"kotlin=/k.jar\\ndesugar= /d/libs.jar:/d/config.jar\\n","output":"/p/app/build/outputs/x.aab","inputs":"abc","log":"Module graph\\n",
+"r8":"/r8.jar","plugin":"/gradle.jar","kotlin":"/stdlib.jar","asm":"/asm.jar","bundletool":"/bt.jar",
+"kinds":["0","1"],"paths":[":app",":kit"],"dirs":["/p/app","/p/kit"],"names":["app","kit"],"homes":["","/elsewhere/kit"],
+"types":["release","release"],"flavors":["paid play","dense"],"spaces":["com.example.variants","com.example.kit"],
+"runtime":["/m/a.jar"],"native":[],
+"models":["{\\"android\\":{\\"applicationId\\":\\"com.example.app\\",\\"buildTypes\\":[{\\"name\\":\\"release\\",\\"shrinkResources\\":true,\\"applicationIdSuffix\\":\\".rel\\"}],\\"productFlavors\\":[]}}","{\\"android\\":{}}"]}
+"""
+
+test "the stage file gives the modules and the tools" {
+    let p = Plan.read(STAGE, "/data/variants/paidPlayRelease")?
+    assert p.bundle && p.release && p.minify && p.elapsed == 1234
+    assert p.home(0) == "/data/variants/paidPlayRelease/mod/app"
+    assert p.home(1) == "/elsewhere/kit"
+    assert p.answer(0) == "/data/variants/paidPlayRelease/deps/app.json"
+    assert p.tool("desugar=") == "/d/libs.jar:/d/config.jar"
+    assert p.tool("kotlin=") == "/k.jar"
+    assert p.tool("none=") == ""
+    assert p.shrinks()
+    assert p.app_id() == "com.example.app.rel"
+    assert p.kind(1) == 1 && p.kind(0) == 0 && p.runtime.len() == 1 && p.native.is_empty()
+}
+
+test "the nodes that are no modules and left out homes are fine" {
+    let text = "{\"kinds\":[\"0\",\"3\",\"4\"],\"paths\":[\":app\",\"R classes\",\"Libraries\"],\"dirs\":[\"/p\",\"\",\"\"],\"names\":[\"app\",\".r\",\".libraries\"],\"homes\":[],\"types\":[\"release\",\"\",\"\"],\"flavors\":[\"\",\"\",\"\"],\"spaces\":[\"a\",\"\",\"\"],\"models\":[\"{}\",\"\",\"\"]}"
+    let p = Plan.read(text, "/v")?
+    assert p.home(1) == "/v/mod/.r" && p.kind(2) == 4
+}
+
+test "a stage file that was cut short is refused" {
+    let cut = try { let _ = Plan.read(STAGE[..200], "/d")?; "" } catch { Unusable { message } => message }
+    assert cut == "The release build was interrupted. Build again."
+    let uneven = try { let _ = Plan.read(STAGE.replace("\"names\":[\"app\",\"kit\"]", "\"names\":[\"app\"]"), "/d")?; "" } catch { Unusable { message } => message }
+    assert uneven == "The release build was interrupted. Build again."
+    let empty = try { let _ = Plan.read("{}", "/d")?; "" } catch { Unusable { message } => message }
+    assert empty == "The release build was interrupted. Build again."
+}
+
+priv fn site(r: str) -> Site { Site { platform: "$r/sdk/platforms/android-36/android.jar", cores: 4, free: 8000, heap: 0 } }
+
+/// A project with the files the request looks for.
+priv fn staged(r: str, text: str) -> Plan needs { bs.sys.Host } fails { std.sys.IoError, Unusable } {
+    for dir in ["/sdk/platforms/android-36/optional", "/p/app/src/paid/res/raw", "/p/app/src/main/baselineProfiles", "/v/mod/app/classes", "/v/deps", "/a/res/raw"] {
+        std.sys.Fs.make_dir_all("$r$dir")?
+    }
+    std.sys.write_text("$r/sdk/platforms/android-36/optional/org.apache.http.legacy.jar", "x")?
+    std.sys.write_text("$r/sdk/platforms/android-36/optional/optional.json", "x")?
+    std.sys.write_text("$r/sdk/platforms/android-36/core-for-system-modules.jar", "x")?
+    std.sys.write_text("$r/p/app/rules.pro", "-keep class a.B")?
+    std.sys.write_text("$r/p/app/src/paid/res/raw/keep.xml", "<resources xmlns:tools=\"http://schemas.android.com/tools\"/>")?
+    std.sys.write_text("$r/p/app/src/paid/res/raw/other.xml", "<resources/>")?
+    std.sys.write_text("$r/p/app/src/main/baselineProfiles/startup-prof.txt", "")?
+    for flavor in ["paid", "free"] {
+        let dir = "$r/p/app/src/$flavor/generated/baselineProfiles"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/startup-prof.txt", "Lcom/example/Start;")?
+        std.sys.write_text("$dir/baseline-prof.txt", "Lcom/example/Activity;")?
+    }
+    std.sys.write_text("$r/v/deps/app.json", "{\"compile\":[\"$r/m/a.jar\",\"$r/m/only.jar\"],\"components\":[{\"id\":\"g:a:1\",\"runtime\":true,\"kind\":\"aar\",\"file\":\"$r/m/a.aar\",\"aar\":{\"jars\":[\"$r/a/classes.jar\"],\"proguard\":\"$r/a/proguard.txt\",\"res\":\"$r/a/res\",\"profile\":\"$r/a/p.txt\"}},{\"id\":\"g:j:1\",\"runtime\":true,\"kind\":\"jar\",\"file\":\"$r/m/j.jar\"},{\"id\":\"g:c:1\",\"runtime\":false,\"kind\":\"jar\",\"file\":\"$r/m/c.jar\"}]}")?
+    Plan.read(text.replace("@", r), "$r/v")?
+}
+
+priv fn stage_of(options: str, more: str) -> str {
+    let model = std.json.encode("{\"android\":{\"agp\":\"9.0.1\",\"buildTypes\":[{\"name\":\"release\",\"shrinkResources\":true}],\"productFlavors\":[{\"name\":\"paid\"},{\"name\":\"play\"}],\"options\":[$options]}}")
+    """
+{"release":true,"min":"28","root":"@/p",$more"kinds":["0"],"paths":[":app"],"dirs":["@/p/app"],"names":["app"],"homes":[""],"types":["release"],"flavors":["paid play"],
+"spaces":["a"],"runtime":["@/m/a.jar"],"r8":"@/r8.jar","plugin":"@/g.jar","kotlin":"@/k.jar","asm":"@/asm.jar","bundletool":"@/bt.jar","models":[$model]}
+"""
+}
+
+test "R8 gets the rules, libraries and profiles of the variant" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let rules = "{\"scope\":\"buildType:release\",\"name\":\"proguardFiles\",\"op\":\"+\",\"value\":\"default:proguard-android-optimize.txt\"},{\"scope\":\"buildType:release\",\"name\":\"proguardFiles\",\"op\":\"+\",\"value\":\"rules.pro\"},{\"scope\":\"buildType:release\",\"name\":\"proguardFiles\",\"op\":\"+\",\"value\":\"never-written.pro\"}"
+        let p = staged(r, stage_of(rules, "\"minify\":true,"))?
+        assert p.request("$r/w", "$r/w/report", true, site(r))?.replace(r, "") == """
+mode=r8
+work=/w
+report=/w/report
+min=28
+agp=9.0.1
+lib=/sdk/platforms/android-36/android.jar
+lib=/sdk/platforms/android-36/optional/org.apache.http.legacy.jar
+lib=/sdk/platforms/android-36/core-for-system-modules.jar
+threads=2
+storedex=1
+program=/v/mod/app/classes
+data=/v/mod/app/jres.zip
+program=/m/a.jar
+cp=/m/only.jar
+profgen=/g.jar
+profgen=/k.jar
+profgen=/asm.jar
+startup=/p/app/src/main/baselineProfiles/startup-prof.txt
+profile=/p/app/src/paid/generated/baselineProfiles/baseline-prof.txt
+startup=/p/app/src/paid/generated/baselineProfiles/startup-prof.txt
+profile=/a/p.txt
+plugin=/g.jar
+default=proguard-android-optimize.txt
+rules=/p/app/rules.pro
+keep=/p/app/src/paid/res/raw/keep.xml
+library=/a/classes.jar\t/a/proguard.txt
+library=/m/j.jar\t
+resin=/v/res/resources.ap_
+resout=/w/shrunk.proto.ap_
+optimized=1
+
+"""
+        std.sys.write_text("$r/p/gradle.properties", "android.enableR8.fullMode=false\nandroid.r8.optimizedResourceShrinking=false\n")?
+        let other = p.request("$r/w", "$r/w/report", true, site(r))?.replace(r, "")
+        assert other.contains("\ncompat=1\n") && !other.contains("optimized=1") && other.contains("\nrules=/v/res/aapt-rules.txt\n")
+    }
+}
+
+test "rules that cannot be read end the build by name" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let p = staged(r, stage_of("{\"scope\":\"buildType:release\",\"name\":\"proguardFiles\",\"op\":\"?\",\"value\":\"fileTree('r')\"}", "\"minify\":true,"))?
+        let said = try { p.request("$r/w", "$r/w/report", false, site(r))? } catch { Failed { message } => message }
+        assert said == ":app: rules cannot be read: fileTree('r')"
+    }
+}
+
+test "a build that is not minified asks D8 and names no rules" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let p = staged(r, stage_of("", ""))?
+        let lines = p.request("$r/w", "$r/w/report", p.shrinks(), site(r))?
+        assert lines.starts_with("mode=d8\n") && !lines.contains("library=") && !lines.contains("resin=") && !lines.contains("plugin=")
+    }
+}
+
+test "the bundle helper gets the splits, the key and only archives that exist" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let options = "{\"scope\":\"android\",\"name\":\"androidResources.noCompress\",\"op\":\"+\",\"value\":\"bin\"},{\"scope\":\"android\",\"name\":\"bundle.language.enableSplit\",\"op\":\"=\",\"value\":\"false\"}"
+        let p = staged(r, stage_of(options, ""))?
+        std.sys.Fs.make_dir_all("$r/w")?
+        std.sys.write_text("$r/w/jres.zip", "x")?
+        std.sys.write_text("$r/w/a.zip", "x")?
+        let lines = p.bundle_request(.None, "$r/w", "$r/w/signed.aab", "$r/w/t.ap_", ["$r/w/a.zip", "$r/w/none.zip"]).replace(r, "")
+        assert lines == "work=/w\nout=/w/signed.aab\nres=/w/t.ap_\ndex=/w/dex.zip\nroot=/w/jres.zip\nassets=/w/a.zip\nnocompress=.bin\nnosplit=LANGUAGE\n"
+    }
+}
+
+test "compiler plugin classes and Java resources stay out of the release" {
+    provide { bs.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-compiler-plugin")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = bs.sys.real(t.path())
+        let text = STAGE.replace("\"/elsewhere/kit\"", "\"@/plugin\"").replace("\"native\":[]", "\"native\":[],\"side\":[false,true]")
+        let p = staged(r, text)?
+        // The generic stage contains example paths to desugaring tools.
+        p.kjars = ""
+        std.sys.Fs.make_dir_all("$r/plugin/classes")?
+        let job = p.request("$r/w", "$r/w/report", false, site(r))?
+        assert job.contains("program=$r/v/mod/app/classes")
+        assert !job.contains("$r/plugin/classes") && !job.contains("$r/plugin/jres.zip")
+    }
+}
+
+test "Firebase Performance project, build type and flavor settings override the default in order" {
+    let android = bs.forge_variant.Android.parse("""
+    {"options":[
+        {"scope":"flavor:paid","name":"FirebasePerformance.instrumentationEnabled","op":"+","value":"false"},
+        {"scope":"buildType:release","name":"FirebasePerformance.instrumentationEnabled","op":"+","value":"true"},
+        {"scope":"buildType:qa","name":"FirebasePerformance.instrumentationEnabled","op":"?","value":"unknown"}]}
+    """)
+    assert firebase_enabled(android, "debug", "free", "")?
+    assert !firebase_enabled(android, "debug", "paid", "")?
+    assert firebase_enabled(android, "release", "paid", "")?
+    assert !firebase_enabled(android, "release", "paid", "firebasePerformanceInstrumentationEnabled = FALSE")?
+    assert firebase_enabled(android, "debug", "paid", "firebasePerformanceInstrumentationEnabled=true")?
+    assert !firebase_enabled(android, "release", "paid", "firebasePerformanceInstrumentationEnabled=true\nfirebasePerformanceInstrumentationEnabled: false")?
+    let error = try { let _ = firebase_enabled(android, "qa", "", "")?; "" } catch { Failed { message } => message }
+    assert error.contains("unknown")
+}
+
+test "package metadata follows project and per-variant dependency switches" {
+    let options = """
+{"scope":"android","name":"dependenciesInfo.includeInApk","op":"+","value":"false"},
+{"scope":"variant:paidPlayRelease","name":"dependenciesInfo.includedInBundle","op":"+","value":"false"},
+{"scope":"variant:unknown","name":"dependenciesInfo.includedInBundle","op":"?","value":"build.gradle line 5"},
+{"scope":"variant:paidPlayRelease","name":"dependenciesInfo.includedInApk","op":"+","value":"true"}
+"""
+    let p = Plan.read(stage_of(options, ""), "/d")?
+    let a = p.android(0)
+    assert !include_report(a, "freePlayRelease", false)
+    assert include_report(a, "freePlayRelease", true)
+    assert !include_report(a, "paidPlayRelease", true)
+    assert include_report(a, "paidPlayRelease", false)
+    assert !include_report(a, "unknown", true)
+}

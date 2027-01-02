@@ -1,188 +1,156 @@
 // One-shot virtual-device IPC worker. The internal monitor remains the
 // foreground runner's parent across separate renderer requests.
-mod sys;
-mod json;
+namespace bs.guest
 
-bridge "C" Host {
-    fn access(path: *const u8, mode: i32) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn usleep(micros: i32) -> i32;
-}
+fn session(name: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_SESSION"), name) }
+fn binary(name: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_BIN"), name) }
+fn root() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "guest") }
+fn linux() -> bool needs { std.sys.Env } { bs.sys.env("BS_OS") == "linux" && !bs.sys.mac() }
 
-fn session(name: &str) -> &str { sys.join(sys.env("BS_SESSION"),name) }
-fn binary(name: &str) -> &str { sys.join(sys.env("BS_BIN"),name) }
-fn root() -> &str { sys.join(sys.env("BS_DATA"),"guest") }
-fn linux() -> bool { str_eq(sys.env("BS_OS"),"linux") && !sys.mac() }
-
-fn pid_file(path: &str) -> i32 {
-    let s = sys.read(path,16);
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    let mut n: i32 = 0;
-    while i < b.len() {
-        if b[i] < 48 || b[i] > 57 || n > 10000000 { return -1; }
-        n = n*10 + b[i] as i32 - 48;
-        i += 1;
+// The process in a PID file. 0 without one, -1 for anything but a number.
+fn pid_file(path: str) -> i32 needs { bs.sys.Host } {
+    let n: i32 = 0
+    for c in bs.sys.read_bytes(path, 16) {
+        if c < '0' || c > '9' || n > 10000000 { return -1 }
+        n = n * 10 + (c - '0').to_i32()
     }
     n
 }
 
-fn active() -> bool {
-    !sys.exists(session("guest.done")) && sys.alive(pid_file(session("guest.pid")))
+fn running(pid: str, done: str) -> bool needs { bs.sys.Host } {
+    !bs.sys.exists(session(done)) && bs.sys.alive(pid_file(session(pid)))
 }
 
-fn available() -> bool {
-    linux() && !sys.is_link(sys.env("BS_DATA")) && sys.is_dir(root()) &&
-    !sys.is_link(root()) && sys.is_file(binary("runner"))
+fn active() -> bool needs { bs.sys.Host } { running("guest.pid", "guest.done") }
+
+fn available() -> bool needs { bs.sys.Host } {
+    linux() && !bs.sys.is_link(bs.sys.env("BS_DATA")) && bs.sys.is_dir(root()) && !bs.sys.is_link(root()) && bs.sys.is_file(binary("runner"))
 }
 
-fn command(name: &str, flag: &str, dir: &str) -> &str {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(binary(name));
-    args.push(flag);
-    let result = sys.run(&args,dir,"",10000,4096);
-    if result.code != 0 { return ""; }
-    result.out
+fn command(name: str, flag: str, dir: str) -> str needs { bs.sys.Host } {
+    let result = bs.sys.run([binary(name), "$flag"], dir, "", 10000, 4096)
+    if result.code == 0 { result.out } else { "" }
 }
 
-fn state() -> &str {
-    if !available() { return "stopped"; }
-    let report = command("runner","--status",root());
-    if str_eq(report,"ready\n") { return "ready"; }
-    if str_eq(report,"starting\n") { return "starting"; }
-    "stopped"
+fn state() -> str needs { bs.sys.Host } {
+    if !available() { return "stopped" }
+    match command("runner", "--status", root()) {
+        "ready\n" => "ready"
+        "starting\n" => "starting"
+        _ => "stopped"
+    }
 }
 
-fn snapshot() -> &str {
-    let live = active();
-    let status = state();
-    let visible = if live && str_eq(status,"stopped") { "starting" } else { status };
-    let has_job = sys.exists(session("guest.pid"));
-    let component = if has_job { "device" } else { "" };
-    let ok = if !has_job || live { "null" }
-        else if str_eq(sys.read(session("guest.done"),8),"0") { "true" } else { "false" };
-    let mut log = sys.tail(session("guest.log"),32768);
-    if str_eq(ok,"false") && str_len(log) == 0 { log = "Android virtual device exited unexpectedly."; }
-    let mut response = String.new();
-    response.push_str(json.cat("{\"state\":",json.quote(visible),",\"component\":"));
-    response.push_str(json.quote(component));
-    response.push_str(str_concat(",\"active\":",bool_to_string(live)));
-    response.push_str(json.cat(",\"ok\":",ok,",\"log\":"));
-    response.push_str(json.quote(log));
-    response.push_str("}");
-    response.as_str()
+fn snapshot() -> str needs { bs.sys.Host } {
+    let live = active()
+    let state = state()
+    if live && state == "stopped" { state = "starting" }
+    let has_job = bs.sys.exists(session("guest.pid"))
+    let component = if has_job { "device" } else { "" }
+    let ok = if !has_job || live { "null" } else if bs.sys.read(session("guest.done"), 8) == "0" { "true" } else { "false" }
+    let log = bs.sys.tail(session("guest.log"), 32768)
+    if ok == "false" && log.len() == 0 { log = "Android virtual device exited unexpectedly." }
+    "{\"state\":\"$state\",\"component\":\"$component\",\"active\":$live,\"ok\":$ok,\"log\":${bs.json.quote(log)}}"
 }
 
 // The runner holds an exclusive guest lock, owns its isolated ADB server
 // and checks the monitor's PID. Only this parent can terminate its child.
 // Never signal a PID read from a session file.
-fn monitor() -> i32 {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(binary("runner"));
-    args.push("--start");
-    let pid = sys.start(&args,root(),session("guest.log"));
-    if pid <= 1 { return 127; }
-    let mut stop_at: i64 = 0;
-    let session_dir = sys.c(sys.env("BS_SESSION"));
-    let stop = sys.c(session("guest.stop"));
+fn monitor() -> i32 needs { bs.sys.Host } {
+    let pid = bs.sys.start([binary("runner"), "--start"], root(), session("guest.log"))
+    if pid <= 1 { return 127 }
+    let stop_at: i64 = 0
+    let session_dir = bs.sys.env("BS_SESSION")
+    let stop = session("guest.stop")
     loop {
-        let mut status: i32 = 0;
-        let rc = Host.waitpid(pid,&mut status as *mut i32,1);
-        if rc == pid {
-            if (status & 127) != 0 { return 128 + (status & 127); }
-            return (status / 256) & 255;
+        let status: i32 = 0
+        if bs.sys.C.waitpid(pid, mut status, 1) == pid {
+            return if status & 127 != 0 { 128 + (status & 127) } else { (status / 256) & 255 }
         }
-        if Host.access(session_dir,0) != 0 || Host.access(stop,0) == 0 {
+        if !bs.sys.exists(session_dir) || bs.sys.exists(stop) {
             if stop_at == 0 {
-                stop_at = sys.now_ms() + 4000;
-                command("runner","--stop",root());
-            } else if sys.now_ms() >= stop_at {
-                sys.stop(pid);
-                return 0;
+                stop_at = bs.sys.now_ms() + 4000
+                command("runner", "--stop", root())
+            } else if bs.sys.now_ms() >= stop_at {
+                bs.sys.stop(pid)
+                return 0
             }
         }
-        Host.usleep(100000);
+        bs.sys.sleep_ms(100)
     }
 }
 
-fn begin() -> &str {
-    if !sys.exists(session("tools.done")) && sys.alive(pid_file(session("tools.pid"))) {
-        return json.error("Wait for setup to finish");
+fn begin() -> str needs { bs.sys.Host } {
+    if running("tools.pid", "tools.done") { return bs.json.error("Wait for setup to finish") }
+    if !available() || bs.sys.which("qemu-system-x86_64").len() == 0 || command("provision", "--check", bs.sys.env("BS_DATA")).len() == 0 {
+        return bs.json.error("Set up the virtual device first")
     }
-    if !available() || str_len(sys.which("qemu-system-x86_64")) == 0 ||
-       str_len(command("provision","--check",sys.env("BS_DATA"))) == 0 {
-        return json.error("Set up the virtual device first");
-    }
-    if active() || !str_eq(state(),"stopped") { return json.error("Virtual device already running"); }
-    sys.remove(session("guest.done"));
-    sys.remove(session("guest.stop"));
-    sys.remove(session("guest.log"));
-    let mut args: Vec<&str> = Vec.new();
-    args.push(binary("guest"));
-    args.push("--monitor");
-    let pid = sys.start(&args,root(),session("guest.monitor"));
-    if pid <= 1 { return json.error("Could not start the virtual device"); }
-    if !sys.atomic(session("guest.pid"),int_to_string(pid)) {
-        sys.stop(pid);
-        return json.error("Could not save virtual device state");
+    if active() || state() != "stopped" { return bs.json.error("Virtual device already running") }
+    for name in ["guest.done", "guest.stop", "guest.log"] { bs.sys.remove(session(name)) }
+    let pid = bs.sys.start([binary("guest"), "--monitor"], root(), session("guest.monitor"))
+    if pid <= 1 { return bs.json.error("Could not start the virtual device") }
+    if !bs.sys.atomic(session("guest.pid"), "$pid") {
+        bs.sys.stop(pid)
+        return bs.json.error("Could not save virtual device state")
     }
     snapshot()
 }
 
-fn start_device() -> &str {
-    if !linux() { return json.error("The Android-x86 guest requires Linux"); }
+fn start_device() -> str needs { bs.sys.Host } {
+    if !linux() { return bs.json.error("The Android-x86 guest requires Linux") }
     // Setup holds this lock while launching its worker and publishing tools.pid.
-    let setup = sys.lock(session("tools.lock"),true,false);
-    if setup < 0 { return json.error("Wait for setup to finish"); }
-    let result = begin();
-    sys.unlock(setup);
+    let setup = bs.sys.lock(session("tools.lock"), true, false)
+    if setup < 0 { return bs.json.error("Wait for setup to finish") }
+    let result = begin()
+    bs.sys.unlock(setup)
     result
 }
 
-fn finish(closing: bool) -> &str {
+fn finish(closing: bool) -> str needs { bs.sys.Host } {
     if active() {
-        if !sys.atomic(session("guest.stop"),"stop") { return json.error("Could not stop virtual device"); }
-        for i in 0..120 {
-            if !active() { break; }
-            Host.usleep(50000);
+        if !bs.sys.atomic(session("guest.stop"), "stop") { return bs.json.error("Could not stop virtual device") }
+        for _ in 0..120 {
+            if !active() { break }
+            bs.sys.sleep_ms(50)
         }
-        if active() { return json.error("Virtual device is still stopping"); }
-    } else if !closing && available() {
-        command("runner","--stop",root());
-    }
-    if closing { return "{}"; }
-    snapshot()
+        if active() { return bs.json.error("Virtual device is still stopping") }
+    } else if !closing && available() { command("runner", "--stop", root()) }
+    if closing { "{}" } else { snapshot() }
 }
 
-fn dispatch(op: &str, req: &str) -> &str {
-    if str_eq(op,"status") { return snapshot(); }
-    let closing = str_eq(op,"close");
-    if !closing && !str_eq(op,"virtual") { return json.error("Invalid guest operation"); }
-    let action = json.get(req,"action");
-    if !closing && str_eq(action,"status") { return snapshot(); }
-    let lock = sys.lock(session("guest.guard"),true,true);
-    if lock < 0 { return json.error("Cannot lock virtual device state"); }
-    let result = if closing || str_eq(action,"stop") { finish(closing) }
-        else if str_eq(action,"start") { start_device() }
-        else { json.error("Invalid device command") };
-    sys.unlock(lock);
+fn dispatch(op: str, req: str) -> str needs { bs.sys.Host } {
+    if op == "status" { return snapshot() }
+    let closing = op == "close"
+    if !closing && op != "virtual" { return bs.json.error("Invalid guest operation") }
+    let action = bs.json.get(req, "action")
+    if !closing && action == "status" { return snapshot() }
+    let lock = bs.sys.lock(session("guest.guard"), true, true)
+    if lock < 0 { return bs.json.error("Cannot lock virtual device state") }
+    let result = if closing || action == "stop" { finish(closing) } else if action == "start" { start_device() } else { bs.json.error("Invalid device command") }
+    bs.sys.unlock(lock)
     result
 }
 
-fn main() -> i32 {
-    if args_count() != 2 || !sys.env("BS_SESSION").starts_with("/") ||
-       !sys.env("BS_BIN").starts_with("/") || !sys.env("BS_DATA").starts_with("/") {
-        println_str(json.error("Missing Studio environment"));
-        return 0;
+// The program arguments hold one operation and Studio's folders are known.
+fn ready(args: [str]) -> bool needs { std.sys.Env } {
+    args.len() == 1 && bs.sys.env("BS_SESSION").starts_with("/") && bs.sys.env("BS_BIN").starts_with("/") && bs.sys.env("BS_DATA").starts_with("/")
+}
+
+fn respond(op: str) -> str needs { bs.sys.Host } {
+    let req = bs.json.read()
+    if bs.json.valid(req) { dispatch(op, req) } else { bs.json.error("Invalid request") }
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        if ready(args) && args[0] == "--monitor" {
+            let code = monitor()
+            bs.sys.atomic(session("guest.done"), "$code")
+            return code.to_u8()
+        }
+        let answer = if ready(args) { respond(args[0]) } else { bs.json.error("Missing Studio environment") }
+        bs.sys.write_fd(1, "$answer\n")
+        0
     }
-    let op = args_get(1);
-    if str_eq(op,"--monitor") {
-        let code = monitor();
-        sys.atomic(session("guest.done"),int_to_string(code));
-        return code;
-    }
-    let req = json.read();
-    if !json.valid(req) { println_str(json.error("Invalid request")); return 0; }
-    println_str(dispatch(op,req));
-    0
 }

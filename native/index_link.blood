@@ -1,468 +1,183 @@
-// Project-wide results derived from the folder records: resource symbols,
-// unresolved and duplicate resources, and sorted declaration names. Rows are
-// streamed through fixed buffers, so memory follows the number of distinct
-// resource names and not the number of files.
-pub struct Set { pub keys: mem.Buf, pub table: Vec<usize>, pub count: usize, pub exact: bool }
+// Build the derived resource and declaration files from the completed pass.
+namespace bs.index_link
 
-pub struct Out { pub fd: i32, pub buf: mem.Buf, pub ok: bool, pub bytes: usize }
+struct Out { fd: i32, buf: std.bytes.Bytes, ok: bool, bytes: u64 }
 
-// Generated Java names treat '.', '-' and '_' alike (Theme.App, Theme_App).
-fn fold(c: u8, exact: bool) -> u8 {
-    if !exact && (c == 46 || c == 45) { return 95; }
-    c
+fn sink(path: str) -> Out needs { bs.sys.Host } {
+    Out { fd: bs.mem.create(path), buf: bs.mem.new(65536), ok: true, bytes: 0 }
 }
 
-pub fn set(size: usize) -> Set {
-    let mut table: Vec<usize> = Vec.new();
-    while table.len() < size { table.push(0); }
-    Set { keys: mem.new(4096), table: table, count: 0, exact: false }
+fn drain(mut o: Out) needs { bs.sys.Host } {
+    if o.buf.len() == 0 { return }
+    if o.fd < 0 || !bs.mem.flush(o.fd, o.buf) { o.ok = false }
+    o.bytes += o.buf.len()
+    o.buf.clear()
 }
 
-// A set of exact byte strings, such as paths.
-pub fn exact(size: usize) -> Set {
-    let mut s = set(size);
-    s.exact = true;
-    s
-}
-
-pub fn clear(s: &mut Set, size: usize) {
-    s.table.clear();
-    while s.table.len() < size { s.table.push(0); }
-    s.keys.len = 0;
-    s.count = 0;
-}
-
-fn slot(s: &mut Set, p: *mut u8, n: usize) -> usize {
-    let mut hash: usize = 0;
-    let mut i: usize = 0;
-    while i < n {
-        hash = (hash * 131 + (fold(mem.byte(p, i), s.exact) as usize)) % 2147483647;
-        i += 1;
-    }
-    let mut index = hash % s.table.len();
-    loop {
-        let entry = s.table[index];
-        if entry == 0 { return index; }
-        let stored = mem.at(s.keys.p, entry - 1);
-        let mut k: usize = 0;
-        while k < n && mem.byte(stored, k) == fold(mem.byte(p, k), s.exact) { k += 1; }
-        if k == n && mem.byte(stored, n) == 0 { return index; }
-        index = (index + 1) % s.table.len();
-    }
-}
-
-pub fn has(s: &mut Set, p: *mut u8, n: usize) -> bool {
-    let index = slot(s, p, n);
-    s.table[index] != 0
-}
-
-fn grow(s: &mut Set) {
-    let size = s.table.len() * 2;
-    let mut bigger: Vec<usize> = Vec.new();
-    while bigger.len() < size { bigger.push(0); }
-    s.table = bigger;
-    let mut i: usize = 0;
-    while i < s.keys.len {
-        let key = mem.at(s.keys.p, i);
-        let n = mem.length(key);
-        let index = slot(s, key, n);
-        s.table[index] = i + 1;
-        i += n + 1;
-    }
-}
-
-// True when the key was not present before.
-pub fn add(s: &mut Set, p: *mut u8, n: usize) -> bool {
-    let index = slot(s, p, n);
-    if s.table[index] != 0 { return false; }
-    s.table[index] = s.keys.len + 1;
-    let mut i: usize = 0;
-    while i < n { mem.push(&mut s.keys, fold(mem.byte(p, i), s.exact)); i += 1; }
-    mem.push(&mut s.keys, 0);
-    s.count += 1;
-    if s.count * 2 > s.table.len() { grow(s); }
-    true
-}
-
-pub fn sink(path: *const u8) -> Out {
-    Out { fd: mem.create(path), buf: mem.new(65536), ok: true, bytes: 0 }
-}
-
-fn drain(o: &mut Out) {
-    if o.buf.len == 0 { return; }
-    if o.fd < 0 || !mem.flush(o.fd, o.buf.p, o.buf.len) { o.ok = false; }
-    o.bytes += o.buf.len;
-    o.buf.len = 0;
-}
-
-fn finish(o: &mut Out) -> bool {
-    drain(o);
-    mem.close(o.fd);
-    mem.release(&mut o.buf);
+fn finish(mut o: Out) -> bool needs { bs.sys.Host } {
+    drain(mut o)
+    bs.mem.close(o.fd)
     o.ok && o.fd >= 0
 }
 
-fn before(p: *mut u8, starts: &Vec<usize>, sizes: &Vec<usize>, a: usize, b: usize) -> bool {
-    mem.order(mem.at(p, starts[a]), sizes[a], mem.at(p, starts[b]), sizes[b]) < 0
+fn store(s: bs.index_store.Index, name: str, data: [u8]) -> bool needs { bs.sys.Host } {
+    bs.mem.publish("${s.base}$name.tmp", bs.index_store.file(s, name), data)
 }
 
-fn sift(v: &mut Vec<usize>, p: *mut u8, starts: &Vec<usize>, sizes: &Vec<usize>, first: usize, stop: usize) {
-    let mut i = first;
-    while 2 * i + 1 < stop {
-        let mut child = 2 * i + 1;
-        if child + 1 < stop && before(p, starts, sizes, v[child], v[child + 1]) { child += 1; }
-        if !before(p, starts, sizes, v[i], v[child]) { return; }
-        let tmp = v[i];
-        v[i] = v[child];
-        v[child] = tmp;
-        i = child;
+fn sorted(s: bs.index_store.Index, name: str, data: str) -> bool needs { bs.sys.Host } {
+    let lines = data.split_views("\n")
+    lines.sort()
+    let out = bs.mem.new(data.len())
+    for i in 0..lines.len() {
+        if lines[i].is_empty() || (i > 0 && lines[i] == lines[i-1]) { continue }
+        out.push_str(lines[i])
+        out.push_byte('\n')
     }
+    store(s, name, out)
 }
 
-// Sort the lines of text in byte order and drop repeats.
-fn sorted(text: &mut mem.Buf, out: &mut mem.Buf) {
-    let mut starts: Vec<usize> = Vec.new();
-    let mut sizes: Vec<usize> = Vec.new();
-    let mut order: Vec<usize> = Vec.new();
-    let mut i: usize = 0;
-    while i < text.len {
-        let end = mem.until(text.p, text.len, i, 10);
-        order.push(starts.len());
-        starts.push(i);
-        sizes.push(end - i);
-        i = end + 1;
+fn sweep(s: bs.index_store.Index, dirs: str) needs { bs.sys.Host } {
+    let live = Set.new<str>()
+    for dir in dirs.split_views("\n") {
+        if !dir.is_empty() { live.insert(bs.index_store.hash(bs.json.unquote(dir))) }
     }
-    let mut n = order.len();
-    let mut k = n / 2;
-    while k > 0 {
-        k -= 1;
-        sift(&mut order, text.p, &starts, &sizes, k, n);
-    }
-    while n > 1 {
-        n -= 1;
-        let tmp = order[0];
-        order[0] = order[n];
-        order[n] = tmp;
-        sift(&mut order, text.p, &starts, &sizes, 0, n);
-    }
-    out.len = 0;
-    let mut last = text.len;
-    let mut width: usize = 0;
-    k = 0;
-    while k < order.len() {
-        let at = starts[order[k]];
-        let size = sizes[order[k]];
-        k += 1;
-        if last < text.len && mem.same(mem.at(text.p, at), size, mem.at(text.p, last), width) { continue; }
-        mem.copy(out, mem.at(text.p, at), size);
-        mem.push(out, 10);
-        last = at;
-        width = size;
-    }
-}
-
-fn entry(row: &mut mem.Buf, dir: *mut u8, dn: usize, name: *mut u8, nn: usize, position: *mut u8, pn: usize) {
-    row.len = 0;
-    mem.put(row, "{\"path\":\"");
-    mem.copy(row, mem.at(dir, 1), dn - 2);
-    mem.copy(row, mem.at(name, 1), nn - 2);
-    mem.put(row, "\",");
-    mem.copy(row, position, pn);
-}
-
-fn problem(row: &mut mem.Buf, message: &mut mem.Buf, prefix: &str, text: *mut u8, n: usize) {
-    message.len = 0;
-    mem.put(message, prefix);
-    mem.copy(message, text, n);
-    mem.put(row, ",\"message\":");
-    mem.quoted(row, message.p, message.len);
-    mem.put(row, "}\n");
-}
-
-fn keep(list: &mut mem.Buf, kept: usize, limit: usize, row: &mem.Buf) -> usize {
-    if kept >= limit { return kept; }
-    mem.copy(list, row.p, row.len);
-    kept + 1
-}
-
-fn join(out: &mut mem.Buf, list: &mem.Buf, first: bool, limit: usize) -> usize {
-    let mut sent: usize = 0;
-    let mut i: usize = 0;
-    while i < list.len && sent < limit {
-        let end = mem.until(list.p, list.len, i, 10);
-        if !first || sent > 0 { mem.push(out, 44); }
-        mem.copy(out, mem.at(list.p, i), end - i);
-        sent += 1;
-        i = end + 1;
-    }
-    sent
-}
-
-fn store(s: &mut index_store.Index, name: &str, p: *mut u8, n: usize) -> bool {
-    s.tmp.len = 0;
-    mem.copy(&mut s.tmp, s.base.p, s.stem);
-    mem.put(&mut s.tmp, name);
-    mem.put(&mut s.tmp, ".tmp");
-    let tmp = mem.cstr(&mut s.tmp);
-    mem.publish(tmp, index_store.file(s, name), p, n)
-}
-
-fn promote(s: &mut index_store.Index, name: &str) -> bool {
-    s.tmp.len = 0;
-    mem.copy(&mut s.tmp, s.base.p, s.stem);
-    mem.put(&mut s.tmp, name);
-    mem.put(&mut s.tmp, ".tmp");
-    let tmp = mem.cstr(&mut s.tmp);
-    mem.rename(tmp, index_store.file(s, name))
-}
-
-// Remove records of folders that no longer hold indexed files.
-fn sweep(s: &mut index_store.Index, dirs: &mem.Buf) {
-    let mut live = set(1024);
-    let mut name = mem.new(256);
-    let mut key = mem.new(64);
-    let mut i: usize = 0;
-    while i < dirs.len {
-        let end = mem.until(dirs.p, dirs.len, i, 10);
-        name.len = 0;
-        mem.unquote(&mut name, dirs.p, i, end);
-        key.len = 0;
-        mem.hash(&mut key, name.p, name.len);
-        add(&mut live, key.p, key.len);
-        i = end + 1;
-    }
-    let base = mem.keep(s.base.p, s.stem);
-    let fans = sys.list(str_concat(base, "d"));
-    let mut f: usize = 0;
-    while f < fans.len() {
-        let folder = json.cat(base, "d/", fans[f]);
-        let records = sys.list(folder);
-        let mut r: usize = 0;
-        while r < records.len() {
-            let record = records[r];
-            if !has(&mut live, mem.ptr(record), str_len(record) as usize) { sys.remove(sys.join(folder, record)); }
-            r += 1;
+    let base = "${s.base}d"
+    for fan in bs.sys.list(base) {
+        let folder = "$base/$fan"
+        if bs.sys.is_link(folder) { continue }
+        for record in bs.sys.list(folder) {
+            if !live.contains(record) { bs.sys.remove("$folder/$record") }
         }
-        f += 1;
     }
-    mem.release(&mut name);
-    mem.release(&mut key);
 }
 
-// Drop the stores of projects whose folder no longer exists, so the disk
-// cache follows the projects in use.
-fn prune(s: &mut index_store.Index) {
-    let own = mem.keep(s.base.p, s.stem - 1);
-    let home = sys.parent(own);
-    let stores = sys.list(home);
-    let mut i: usize = 0;
-    while i < stores.len() {
-        let folder = sys.join(home, stores[i]);
-        i += 1;
-        if str_eq(folder, own) { continue; }
-        let state = sys.read(sys.join(folder, "state"), 65536);
-        let head = "bloodroid-index 2\n";
-        if !state.starts_with(head) { continue; }
-        let p = mem.ptr(state);
-        let n = str_len(state) as usize;
-        let start = str_len(head) as usize;
-        let end = mem.until(p, n, start, 10);
-        if end >= n || end < start + 2 { continue; }
-        let root = json.unquote(sys.slice(state, start, end));
-        if !root.starts_with("/") || sys.exists(root) { continue; }
-        let records = sys.join(folder, "d");
-        let fans = sys.list(records);
-        let mut f: usize = 0;
-        while f < fans.len() {
-            let fan = sys.join(records, fans[f]);
-            let names = sys.list(fan);
-            let mut r: usize = 0;
-            while r < names.len() { sys.remove(sys.join(fan, names[r])); r += 1; }
-            mem.rmdir(fan);
-            f += 1;
+// Drop abandoned stores only when their saved project has disappeared.
+fn prune(s: bs.index_store.Index) needs { bs.sys.Host } {
+    let own = s.base[..s.base.len()-1]
+    let home = bs.sys.parent(own)
+    for name in bs.sys.list(home) {
+        let folder = "$home/$name"
+        if name.len() != 16 || folder == own || bs.sys.is_link(folder) { continue }
+        let root = bs.index_store.state_root(bs.sys.read("$folder/state", 65536))
+        if !root.starts_with("/") || bs.sys.exists(root) { continue }
+        let records = "$folder/d"
+        if bs.sys.is_link(records) { continue }
+        for fan in bs.sys.list(records) {
+            let path = "$records/$fan"
+            if bs.sys.is_link(path) { continue }
+            for leaf in bs.sys.list(path) { bs.sys.remove("$path/$leaf") }
+            bs.mem.rmdir(path)
         }
-        mem.rmdir(records);
-        let rest = sys.list(folder);
-        f = 0;
-        while f < rest.len() { sys.remove(sys.join(folder, rest[f])); f += 1; }
-        mem.rmdir(folder);
+        bs.mem.rmdir(records)
+        for leaf in bs.sys.list(folder) { bs.sys.remove("$folder/$leaf") }
+        bs.mem.rmdir(folder)
     }
 }
 
-// Only declarations outside a class can be imported or opened by name, so
-// members stay in their folder record. The owner is the fourth field.
-fn top_level(row: *mut u8, n: usize) -> bool {
-    let mut i: usize = 0;
-    let mut k: usize = 0;
-    while k < 3 {
-        i = mem.until(row, n, i, 9) + 1;
-        k += 1;
-    }
-    i < n && mem.byte(row, i) == 9
+fn top_level(row: [u8]) -> bool {
+    let i: u64 = 0
+    for _ in 0..3 { i = bs.mem.until(row, i, '\t') + 1 }
+    i < row.len() && row[i] == '\t'
 }
 
-// Rebuild every derived file from the records named in the folder list.
-pub fn link(s: &mut index_store.Index, moved: bool) -> bool {
-    let symbol_limit = index_store.setting("BS_INDEX_SYMBOLS", 5000);
-    let problem_limit = index_store.setting("BS_INDEX_PROBLEMS", 2000);
-    let mut dirs = mem.new(65536);
-    mem.load(&mut dirs, index_store.file(s, "dirs"), 1073741824);
-    if moved {
-        sweep(s, &dirs);
-        prune(s);
-    }
-    let mut rec = mem.new(65536);
-    let mut dir = mem.new(512);
-    let mut row = mem.new(1024);
-    let mut message = mem.new(256);
-    let mut defs = set(4096);
-    let mut local = set(64);
-    let mut symbols = sink(index_store.file(s, "symbols.tmp"));
-    let mut names = sink(index_store.file(s, "names.tmp"));
-    let mut packages = mem.new(4096);
-    let mut head = mem.new(65536);
-    let mut scanned = mem.new(65536);
-    let mut linked = mem.new(65536);
-    let mut symbol_count: usize = 0;
-    let mut problem_count: usize = 0;
-    let mut kept_symbols: usize = 0;
-    let mut kept_scanned: usize = 0;
-    let mut kept_linked: usize = 0;
-    let mut pass: usize = 0;
-    while pass < 2 {
-        let mut d: usize = 0;
-        while d < dirs.len {
-            let dend = mem.until(dirs.p, dirs.len, d, 10);
-            let dq = mem.at(dirs.p, d);
-            let dn = dend - d;
-            dir.len = 0;
-            mem.unquote(&mut dir, dirs.p, d, dend);
-            d = dend + 1;
-            if dn < 2 || !mem.load(&mut rec, index_store.record(s, dir.p, dir.len), 268435456) { continue; }
-            if pass == 1 { clear(&mut local, 64); }
-            let p = rec.p;
-            let n = rec.len;
-            let mut package_at = n;
-            let mut package_size: usize = 0;
-            let mut i = mem.until(p, n, 0, 10) + 1;
-            while i < n {
-                let tab = mem.until(p, n, i, 9);
-                let eol = mem.until(p, n, tab, 10);
-                let name = mem.at(p, i);
-                let nn = tab - i;
-                let mut j = eol + 1;
-                while j < n && mem.byte(p, j) != 10 {
-                    let end = mem.until(p, n, j, 10);
-                    let c = mem.byte(p, j);
-                    if c == 34 {
-                        let split = mem.until(p, end, j, 9);
-                        let value = mem.at(p, split + 1);
-                        let size = if end > split { end - split - 1 } else { 0 };
-                        let mark = if size > 0 { mem.byte(value, 0) } else { 0 };
-                        if pass == 0 && mark == 64 {
-                            add(&mut defs, mem.at(value, 1), size - 1);
-                            entry(&mut row, dq, dn, name, nn, mem.at(p, j), split - j);
-                            mem.put(&mut row, ",\"name\":");
-                            mem.quoted(&mut row, value, size);
-                            mem.put(&mut row, ",\"kind\":");
-                            mem.quoted(&mut row, mem.at(value, 1), mem.until(value, size, 1, 47) - 1);
-                            mem.put(&mut row, "}\n");
-                            mem.copy(&mut symbols.buf, row.p, row.len);
-                            if symbols.buf.len >= 262144 { drain(&mut symbols); }
-                            kept_symbols = keep(&mut head, kept_symbols, symbol_limit, &row);
-                            symbol_count += 1;
-                        } else if pass == 0 && mark == 33 {
-                            entry(&mut row, dq, dn, name, nn, mem.at(p, j), split - j);
-                            problem(&mut row, &mut message, "", mem.at(value, 1), size - 1);
-                            kept_scanned = keep(&mut scanned, kept_scanned, problem_limit, &row);
-                            problem_count += 1;
-                        } else if pass == 1 && mark == 63 {
-                            if !has(&mut defs, mem.at(value, 1), size - 1) {
-                                entry(&mut row, dq, dn, name, nn, mem.at(p, j), split - j);
-                                problem(&mut row, &mut message, "Unresolved resource @", mem.at(value, 1), size - 1);
-                                kept_linked = keep(&mut linked, kept_linked, problem_limit, &row);
-                                problem_count += 1;
-                            }
-                        } else if pass == 1 && mark == 64 && !mem.starts(value, size, "@id/") {
-                            if !add(&mut local, mem.at(value, 1), size - 1) {
-                                entry(&mut row, dq, dn, name, nn, mem.at(p, j), split - j);
-                                problem(&mut row, &mut message, "Duplicate resource ", value, size);
-                                kept_linked = keep(&mut linked, kept_linked, problem_limit, &row);
-                                problem_count += 1;
-                            }
-                        }
-                    } else if pass == 0 && c == 35 {
-                        if package_at == n || !mem.same(mem.at(p, package_at), package_size, mem.at(p, j + 1), end - j - 1) {
-                            package_at = j + 1;
-                            package_size = end - j - 1;
-                            mem.copy(&mut packages, mem.at(p, package_at), package_size);
-                            mem.push(&mut packages, 9);
-                            mem.copy(&mut packages, dq, dn);
-                            mem.push(&mut packages, 10);
-                        }
-                    } else if pass == 0 && c == 36 && top_level(mem.at(p, j + 1), end - j - 1) {
-                        mem.copy(&mut names.buf, mem.at(p, j + 1), end - j - 1);
-                        mem.put(&mut names.buf, "\t\"");
-                        mem.copy(&mut names.buf, mem.at(dq, 1), dn - 2);
-                        mem.copy(&mut names.buf, mem.at(name, 1), nn - 2);
-                        mem.put(&mut names.buf, "\"\n");
-                        if names.buf.len >= 262144 { drain(&mut names); }
-                    }
-                    j = end + 1;
+// Android generates the same Java identifier for dots, hyphens and underscores.
+fn folded(value: str) -> str {
+    let out = bs.mem.new(value.len())
+    let bytes: [u8] = value
+    for c in bytes { out.push_byte(if c == '.' || c == '-' { '_' } else { c }) }
+    bs.mem.text(out)
+}
+
+struct Results { total: u64 = 0, limit: u64, rows: str = "", kept: u64 = 0 }
+
+fn keep(mut result: Results, row: str) {
+    result.total += 1
+    if result.kept >= result.limit { return }
+    if result.kept > 0 { result.rows.push(",") }
+    result.rows.push(row)
+    result.kept += 1
+}
+
+fn facts(mut symbols: Out, mut head: Results, mut problems: Results, mut defs: Set<str>, mut local: Set<str>,
+         path: str, line: str, second: bool) needs { bs.sys.Host } {
+    let tab = bs.mem.until(line, 0, '\t')
+    if tab + 1 >= line.len() { return }
+    let value = line[tab+1..]
+    let mark = value.byte(0)
+    let name = value[1..]
+    let msg = ""
+    if !second && mark == '@' {
+        defs.insert(folded(name))
+        let kind = name[..bs.mem.until(name, 0, '/')]
+        let row = "{\"path\":$path,${line[..tab]},\"name\":${bs.json.quote(value)},\"kind\":${bs.json.quote(kind)}}"
+        symbols.buf.push_str(row)
+        symbols.buf.push_byte('\n')
+        if symbols.buf.len() >= 262144 { drain(mut symbols) }
+        keep(mut head, row)
+        return
+    } else if !second && mark == '!' { msg = "$name" }
+    else if second && mark == '?' && !defs.contains(folded(name)) { msg = "Unresolved resource @$name" }
+    else if second && mark == '@' && !value.starts_with("@id/") && !local.insert(folded(name)) { msg = "Duplicate resource $value" }
+    else { return }
+    keep(mut problems, "{\"path\":$path,${line[..tab]},\"message\":${bs.json.quote(msg)}}")
+}
+
+pub fn link(s: bs.index_store.Index, moved: bool) -> bool needs { bs.sys.Host } {
+    let head = Results { limit: bs.index_store.setting("BS_INDEX_SYMBOLS", 5000) }
+    let problems = Results { limit: bs.index_store.setting("BS_INDEX_PROBLEMS", 2000) }
+    let dirs = bs.sys.read("${s.base}dirs", 1073741824)
+    if moved { sweep(s, dirs); prune(s) }
+    let defs = Set.new<str>()
+    let symbols = sink("${s.base}symbols.tmp")
+    let names = sink("${s.base}names.tmp")
+    let packages = ""
+    let rec = bs.mem.new(65536)
+    for second in [false, true] {
+        for dq in dirs.split_views("\n") {
+            if dq.len() < 2 { continue }
+            let dir = bs.json.unquote(dq)
+            if !bs.mem.load(mut rec, bs.index_store.record(s, dir), 268435456) { continue }
+            let local = Set.new<str>()
+            let text = bs.mem.text(rec)
+            let path = ""
+            let package_name = "\0"
+            let first = true
+            for line in text.split_views("\n") {
+                if first { first = false; continue }
+                if line.is_empty() { path = ""; continue }
+                if path.is_empty() {
+                    let end = bs.mem.until(line, 0, '\t')
+                    if end < 2 { continue }
+                    path = "${dq[..dq.len()-1]}${line[1..end]}"
+                } else if line.starts_with("\"") {
+                    facts(mut symbols, mut head, mut problems, mut defs, mut local, path, line, second)
+                } else if !second && line.starts_with("#") && package_name != line[1..] {
+                    package_name = "${line[1..]}"
+                    packages.push("$package_name\t$dq\n")
+                } else if !second && line.starts_with("$$") && top_level(line[1..]) {
+                    names.buf.push_str("${line[1..]}\t$path\n")
+                    if names.buf.len() >= 262144 { drain(mut names) }
                 }
-                i = j + 1;
             }
         }
-        pass += 1;
     }
-    let mut ok = finish(&mut symbols);
-    let unsorted = names.bytes + names.buf.len;
-    ok = finish(&mut names) && ok;
-    ok = promote(s, "symbols") && ok;
-
-    // Declarations by name: in memory for ordinary projects, else by sort(1).
-    let mut text = mem.new(65536);
-    let mut tidy = mem.new(65536);
-    if unsorted <= 8388608 {
-        mem.load(&mut text, index_store.file(s, "names.tmp"), 8388608);
-        sorted(&mut text, &mut tidy);
-        ok = store(s, "names", tidy.p, tidy.len) && ok;
+    let ok = finish(mut symbols)
+    ok = finish(mut names) && ok
+    ok = bs.sys.rename("${s.base}symbols.tmp", "${s.base}symbols") && ok
+    let source = "${s.base}names.tmp"
+    if names.bytes <= 8388608 {
+        ok = sorted(s, "names", bs.sys.read(source, 8388608)) && ok
     } else {
-        index_store.file(s, "names");
-        let target = mem.keep(s.base.p, s.base.len);
-        index_store.file(s, "names.tmp");
-        let source = mem.keep(s.base.p, s.base.len);
-        let mut args: Vec<&str> = Vec.new();
-        args.push("/usr/bin/sort");
-        args.push("-u");
-        args.push("-S");
-        args.push("32M");
-        args.push("-o");
-        args.push(target);
-        args.push(source);
-        sys.setenv("LC_ALL", "C");
-        let run = sys.run(&args, "/", "", 600000, 4096);
-        ok = run.code == 0 && !run.timed_out && ok;
+        bs.sys.setenv("LC_ALL", "C")
+        let run = bs.sys.run(["/usr/bin/sort", "-u", "-S", "32M", "-o", "${s.base}names", source.clone()], "/", "", 600000, 4096)
+        ok = run.code == 0 && !run.timed_out && ok
     }
-    mem.remove(index_store.file(s, "names.tmp"));
-    sorted(&mut packages, &mut tidy);
-    ok = store(s, "pkgs", tidy.p, tidy.len) && ok;
-
-    let mut result = mem.new(head.len + scanned.len + linked.len + 256);
-    mem.put(&mut result, "{\"symbols\":[");
-    join(&mut result, &head, true, symbol_limit);
-    mem.put(&mut result, "],\"diagnostics\":[");
-    let sent = join(&mut result, &scanned, true, problem_limit);
-    join(&mut result, &linked, sent == 0, problem_limit - sent);
-    mem.push(&mut result, 93);
-    if symbol_count > symbol_limit || problem_count > problem_limit {
-        mem.put(&mut result, ",\"truncated\":true,\"total\":{\"symbols\":");
-        mem.number(&mut result, symbol_count);
-        mem.put(&mut result, ",\"diagnostics\":");
-        mem.number(&mut result, problem_count);
-        mem.push(&mut result, 125);
+    bs.sys.remove(source)
+    ok = sorted(s, "pkgs", packages) && ok
+    let result = "{\"symbols\":[${head.rows}],\"diagnostics\":[${problems.rows}]"
+    if head.total > head.limit || problems.total > problems.limit {
+        result.push(",\"truncated\":true,\"total\":{\"symbols\":${head.total},\"diagnostics\":${problems.total}}")
     }
-    mem.push(&mut result, 125);
-    ok = store(s, "result", result.p, result.len) && ok;
-    ok
+    result.push("}")
+    store(s, "result", result) && ok
 }

@@ -2,495 +2,315 @@
 // stamp with its compact resource facts and declarations, so only changed
 // files are read again. Source text never enters the store.
 //
+// A record is the quoted folder, then one entry per file: a line with the
+// quoted name, its stamp and flags, lines of facts, and an empty line.
+//   "line":1,"column":2\t@string/name   a resource fact, see resources.Fact
+//   #package                            the package of the declarations below
+//   $name\tkind\t...                    a declaration, see code_model.store
+//
 // A pass walks the project in bounded steps. Each request continues from the
-// saved cursor and returns, which releases everything the scanners allocated.
+// saved cursor and returns.
+namespace bs.index_store
+
 pub struct Index {
-    pub ok: bool,
-    pub base: mem.Buf,
-    pub stem: usize,
-    pub tmp: mem.Buf,
-    pub root: &str,
-    // Saved between steps.
-    pub phase: usize,
-    pub cursor: mem.Buf,
-    pub seen: usize,
-    pub changed: usize,
-    pub total: usize,
-    pub listed: usize,
-    pub valid: usize,
-    pub folders: usize,
+    pub ok: bool
+    // Folder of the store with a trailing slash.
+    pub base: str
+    pub root: str
+    // Saved between steps. Phase 0 is idle, 1 scans and 2 links.
+    pub phase: u64
+    pub cursor: str
+    pub seen: u64
+    pub changed: u64
+    pub total: u64
+    pub listed: u64
+    pub valid: u64
+    pub folders: u64
     // Folders finished in this step, appended to the pass list on save.
-    pub done: mem.Buf,
+    done: std.bytes.Bytes
     // The state as stored, so an unchanged pass writes nothing.
-    pub stored: mem.Buf,
+    stored: str
     // The store could not be written. The pass ends with an error instead
     // of asking the caller to repeat a step that can never be saved.
-    pub failed: bool,
+    pub failed: bool
 }
 
 pub struct Budget {
-    pub deadline: i64,
-    pub batch: usize,
-    pub memory: usize,
-    pub scanned: usize,
-    pub folders: usize,
+    pub deadline: i64
+    pub batch: u64
+    pub memory: u64
+    pub scanned: u64
+    pub folders: u64
 }
 
-pub fn setting(name: &str, fallback: usize) -> usize {
-    let value = sys.env(name);
-    if str_len(value) == 0 { return fallback; }
-    mem.decimal(mem.ptr(value), 0, str_len(value) as usize)
+pub fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let value = bs.sys.env(name)
+    if value.len() == 0 { fallback } else { bs.mem.decimal(value, 0, value.len()) }
 }
 
-pub fn budget() -> Budget {
-    Budget { deadline: sys.now_ms() + (setting("BS_INDEX_STEP_MS", 250) as i64),
-        batch: setting("BS_INDEX_BATCH", 0), memory: setting("BS_INDEX_MEMORY_MB", 96),
-        scanned: 0, folders: 0 }
+pub fn budget() -> Budget needs { std.sys.Env } {
+    Budget {
+        deadline: bs.sys.now_ms() + setting("BS_INDEX_STEP_MS", 250).to_i64(), batch: setting("BS_INDEX_BATCH", 0),
+        memory: setting("BS_INDEX_MEMORY_MB", 96), scanned: 0, folders: 0,
+    }
 }
 
 // A step ends on its time slice or its memory ceiling, whichever comes
 // first. Tiny projects always finish in one step, whatever the clock says.
-fn spent(b: &mut Budget) -> bool {
-    if b.scanned == 0 { return false; }
-    if b.batch > 0 { return b.scanned >= b.batch; }
-    if mem.resident() >= b.memory { return true; }
-    b.scanned >= 64 && sys.now_ms() >= b.deadline
+fn spent(b: Budget) -> bool needs { bs.sys.C } {
+    if b.scanned == 0 { return false }
+    if b.batch > 0 { return b.scanned >= b.batch }
+    bs.mem.resident() >= b.memory || (b.scanned >= 64 && bs.sys.now_ms() >= b.deadline)
 }
 
-fn paused(b: &mut Budget) -> bool {
-    if spent(b) { return true; }
-    if b.batch > 0 { return b.folders >= b.batch * 4; }
-    b.folders >= 512 && sys.now_ms() >= b.deadline
+fn paused(b: Budget) -> bool needs { bs.sys.C } {
+    if spent(b) { return true }
+    if b.batch > 0 { b.folders >= b.batch * 4 } else { b.folders >= 512 && bs.sys.now_ms() >= b.deadline }
 }
 
-// NUL-terminated path of a store file. Valid until the next call.
-pub fn file(s: &mut Index, name: &str) -> *const u8 {
-    s.base.len = s.stem;
-    mem.put(&mut s.base, name);
-    mem.cstr(&mut s.base)
-}
-
-fn scratch(s: &mut Index, name: &str) -> *const u8 {
-    s.tmp.len = 0;
-    mem.copy(&mut s.tmp, s.base.p, s.stem);
-    mem.put(&mut s.tmp, name);
-    mem.cstr(&mut s.tmp)
-}
+pub fn file(s: Index, name: str) -> str { "${s.base}$name" }
 
 // Records fan out over 256 folders by a hash of the project-relative path.
-pub fn record(s: &mut Index, dir: *mut u8, n: usize) -> *const u8 {
-    s.base.len = s.stem;
-    mem.put(&mut s.base, "d/");
-    let at = s.base.len;
-    mem.hash(&mut s.base, dir, n);
-    let a = mem.byte(s.base.p, at);
-    let b = mem.byte(s.base.p, at + 1);
-    s.base.len = at;
-    mem.push(&mut s.base, a);
-    mem.push(&mut s.base, b);
-    mem.push(&mut s.base, 47);
-    mem.hash(&mut s.base, dir, n);
-    mem.cstr(&mut s.base)
+pub fn record(s: Index, dir: [u8]) -> str {
+    let key = hash(dir)
+    "${s.base}d/${key[..2]}/$key"
 }
 
-fn line(text: *mut u8, n: usize, index: usize) -> usize {
-    let mut i: usize = 0;
-    let mut k: usize = 0;
-    while k < index && i < n {
-        i = mem.until(text, n, i, 10) + 1;
-        k += 1;
-    }
-    if i > n { return n; }
-    i
+pub fn hash(data: [u8]) -> str {
+    let key = bs.mem.new(16)
+    bs.mem.hash(mut key, data)
+    bs.mem.text(key)
 }
 
-fn value(text: *mut u8, n: usize, index: usize) -> usize {
-    let start = line(text, n, index);
-    mem.decimal(text, start, mem.until(text, n, start, 10))
+const HEAD: str = "bloodroid-index 2"
+
+// The root named in a stored state, or "" if it is not one of ours.
+pub fn state_root(state: str) -> str {
+    let lines = state.split_views("\n")
+    if lines.len() > 2 && lines[0] == HEAD { bs.json.unquote(lines[1]) } else { "" }
 }
 
-fn reset(s: &mut Index) {
-    s.phase = 0;
-    s.cursor.len = 0;
-    s.seen = 0;
-    s.changed = 0;
-    s.total = 0;
-    s.listed = 0;
-    s.valid = 0;
-    s.folders = 0;
+pub fn reload(mut s: Index) needs { bs.sys.Host } {
+    let text = std.bytes.Bytes.new()
+    bs.mem.load(mut text, file(s, "state"), 65536)
+    s.stored = bs.mem.text(text)
+    let lines = s.stored.split_views("\n")
+    let known = lines.len() > 9 && state_root(s.stored) == s.root
+    s.phase = if known { bs.mem.decimal(lines[2], 0, lines[2].len()) } else { 0 }
+    s.cursor = if known { bs.json.unquote(lines[3]) } else { "" }
+    s.seen = if known { bs.mem.decimal(lines[4], 0, lines[4].len()) } else { 0 }
+    s.changed = if known { bs.mem.decimal(lines[5], 0, lines[5].len()) } else { 0 }
+    s.total = if known { bs.mem.decimal(lines[6], 0, lines[6].len()) } else { 0 }
+    s.listed = if known { bs.mem.decimal(lines[7], 0, lines[7].len()) } else { 0 }
+    s.valid = if known { bs.mem.decimal(lines[8], 0, lines[8].len()) } else { 0 }
+    s.folders = if known { bs.mem.decimal(lines[9], 0, lines[9].len()) } else { 0 }
 }
 
-fn restore(s: &mut Index) {
-    reset(s);
-    let mut text = mem.new(512);
-    s.stored.len = 0;
-    if mem.load(&mut text, file(s, "state"), 65536) && mem.starts(text.p, text.len, "bloodroid-index 2\n") {
-        mem.copy(&mut s.stored, text.p, text.len);
-        let start = line(text.p, text.len, 1);
-        let end = mem.until(text.p, text.len, start, 10);
-        let quoted = json.quote(s.root);
-        if mem.is(mem.at(text.p, start), end - start, quoted) {
-            s.phase = value(text.p, text.len, 2);
-            let from = line(text.p, text.len, 3);
-            mem.unquote(&mut s.cursor, text.p, from, mem.until(text.p, text.len, from, 10));
-            s.seen = value(text.p, text.len, 4);
-            s.changed = value(text.p, text.len, 5);
-            s.total = value(text.p, text.len, 6);
-            s.listed = value(text.p, text.len, 7);
-            s.valid = value(text.p, text.len, 8);
-            s.folders = value(text.p, text.len, 9);
-        }
-    }
-    mem.release(&mut text);
-}
-
-// Add the folders finished in this step to the pass list.
-pub fn flush(s: &mut Index) -> bool {
-    if s.done.len > 0 {
-        if !mem.append(file(s, "dirs.new"), s.done.p, s.done.len) { s.failed = true; return false; }
-        s.listed += s.done.len;
-        s.done.len = 0;
+pub fn flush(mut s: Index) -> bool needs { bs.sys.Host } {
+    if s.done.len() > 0 {
+        if !bs.mem.append(file(s, "dirs.new"), s.done) { s.failed = true; return false }
+        s.listed += s.done.len()
+        s.done.clear()
     }
     true
 }
 
-pub fn save(s: &mut Index) -> bool {
-    if !flush(s) { return false; }
-    let mut text = mem.new(512);
-    mem.put(&mut text, "bloodroid-index 2\n");
-    mem.put(&mut text, json.quote(s.root));
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.phase);
-    mem.push(&mut text, 10);
-    mem.quoted(&mut text, s.cursor.p, s.cursor.len);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.seen);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.changed);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.total);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.listed);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.valid);
-    mem.push(&mut text, 10);
-    mem.number(&mut text, s.folders);
-    mem.push(&mut text, 10);
-    let mut ok = true;
-    if !mem.same(text.p, text.len, s.stored.p, s.stored.len) {
-        let tmp = scratch(s, "state.tmp");
-        ok = mem.publish(tmp, file(s, "state"), text.p, text.len);
-        s.stored.len = 0;
-        if ok { mem.copy(&mut s.stored, text.p, text.len); } else { s.failed = true; }
-    }
-    mem.release(&mut text);
-    ok
+pub fn save(mut s: Index) -> bool needs { bs.sys.Host } {
+    if !flush(mut s) { return false }
+    let state = "$HEAD\n${bs.json.quote(s.root)}\n${s.phase}\n${bs.json.quote(s.cursor)}\n${s.seen}\n${s.changed}\n${s.total}\n${s.listed}\n${s.valid}\n${s.folders}\n"
+    if state == s.stored { return true }
+    if !bs.mem.publish(file(s, "state.tmp"), file(s, "state"), state) { s.failed = true; return false }
+    s.stored = state
+    true
 }
 
-// The store lives beside other private Studio data and survives restarts.
-pub fn open(root: &str) -> Index {
-    let mut s = Index { ok: false, base: mem.new(512), stem: 0, tmp: mem.new(512), root: root,
-        phase: 0, cursor: mem.new(256), seen: 0, changed: 0, total: 0, listed: 0, valid: 0,
-        folders: 0, done: mem.new(4096), stored: mem.new(512), failed: false };
-    // Without a data folder the index lasts as long as the session.
-    let shared = sys.env("BS_DATA");
-    let data = if shared.starts_with("/") { shared } else { sys.env("BS_SESSION") };
-    if !data.starts_with("/") || str_len(root) == 0 { return s; }
-    mem.put(&mut s.base, data);
-    mem.put(&mut s.base, "/index/");
-    mem.hash(&mut s.base, mem.ptr(root), str_len(root) as usize);
-    if !sys.mkdirs(mem.keep(s.base.p, s.base.len)) { return s; }
-    mem.push(&mut s.base, 47);
-    s.stem = s.base.len;
-    mem.mkdir(file(&mut s, "d"));
-    s.ok = true;
-    restore(&mut s);
+pub fn open(root: str) -> Index needs { bs.sys.Host } {
+    let shared = bs.sys.env("BS_DATA")
+    let data = if shared.starts_with("/") { shared } else { bs.sys.env("BS_SESSION") }
+    let s = Index { ok: false, root: "$root", base: "$data/index/${hash(root)}/", phase: 0, cursor: "",
+        seen: 0, changed: 0, total: 0, listed: 0, valid: 0, folders: 0, done: bs.mem.new(4096), stored: "", failed: false }
+    if !data.starts_with("/") || root.is_empty() || !bs.sys.mkdirs(s.base) { return s }
+    bs.mem.mkdir(file(s, "d"))
+    s.ok = true
+    reload(mut s)
     s
 }
 
-// Serialize passes across windows. Queries read published files unlocked.
-// A lock file that cannot be opened is a store that cannot be written, not
-// another window at work.
-pub fn lock(s: &mut Index, wait: bool) -> i32 {
-    if !mem.append(file(s, "lock"), s.base.p, 0) { s.failed = true; return -1; }
-    s.base.len = s.stem;
-    mem.put(&mut s.base, "lock");
-    sys.lock(mem.keep(s.base.p, s.base.len), true, wait)
+pub fn lock(mut s: Index, wait: bool) -> i32 needs { bs.sys.Host } {
+    let path = file(s, "lock")
+    if !bs.mem.append(path, "") { s.failed = true; return -1 }
+    bs.sys.lock(path, true, wait)
 }
 
-fn contains(p: *mut u8, n: usize, word: &str) -> bool { mem.seek(p, n, 0, word) < n }
-
-fn inside(p: *mut u8, n: usize, folder: &str) -> bool {
-    let m = str_len(folder) as usize;
-    if mem.starts(p, n, folder) && n > m && mem.byte(p, m) == 47 { return true; }
-    let mut i: usize = 0;
-    while i < n {
-        let hit = mem.seek(p, n, i, folder);
-        if hit >= n { return false; }
-        if hit > 0 && mem.byte(p, hit - 1) == 47 && hit + m < n && mem.byte(p, hit + m) == 47 { return true; }
-        i = hit + 1;
+fn reason(code: i32) -> str {
+    match code {
+        2 => "Source exceeds 512 KiB"
+        3 => "NUL byte in source"
+        4 => "Invalid UTF-8 source"
+        _ => "Cannot read file"
     }
-    false
 }
 
-// "res/layout/" or "app/src/main/res/values-fr/": a direct child of res.
-fn resource_folder(p: *mut u8, n: usize) -> usize {
-    if n < 2 { return n; }
-    let mut i = n - 1;
-    while i > 0 && mem.byte(p, i - 1) != 47 { i -= 1; }
-    if i == 4 && mem.starts(p, n, "res/") { return i; }
-    if i > 4 && mem.same(mem.at(p, i - 5), 5, mem.ptr("/res/"), 5) { return i; }
-    n
-}
-
-fn reason(code: i32) -> &str {
-    if code == 2 { return "Source exceeds 512 KiB"; }
-    if code == 3 { return "NUL byte in source"; }
-    if code == 4 { return "Invalid UTF-8 source"; }
-    "Cannot read file"
-}
-
-fn facts(out: &mut mem.Buf, path: &str, text: &str, check: bool) {
-    let data = text.as_bytes();
-    let mut found: Vec<resources.Fact> = Vec.new();
-    resources.scan(&mut found, path.as_bytes(), data);
+fn facts(mut out: std.bytes.Bytes, path: str, text: str, check: bool) {
+    let found: Vec<bs.resources.Fact> = []
+    bs.resources.scan(mut found, path, text)
     if check && path.ends_with(".xml") {
-        let err = xml_check.validate(data);
-        if str_len(err.message) > 0 {
-            found.push(resources.Fact { offset: err.offset, value: str_concat("!Invalid XML: ", err.message) });
+        let err = bs.xml_check.validate(text)
+        if !err.message.is_empty() {
+            found.push(bs.resources.Fact { offset: err.offset, value: "!Invalid XML: ${err.message}" })
         }
     }
-    let mut cur = coordinates.origin();
-    let mut i: usize = 0;
-    while i < found.len() {
-        coordinates.advance(&mut cur, data, found[i].offset);
-        mem.put(out, "\"line\":");
-        mem.number(out, cur.line);
-        mem.put(out, ",\"column\":");
-        mem.number(out, cur.column);
-        mem.push(out, 9);
-        mem.put(out, found[i].value);
-        mem.push(out, 10);
-        i += 1;
+    let cur = bs.coordinates.origin()
+    for fact in found {
+        bs.coordinates.advance(mut cur, text, fact.offset)
+        out.push_str("\"line\":${cur.line},\"column\":${cur.column}\t${fact.value}\n")
     }
 }
 
-fn field(out: &mut mem.Buf, text: &str) {
-    mem.put(out, text);
-    mem.push(out, 9);
-}
-
-fn count(out: &mut mem.Buf, n: usize) {
-    mem.number(out, n);
-    mem.push(out, 9);
-}
-
-// Declarations other files can reach. Locals stay with their own file,
-// which is always read again when it is edited or inspected.
-fn declarations(out: &mut mem.Buf, path: &str, source: &str) {
-    let text = code_scan.normalize(source);
-    let mut t: Vec<code_scan.Word> = Vec.new();
-    let mut imports: Vec<code_model.Import> = Vec.new();
-    let mut defs: Vec<code_model.Symbol> = Vec.new();
-    code_scan.scan(text, path.ends_with(".kt"), 0, &mut t);
-    let header = code_model.header(text, &t, &mut imports);
-    code_model.declarations(path, header.pkg, header.first, &t, &mut defs);
-    mem.push(out, 35);
-    mem.put(out, header.pkg);
-    mem.push(out, 10);
-    let mut i: usize = 0;
-    while i < defs.len() {
-        let sym = defs[i];
-        i += 1;
-        if code_model.local(&sym) { continue; }
-        mem.push(out, 36);
-        field(out, sym.name);
-        field(out, sym.kind);
-        field(out, sym.pkg);
-        field(out, sym.owner);
-        field(out, sym.typ);
-        count(out, sym.start);
-        count(out, sym.end);
-        count(out, sym.line);
-        count(out, sym.column);
-        count(out, sym.lo);
-        count(out, sym.hi);
-        count(out, sym.arity);
-        mem.push(out, if sym.private { 49 } else { 48 });
-        mem.push(out, if sym.constrained { 49 } else { 48 });
-        mem.push(out, 10);
+fn declarations(mut out: std.bytes.Bytes, path: str, move source: str) {
+    let text = bs.code_scan.normalize(move source)
+    let scan = bs.code_scan.scan(text, path.ends_with(".kt"), 0)
+    let header = bs.code_model.header(scan.words)
+    let defs: Vec<bs.code_model.Symbol> = []
+    bs.code_model.declarations(path, header, scan.words, mut defs)
+    out.push_str("#${header.pkg}\n")
+    for sym in defs {
+        if bs.code_model.local(sym) { continue }
+        out.push_byte('$')
+        bs.code_model.store(mut out, sym)
+        out.push_byte('\n')
     }
 }
 
-// Bring one folder's record up to date. False when the step ran out of
-// budget before every changed file was read, so the folder is revisited.
-pub fn sync(s: &mut Index, w: &mut tree.Walk, b: &mut Budget, old: &mut mem.Buf,
-            out: &mut mem.Buf, src: &mut mem.Buf, key: &mut mem.Buf) -> bool {
-    let p = w.path.p;
-    let n = w.path.len;
-    let excluded = inside(p, n, "out") || inside(p, n, "generated") || inside(p, n, "target") ||
-        mem.is(p, n, "out/") || mem.is(p, n, "generated/") || mem.is(p, n, "target/");
-    let kind = resource_folder(p, n);
-    let in_res = kind < n;
-    let raw_kind = in_res && (mem.is(mem.at(p, kind), n - kind, "raw/") || mem.starts(mem.at(p, kind), n - kind, "raw-"));
-    out.len = 0;
-    mem.quoted(out, p, n);
-    mem.push(out, 10);
-    let head = out.len;
-    let path = record(s, p, n);
-    let had = mem.load(old, path, 268435456);
-    let mut o = if old.len >= head && mem.same(old.p, head, out.p, head) { head } else { old.len };
-    let mut complete = true;
-    let mut files_here: usize = 0;
-    let mut i: usize = 0;
-    while i < tree.count(w) {
-        let name = tree.file_name(w, i);
-        let m = mem.length(name);
-        let slot = i;
-        i += 1;
-        let xml = mem.ends(name, m, ".xml");
-        let code = mem.ends(name, m, ".java") || mem.ends(name, m, ".kt");
-        let res = !excluded && mem.byte(name, 0) != 46 && (xml || code || in_res);
-        if !res && !code { continue; }
-        let source = (xml || code) && !raw_kind;
-        let start = out.len;
-        mem.quoted(out, name, m);
-        mem.push(out, 9);
-        if source { mem.copy(out, tree.file_stamp(w, slot), w.width); } else { mem.push(out, 45); }
-        mem.push(out, 9);
-        if res { mem.push(out, 114); }
-        if source { mem.push(out, 115); }
-        if code { mem.push(out, 99); }
-        mem.push(out, 10);
-        let width = out.len - start;
-        // Old entries are in the same order. Skip those that sort earlier.
-        let mut hit = false;
-        while o < old.len {
-            let stop = mem.seek(old.p, old.len, o, "\n\n");
-            if stop >= old.len { o = old.len; break; }
-            if o + width <= old.len && mem.same(mem.at(old.p, o), width, mem.at(out.p, start), width) {
-                mem.copy(out, mem.at(old.p, o + width), stop + 2 - o - width);
-                o = stop + 2;
-                hit = true;
-                break;
+// Merge the sorted file list with the previous record. A partial scan
+// leaves a valid record, so the next step skips the work already done.
+fn sync(mut s: Index, w: bs.tree.Walk, mut b: Budget, mut old: std.bytes.Bytes, mut out: std.bytes.Bytes,
+        mut src: std.bytes.Bytes, mut key: std.bytes.Bytes) -> bool needs { bs.sys.Host } {
+    let dir = bs.mem.text(w.path)
+    let excluded = dir.starts_with("out/") || dir.starts_with("generated/") || dir.starts_with("target/") ||
+        dir.contains("/out/") || dir.contains("/generated/") || dir.contains("/target/")
+    let parts = dir.split_views("/")
+    let res_dir = parts.len() >= 3 && parts[parts.len()-3] == "res"
+    let raw = res_dir && (parts[parts.len()-2] == "raw" || parts[parts.len()-2].starts_with("raw-"))
+    out.clear()
+    bs.mem.quoted(mut out, dir)
+    out.push_byte('\n')
+    let head = out.len()
+    let path = record(s, dir)
+    let had = bs.mem.load(mut old, path, 268435456)
+    let o = if bs.mem.starts(old, out) { head } else { old.len() }
+    let complete = true
+    let count: u64 = 0
+    for i in 0..bs.tree.count(w) {
+        let name = bs.tree.file_name(w, i)
+        let xml = name.ends_with(".xml")
+        let code = bs.code_index.source(name)
+        let res = !excluded && !name.starts_with(".") && (xml || code || res_dir)
+        if !res && !code { continue }
+        let source = (xml || code) && !raw
+        let start = out.len()
+        bs.mem.quoted(mut out, name)
+        out.push_byte('\t')
+        if source { out.push_bytes(bs.tree.file_stamp(w, i)) } else { out.push_byte('-') }
+        out.push_byte('\t')
+        if res { out.push_byte('r') }
+        if source { out.push_byte('s') }
+        if code { out.push_byte('c') }
+        out.push_byte('\n')
+        let width = out.len() - start
+        let hit = false
+        while o < old.len() {
+            let stop = bs.mem.find(old, o, "\n\n")
+            if stop >= old.len() { o = old.len(); break }
+            if o + width <= stop + 1 && bs.mem.is(old.view_range(o, o + width), out.view_range(start, out.len())) {
+                out.push_bytes(old.view_range(o + width, stop + 2))
+                o = stop + 2
+                hit = true
+                break
             }
-            key.len = 0;
-            mem.unquote(key, old.p, o, old.len);
-            if mem.order(key.p, key.len, name, m) > 0 { break; }
-            o = stop + 2;
+            key.clear()
+            bs.mem.unquote(mut key, old, o, old.len())
+            if bs.mem.order(key, name) > 0 { break }
+            o = stop + 2
         }
-        if hit { files_here += 1; continue; }
-        if source && spent(b) {
-            complete = false;
-            out.len = start;
-            continue;
-        }
-        let mut failure: i32 = 0;
+        if hit { count += 1; continue }
+        if source && spent(b) { complete = false; out.truncate(start); continue }
+        let failure: i32 = 0
         if source {
-            failure = tree.load(src, tree.dir_fd(w), name, w.os);
-            b.scanned += 1;
+            failure = bs.tree.load(mut src, bs.tree.dir_fd(w), name)
+            b.scanned += 1
         }
-        key.len = 0;
-        mem.copy(key, p, n);
-        mem.copy(key, name, m);
-        let full = mem.keep(key.p, key.len);
+        let full = "$dir$name"
         if failure != 0 {
-            if res {
-                mem.put(out, "\"line\":1,\"column\":1\t!");
-                mem.put(out, reason(failure));
-                mem.push(out, 10);
-            }
-            if code { mem.put(out, "#\n"); }
+            if res { out.push_str("\"line\":1,\"column\":1\t!${reason(failure)}\n") }
+            if code { out.push_str("#\n") }
         } else {
-            let text = if source { mem.text(src) } else { "" };
-            if res { facts(out, full, text, source); }
-            if code { declarations(out, full, text); }
+            let text = if source { bs.mem.text(src) } else { "" }
+            if res { facts(mut out, full, text, source) }
+            if code { declarations(mut out, full, move text) }
         }
-        mem.push(out, 10);
-        files_here += 1;
+        out.push_byte('\n')
+        count += 1
     }
-    if complete { s.seen += files_here; }
-    if out.len == head {
-        if had {
-            mem.remove(record(s, p, n));
-            if s.changed == 0 { s.changed = 1; }
-        }
-        return complete;
+    if complete { s.seen += count }
+    if out.len() == head {
+        if had { bs.sys.remove(path); s.changed = 1 }
+        return complete
     }
-    if !mem.same(out.p, out.len, old.p, old.len) {
-        let target = record(s, p, n);
-        let tmp = scratch(s, "record.tmp");
-        if !mem.publish(tmp, target, out.p, out.len) {
-            // The fan-out folder may not exist yet.
-            let slash = s.base.len - 17;
-            mem.set(s.base.p, slash, 0);
-            mem.mkdir(s.base.p as *const u8);
-            mem.set(s.base.p, slash, 47);
-            if !mem.publish(tmp, target, out.p, out.len) { s.failed = true; return false; }
+    if !bs.mem.is(out, old) {
+        let tmp = file(s, "record.tmp")
+        if !bs.mem.publish(tmp, path, out) {
+            bs.mem.mkdir(bs.sys.parent(path))
+            if !bs.mem.publish(tmp, path, out) { s.failed = true; return false }
         }
-        if s.changed == 0 { s.changed = 1; }
+        s.changed = 1
     }
     if complete {
-        mem.quoted(&mut s.done, p, n);
-        mem.push(&mut s.done, 10);
-        s.folders += 1;
+        bs.mem.quoted(mut s.done, dir)
+        s.done.push_byte('\n')
+        s.folders += 1
     }
     complete
 }
 
-// Walk from the saved cursor until the project or the budget is exhausted.
-// True when every folder has been visited in this pass.
-pub fn scan(s: &mut Index, b: &mut Budget) -> bool {
-    let mut w = tree.open(s.root, true);
-    if s.cursor.len > 0 { tree.resume(&mut w, mem.keep(s.cursor.p, s.cursor.len), false); }
-    let mut old = mem.new(65536);
-    let mut out = mem.new(65536);
-    let mut src = mem.new(65536);
-    let mut key = mem.new(512);
-    let mut finished = true;
-    while tree.next(&mut w) {
-        if !sync(s, &mut w, b, &mut old, &mut out, &mut src, &mut key) { finished = false; break; }
-        s.cursor.len = 0;
-        mem.push(&mut s.cursor, 47);
-        mem.copy(&mut s.cursor, w.path.p, w.path.len);
-        b.folders += 1;
-        if paused(b) { finished = false; break; }
+pub fn scan(mut s: Index, mut b: Budget) -> bool needs { bs.sys.Host } {
+    let w = bs.tree.open(s.root, true)
+    if !s.cursor.is_empty() { bs.tree.resume(mut w, s.cursor, false) }
+    let old = bs.mem.new(65536)
+    let out = bs.mem.new(65536)
+    let src = bs.mem.new(65536)
+    let key = bs.mem.new(512)
+    let finished = true
+    while bs.tree.next(mut w) {
+        if !sync(mut s, w, mut b, mut old, mut out, mut src, mut key) { finished = false; break }
+        s.cursor = "/${bs.mem.text(w.path)}"
+        b.folders += 1
+        if paused(b) { finished = false; break }
     }
-    tree.close(&mut w);
+    bs.tree.close(mut w)
     finished
 }
 
-// Start a new pass over the project.
-pub fn begin(s: &mut Index) {
-    s.phase = 1;
-    s.cursor.len = 0;
-    s.seen = 0;
-    s.listed = 0;
-    s.folders = 0;
-    s.done.len = 0;
-    mem.truncate(file(s, "dirs.new"), 0);
+pub fn begin(mut s: Index) needs { bs.sys.Host } {
+    s.phase = 1
+    s.cursor = ""
+    s.seen = 0
+    s.listed = 0
+    s.folders = 0
+    s.done.clear()
+    let _ = bs.mem.truncate(file(s, "dirs.new"), 0)
 }
 
-pub fn reload(s: &mut Index) { restore(s); }
-
-// Drop folders listed by a step that did not reach save.
-pub fn recover(s: &mut Index) {
-    if s.phase == 1 { mem.truncate(file(s, "dirs.new"), s.listed); }
+pub fn recover(s: Index) needs { bs.sys.Host } {
+    if s.phase == 1 { let _ = bs.mem.truncate(file(s, "dirs.new"), s.listed) }
 }
 
-// Publish the folder list of a finished pass. True when the set of indexed
-// folders differs from the previous pass.
-pub fn finish(s: &mut Index) -> bool {
-    let mut fresh = mem.new(65536);
-    let mut prior = mem.new(65536);
-    mem.load(&mut fresh, file(s, "dirs.new"), 1073741824);
-    let had = mem.load(&mut prior, file(s, "dirs"), 1073741824);
-    let moved = !had || !mem.same(fresh.p, fresh.len, prior.p, prior.len);
-    if moved {
-        let tmp = scratch(s, "dirs.new");
-        mem.rename(tmp, file(s, "dirs"));
-    }
-    mem.release(&mut fresh);
-    mem.release(&mut prior);
+pub fn finish(s: Index) -> bool needs { bs.sys.Host } {
+    let fresh = bs.mem.new(65536)
+    let prior = bs.mem.new(65536)
+    bs.mem.load(mut fresh, file(s, "dirs.new"), 1073741824)
+    let had = bs.mem.load(mut prior, file(s, "dirs"), 1073741824)
+    let moved = !had || !bs.mem.is(fresh, prior)
+    if moved { bs.sys.rename(file(s, "dirs.new"), file(s, "dirs")) }
     moved
 }

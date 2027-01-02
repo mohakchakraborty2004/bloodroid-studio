@@ -2,165 +2,136 @@
 // The direct builder targets API 23 (native multidex, no legacy main-dex list).
 // Never mix desugared dex and raw app classes: the former can shadow the
 // original interface definitions and make D8 generate NoSuchMethodError.
-bridge "C" DexOS {
-    fn memmem(data: *const u8, size: i64, needle: *const u8, length: i64) -> *mut u8;
+namespace bs.forge_dex
+
+const LIMIT: u64 = 16777216
+
+// D8 as the command line uses it. forge_graph shares it.
+pub fn d8_jar() -> str needs { bs.sys.Host } {
+    let r8 = bs.sys.env("BS_R8")
+    if r8.len() > 0 { return r8 }
+    let tool = bs.apk.tool("d8")
+    if tool.len() == 0 { "" } else { bs.sys.join(bs.sys.parent(tool), "lib/d8.jar") }
 }
 
-fn d8_jar() -> &str {
-    let r8 = sys.env("BS_R8");
-    if str_len(r8) > 0 { return r8; }
-    let tool = apk.tool("d8");
-    if str_len(tool) == 0 { return ""; }
-    sys.join(sys.parent(tool), "lib/d8.jar")
-}
-
-fn cache_path() -> &str {
-    let data = sys.env("BS_DATA");
-    let project = sys.env("BS_PROJECT");
-    if !data.starts_with("/") || !project.starts_with("/") || sys.is_link(data) { return ""; }
-    let dir = sys.join(data, "forge-dex");
-    if sys.is_link(dir) || !sys.mkdirs(dir) { return ""; }
-    let name = artifact_digest.hash(project);
-    if str_len(name) != 64 { return ""; }
-    let path = sys.join(dir, str_concat(name, ".cache"));
-    if sys.is_link(path) || (sys.exists(path) && !sys.is_file(path)) { return ""; }
-    path
+fn cache_path() -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    let project = bs.sys.env("BS_PROJECT")
+    if !data.starts_with("/") || !project.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let dir = bs.sys.join(data, "forge-dex")
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { return "" }
+    let path = "$dir/${bs.artifact_digest.hash(project)}.cache"
+    if bs.sys.is_link(path) || (bs.sys.exists(path) && !bs.sys.is_file(path)) { "" } else { path }
 }
 
 // Batch the ordered inputs. Nothing in app/build supplies a trusted digest.
-fn fingerprint(tool: &str, libs: &Vec<&str>) -> &str {
-    let mut args = artifact_digest.checksum();
-    let start = args.len();
-    args.push(sys.real(sys.which("java")));
-    args.push(tool);
-    args.push(apk.platform());
-    apk.extend(&mut args, libs);
-    let mut i = start;
-    while i < args.len() {
-        let file = args[i];
-        if !file.starts_with("/") || !scaffold.printable(file) ||
-           sys.is_link(file) || !sys.is_file(file) { return ""; }
-        i += 1;
+fn fingerprint(tool: str, libs: [str]) -> str needs { bs.sys.Host } {
+    let files: Vec<str> = [bs.sys.real(bs.sys.which("java")), "$tool", bs.apk.platform()]
+    bs.apk.extend(mut files, libs)
+    for file in files {
+        if !file.starts_with("/") || !bs.scaffold.printable(file) || bs.sys.is_link(file) || !bs.sys.is_file(file) { return "" }
     }
-    let result = sys.run(&args, "", "", 30000, 65536);
-    if result.code != 0 || result.truncated || str_len(result.out) == 0 { return ""; }
-    artifact_digest.hash(str_concat("D8-intermediate-debug-min23-v1\n", result.out))
+    let args = bs.artifact_digest.checksum()
+    bs.apk.extend(mut args, files)
+    let result = bs.sys.run(args, "", "", 30000, 65536)
+    if result.code != 0 || result.truncated || result.out.len() == 0 { return "" }
+    bs.artifact_digest.hash("D8-intermediate-debug-min23-v1\n${result.out}")
 }
 
 // A local jar can depend on the app. In that case even a change confined to
 // the app can change desugaring inside the jar. Conservatively check every
 // input for JVM internal names (ASCII is identical in modified UTF-8).
 // False positives, non-ASCII names and oversized inputs take the full path.
-fn independent(dir: &str, classes: &Vec<&str>, libs: &Vec<&str>) -> bool {
-    if classes.len() == 0 || classes.len() > 256 || libs.len() > 32 { return false; }
-    let mut names: Vec<&str> = Vec.new();
-    let mut i: usize = 0;
-    while i < classes.len() {
-        let name = sys.slice(classes[i], (str_len(dir)+1) as usize, (str_len(classes[i])-6) as usize);
-        if str_len(name) == 0 { return false; }
-        let mut j: usize = 0;
-        while j < name.as_bytes().len() {
-            if name.as_bytes()[j] >= 128 { return false; }
-            j += 1;
+fn independent(dir: str, classes: [str], libs: [str]) -> bool needs { bs.sys.Host } {
+    if classes.len() == 0 || classes.len() > 256 || libs.len() > 32 { return false }
+    for file in classes { if !std.bytes.is_ascii(file[dir.len()..]) || file.len() <= dir.len() + 7 { return false } }
+    let size: u64 = 0
+    for file in libs {
+        if file.contains("*") || file.contains("?") || file.contains("[") { return false }
+        let bytes = bs.sys.run_bytes(["/usr/bin/unzip", "-p", file.clone(), "*.class"], "", "", 5000, LIMIT)
+        size += bytes.out.len()
+        if bytes.code != 0 || bytes.truncated || bytes.out.len() == 0 || size > LIMIT { return false }
+        for class in classes {
+            if bs.mem.find(bytes.out, 0, class[dir.len() + 1..class.len() - 6]) < bytes.out.len() { return false }
         }
-        names.push(name);
-        i += 1;
-    }
-    let mut size: i64 = 0;
-    i = 0;
-    while i < libs.len() {
-        let file = libs[i];
-        if file.contains("*") || file.contains("?") || file.contains("[") { return false; }
-        let mut read = apk.command("/usr/bin/unzip");
-        read.push("-p"); read.push(file); read.push("*.class");
-        let bytes = sys.run(&read, "", "", 5000, 16777216);
-        size += str_len(bytes.out);
-        if bytes.code != 0 || bytes.truncated || str_len(bytes.out) == 0 || size > 16777216 { return false; }
-        let mut j: usize = 0;
-        while j < names.len() {
-            let name = names[j];
-            let found = DexOS.memmem(@unsafe { bytes.out as *const u8 }, str_len(bytes.out),
-                                     @unsafe { name as *const u8 }, str_len(name));
-            if @unsafe { found as usize } != 0 { return false; }
-            j += 1;
-        }
-        i += 1;
     }
     // Tiny jars cost less to compile in one JVM than to merge in a second.
     size >= 1048576
 }
 
-fn command(tool: &str, output: &str, intermediate: bool) -> Vec<&str> {
-    let mut args = apk.java(tool, "com.android.tools.r8.D8");
-    args.push("--lib"); args.push(apk.platform());
-    args.push("--min-api"); args.push("23");
-    if intermediate { args.push("--intermediate"); }
-    args.push("--output"); args.push(output);
+fn command(tool: str, output: str, intermediate: bool) -> Vec<str> needs { bs.sys.Host } {
+    let args = bs.apk.java(tool, "com.android.tools.r8.D8")
+    bs.apk.extend(mut args, ["--lib", bs.apk.platform(), "--min-api", "23"])
+    if intermediate { args.push("--intermediate") }
+    bs.apk.extend(mut args, ["--output", "$output"])
     args
+}
+
+fn digest(key: str, zip: [u8]) -> str {
+    let sum = std.crypto.Sha256.new()
+    sum.update(key)
+    sum.update(zip)
+    std.enc.hex_str(sum.finish())
 }
 
 // One bounded, atomically replaced file per project. The checksum binds
 // both the complete input key and the exact archive we stage for this build.
-fn restore(path: &str, key: &str, archive: &str) -> bool {
-    let data = sys.read(path, 16777281);
-    if str_len(data) <= 64 || str_len(data) > 16777280 { return false; }
-    let zip = sys.slice(data, 64, str_len(data) as usize);
-    let digest = artifact_digest.hash(str_concat(key, zip));
-    str_eq(digest, sys.slice(data, 0, 64)) && sys.create(archive, zip)
+fn restore(path: str, key: str, archive: str) -> bool needs { bs.sys.Host } {
+    let data = bs.sys.read_bytes(path, LIMIT + 65)
+    if data.len() <= 64 || data.len() > LIMIT + 64 { return false }
+    let zip = data.view_of()[64..]
+    bs.mem.is(data.view_of()[..64], digest(key, zip)) && bs.sys.create(archive, zip)
 }
 
-fn save(path: &str, key: &str, archive: &str) {
-    if sys.is_link(archive) || sys.is_link(path) || sys.is_link(sys.parent(path)) { return; }
-    let zip = sys.read(archive, 16777217);
-    if str_len(zip) == 0 || str_len(zip) > 16777216 { return; }
-    let digest = artifact_digest.hash(str_concat(key, zip));
-    if str_len(digest) == 64 { sys.atomic(path, str_concat(digest, zip)); }
+fn save(path: str, key: str, archive: str) needs { bs.sys.Host } {
+    if bs.sys.is_link(archive) || bs.sys.is_link(path) || bs.sys.is_link(bs.sys.parent(path)) { return }
+    let zip = bs.sys.read_bytes(archive, LIMIT + 1)
+    if zip.len() == 0 || zip.len() > LIMIT { return }
+    let data = bs.mem.new(zip.len() + 64)
+    data.push_str(digest(key, zip))
+    data.push_bytes(zip)
+    let _ = bs.sys.atomic(path, data)
 }
 
-pub fn dex(work: &str, libs: &mut Vec<&str>, log: &mut String) -> &str {
-    if libs.len() == 0 { return apk.dex(work, libs); }
-    let tool = d8_jar();
-    let dir = sys.join(work, "classes");
-    let mut classes: Vec<&str> = Vec.new();
-    if !apk.gather(dir, ".class", &mut classes, 0) { return "Invalid class file path"; }
-    if !tool.starts_with("/") || tool.contains(":") || !sys.is_file(tool) ||
-       str_len(sys.env("JAVA_TOOL_OPTIONS")) > 0 || str_len(sys.env("JDK_JAVA_OPTIONS")) > 0 ||
-       str_len(sys.env("_JAVA_OPTIONS")) > 0 { return apk.dex(work, libs); }
-    let path = cache_path();
-    if str_len(path) == 0 { return apk.dex(work, libs); }
-    let key = fingerprint(tool, &*libs);
-    if str_len(key) != 64 || !independent(dir, &classes, &*libs) { return apk.dex(work, libs); }
-    let archive = sys.join(work, "libraries.zip");
-    let app = sys.join(work, "app.zip");
-    let hit = restore(path, key, archive);
+pub fn dex(work: str, libs: [str], mut log: str) -> str needs { bs.sys.Host } {
+    if libs.len() == 0 { return bs.apk.dex(work, libs) }
+    let tool = d8_jar()
+    let dir = bs.sys.join(work, "classes")
+    let classes: Vec<str> = []
+    if !bs.apk.gather(dir, ".class", mut classes, 0) { return "Invalid class file path" }
+    if !tool.starts_with("/") || tool.contains(":") || !bs.sys.is_file(tool) { return bs.apk.dex(work, libs) }
+    for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] { if bs.sys.env(name).len() > 0 { return bs.apk.dex(work, libs) } }
+    let path = cache_path()
+    if path.len() == 0 { return bs.apk.dex(work, libs) }
+    let key = fingerprint(tool, libs)
+    if key.len() != 64 || !independent(dir, classes, libs) { return bs.apk.dex(work, libs) }
+    let archive = bs.sys.join(work, "libraries.zip")
+    let app = bs.sys.join(work, "app.zip")
+    let hit = restore(path, key, archive)
     if !hit {
-        let mut jars = command(tool, archive, true);
-        jars.push("--classpath"); jars.push(dir);
-        apk.extend(&mut jars, &*libs);
-        let err = apk.step(&jars, work);
+        let jars = command(tool, archive, true)
+        bs.apk.extend(mut jars, ["--classpath", dir])
+        bs.apk.extend(mut jars, libs)
+        let err = bs.apk.step(jars, work)
         // Older D8 CLIs have no --globals-output. A full build lets D8
         // synthesize global classes (e.g. java.lang.Record) in one pass.
-        if err.contains("without a global-synthetics consumer") { return apk.dex(work, libs); }
-        if str_len(err) > 0 { return err; }
+        if err.contains("without a global-synthetics consumer") { return bs.apk.dex(work, libs) }
+        if err.len() > 0 { return err }
     }
-    let mut code = command(tool, app, true);
-    let mut i: usize = 0;
-    while i < libs.len() {
-        code.push("--classpath"); code.push(libs[i]);
-        i += 1;
-    }
-    apk.extend(&mut code, &classes);
-    let error = apk.step(&code, work);
-    if error.contains("without a global-synthetics consumer") { return apk.dex(work, libs); }
-    if str_len(error) > 0 { return error; }
-    let mut merge = command(tool, ".", false);
-    merge.push(app); merge.push(archive);
-    let failure = apk.step(&merge, work);
-    if str_len(failure) > 0 { return failure; }
+    let code = command(tool, app, true)
+    for lib in libs { bs.apk.extend(mut code, ["--classpath", "$lib"]) }
+    bs.apk.extend(mut code, classes)
+    let error = bs.apk.step(code, work)
+    if error.contains("without a global-synthetics consumer") { return bs.apk.dex(work, libs) }
+    if error.len() > 0 { return error }
+    let merge = command(tool, ".", false)
+    bs.apk.extend(mut merge, [app, archive.clone()])
+    let failure = bs.apk.step(merge, work)
+    if failure.len() > 0 { return failure }
     if !hit {
-        if !str_eq(key, fingerprint(tool, &*libs)) { return "D8 inputs changed during compilation. Build again."; }
-        save(path, key, archive);
+        if key != fingerprint(tool, libs) { return "D8 inputs changed during compilation. Build again." }
+        save(path, key, archive)
     }
-    log.push_str(if hit { "D8 libraries reused.\n" } else { "D8 libraries built.\n" });
+    log.push(if hit { "D8 libraries reused.\n" } else { "D8 libraries built.\n" })
     ""
 }

@@ -1,155 +1,130 @@
 // Bind a use to one declaration. A result of zero means unknown, and a
 // result greater than defs.len() means multiple equally plausible targets.
-pub fn equal(a: &code_model.Symbol, b: &code_model.Symbol) -> bool {
-    a.start == b.start && str_eq(a.path,b.path)
-}
+namespace bs.code_resolve
 
-pub fn imported(imports: &Vec<code_model.Import>, target: &str) -> bool {
-    let mut i: usize = 0;
-    while i < imports.len() {
-        if str_eq(imports[i].target,target) && str_len(imports[i].alias) == 0 { return true; }
-        i += 1;
-    }
+// Whether an import without an alias names the symbol itself.
+fn imported(imports: [bs.code_model.Import], s: bs.code_model.Symbol) -> bool {
+    for one in imports { if one.alias.len() == 0 && bs.code_model.is_full(s, one.target) { return true } }
     false
 }
 
-pub fn can_import(s: &code_model.Symbol) -> bool {
-    !s.private && str_len(s.owner) == 0 && str_len(s.pkg) != 0 &&
-        (code_model.type_kind(s.kind) || str_eq(s.kind,"function") || str_eq(s.kind,"property"))
+// Whether a wildcard import covers the package.
+fn wildcard(imports: [bs.code_model.Import], pkg: str) -> bool {
+    for one in imports { if one.alias.len() == 0 && one.target.ends_with("*") && bs.code_model.joins(pkg, "*", one.target) { return true } }
+    false
 }
 
-pub fn alias(imports: &Vec<code_model.Import>, name: &str) -> &str {
-    let mut j: usize = 0;
-    while j < imports.len() {
-        if str_eq(imports[j].alias,name) { return imports[j].target; }
-        j += 1;
-    }
+pub fn can_import(s: bs.code_model.Symbol) -> bool {
+    !s.private && s.owner.len() == 0 && s.pkg.len() != 0 && (bs.code_model.type_kind(s.kind) || s.kind == "function" || s.kind == "property")
+}
+
+// What an imported alias stands for, or "".
+pub fn alias(imports: [bs.code_model.Import], name: str) -> view str from { imports } {
+    for one in imports { if one.alias == name { return one.target } }
     ""
 }
 
-pub fn rank(s: &code_model.Symbol, path: &str, pkg: &str, imports: &Vec<code_model.Import>, pos: usize) -> usize {
-    let here = str_eq(path,s.path);
-    if !here && s.private { return 0; }
-    if code_model.local(s) {
-        if here && pos >= s.lo && pos < s.hi { return 100+s.lo; }
-        return 0;
+pub fn rank(s: bs.code_model.Symbol, path: str, h: bs.code_model.Header, pos: u64) -> u64 {
+    let here = path == s.path
+    if !here && s.private { return 0 }
+    let inside = here && pos >= s.lo && pos < s.hi
+    if bs.code_model.local(s) { return if inside { 100 + s.lo } else { 0 } }
+    if s.owner.len() != 0 {
+        if inside { return 50 }
+        return if imported(h.imports, s) { 30 } else { 0 }
     }
-    if str_len(s.owner) != 0 {
-        if here && pos >= s.lo && pos < s.hi { return 50; }
-        if imported(imports,code_model.full(s)) { return 30; }
-        return 0;
-    }
-    if here { return 40; }
-    if imported(imports,code_model.full(s)) { return 30; }
-    if str_eq(pkg,s.pkg) { return 20; }
-    if imported(imports,str_concat(s.pkg,".*")) { return 10; }
-    0
+    if here { return 40 }
+    if imported(h.imports, s) { return 30 }
+    if h.pkg == s.pkg { return 20 }
+    if wildcard(h.imports, s.pkg) { 10 } else { 0 }
 }
 
-fn choose(defs: &Vec<code_model.Symbol>, path: &str, pkg: &str, imports: &Vec<code_model.Import>,
-          pos: usize, name: &str, owner: &str, arity: usize, types: bool) -> usize {
-    let mut best: usize = 0;
-    let mut found: usize = 0;
-    let target = alias(imports,name);
-    let mut i: usize = 0;
-    while i < defs.len() {
-        let s = defs[i];
-        i += 1;
-        if types && !code_model.type_kind(s.kind) { continue; }
-        if s.private && !str_eq(path,s.path) { continue; }
-        let named = str_eq(s.name,name);
-        if !named && str_len(target) == 0 { continue; }
-        if code_model.callable(s.kind) && arity != 1000000 && arity != s.arity { continue; }
-        let mut score: usize = 0;
-        if str_len(owner) > 0 {
-            if !named || str_len(s.owner) == 0 || !str_eq(code_model.qualified(s.pkg,s.owner),owner) { continue; }
-            score = 50;
-        } else if named {
-            score = rank(&s,path,pkg,imports,pos);
-        } else if str_eq(code_model.full(&s),target) { score = 30; }
-        if score == 0 { continue; }
-        if score > best { best = score; found = i; }
-        else if score == best { found = defs.len()+1; }
+fn choose(defs: [bs.code_model.Symbol], path: str, h: bs.code_model.Header, pos: u64, name: str, owner: str, arity: u64, types: bool) -> u64 {
+    let best: u64 = 0
+    let found: u64 = 0
+    let target = alias(h.imports, name)
+    for i in 0..defs.len() {
+        let s = defs[i]
+        let named = s.name == name
+        if !named && target.len() == 0 { continue }
+        if types && !bs.code_model.type_kind(s.kind) { continue }
+        if s.private && path != s.path { continue }
+        if arity != bs.code_model.ANY && arity != s.arity && bs.code_model.callable(s.kind) { continue }
+        let score: u64 = 0
+        if owner.len() > 0 {
+            if !named || s.owner.len() == 0 || !bs.code_model.joins(s.pkg, s.owner, owner) { continue }
+            score = 50
+        } else if named { score = rank(s, path, h, pos) } else if bs.code_model.is_full(s, target) { score = 30 }
+        if score == 0 { continue }
+        if score > best {
+            best = score
+            found = i + 1
+        } else if score == best { found = defs.len() + 1 }
     }
     found
 }
 
-pub fn receiver(t: &Vec<code_scan.Word>, dot: usize, path: &str, pkg: &str,
-                imports: &Vec<code_model.Import>, defs: &Vec<code_model.Symbol>) -> &str {
-    if dot < 2 || dot >= t.len() { return ""; }
-    let mut i = dot-1;
-    if code_scan.is(t,i,"?") && i > 1 { i -= 1; }
-    if code_scan.is(t,i,")") && t[i].mate > 1 { i = t[i].mate-1; }
-    let name = t[i].text;
-    let pos = t[i].start;
-    if str_eq(name,"this") {
-        let mut owner = "";
-        let mut start: usize = 0;
-        let mut n: usize = 0;
-        while n < defs.len() {
-            let s = defs[n];
-            if str_eq(s.path,path) && code_model.type_kind(s.kind) && s.lo <= pos && pos < s.hi && s.lo >= start {
-                owner = code_model.full(&s);
-                start = s.lo;
+// The full name of the type before a dot, or "" if it is unknown.
+pub fn receiver(t: [bs.code_scan.Word], dot: u64, path: str, h: bs.code_model.Header, defs: [bs.code_model.Symbol]) -> str {
+    if dot < 2 || dot >= t.len() { return "" }
+    let i = dot - 1
+    if bs.code_scan.is(t, i, "?") && i > 1 { i -= 1 }
+    if bs.code_scan.is(t, i, ")") && t[i].mate > 1 { i = t[i].mate - 1 }
+    let name = t[i].text
+    let pos = t[i].start
+    if name == "this" {
+        let owner: u64 = 0
+        let start: u64 = 0
+        for n in 0..defs.len() {
+            let s = defs[n]
+            if s.path == path && bs.code_model.type_kind(s.kind) && s.lo <= pos && pos < s.hi && s.lo >= start {
+                owner = n + 1
+                start = s.lo
             }
-            n += 1;
         }
-        return owner;
+        return if owner == 0 { "" } else { bs.code_model.full(defs[owner - 1]) }
     }
-    if i > 1 && code_scan.is(t,i-1,".") { return ""; }
-    let id = choose(defs,path,pkg,imports,pos,name,"",1000000,false);
-    if id == 0 || id > defs.len() { return ""; }
-    let s = defs[id-1];
-    if code_model.type_kind(s.kind) { return code_model.full(&s); }
-    if str_len(s.typ) == 0 { return ""; }
-    let typ = choose(defs,path,pkg,imports,pos,s.typ,"",1000000,true);
-    if typ == 0 || typ > defs.len() { return ""; }
-    code_model.full(&defs[typ-1])
+    if i > 1 && bs.code_scan.is(t, i - 1, ".") { return "" }
+    let id = choose(defs, path, h, pos, name, "", bs.code_model.ANY, false)
+    if id == 0 || id > defs.len() { return "" }
+    let s = defs[id - 1]
+    if bs.code_model.type_kind(s.kind) { return bs.code_model.full(s) }
+    if s.typ.len() == 0 { return "" }
+    let typ = choose(defs, path, h, pos, s.typ, "", bs.code_model.ANY, true)
+    if typ == 0 || typ > defs.len() { "" } else { bs.code_model.full(defs[typ - 1]) }
 }
 
-pub fn resolve(t: &Vec<code_scan.Word>, token: usize, path: &str, h: &code_model.Header,
-               imports: &Vec<code_model.Import>, defs: &Vec<code_model.Symbol>) -> usize {
-    if token == 0 || token >= t.len() || !t[token].id { return 0; }
-    let pos = t[token].start;
-    let name = t[token].text;
-    let mut i: usize = 0;
-    while i < defs.len() {
-        if defs[i].start == pos && str_eq(defs[i].path,path) { return i+1; }
-        i += 1;
-    }
-    let mut owner = "";
-    let mut target = "";
+pub fn resolve(t: [bs.code_scan.Word], token: u64, path: str, h: bs.code_model.Header, defs: [bs.code_model.Symbol]) -> u64 {
+    if token == 0 || token >= t.len() || !t[token].id { return 0 }
+    let pos = t[token].start
+    let name = t[token].text
+    for i in 0..defs.len() { if defs[i].start == pos && defs[i].path == path { return i + 1 } }
+    let owner = ""
+    let target = ""
     if token < h.first {
-        i = 0;
-        while i < imports.len() {
-            if imports[i].token == token { target = imports[i].target; }
-            i += 1;
-        }
-        if str_len(target) == 0 { return 0; }
-    } else if code_scan.is(t,token-1,".") {
-        owner = receiver(t,token-1,path,h.pkg,imports,defs);
-        if str_len(owner) == 0 {
-            let mut start = token;
-            while start >= 3 && code_scan.is(t,start-1,".") && t[start-2].id && token-start < 64 {
-                start -= 2;
+        for one in h.imports { if one.token == token { target = one.target.clone() } }
+        if target.len() == 0 { return 0 }
+    } else if bs.code_scan.is(t, token - 1, ".") {
+        owner = receiver(t, token - 1, path, h, defs)
+        if owner.len() == 0 {
+            let start = token
+            while start >= 3 && bs.code_scan.is(t, start - 1, ".") && t[start - 2].id && token - start < 64 { start -= 2 }
+            if start == token { return 0 }
+            target = t[start].text.to_owned()
+            while start < token {
+                start += 2
+                target.push(".${t[start].text}")
             }
-            if start == token { return 0; }
-            target = t[start].text;
-            while start < token { start += 2; target = code_model.qualified(target,t[start].text); }
         }
     }
-    if str_len(target) != 0 {
-        let mut found: usize = 0;
-        i = 0;
-        while i < defs.len() {
-            if !code_model.local(&defs[i]) && str_eq(defs[i].name,name) &&
-               str_eq(code_model.full(&defs[i]),target) && !defs[i].private {
-                if found != 0 { return defs.len()+1; }
-                found = i+1;
-            }
-            i += 1;
+    if target.len() == 0 { return choose(defs, path, h, pos, name, owner, bs.code_model.arity(t, token + 1), false) }
+    let found: u64 = 0
+    for i in 0..defs.len() {
+        let s = defs[i]
+        if s.name == name && !bs.code_model.local(s) && !s.private && bs.code_model.is_full(s, target) {
+            if found != 0 { return defs.len() + 1 }
+            found = i + 1
         }
-        return found;
     }
-    choose(defs,path,h.pkg,imports,pos,name,owner,code_model.arity(t,token+1),false)
+    found
 }

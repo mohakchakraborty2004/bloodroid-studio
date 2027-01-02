@@ -1,0 +1,34 @@
+namespace bs.mem
+
+test "mem scans and quotes" {
+    assert byte("ab", 1) == 'b' && byte("ab", 2) == 0
+    assert find("a/src/b", 0, "src/") == 2 && find("abc", 0, "x") == 3 && find("abc", 0, "") == 3
+    assert until("a\nb", 0, '\n') == 1 && until("ab", 5, '\n') == 5
+    assert decimal("x1204y", 1, 6) == 1204
+    assert order("a", "ab") < 0 && order("b", "ab") > 0 && order("", "") == 0
+    assert text(part("hello", 1, 99)) == "ello" && part("hello", 9, 99).len() == 0
+    let b = new(0)
+    quoted(mut b, "a\"\\\n\u{1f}é")
+    assert text(b) == "\"a\\\"\\\\\\u000a\\u001fé\""
+    let out = new(0)
+    assert unquote(mut out, b, 0, b.len()) == b.len()
+    assert text(out) == "a\"\\\n\u{1f}é"
+}
+
+test "mem classifies text in byte order" {
+    assert utf8("plain é") == 0
+    assert utf8(b"a\x00\xff") == 1
+    assert utf8(b"a\xff\x00") == 2
+    assert utf8(b"\xc0\x80") == 2 && utf8(b"\xed\xa0\x80") == 2
+    assert utf8(b"\xea") == 2 && utf8(b"abc\xf0\x9f") == 2
+}
+
+test "mem hash is the stored format" {
+    let b = new(0)
+    hash(mut b, "")
+    assert text(b) == "000000070000000b"
+    b.clear()
+    hash(mut b, "a")
+    // (7 * 131 + 97) and (11 * 257 + 98)
+    assert text(b) == "000003f600000b6d"
+}

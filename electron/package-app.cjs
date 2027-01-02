@@ -9,12 +9,16 @@ const assets = [
   'web/index.html', 'web/studio.css', 'web/studio.js', 'web/setup.js',
   'web/preview.js', 'web/editor.js', 'web/icons.js', 'web/mark.svg',
   'electron/mirror.cjs', 'web/mirror.js', 'web/mirror.css',
+  'web/tests.js', 'web/tests.css',
   'electron/logcat.cjs', 'web/logcat.js', 'web/logcat.css',
   'web/profiler.js', 'web/profiler.css', 'web/debugger.js', 'web/debugger.css', 'web/wireless.js', 'web/wireless.css',
   'electron/terminal.cjs', 'web/intelligence.js', 'web/terminal.js', 'web/terminal.css', 'web/vcs.js', 'web/vcs.css',
   // Sources of the build helper JVM. The builder compiles them with the user's JDK on first use.
+  'forge/ForgeTest.java', 'forge/ForgeTestJUnit4.java', 'forge/ForgeTestPlatform.java', 'forge/ForgeMockable.java',
   'forge/ForgeHelper.java', 'forge/ForgeSign.java', 'forge/ForgeMerge.java',
   'forge/ForgeCompile.java', 'forge/ForgeKotlin.java', 'forge/ForgeD8.java', 'forge/ForgeTrain.java',
+  // Release builds: R8 or D8 over the whole app, and App Bundles.
+  'forge/ForgeShrink.java', 'forge/ForgeFirebase.java', 'forge/ForgeBundle.java', 'forge/ForgeSdk.java',
 ]
 
 function stageApp(root, app, bin, platform = 'linux') {
@@ -31,7 +35,7 @@ function stageApp(root, app, bin, platform = 'linux') {
     fs.chmodSync(dest, executable ? 0o755 : 0o644)
   }
   for (const program of programs) {
-    if (platform !== 'linux' && program.startsWith('guest/')) continue
+    if (platform !== 'linux' && ['image', 'provision', 'runner'].includes(program)) continue
     const tool = path.basename(program)
     copy(path.join(bin, tool), 'build/' + tool, true)
   }
@@ -45,8 +49,8 @@ function stageApp(root, app, bin, platform = 'linux') {
 
 function bloodNotices(blood, dir) {
   fs.mkdirSync(dir, { recursive: true })
-  for (const license of ['APACHE', 'MIT']) {
-    fs.copyFileSync(path.join(blood, 'LICENSE-' + license), path.join(dir, 'Blood-' + license))
+  for (const license of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt']) {
+    fs.copyFileSync(path.join(blood, license), path.join(dir, 'Blood-' + license))
   }
 }
 

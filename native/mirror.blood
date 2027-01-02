@@ -1,230 +1,203 @@
 // The Electron host owns a process group. Keep the recorder and the
 // independent, infrequent display probe inside it, even on abrupt shutdown.
-bridge "C" MirrorOS {
-    fn pipe(fds: *mut i32) -> i32;
-    fn fork() -> i32;
-    fn fcntl(fd: i32, cmd: i32, value: i32) -> i32;
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn chdir(path: *const u8) -> i32;
-    fn dup2(fd: i32, dst: i32) -> i32;
-    fn execv(path: *const u8, args: *mut u8) -> i32;
-    fn _exit(code: i32);
-    fn read(fd: i32, dst: *mut u8, n: i64) -> i64;
-    fn poll(fds: *mut i32, n: i32, ms: i32) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn kill(pid: i32, signal: i32) -> i32;
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn signal(sig: i32, action: i64) -> i64;
-}
+namespace bs.mirror
 
-struct Program {
-    path: *const u8,
-    args: *mut u8,
-    null_device: *const u8,
-}
+const PROBE: u64 = 32768
 
 struct Child { pid: i32, fd: i32 }
 
-fn program(args: &Vec<&str>) -> Program {
-    let pointers = MirrorOS.calloc((args.len() as i64)+1,8);
-    if @unsafe { pointers as usize } != 0 {
-        for i in 0..args.len() {
-            let a = sys.c(args[i]);
-            @unsafe { ptr_write_i64((pointers as usize) as u64 + (i as u64)*8, (a as usize) as i64); }
-        }
-    }
-    Program { path: sys.c(args[0]), args: pointers, null_device: sys.c("/dev/null") }
+// A child whose output arrives on fd. Everything else is /dev/null.
+fn launch(args: [str], null: i32) -> Child needs { bs.sys.Host } {
+    let ends: [i32; 2] = [-1, -1]
+    if bs.sys.C.pipe(mut ends) != 0 { return Child { pid: -1, fd: -1 } }
+    let pid = bs.sys.job(args, "", null, ends[1], null)
+    bs.sys.close(ends[1])
+    if pid > 0 { return Child { pid, fd: ends[0] } }
+    bs.sys.close(ends[0])
+    Child { pid: -1, fd: -1 }
 }
 
-fn open_pipe(cmd: &Program) -> Child {
-    let none = Child { pid: -1, fd: -1 };
-    let mut ends = [-1i32; 2];
-    if @unsafe { cmd.args as usize } == 0 || MirrorOS.pipe(&mut ends as *mut i32) != 0 { return none; }
-    // Do not let the next display query inherit a video pipe or vice versa.
-    if MirrorOS.fcntl(ends[0],2,1) != 0 { sys.close(ends[0]); sys.close(ends[1]); return none; }
-    let pid = MirrorOS.fork();
-    if pid == 0 {
-        let nullfd = MirrorOS.open(cmd.null_device,2,0);
-        if nullfd < 0 || MirrorOS.dup2(nullfd,0) < 0 || MirrorOS.dup2(ends[1],1) < 0 ||
-            MirrorOS.dup2(nullfd,2) < 0 { MirrorOS._exit(126); }
-        sys.close(nullfd); sys.close(ends[1]); sys.close(ends[0]);
-        MirrorOS.execv(cmd.path,cmd.args);
-        MirrorOS._exit(127);
-    }
-    sys.close(ends[1]);
-    if pid <= 0 { sys.close(ends[0]); return none; }
-    Child { pid: pid, fd: ends[0] }
-}
-
-fn stop(child: &Child) {
-    if child.pid < 1 { return; }
-    sys.close(child.fd);
+fn stop(child: Child) needs { bs.sys.C } {
+    if child.pid < 1 { return }
+    bs.sys.close(child.fd)
     // Only signal our own unreaped child, never the Android device/server.
-    let mut status = 0;
-    if MirrorOS.waitpid(child.pid,&mut status as *mut i32,1) == 0 {
-        MirrorOS.kill(child.pid,9);
-        MirrorOS.waitpid(child.pid,&mut status as *mut i32,0);
+    let status: i32 = 0
+    if bs.sys.C.waitpid(child.pid, mut status, 1) == 0 {
+        bs.sys.C.kill(child.pid, 9)
+        let _ = bs.sys.C.waitpid(child.pid, mut status, 0)
     }
 }
 
-pub fn fail(s: &str) -> i32 {
-    sys.write_fd(2,s);
-    sys.write_fd(2,"\n");
+pub fn refuse(s: str) -> u8 needs { bs.sys.C } {
+    bs.sys.write_fd(2, "$s\n")
     1
+}
+
+// Append what one read returns. False at the end of the stream.
+fn receive(mut into: std.bytes.Bytes, fd: i32, limit: u64) -> bool needs { std.os.Libc } {
+    let from = std.os.from_raw(fd)
+    let n = into.read_from_fd_upto(from, limit) catch { std.os.Errno { .. } => 0 }
+    std.os.into_raw(move from)
+    n > 0
 }
 
 // dumpsys window displays reports the physical input surface as cur=WxH
 // in its current orientation. Never emit the rest of the window dump.
-fn dimension(data: *mut u8, len: usize) -> i32 {
-    let mut i: usize = 0;
-    while i+7 <= len {
-        if mirror_frames.byte(data,i) != 99 || mirror_frames.byte(data,i+1) != 117 ||
-           mirror_frames.byte(data,i+2) != 114 || mirror_frames.byte(data,i+3) != 61 {
-            i += 1; continue;
-        }
-        i += 4;
-        let mut x = 0;
-        let mut y = 0;
-        let mut split = false;
-        while i < len {
-            let c = mirror_frames.byte(data,i);
-            if c == 120 && !split { x = y; y = 0; split = true; }
-            else if c >= 48 && c <= 57 {
-                y = y * 10 + c as i32 - 48;
-                if y > 32767 { break; }
-            } else { break; }
-            i += 1;
-        }
-        if x > 0 && y > 0 && y <= 32767 { return x * 65536 + y; }
-    }
-    0
-}
-
-fn recorder(t: &device_target.Target, size: &str) -> Program {
-    let mut args = device_target.argv(t.adb,t.serial);
-    args.push("exec-out"); args.push("screenrecord"); args.push("--output-format=h264");
-    args.push("--bit-rate"); args.push("4000000");
-    args.push("--time-limit"); args.push("175");
-    if !size.is_empty() { args.push("--size"); args.push(size); }
-    args.push("-");
-    program(&args)
-}
-
-fn smaller(width:i32,height:i32) -> &str {
-    let length = if width > height { width } else { height };
-    if length <= 1280 { return ""; }
-    let w = (width * 1280 / length / 16) * 16;
-    let h = (height * 1280 / length / 16) * 16;
-    if w < 16 || h < 16 { return ""; }
-    json.cat(int_to_string(w),"x",int_to_string(h))
-}
-
-// 0 = disconnected or unsupported, 1 = rotate, 2 = recorder time limit,
-// 3 = closed transport / invalid bitstream, 4 = retry at encoder-safe size.
-fn pump(p: &mut mirror_frames.Parser, video: &Program, probe: &Program, data: *mut u8) -> i32 {
-    mirror_frames.reset(p);
-    let child = open_pipe(video);
-    if child.pid < 1 { return 0; }
-    let mut display = open_pipe(probe);
-    let start = sys.now_ms();
-    let mut last = start;
-    let mut checked = start;
-    let mut count: usize = 0;
-    let mut result = 0;
-    let mut fds = [0i32; 6];
-    fds[0] = child.fd;
-    fds[2] = 1;
+fn dimension(data: [u8]) -> Option<(i32, i32)> {
+    let i: u64 = 0
     loop {
-        // POSIX pollfd: fd, followed by two 16-bit event fields.
-        fds[1] = 1; fds[3] = 0; fds[4] = display.fd; fds[5] = 1;
-        let wait = if p.used > 0 { 55 } else { 500 };
-        let n = MirrorOS.poll(&mut fds as *mut i32,3,wait);
-        let now = sys.now_ms();
-        if n < 0 || fds[3] != 0 { result = 3; break; }
+        i = bs.mem.find(data, i, "cur=")
+        if i + 7 > data.len() { return .None }
+        i += 4
+        let x: i32 = 0
+        let y: i32 = 0
+        let split = false
+        while i < data.len() {
+            let c = data[i]
+            if c == 'x' && !split {
+                x = y
+                y = 0
+                split = true
+            } else if c >= '0' && c <= '9' {
+                y = y * 10 + (c - '0').to_i32()
+                if y > 32767 { break }
+            } else { break }
+            i += 1
+        }
+        if x > 0 && y > 0 && y <= 32767 { return .Some((x, y)) }
+    }
+}
+
+fn recorder(t: bs.device_target.Target, size: str) -> Vec<str> {
+    let args = bs.device_target.argv(t.adb, t.serial)
+    for word in ["exec-out", "screenrecord", "--output-format=h264", "--bit-rate", "4000000", "--time-limit", "175"] { args.push("$word") }
+    if size.len() > 0 {
+        args.push("--size")
+        args.push("$size")
+    }
+    args.push("-")
+    args
+}
+
+// A size every encoder accepts, or "" when the display already is one.
+fn smaller(width: i32, height: i32) -> str {
+    let length = if width > height { width } else { height }
+    if length <= 1280 { return "" }
+    let w = width * 1280 / length / 16 * 16
+    let h = height * 1280 / length / 16 * 16
+    if w < 16 || h < 16 { "" } else { "${w}x$h" }
+}
+
+enum Outcome {
+    // Disconnected, closed transport or invalid bitstream.
+    Lost
+    Rotated
+    // The recorder's time limit.
+    Expired
+    // No frame: retry at an encoder-safe size.
+    Silent
+}
+
+fn pump(mut p: bs.mirror_frames.Parser, video: [str], probe: [str], null: i32, mut dump: std.bytes.Bytes) -> Outcome needs { bs.sys.Host } {
+    bs.mirror_frames.reset(mut p)
+    dump.clear()
+    let child = launch(video, null)
+    if child.pid < 1 { return .Lost }
+    defer stop(child)
+    let display = launch(probe, null)
+    defer stop(display)
+    let start = bs.sys.now_ms()
+    let last = start
+    let checked = start
+    // struct pollfd { int fd; short events, revents; }: POLLIN on the video,
+    // errors only on stdout, POLLIN on the probe.
+    let fds: [i32; 6] = [child.fd, 1, 1, 0, -1, 1]
+    loop {
+        fds[1] = 1
+        fds[3] = 0
+        fds[4] = display.fd
+        fds[5] = 1
+        let n = bs.sys.C.poll(mut fds, 3, if p.data.len() > 0 { 55 } else { 500 })
+        let now = bs.sys.now_ms()
+        if n < 0 || fds[3] != 0 { return .Lost }
         if display.fd >= 0 && (fds[5] != 1 || now - checked > 2000) {
-            let mut bytes: i64 = 0;
-            if fds[5] != 1 {
-                bytes = MirrorOS.read(display.fd,mirror_frames.at(data,count),32768 - count as i64);
-            }
-            if bytes > 0 { count += bytes as usize; }
-            if bytes <= 0 || count == 32768 {
-                stop(&display);
-                display = Child { pid: -1, fd: -1 };
-                let dims = dimension(data,count);
-                if dims != 0 {
-                    let w = dims / 65536;
-                    let h = dims % 65536;
-                    let changed = p.width != 0 && (w != p.width || h != p.height);
-                    p.width = w; p.height = h;
-                    if changed { result = 1; break; }
+            let more = fds[5] != 1 && receive(mut dump, display.fd, PROBE - dump.len())
+            if !more || dump.len() == PROBE {
+                stop(display)
+                display = Child { pid: -1, fd: -1 }
+                if dimension(dump) is .Some((w, h)) {
+                    let rotated = p.width != 0 && (w != p.width || h != p.height)
+                    p.width = w
+                    p.height = h
+                    if rotated { return .Rotated }
                 }
             }
         }
         if fds[1] != 1 {
-            let read = MirrorOS.read(child.fd,mirror_frames.at(p.data,p.used),65536);
-            if read <= 0 {
-                if !mirror_frames.flush(p) { result = 3; }
-                else if p.frames == 0 { result = 4; }
-                else if now - start >= 150000 { result = 2; }
-                break;
+            if !receive(mut p.data, child.fd, bs.mirror_frames.READ) {
+                if !bs.mirror_frames.flush(mut p) { return .Lost }
+                if p.frames == 0 { return .Silent }
+                return if now - start >= 150000 { .Expired } else { .Lost }
             }
-            p.used += read as usize;
-            last = now;
-            if !mirror_frames.parse(p) { result = 3; break; }
-        } else if p.used > 0 && now - last >= 55 {
-            if !mirror_frames.flush(p) { result = 3; break; }
-        }
-        if p.frames == 0 && now - start > 5000 { result = 4; break; }
-        if now - start > 179000 { result = 2; break; }
+            last = now
+            if !bs.mirror_frames.parse(mut p) { return .Lost }
+        } else if p.data.len() > 0 && now - last >= 55 && !bs.mirror_frames.flush(mut p) { return .Lost }
+        if p.frames == 0 && now - start > 5000 { return .Silent }
+        if now - start > 179000 { return .Expired }
         // Avoid extra ADB traffic on a static display. Probes never block
         // the recorder, including on a slow wireless or emulated device.
         if display.fd < 0 && now - checked >= 2500 && last > checked {
-            count = 0; checked = now; display = open_pipe(probe);
+            dump.clear()
+            checked = now
+            display = launch(probe, null)
         }
     }
-    stop(&display);
-    stop(&child);
-    result
 }
 
-fn state(name: &str) -> &str { sys.join(sys.env("BS_SESSION"),name) }
+fn state(name: str) -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_SESSION"), name) }
 
 // A live worker holds this lease after its device scan. Inputs still pass
 // -s on each call, so disconnects and ambiguous serials fail at ADB itself.
-pub fn active(id: &str) -> bool {
-    let marker = state("mirror.serial");
-    if id.is_empty() || sys.read(marker,513) != id { return false; }
-    let fd = sys.lock(state("mirror.lock"),true,false);
-    if fd < 0 { return true; }
-    sys.unlock(fd);
-    false
+pub fn active(id: str) -> bool needs { bs.sys.Host } {
+    if id.len() == 0 || bs.sys.read(state("mirror.serial"), 513) != id { return false }
+    let fd = bs.sys.lock(state("mirror.lock"), true, false)
+    bs.sys.unlock(fd)
+    fd < 0
 }
 
-pub fn run(t: &device_target.Target) -> i32 {
-    if !t.error.is_empty() { return fail(t.error); }
-    if !t.cwd.is_empty() && MirrorOS.chdir(sys.c(t.cwd)) != 0 { return fail("Virtual device disconnected"); }
-    let lock = sys.lock(state("mirror.lock"),true,false);
-    if lock < 0 { return fail("Mirror already running"); }
-    MirrorOS.fcntl(lock,2,1);
-    let id = if t.cwd.is_empty() { t.serial } else { "@studio" };
-    sys.atomic(state("mirror.serial"),id);
-    let mut p = mirror_frames.create();
-    let data = MirrorOS.calloc(1,32768);
-    if @unsafe { data as usize } == 0 || !mirror_frames.ready(&p) { return fail("Insufficient stream buffer"); }
-    let mut args = device_target.argv(t.adb,t.serial);
-    args.push("shell"); args.push("dumpsys"); args.push("window"); args.push("displays");
-    let probe = program(&args);
-    let full = recorder(t,"");
-    MirrorOS.signal(13,1); // EPIPE must unwind and reap both children.
-    let mut reduced = false;
+pub fn run(t: bs.device_target.Target) -> u8 needs { bs.sys.Host } {
+    if t.error.len() > 0 { return refuse(t.error) }
+    if t.cwd.len() > 0 && bs.sys.C.chdir("${t.cwd}\0") != 0 { return refuse("Virtual device disconnected") }
+    let lock = bs.sys.lock(state("mirror.lock"), true, false)
+    if lock < 0 { return refuse("Mirror already running") }
+    bs.sys.atomic(state("mirror.serial"), if t.cwd.len() == 0 { t.serial } else { "@studio" })
+    // EPIPE must unwind and reap both children.
+    let quiet = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => return refuse("Cannot prepare the mirror") }
+    defer std.sys.SigpipeGuard.restore(move quiet)
+    let p = bs.mirror_frames.create(1)
+    let dump = std.bytes.Bytes.with_capacity(PROBE)
+    let null = bs.sys.open("/dev/null", std.os.O_RDWR)
+    let probe = bs.device_target.argv(t.adb, t.serial)
+    for word in ["shell", "dumpsys", "window", "displays"] { probe.push("$word") }
+    let video = recorder(t, "")
+    let reduced = false
     loop {
-        let mode = if reduced { recorder(t,smaller(p.width,p.height)) } else { full };
-        let outcome = pump(&mut p,&mode,&probe,data);
-        if outcome == 4 && !reduced && !smaller(p.width,p.height).is_empty() { reduced = true; }
-        else if outcome == 1 { reduced = false; }
-        else if outcome != 2 { break; }
+        match pump(mut p, video, probe, null, mut dump) {
+            .Expired => ()
+            .Rotated => {
+                if reduced { video = recorder(t, "") }
+                reduced = false
+            }
+            .Silent => {
+                let size = smaller(p.width, p.height)
+                if reduced || size.len() == 0 { break }
+                video = recorder(t, size)
+                reduced = true
+            }
+            .Lost => break
+        }
     }
-    sys.remove(state("mirror.serial"));
-    sys.unlock(lock);
-    fail("Android screenrecord unavailable or interrupted")
+    bs.sys.remove(state("mirror.serial"))
+    bs.sys.unlock(lock)
+    refuse("Android screenrecord unavailable or interrupted")
 }

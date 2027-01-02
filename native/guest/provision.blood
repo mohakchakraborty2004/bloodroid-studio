@@ -1,0 +1,171 @@
+// Ubuntu 24.04 x86_64. The IDE supplies its private managed root as cwd.
+// Only an explicit --install may start a transfer or modify the filesystem.
+namespace bs.provision
+
+pub extern service Setup {
+    fn fchdir(fd: i32) -> i32 = "fchdir"
+    fn renameat2(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: u32) -> i32 = "renameat2"
+    fn statvfs(@ptr path: [u8], @ptr mut info: [u64]) -> i32 = "statvfs"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+layer Host = { bs.child.Host, Setup }
+
+const STAGE: str = ".guest-setup-v1"
+const MARKER: str = ".bloodroid-guest-v1"
+const URL: str = "https://downloads.sourceforge.net/project/android-x86/Release%209.0/android-x86_64-9.0-r2.iso"
+
+const ABSENT: i64 = -1
+const FOLDER: i64 = -2
+
+// The size of a regular file. Distinguish absence from a directory and
+// from a symlink or special file.
+fn size(path: str) -> i64 needs { std.os.Libc } {
+    try {
+        let info = std.os.lstat_bytes(path)?
+        match std.sys.stat_mode(info) & 0xf000 {
+            0x4000 => FOLDER
+            0x8000 => std.sys.stat_size(info)
+            _ => -3
+        }
+    } catch { std.os.Errno { .. } => ABSENT }
+}
+
+fn signature(path: str, length: i64, offset: u64, magic: [u8]) -> bool needs { bs.sys.Host } {
+    if size(path) != length { return false }
+    let fd = bs.sys.open(path, std.os.O_RDONLY)
+    let bytes = bs.mem.new(2)
+    let read = fd >= 0 && bs.mem.window(mut bytes, fd, offset, 2)
+    bs.mem.close(fd)
+    read && std.bytes.eq(bytes, magic)
+}
+
+// Fast local readiness check for the IDE. Look for the Linux boot header,
+// gzip initrd and ext4 superblock at their actual offsets.
+fn ready() -> bool needs { bs.sys.Host } {
+    signature("kernel", 7511040, 514, b"Hd") && signature("initrd.img", 1358743, 0, b"\x1f\x8b") && signature("android.img", 4294967296, 1080, b"\x53\xef")
+}
+
+fn free_space() -> bool needs { Setup } {
+    let info: [u64; 16] = [0; 16]
+    // 64-bit statvfs.f_frsize * f_bavail, excluding privileged reserves.
+    Setup.statvfs(b".\0", mut info) == 0 && info[1] * info[4] >= 4294967296
+}
+
+fn download() -> bool needs { bs.child.Host } {
+    bs.child.say("Downloading Android-x86 9.0-r2 (966 MB) over HTTPS…")
+    // Disable user curl configuration, including any alternate destinations.
+    bs.child.run([
+        "/usr/bin/curl", "-q", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
+        "--silent", "--show-error", "--retry", "2", "--connect-timeout", "30", "--speed-limit", "1024",
+        "--speed-time", "60", "--max-time", "3600", "--max-filesize", "${bs.image.ISO_SIZE}",
+        "--output", bs.image.ISO, URL,
+    ], 0)
+}
+
+// Only unpublished files in our own marked staging directory may be removed.
+// Check each intermediate directory before using nested names.
+fn remove_file(path: str) -> bool needs { bs.sys.Host } { size(path) == ABSENT || bs.sys.remove(path) }
+
+fn discard() -> bool needs { bs.sys.Host } {
+    if size(".guest") == FOLDER {
+        if size(".guest/root") == FOLDER {
+            if size(".guest/root/android") == FOLDER {
+                bs.mem.rmdir(".guest/root/android/data")
+                remove_file(".guest/root/android/ramdisk.img")
+                remove_file(".guest/root/android/system.sfs")
+                bs.mem.rmdir(".guest/root/android")
+            }
+            bs.mem.rmdir(".guest/root")
+        }
+        for name in ["pin", "kernel", "android.img", "initrd.img"] { remove_file(".guest/$name") }
+        if !bs.mem.rmdir(".guest") { return false }
+    }
+    size(".guest") == ABSENT && remove_file("kernel") && remove_file("android.img") && remove_file("initrd.img")
+}
+
+fn prepare(builder: str) -> bool needs { Host } {
+    // Always start a fresh transfer after an interruption. Never let curl
+    // truncate a stale link or append data from a different mirror.
+    if !discard() || !remove_file(bs.image.ISO) { return false }
+    if !free_space() {
+        bs.child.say("Free at least 4 GiB in Studio's data directory and retry.")
+        return false
+    }
+    if !download() || size(bs.image.ISO) != bs.image.ISO_SIZE.to_i64() {
+        bs.sys.remove(bs.image.ISO)
+        bs.child.say("Download incomplete. Check network and disk space, then retry.")
+        return false
+    }
+    // image verifies the open ISO's pinned SHA-256 before any extraction.
+    bs.child.say("Verifying SHA-256 and assembling the Android test disk…")
+    let ok = bs.child.run(["$builder"], 0)
+    if !bs.sys.remove(bs.image.ISO) || !ok || !ready() {
+        discard()
+        bs.child.say("Guest verification or assembly failed. Check free space and retry.")
+        return false
+    }
+    true
+}
+
+fn install(root: i32) -> bool needs { Host } {
+    // Resolve the packaged sibling, independent of PATH, cwd and argv[0].
+    let builder = bs.sys.join(bs.sys.parent(bs.sys.real("/proc/self/exe")), "image")
+    if bs.sys.which(builder).len() == 0 {
+        bs.child.say("Studio's image builder is missing. Repair the Studio installation.")
+        return false
+    }
+    // An empty directory can remain if interrupted just before creating
+    // the marker. Never reclaim an unmarked, nonempty directory.
+    bs.mem.rmdir(STAGE)
+    let fresh = bs.mem.mkdir(STAGE)
+    // Never enter a symlink left by another process.
+    let dir = bs.sys.open(STAGE, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow())
+    if dir < 0 || Setup.fchdir(dir) != 0 { return false }
+    bs.sys.close(dir)
+    if fresh {
+        if !bs.sys.create(MARKER, "") { return false }
+    } else if size(MARKER) != 0 {
+        bs.child.say("An unrecognized staging directory was preserved.")
+        return false
+    }
+    let ok = prepare(builder)
+    // RENAME_NOREPLACE makes publication atomic even if a guest appeared
+    // between the initial check and the end of the transfer.
+    Setup.fchdir(root) == 0 && ok && Setup.renameat2(root, bs.sys.c(STAGE), root, b"guest\0", std.os.RENAME_NOREPLACE) == 0
+}
+
+// The working directory, locked until this process and all its children
+// exit: they inherit the descriptor.
+fn exclusive() -> i32 needs { bs.sys.Host } {
+    let flags = std.os.O_RDONLY | std.os.o_directory()
+    let root: i32 = try { std.os.into_raw(std.os.open_bytes(".", flags, 0)?) } catch { std.os.Errno { .. } => -1 }
+    if root >= 0 && bs.sys.C.flock(root, std.os.LOCK_EX | std.os.LOCK_NB) == 0 { root } else { -1 }
+}
+
+struct Result { code: u8, message: str }
+
+fn setup(args: [str]) -> Result needs { Host } {
+    if args.len() != 1 || (args[0] != "--check" && args[0] != "--install") { return Result { code: 2, message: "Expected --check or --install" } }
+    let guest = size("guest")
+    if guest == ABSENT {
+        if args[0] == "--check" { return Result { code: 1, message: "Android-x86 guest not installed." } }
+        Setup.umask(63)
+        let root = exclusive()
+        if root < 0 { return Result { code: 2, message: "Another setup is in progress or Studio's data directory is unavailable." } }
+        if size("guest") != ABSENT || !install(root) {
+            return Result { code: 2, message: "Could not install the guest. Existing guest data was preserved." }
+        }
+    } else if guest != FOLDER || bs.sys.C.chdir(b"guest\0") != 0 || !ready() {
+        return Result { code: 2, message: "Existing guest is incomplete or damaged. Its files were preserved." }
+    }
+    Result { code: 0, message: "Android-x86 guest ready." }
+}
+
+pub fn main() -> u8 {
+    provide { Host } {
+        let result = setup(bs.sys.args())
+        bs.child.say(result.message)
+        result.code
+    }
+}

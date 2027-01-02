@@ -1,532 +1,421 @@
 // Breakpoint, exception and step requests. The editor's list is the source of
 // truth. This file only records which VM requests currently stand for it.
-pub struct Want {
-    pub key: &str,
-    pub file: &str,
-    pub line: i32,
-    pub classes: Vec<&str>,
-    pub inline: bool,
+namespace bs.debug_break
+
+// One enabled breakpoint. Classes are written as the editor names them.
+struct Want {
+    key: str
+    file: str
+    line: i32
+    classes: Vec<str>
+    // The same classes as signatures without the final semicolon.
+    prefixes: Vec<str>
+    // Signature prefix of code that may inline this line, or "".
+    near: str
 }
 
-struct Entry {
-    key: &str,
-    ids: &str,
-    note: &str,
+// The VM requests that stand for one breakpoint, separated by commas.
+struct Entry { key: str, ids: str, note: str }
+
+pub fn desired() -> str needs { bs.sys.Host } {
+    let text = bs.sys.read(bs.debug_core.path("debug.breakpoints"), 1048576)
+    if bs.json.valid(text) && bs.json.is_object(text) { text } else { "{\"breakpoints\":[]}" }
 }
 
-pub fn desired() -> &str {
-    let text = sys.read(debug_core.path("debug.breakpoints"),1048576);
-    if json.valid(text) && json.is_object(text) { return text; }
-    "{\"breakpoints\":[]}"
-}
-
-fn class_name(s: &str) -> bool {
-    let n = str_len(s) as usize;
-    if n == 0 || n > 512 { return false; }
-    let p = mem.ptr(s);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(p,i);
-        let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c == 46 || c >= 128;
-        if !word { return false; }
-        i += 1;
-    }
-    mem.byte(p,0) != 46 && mem.byte(p,n - 1) != 46
-}
-
-// Rejects anything the editor could not have produced for a source line.
-pub fn valid(text: &str) -> bool {
-    if !json.valid(text) || !json.is_object(text) || str_len(text) > 1048576 { return false; }
-    let list = json.field(text,"breakpoints");
-    if !list.starts_with("[") { return false; }
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(list,i);
-        if item.is_empty() { break; }
-        if i >= 256 || !json.is_object(item) { return false; }
-        let file = json.get(item,"path");
-        if file.is_empty() || str_len(file) > 1024 || file.contains("\n") || !json.field(item,"path").starts_with("\"") { return false; }
-        if !device_text.number(json.field(item,"line"),10000000,false) { return false; }
-        if str_len(json.get(item,"condition")) > 2048 { return false; }
-        let classes = json.field(item,"classes");
-        if !classes.starts_with("[") { return false; }
-        let mut k: usize = 0;
-        loop {
-            let name = json.at(classes,k);
-            if name.is_empty() { break; }
-            if k >= 16 || !name.starts_with("\"") || !class_name(json.unquote(name)) { return false; }
-            k += 1;
-        }
-        i += 1;
+fn class_name(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 512 || s[0] == '.' || s[s.len() - 1] == '.' { return false }
+    for c in s {
+        let word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c == '.' || c >= 128
+        if !word { return false }
     }
     true
 }
 
-pub fn key(item: &str) -> &str {
-    json.cat(json.get(item,"path"),":",json.field(item,"line"))
+// Rejects anything the editor could not have produced for a source line.
+pub fn valid(text: str) -> bool {
+    if text.len() > 1048576 || !bs.json.valid(text) || !bs.json.is_object(text) { return false }
+    let list = bs.json.field(text, "breakpoints")
+    if !list.starts_with("[") { return false }
+    let items = bs.debug_core.items(list)
+    if items.len() > 256 { return false }
+    for item in items {
+        if !bs.json.is_object(item) || !bs.json.field(item, "path").starts_with("\"") { return false }
+        let file = bs.json.get(item, "path")
+        if file.len() == 0 || file.len() > 1024 || file.contains("\n") { return false }
+        if !bs.device_text.number(bs.json.field(item, "line"), 10000000, false) { return false }
+        if bs.json.get(item, "condition").len() > 2048 { return false }
+        let classes = bs.json.field(item, "classes")
+        if !classes.starts_with("[") { return false }
+        let names = bs.debug_core.items(classes)
+        if names.len() > 16 { return false }
+        for name in names { if !name.starts_with("\"") || !class_name(bs.json.unquote(name)) { return false } }
+    }
+    true
 }
 
-pub fn wanted(text: &str) -> Vec<Want> {
-    let mut out: Vec<Want> = Vec.new();
-    let list = json.field(text,"breakpoints");
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(list,i);
-        if item.is_empty() { break; }
-        i += 1;
-        if json.field(item,"enabled") == "false" { continue; }
-        let mut classes: Vec<&str> = Vec.new();
-        let names = json.field(item,"classes");
-        let mut k: usize = 0;
-        loop {
-            let name = json.at(names,k);
-            if name.is_empty() { break; }
-            classes.push(json.unquote(name));
-            k += 1;
+fn key(item: str) -> str { "${bs.json.get(item, "path")}:${bs.json.field(item, "line")}" }
+
+// The first two segments of a package name, such as com.example.
+fn root(class: str) -> str {
+    let first = bs.mem.until(class, 0, '.')
+    if first >= class.len() { return "" }
+    let second = bs.mem.until(class, first + 1, '.')
+    class[0..if second < class.len() { second } else { first }].clone()
+}
+
+fn prefix(class: str) -> str { "L${class.replace_ascii_byte('.', '/')}" }
+
+fn wanted(text: str) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for item in bs.debug_core.items(bs.json.field(text, "breakpoints")) {
+        if bs.json.field(item, "enabled") == "false" { continue }
+        let classes: Vec<str> = []
+        let prefixes: Vec<str> = []
+        for name in bs.debug_core.items(bs.json.field(item, "classes")) {
+            let class = bs.json.unquote(name)
+            prefixes.push(prefix(class))
+            classes.push(class)
         }
-        out.push(Want { key:key(item), file:debug_core.basename(json.get(item,"path")),
-            line:debug_core.num(json.field(item,"line")) as i32, classes:classes, inline:json.boolval(item,"inline") });
+        let near = ""
+        if bs.json.boolval(item, "inline") && classes.len() > 0 {
+            let base = root(classes[0])
+            if base.len() > 0 { near = "${prefix(base)}/" }
+        }
+        let line = bs.debug_core.num(bs.json.field(item, "line")).to_i32()
+        out.push(Want { key: key(item), file: bs.debug_core.basename(bs.json.get(item, "path")), line, classes, prefixes, near })
     }
     out
 }
 
-pub fn condition(text: &str, wanted_key: &str) -> &str {
-    let list = json.field(text,"breakpoints");
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(list,i);
-        if item.is_empty() { break; }
-        if key(item) == wanted_key { return json.get(item,"condition"); }
-        i += 1;
+pub fn condition(text: str, wanted_key: str) -> str {
+    for item in bs.debug_core.items(bs.json.field(text, "breakpoints")) {
+        if key(item) == wanted_key { return bs.json.get(item, "condition") }
     }
     ""
 }
 
-fn entries(text: &str) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec.new();
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(text,i);
-        if item.is_empty() { break; }
-        out.push(Entry { key:json.get(item,"key"), ids:json.get(item,"ids"), note:json.get(item,"note") });
-        i += 1;
+fn entries(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for item in bs.debug_core.items(text) {
+        out.push(Entry { key: bs.json.get(item, "key"), ids: bs.json.get(item, "ids"), note: bs.json.get(item, "note") })
     }
     out
 }
 
-fn encode(list: &Vec<Entry>) -> &str {
-    let mut out = String.new();
-    out.push_str("[");
-    let mut i: usize = 0;
-    while i < list.len() {
-        if i > 0 { out.push_str(","); }
-        out.push_str("{\"key\":"); out.push_str(json.quote(list[i].key));
-        out.push_str(",\"ids\":"); out.push_str(json.quote(list[i].ids));
-        out.push_str(",\"note\":"); out.push_str(json.quote(list[i].note));
-        out.push_str("}");
-        i += 1;
+fn encode(list: [Entry]) -> str {
+    let out = "["
+    for e in list {
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"key\":${bs.json.quote(e.key)},\"ids\":${bs.json.quote(e.ids)},\"note\":${bs.json.quote(e.note)}}")
     }
-    out.push_str("]");
-    out.as_str()
+    out.push("]")
+    out
 }
 
-pub fn clear(c: &mut debug_core.Ctx, kind: i32, id: i32) {
-    let mut body = mem.new(16);
-    jdwp.w8(&mut body,kind);
-    jdwp.w32(&mut body,id);
-    jdwp.call(&mut c.vm,15,2,&mut body);
+pub fn clear(mut c: bs.debug_core.Ctx, kind: i32, id: i32) needs { bs.sys.C } {
+    let body = bs.mem.new(8)
+    bs.jdwp.w8(mut body, kind)
+    bs.jdwp.w32(mut body, id)
+    let _ = bs.jdwp.call(mut c.vm, 15, 2, body)
 }
 
-fn clear_list(c: &mut debug_core.Ctx, kind: i32, ids: &str) {
-    let list = debug_core.split(ids,44);
-    let mut i: usize = 0;
-    while i < list.len() {
-        clear(c,kind,debug_core.num(list[i]) as i32);
-        i += 1;
-    }
+fn clear_list(mut c: bs.debug_core.Ctx, kind: i32, ids: str) needs { bs.sys.C } {
+    for id in bs.debug_core.split(ids, ',') { clear(mut c, kind, bs.debug_core.num(id).to_i32()) }
 }
 
-fn request(c: &mut debug_core.Ctx, body: &mut mem.Buf) -> i32 {
-    let mut r = jdwp.call(&mut c.vm,15,1,body);
-    if r.bad { return 0; }
-    jdwp.r32(&mut r)
+// Sends one event request with its number of filters. Returns its id or 0.
+fn request(mut c: bs.debug_core.Ctx, kind: i32, filters: i32, body: [u8]) -> i32 needs { bs.sys.C } {
+    let out = bs.mem.new(body.len() + 6)
+    bs.jdwp.w8(mut out, kind)
+    // Suspend every thread when it happens.
+    bs.jdwp.w8(mut out, 2)
+    bs.jdwp.w32(mut out, filters)
+    out.push_bytes(body)
+    let r = bs.jdwp.call(mut c.vm, 15, 1, out)
+    bs.jdwp.r32(mut r)
 }
 
-fn set_location(c: &mut debug_core.Ctx, ci: usize, mi: usize, index: i64) -> i32 {
-    let mut body = mem.new(64);
-    jdwp.w8(&mut body,2); jdwp.w8(&mut body,2); jdwp.w32(&mut body,1);
-    jdwp.w8(&mut body,7);
-    jdwp.w8(&mut body,if c.classes[ci].tag == 2 { 2 } else { 1 });
-    jdwp.wtype(&mut c.vm,&mut body,c.classes[ci].id);
-    jdwp.wmethod(&mut c.vm,&mut body,c.classes[ci].methods[mi].id);
-    jdwp.w64(&mut body,index);
-    request(c,&mut body)
+fn set_location(mut c: bs.debug_core.Ctx, ci: u64, mi: u64, index: i64) -> i32 needs { bs.sys.C } {
+    let body = bs.mem.new(32)
+    bs.jdwp.w8(mut body, 7)
+    bs.jdwp.w8(mut body, if c.classes[ci].tag == 2 { 2 } else { 1 })
+    bs.jdwp.wtype(c.vm, mut body, c.classes[ci].id)
+    bs.jdwp.wmethod(c.vm, mut body, c.classes[ci].methods[mi].id)
+    bs.jdwp.w64(mut body, index)
+    request(mut c, 2, 1, body)
 }
 
-fn prepare_request(c: &mut debug_core.Ctx, pattern: &str) -> i32 {
-    let mut body = mem.new(64);
-    jdwp.w8(&mut body,8); jdwp.w8(&mut body,2); jdwp.w32(&mut body,1);
-    jdwp.w8(&mut body,5);
-    jdwp.wstr(&mut body,pattern);
-    request(c,&mut body)
+fn prepare_request(mut c: bs.debug_core.Ctx, pattern: str) -> i32 needs { bs.sys.C } {
+    let body = bs.mem.new(pattern.len() + 5)
+    bs.jdwp.w8(mut body, 5)
+    bs.jdwp.wstr(mut body, pattern)
+    request(mut c, 8, 1, body)
 }
 
-// The first two segments of a package name, such as com.example.
-fn root(class: &str) -> &str {
-    let p = mem.ptr(class);
-    let n = str_len(class) as usize;
-    let mut dots = 0;
-    let mut last: usize = 0;
-    let mut i: usize = 0;
-    while i < n {
-        if mem.byte(p,i) == 46 {
-            dots += 1;
-            last = i;
-            if dots == 2 { return sys.slice(class,0,i); }
-        }
-        i += 1;
-    }
-    sys.slice(class,0,last)
+// True for the class itself and the classes nested in it.
+fn owns(sig: [u8], prefix: str) -> bool {
+    sig.len() > prefix.len() && std.bytes.starts_with(sig, prefix) && (sig[prefix.len()] == ';' || sig[prefix.len()] == '$')
 }
 
-fn owns(sig: &str, class: &str) -> bool {
-    let prefix = debug_core.signature(class);
-    let n = str_len(prefix) as usize - 1;
-    if str_len(sig) as usize <= n || !sig.starts_with(sys.slice(prefix,0,n)) { return false; }
-    let next = mem.byte(mem.ptr(sig),n);
-    next == 59 || next == 36
+fn nearby(sig: [u8], w: Want) -> bool { w.near.len() > 0 && std.bytes.starts_with(sig, w.near) }
+
+fn own(sig: [u8], w: Want) -> bool {
+    for prefix in w.prefixes { if owns(sig, prefix) { return true } }
+    false
 }
 
-fn nearby(sig: &str, w: &Want) -> bool {
-    if !w.inline || w.classes.len() == 0 { return false; }
-    let base = root(w.classes[0]);
-    if base.is_empty() { return false; }
-    let prefix = debug_core.signature(base);
-    sig.starts_with(str_concat(sys.slice(prefix,0,str_len(prefix) as usize - 1),"/"))
-}
+fn matches(sig: [u8], w: Want) -> bool { own(sig, w) || nearby(sig, w) }
 
-fn matches(sig: &str, w: &Want) -> bool {
-    let mut i: usize = 0;
-    while i < w.classes.len() {
-        if owns(sig,w.classes[i]) { return true; }
-        i += 1;
-    }
-    nearby(sig,w)
-}
-
-fn add(ids: &str, id: i32) -> &str {
-    if ids.is_empty() { return int_to_string(id); }
-    json.cat(ids,",",int_to_string(id))
+fn add(mut ids: str, more: str) {
+    if more.len() == 0 { return }
+    if ids.len() > 0 { ids.push(",") }
+    ids.push(more)
 }
 
 // One request per method and JVM line, at the first instruction of that line.
-fn set_in_class(c: &mut debug_core.Ctx, ci: usize, w: &Want) -> &str {
-    let sig = c.classes[ci].sig;
-    let mut own = false;
-    let mut k: usize = 0;
-    while k < w.classes.len() {
-        if owns(sig,w.classes[k]) { own = true; }
-        k += 1;
-    }
-    let file = debug_core.source(c,ci);
-    if own && !file.is_empty() && file != w.file { return ""; }
-    let map = debug_core.smap(c,ci);
-    let mut targets: Vec<i32> = Vec.new();
-    if !map.is_empty() { targets = debug_smap.targets(map,w.file,w.line); }
-    if targets.len() == 0 && own { targets.push(w.line); }
-    if targets.len() == 0 { return ""; }
-    let mut ids = "";
-    debug_core.methods(c,ci);
-    let mut mi: usize = 0;
-    while mi < c.classes[ci].methods.len() {
-        debug_core.lines(c,ci,mi);
-        let mut t: usize = 0;
-        while t < targets.len() {
-            let mut best: i64 = -1;
-            let mut i: usize = 0;
-            while i + 1 < c.classes[ci].methods[mi].lines.len() {
-                let at = c.classes[ci].methods[mi].lines[i];
-                if c.classes[ci].methods[mi].lines[i + 1] == targets[t] as i64 && (best < 0 || at < best) { best = at; }
-                i += 2;
-            }
-            if best >= 0 {
-                let id = set_location(c,ci,mi,best);
-                if id != 0 { ids = add(ids,id); }
-            }
-            t += 1;
+fn set_in_class(mut c: bs.debug_core.Ctx, ci: u64, w: Want) -> str needs { bs.sys.C } {
+    let mine = own(c.classes[ci].sig, w)
+    let file = bs.debug_core.source(mut c, ci)
+    if mine && file.len() > 0 && file != w.file { return "" }
+    bs.debug_core.smap(mut c, ci)
+    let targets = bs.debug_smap.targets(c.classes[ci].smap, w.file, w.line)
+    if targets.len() == 0 && mine { targets.push(w.line) }
+    if targets.len() == 0 { return "" }
+    let ids = ""
+    bs.debug_core.methods(mut c, ci)
+    for mi in 0..c.classes[ci].methods.len() {
+        bs.debug_core.lines(mut c, ci, mi)
+        for target in targets {
+            let best: i64 = -1
+            for l in c.classes[ci].methods[mi].lines { if l.line == target && (best < 0 || l.index < best) { best = l.index } }
+            if best < 0 { continue }
+            let id = set_location(mut c, ci, mi, best)
+            if id != 0 { add(mut ids, "$id") }
         }
-        mi += 1;
     }
     ids
 }
 
 // Loaded classes that could hold any of these lines. One pass over the list.
-fn loaded(c: &mut debug_core.Ctx, wants: &Vec<Want>, fresh: &Vec<bool>) -> Vec<usize> {
-    let mut found: Vec<usize> = Vec.new();
-    let before = c.vm.wait;
-    c.vm.wait = 60000;
-    let mut r = jdwp.simple(&mut c.vm,1,3);
-    c.vm.wait = before;
-    if r.bad { return found; }
-    let count = jdwp.r32(&mut r);
-    let mut i = 0;
-    while i < count && !r.bad {
-        let tag = jdwp.r8(&mut r);
-        let id = jdwp.rtype(&mut c.vm,&mut r);
-        let sig = jdwp.rstr(&mut r);
-        jdwp.r32(&mut r);
-        i += 1;
-        if r.bad || tag == 3 || found.len() >= 4096 { continue; }
-        let mut k: usize = 0;
-        while k < wants.len() {
-            if fresh[k] && matches(sig,&wants[k]) {
-                found.push(debug_core.known(c,id,tag,sig));
-                break;
+fn loaded(mut c: bs.debug_core.Ctx, wants: [Want], fresh: [bool]) -> Vec<u64> needs { bs.sys.C } {
+    let found: Vec<u64> = []
+    let before = c.vm.wait
+    c.vm.wait = 60000
+    let r = bs.jdwp.simple(mut c.vm, 1, 3)
+    c.vm.wait = before
+    for _ in 0..bs.jdwp.r32(mut r) {
+        let tag = bs.jdwp.r8(mut r)
+        let id = bs.jdwp.rtype(c.vm, mut r)
+        let (start, end) = bs.jdwp.rspan(mut r)
+        bs.jdwp.r32(mut r)
+        if r.bad || found.len() >= 4096 { break }
+        if tag == 3 { continue }
+        for k in 0..wants.len() {
+            if fresh[k] && matches(r.data[start..end], wants[k]) {
+                found.push(bs.debug_core.known(mut c, id, tag, bs.mem.text(r.data[start..end])))
+                break
             }
-            k += 1;
         }
     }
     found
 }
 
-fn has_pattern(list: &Vec<&str>, pattern: &str) -> bool {
-    let mut i: usize = 0;
-    while i < list.len() {
-        if list[i] == pattern { return true; }
-        i += 1;
-    }
-    false
-}
-
-fn patterns(wants: &Vec<Want>) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec.new();
-    let mut i: usize = 0;
-    while i < wants.len() {
-        let mut k: usize = 0;
-        while k < wants[i].classes.len() {
-            let name = wants[i].classes[k];
-            if !has_pattern(&out,name) { out.push(name); out.push(str_concat(name,"$*")); }
-            k += 1;
+fn patterns(wants: [Want]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in wants {
+        for name in w.classes {
+            if !out.contains(name) {
+                out.push(name.clone())
+                out.push("$name$$*")
+            }
         }
-        if wants[i].inline && wants[i].classes.len() > 0 {
-            let base = root(wants[i].classes[0]);
-            let all = str_concat(base,".*");
-            if !base.is_empty() && !has_pattern(&out,all) { out.push(all); }
+        if w.near.len() > 0 {
+            let all = "${root(w.classes[0])}.*"
+            if !out.contains(all) { out.push(all) }
         }
-        i += 1;
     }
     out
 }
 
-fn sync_prepare(c: &mut debug_core.Ctx, wants: &Vec<Want>) {
-    let needed = patterns(wants);
-    let mut kept: Vec<&str> = Vec.new();
-    let mut out = String.new();
-    out.push_str("[");
-    let mut i: usize = 0;
-    loop {
-        let item = json.at(c.st.prepare,i);
-        if item.is_empty() { break; }
-        i += 1;
-        let pattern = json.get(item,"pattern");
-        if has_pattern(&needed,pattern) {
-            if out.len() > 1 { out.push_str(","); }
-            out.push_str(item);
-            kept.push(pattern);
-        } else { clear(c,8,debug_core.num(json.field(item,"id")) as i32); }
+fn sync_prepare(mut c: bs.debug_core.Ctx, wants: [Want]) needs { bs.sys.C } {
+    let needed = patterns(wants)
+    let kept: Vec<str> = []
+    let out = "["
+    let before = c.st.prepare.clone()
+    for item in bs.debug_core.items(before) {
+        let pattern = bs.json.get(item, "pattern")
+        if needed.contains(pattern) {
+            if out.len() > 1 { out.push(",") }
+            out.push(item)
+            kept.push(pattern)
+        } else { clear(mut c, 8, bs.debug_core.num(bs.json.field(item, "id")).to_i32()) }
     }
-    let mut k: usize = 0;
-    while k < needed.len() {
-        if !has_pattern(&kept,needed[k]) {
-            let id = prepare_request(c,needed[k]);
-            if id != 0 {
-                if out.len() > 1 { out.push_str(","); }
-                out.push_str(json.cat("{\"pattern\":",json.quote(needed[k]),json.cat(",\"id\":",int_to_string(id),"}")));
-            }
-        }
-        k += 1;
+    for pattern in needed {
+        if kept.contains(pattern) { continue }
+        let id = prepare_request(mut c, pattern)
+        if id == 0 { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"pattern\":${bs.json.quote(pattern)},\"id\":$id}")
     }
-    out.push_str("]");
-    c.st.prepare = out.as_str();
+    out.push("]")
+    c.st.prepare = out
 }
 
-fn exclude(body: &mut mem.Buf, pattern: &str) {
-    jdwp.w8(body,6);
-    jdwp.wstr(body,pattern);
-}
+priv const LIBRARIES: [str; 13] = [
+    "java.*", "javax.*", "jdk.*", "sun.*", "com.sun.*", "android.*", "androidx.*",
+    "com.android.*", "dalvik.*", "libcore.*", "kotlin.*", "kotlinx.*", "com.google.android.*",
+]
 
 // Library code throws and handles exceptions constantly. Stop only for
 // handled ones that application code raised.
-fn libraries(body: &mut mem.Buf) -> i32 {
-    exclude(body,"java.*"); exclude(body,"javax.*"); exclude(body,"jdk.*"); exclude(body,"sun.*");
-    exclude(body,"com.sun.*"); exclude(body,"android.*"); exclude(body,"androidx.*");
-    exclude(body,"com.android.*"); exclude(body,"dalvik.*"); exclude(body,"libcore.*");
-    exclude(body,"kotlin.*"); exclude(body,"kotlinx.*"); exclude(body,"com.google.android.*");
-    13
+fn libraries(mut body: std.bytes.Bytes) -> i32 {
+    for pattern in LIBRARIES {
+        bs.jdwp.w8(mut body, 6)
+        bs.jdwp.wstr(mut body, pattern)
+    }
+    LIBRARIES.len().to_i32()
 }
 
-fn exception_request(c: &mut debug_core.Ctx, caught: bool) -> i32 {
-    let mut filters = mem.new(256);
-    let count = if caught { libraries(&mut filters) } else { 0 };
-    let mut body = mem.new(320);
-    jdwp.w8(&mut body,4); jdwp.w8(&mut body,2); jdwp.w32(&mut body,count + 1);
-    jdwp.w8(&mut body,8);
-    jdwp.wtype(&mut c.vm,&mut body,0);
-    jdwp.w8(&mut body,if caught { 1 } else { 0 });
-    jdwp.w8(&mut body,if caught { 0 } else { 1 });
-    mem.copy(&mut body,filters.p,filters.len);
-    request(c,&mut body)
+fn exception_request(mut c: bs.debug_core.Ctx, caught: bool) -> i32 needs { bs.sys.C } {
+    let body = bs.mem.new(320)
+    bs.jdwp.w8(mut body, 8)
+    bs.jdwp.wtype(c.vm, mut body, 0)
+    bs.jdwp.w8(mut body, if caught { 1 } else { 0 })
+    bs.jdwp.w8(mut body, if caught { 0 } else { 1 })
+    let count = if caught { libraries(mut body) } else { 0 }
+    request(mut c, 4, count + 1, body)
 }
 
-fn sync_exceptions(c: &mut debug_core.Ctx, text: &str) {
-    let caught = json.boolval(text,"caught");
-    let uncaught = json.boolval(text,"uncaught");
-    let mode = json.cat(if caught { "c" } else { "" },if uncaught { "u" } else { "" },"");
-    if mode == c.st.ex_mode { return; }
-    clear_list(c,4,c.st.ex_ids);
-    let mut ids = "";
-    if caught { let id = exception_request(c,true); if id != 0 { ids = add(ids,id); } }
-    if uncaught { let id = exception_request(c,false); if id != 0 { ids = add(ids,id); } }
-    c.st.ex_ids = ids;
-    c.st.ex_mode = mode;
+fn sync_exceptions(mut c: bs.debug_core.Ctx, text: str) needs { bs.sys.C } {
+    let caught = bs.json.boolval(text, "caught")
+    let uncaught = bs.json.boolval(text, "uncaught")
+    let mode = match (caught, uncaught) {
+        (true, true) => "cu"
+        (true, false) => "c"
+        (false, true) => "u"
+        (false, false) => ""
+    }
+    if mode == c.st.ex_mode { return }
+    let before = c.st.ex_ids.clone()
+    clear_list(mut c, 4, before)
+    let ids = ""
+    for kind in [true, false] {
+        if !(if kind { caught } else { uncaught }) { continue }
+        let id = exception_request(mut c, kind)
+        if id != 0 { add(mut ids, "$id") }
+    }
+    c.st.ex_ids = ids
+    c.st.ex_mode = mode
 }
 
 // Bring the VM's requests in line with the editor's list.
-pub fn sync(c: &mut debug_core.Ctx) {
-    let text = desired();
-    let wants = wanted(text);
-    let old = entries(c.st.installed);
-    let mut next: Vec<Entry> = Vec.new();
-    let mut fresh: Vec<bool> = Vec.new();
-    let mut any = false;
-    let mut i: usize = 0;
-    while i < old.len() {
-        let mut keep = false;
-        let mut k: usize = 0;
-        while k < wants.len() {
-            if wants[k].key == old[i].key { keep = true; }
-            k += 1;
-        }
-        if !keep { clear_list(c,2,old[i].ids); }
-        i += 1;
+pub fn sync(mut c: bs.debug_core.Ctx) needs { bs.sys.Host } {
+    let text = desired()
+    let wants = wanted(text)
+    let old = entries(c.st.installed)
+    for e in old {
+        let keep = false
+        for w in wants { if w.key == e.key { keep = true } }
+        if !keep { clear_list(mut c, 2, e.ids) }
     }
-    sync_prepare(c,&wants);
-    let mut k: usize = 0;
-    while k < wants.len() {
-        let mut have = false;
-        i = 0;
-        while i < old.len() {
-            if wants[k].key == old[i].key {
-                have = true;
-                next.push(Entry { key:old[i].key, ids:old[i].ids, note:old[i].note });
+    sync_prepare(mut c, wants)
+    let next: Vec<Entry> = []
+    let fresh: Vec<bool> = []
+    let any = false
+    for w in wants {
+        let entry = Entry { key: w.key.clone(), ids: "", note: "pending" }
+        let have = false
+        for e in old {
+            if w.key == e.key {
+                have = true
+                entry = e.clone()
             }
-            i += 1;
         }
-        if !have { any = true; next.push(Entry { key:wants[k].key, ids:"", note:"pending" }); }
-        fresh.push(!have);
-        k += 1;
+        if !have { any = true }
+        fresh.push(!have)
+        next.push(entry)
     }
     if any {
-        let found = loaded(c,&wants,&fresh);
-        k = 0;
-        while k < wants.len() {
-            if fresh[k] {
-                let mut ids = "";
-                let mut seen = false;
-                let mut f: usize = 0;
-                while f < found.len() {
-                    if matches(c.classes[found[f]].sig,&wants[k]) {
-                        let more = set_in_class(c,found[f],&wants[k]);
-                        if !more.is_empty() { ids = if ids.is_empty() { more } else { json.cat(ids,",",more) }; }
-                        if !nearby(c.classes[found[f]].sig,&wants[k]) || !more.is_empty() { seen = true; }
-                    }
-                    f += 1;
-                }
-                next[k].ids = ids;
-                next[k].note = if !ids.is_empty() { "" } else if seen { "No code on this line" } else { "pending" };
+        let found = loaded(mut c, wants, fresh)
+        for k in 0..wants.len() {
+            if !fresh[k] { continue }
+            let ids = ""
+            let seen = false
+            for ci in found {
+                if !matches(c.classes[ci].sig, wants[k]) { continue }
+                let more = set_in_class(mut c, ci, wants[k])
+                if more.len() > 0 || !nearby(c.classes[ci].sig, wants[k]) { seen = true }
+                add(mut ids, more)
             }
-            k += 1;
+            next[k].note = if ids.len() > 0 { "" } else if seen { "No code on this line" } else { "pending" }
+            next[k].ids = ids
         }
     }
-    c.st.installed = encode(&next);
-    sync_exceptions(c,text);
-    c.changed = true;
+    c.st.installed = encode(next)
+    sync_exceptions(mut c, text)
+    c.changed = true
 }
 
 // A class finished loading while its thread is held. Install what belongs to it.
-pub fn prepared(c: &mut debug_core.Ctx, id: i64, tag: i32, sig: &str) {
+pub fn prepared(mut c: bs.debug_core.Ctx, id: i64, tag: i32, sig: str) needs { bs.sys.Host } {
     // Every matching request reports the same class in one event.
-    let mut n: usize = 0;
-    while n < c.prepared.len() {
-        if c.prepared[n] == id { return; }
-        n += 1;
-    }
-    c.prepared.push(id);
-    let wants = wanted(desired());
-    let mut list = entries(c.st.installed);
-    let ci = debug_core.known(c,id,tag,sig);
-    let mut touched = false;
-    let mut k: usize = 0;
-    while k < wants.len() {
-        if matches(sig,&wants[k]) {
-            let more = set_in_class(c,ci,&wants[k]);
-            let mut i: usize = 0;
-            while i < list.len() {
-                if list[i].key == wants[k].key {
-                    if !more.is_empty() {
-                        list[i].ids = if list[i].ids.is_empty() { more } else { json.cat(list[i].ids,",",more) };
-                        list[i].note = "";
-                        touched = true;
-                    } else if list[i].ids.is_empty() && !nearby(sig,&wants[k]) && list[i].note == "pending" {
-                        list[i].note = "No code on this line";
-                        touched = true;
-                    }
-                }
-                i += 1;
+    for seen in c.prepared { if seen == id { return } }
+    c.prepared.push(id)
+    let wants = wanted(desired())
+    let list = entries(c.st.installed)
+    let ci = bs.debug_core.known(mut c, id, tag, sig)
+    let touched = false
+    for w in wants {
+        if !matches(sig, w) { continue }
+        let more = set_in_class(mut c, ci, w)
+        for i in 0..list.len() {
+            if list[i].key != w.key { continue }
+            if more.len() > 0 {
+                add(mut list[i].ids, more)
+                list[i].note = ""
+                touched = true
+            } else if list[i].ids.len() == 0 && !nearby(sig, w) && list[i].note == "pending" {
+                list[i].note = "No code on this line"
+                touched = true
             }
         }
-        k += 1;
     }
     if touched {
-        c.st.installed = encode(&list);
-        c.changed = true;
+        c.st.installed = encode(list)
+        c.changed = true
     }
 }
 
 // The editor key of the breakpoint a request stands for.
-pub fn owner(c: &mut debug_core.Ctx, id: i32) -> &str {
-    let wanted_id = int_to_string(id);
-    let list = entries(c.st.installed);
-    let mut i: usize = 0;
-    while i < list.len() {
-        let ids = debug_core.split(list[i].ids,44);
-        let mut k: usize = 0;
-        while k < ids.len() {
-            if ids[k] == wanted_id { return list[i].key; }
-            k += 1;
-        }
-        i += 1;
+pub fn owner(c: bs.debug_core.Ctx, id: i32) -> str {
+    for e in entries(c.st.installed) {
+        if bs.debug_core.split(e.ids, ',').contains("$id") { return e.key.clone() }
     }
     ""
 }
 
 // ART's agent aborts the app when a step names no thread, so refuse first.
-pub fn step(c: &mut debug_core.Ctx, thread: i64, depth: i32) -> bool {
-    if thread == 0 { return false; }
-    if c.st.step != 0 { clear(c,1,c.st.step); c.st.step = 0; }
-    let mut filters = mem.new(256);
-    let count = if depth == 0 { libraries(&mut filters) } else { 0 };
-    let mut body = mem.new(320);
-    jdwp.w8(&mut body,1); jdwp.w8(&mut body,2); jdwp.w32(&mut body,count + 2);
-    jdwp.w8(&mut body,10);
-    jdwp.wobj(&mut c.vm,&mut body,thread);
-    jdwp.w32(&mut body,1);
-    jdwp.w32(&mut body,depth);
-    mem.copy(&mut body,filters.p,filters.len);
-    jdwp.w8(&mut body,1);
-    jdwp.w32(&mut body,1);
-    let id = request(c,&mut body);
-    if id == 0 { return false; }
-    c.st.step = id;
-    true
+// Depth 0 steps into calls, 1 over them and 2 out of the method.
+pub fn step(mut c: bs.debug_core.Ctx, thread: i64, depth: i32) -> bool needs { bs.sys.C } {
+    if thread == 0 { return false }
+    if c.st.step != 0 { finish_step(mut c) }
+    let body = bs.mem.new(320)
+    bs.jdwp.w8(mut body, 10)
+    bs.jdwp.wobj(c.vm, mut body, thread)
+    bs.jdwp.w32(mut body, 1)
+    bs.jdwp.w32(mut body, depth)
+    let count = if depth == 0 { libraries(mut body) } else { 0 }
+    // Report it once.
+    bs.jdwp.w8(mut body, 1)
+    bs.jdwp.w32(mut body, 1)
+    c.st.step = request(mut c, 1, count + 2, body)
+    c.st.step != 0
+}
+
+// Withdraws the step request, if there is one.
+pub fn finish_step(mut c: bs.debug_core.Ctx) needs { bs.sys.C } {
+    if c.st.step == 0 { return }
+    let id = c.st.step
+    clear(mut c, 1, id)
+    c.st.step = 0
 }

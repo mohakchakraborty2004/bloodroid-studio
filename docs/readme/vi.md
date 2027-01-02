@@ -117,11 +117,12 @@ Trước mỗi lần khởi động nguội, chúng tôi đặt lại hồ sơ h
 
 ## Build và kiểm thử Studio
 
-Trên Linux x86-64, hãy cài Git, Node.js 22.12+, npm, Clang và LLVM 18, GNU coreutils, awk, một trình liên kết cùng các công cụ build tiêu chuẩn. Dùng môi trường đồ họa có các thư viện Electron và hỗ trợ cơ chế cách ly của Chromium. Quá trình build sẽ tải [bộ công cụ Blood theo phiên bản đã ấn định][blood] trừ khi `BLOOD_ROOT` trỏ đến bản mã nguồn cục bộ của đúng phiên bản đó.
+Trên Linux x86-64, hãy cài Git, Node.js 22.12+, npm, Clang và LLVM 18, GNU coreutils, awk, một trình liên kết cùng các công cụ build tiêu chuẩn. Dùng môi trường đồ họa có các thư viện Electron và hỗ trợ cơ chế cách ly của Chromium. Quá trình build sẽ tải [bộ công cụ Anomaly Blood 0.0.30 theo phiên bản đã ấn định][blood] trừ khi `ANOMALY_BLOOD_ROOT` trỏ đến thư mục giải nén của đúng phiên bản đó.
 
 ```sh
 npm ci
 npm run build:native
+npm run check:native
 npm start
 ```
 
@@ -155,7 +156,7 @@ Bloodroid Studio được cấp phép theo [Apache License 2.0][license]. Các g
 [devices]: ../devices.md
 [build]: ../android-build.md
 [deps]: ../dependencies.md
-[blood]: https://github.com/jkindrix/blood/tree/3ceccbd2d0a57d43bf6d45a197fdc90d553eddf2
+[blood]: https://github.com/anomalyco/blood/releases/tag/v0.0.30
 [tests]: ../../tests/README.md
 [desktop]: ../electron.md
 [router]: ../../native/router.blood

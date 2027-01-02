@@ -5,131 +5,89 @@
 //     R.txt, proguard.txt, jni/<abi>/*.so, assets/
 // A directory is published by one rename after extraction succeeded, so its
 // presence means it is complete, and two builds can share it.
-pub struct Aars { pub of: deps_pool.Map, pub dirs: Vec<&str> }
+namespace bs.deps_aar
 
-pub fn aars() -> Aars {
-    let dirs: Vec<&str> = Vec.new();
-    Aars { of: deps_pool.map(), dirs: dirs }
-}
+pub struct Aars { pub dirs: Map<u64, str> }
 
-// The unpacked directory of a component, "" when it is not an AAR.
-pub fn dir(a: &mut Aars, w: &mut deps_data.World, c: usize) -> &str {
-    let key = deps_pool.triple(&mut w.pool, w.cg[c], w.cn[c], w.cv[c]);
-    let found = deps_pool.get(&a.of, key);
-    if found == 0 { return ""; }
-    a.dirs[found - 1]
-}
+pub fn aars() -> Aars { Aars { dirs: Map.new() } }
+
+pub fn dir(a: Aars, c: u64) -> str { a.dirs.lookup(c) ?? "" }
 
 // An archive entry must not leave links behind: a later reader would follow
 // them out of the cache.
-fn plain(path: &str, depth: usize) -> bool {
-    if depth > 32 { return false; }
-    let names = sys.list(path);
-    let mut i: usize = 0;
-    while i < names.len() {
-        let child = sys.join(path, names[i]);
-        if sys.is_link(child) { return false; }
-        if sys.is_dir(child) {
-            if !plain(child, depth + 1) { return false; }
-        } else if !sys.is_file(child) { return false; }
-        i += 1;
+fn plain(path: str, depth: u64) -> bool needs { bs.sys.Host } {
+    if depth > 32 { return false }
+    let names = bs.sys.list(path)
+    for i in 0..names.len() {
+        let child = bs.sys.join(path, names[i])
+        if bs.sys.is_link(child) { return false }
+        if bs.sys.is_dir(child) {
+            if !plain(child, depth + 1) { return false }
+        } else if !bs.sys.is_file(child) { return false }
     }
     true
 }
 
-fn digest(s: &str) -> bool {
-    let n = str_len(s) as usize;
-    if n != 64 { return false; }
-    let p = mem.ptr(s);
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(p, i) as i32;
-        if !deps_pool.digit(c) && (c < 97 || c > 102) { return false; }
-        i += 1;
-    }
-    true
-}
+fn digest(s: str) -> bool { s.len() == 64 && bs.deps_pool.hex(s, 0, 64) }
 
-pub fn unpack(w: &mut deps_data.World, g: &mut deps_graph.Graph, a: &mut Aars) -> bool {
-    let root = sys.join(sys.parent(w.dir), "aar-v1");
-    if sys.is_link(root) || !sys.mkdirs(root) { deps_data.fail(w, "unsafe or unavailable AAR cache", ""); return false; }
-    let mut jobs = deps_proc.jobs(4, w.deadline);
-    let mut staged: Vec<&str> = Vec.new();
-    let mut targets: Vec<&str> = Vec.new();
-    let mut owners: Vec<usize> = Vec.new();
-    let mut work = "";
-    let mut i: usize = 0;
-    while i < g.order.len() {
-        if deps_graph.library(w, g, i) {
-            let c = deps_graph.selected(w, g, i);
-            let known = deps_pool.triple(&mut w.pool, w.cg[c], w.cn[c], w.cv[c]);
-            if w.ckind[c] == 2 && deps_pool.get(&a.of, known) == 0 {
-                let file = deps_fetch.local(w, w.cfdir[c], w.cfile[c], "");
-                let sha = sys.read(str_concat(file, ".sha256"), 65);
-                if !digest(sha) { deps_data.fail(w, "cache integrity failure (remove damaged entry and retry): ", file); return false; }
-                let target = sys.join(root, sha);
-                let key = deps_pool.triple(&mut w.pool, w.cg[c], w.cn[c], w.cv[c]);
-                a.dirs.push(target);
-                deps_pool.put(&mut a.of, key, a.dirs.len());
-                if sys.is_link(target) { deps_data.fail(w, "unsafe AAR cache entry ", target); return false; }
-                if !sys.is_dir(target) {
-                    if str_len(work) == 0 {
-                        work = deps_proc.temp(root);
-                        if str_len(work) == 0 { deps_data.fail(w, "unsafe or unavailable AAR cache", ""); return false; }
+pub fn unpack(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, mut a: Aars) -> bool needs { bs.sys.Host } {
+    let root = bs.sys.join(bs.sys.parent(w.dir), "aar-v1")
+    if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { bs.deps_data.fail(mut w, "unsafe or unavailable AAR cache"); return false }
+    let jobs = bs.deps_proc.jobs(4, w.deadline)
+    let staged: Vec<str> = []
+    let targets: Vec<str> = []
+    let owners: Vec<u64> = []
+    let work = ""
+    for i in 0..g.order.len() {
+        if bs.deps_graph.library(w, g, i) is .Some(c) {
+            let item = w.components[c]
+            if item.kind == .Aar && !a.dirs.contains(c) {
+                let file = bs.deps_fetch.local(w, item.dir, item.file, "")
+                let sha = bs.sys.read("${file}.sha256", 65)
+                if !digest(sha) { bs.deps_data.fail(mut w, "cache integrity failure (remove damaged entry and retry): ${file}"); return false }
+                let target = bs.sys.join(root, sha)
+                a.dirs.insert(c, target.clone())
+                if bs.sys.is_link(target) { bs.deps_data.fail(mut w, "unsafe AAR cache entry ${target}"); return false }
+                if !bs.sys.is_dir(target) {
+                    if work.is_empty() {
+                        work = bs.deps_proc.temp(root)
+                        if work.is_empty() { bs.deps_data.fail(mut w, "unsafe or unavailable AAR cache"); return false }
                     }
-                    let stage = sys.join(work, int_to_string(staged.len() as i32));
-                    let mut args: Vec<&str> = Vec.new();
-                    args.push("/usr/bin/unzip");
-                    args.push("-q");
-                    args.push("-o");
-                    args.push(file);
-                    args.push("-d");
-                    args.push(stage);
-                    deps_proc.start(&mut jobs, &args, work, str_concat(stage, ".log"));
-                    staged.push(stage);
-                    targets.push(target);
-                    owners.push(c);
+                    let stage = bs.sys.join(work, "${staged.len()}")
+                    let args: Vec<str> = ["/usr/bin/unzip", "-q", "-o", file, "-d", stage.clone()]
+                    bs.deps_proc.start(mut jobs, args, work, "${stage}.log")
+                    staged.push(stage)
+                    targets.push(target)
+                    owners.push(c)
                 }
             }
         }
-        i += 1;
     }
-    deps_proc.finish(&mut jobs);
-    let mut k: usize = 0;
-    while k < staged.len() && !deps_data.failed(w) {
-        let code = deps_proc.code(&jobs, k);
+    bs.deps_proc.finish(mut jobs)
+    let k: u64 = 0
+    while k < staged.len() && !bs.deps_data.failed(w) {
+        let code = bs.deps_proc.code(jobs, k)
         // unzip reports 1 for a warning with every entry extracted.
-        if (code != 0 && code != 1) || !sys.is_dir(staged[k]) || !plain(staged[k], 0) {
-            deps_data.fail(w, deps_data.coordinate(w, owners[k]), " – cannot unpack the Android library");
-        } else if !sys.rename(staged[k], targets[k]) && !sys.is_dir(targets[k]) {
-            deps_data.fail(w, "cannot write AAR cache ", targets[k]);
+        if (code != 0 && code != 1) || !bs.sys.is_dir(staged[k]) || !plain(staged[k], 0) {
+            bs.deps_data.fail(mut w, "${bs.deps_data.coordinate(w, owners[k])} – cannot unpack the Android library")
+        } else if !bs.sys.rename(staged[k], targets[k]) && !bs.sys.is_dir(targets[k]) {
+            bs.deps_data.fail(mut w, "cannot write AAR cache ${targets[k]}")
         }
-        k += 1;
+        k += 1
     }
-    if str_len(work) > 0 { deps_proc.remove_tree(work); }
-    !deps_data.failed(w)
+    if !work.is_empty() { bs.deps_proc.remove_tree(work) }
+    !bs.deps_data.failed(w)
 }
 
 // JARs inside an unpacked library in a stable order: classes.jar, then libs.
-pub fn jars(dir: &str, out: &mut Vec<&str>) {
-    let classes = sys.join(dir, "classes.jar");
-    if sys.is_file(classes) { out.push(classes); }
-    let libs = sys.join(dir, "libs");
-    if !sys.is_dir(libs) { return; }
-    let names = sys.list(libs);
-    let from = out.len();
-    let mut i: usize = 0;
-    while i < names.len() {
-        if names[i].ends_with(".jar") {
-            let path = sys.join(libs, names[i]);
-            out.push(path);
-            let mut j = out.len() - 1;
-            while j > from && mem.order(mem.ptr(path), str_len(path) as usize, mem.ptr(out[j - 1]), str_len(out[j - 1]) as usize) < 0 {
-                out[j] = out[j - 1];
-                j -= 1;
-            }
-            out[j] = path;
-        }
-        i += 1;
+pub fn jars(dir: str, mut out: Vec<str>) needs { bs.sys.Host } {
+    let classes = bs.sys.join(dir, "classes.jar")
+    if bs.sys.is_file(classes) { out.push(classes) }
+    let libs = bs.sys.join(dir, "libs")
+    if !bs.sys.is_dir(libs) { return }
+    let names = bs.sys.list(libs)
+    names.sort()
+    for name in names {
+        if name.ends_with(".jar") { out.push(bs.sys.join(libs, name)) }
     }
 }

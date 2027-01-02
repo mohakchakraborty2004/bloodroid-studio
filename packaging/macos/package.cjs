@@ -77,7 +77,7 @@ function bundle(arch, archive, blood, work, out) {
   stageApp(root, path.join(resources, 'app'), path.join(work, arch), 'darwin')
   run('rcodesign', ['sign', '--config-file', '/dev/null', app])
   const output = path.join(out, 'Bloodroid-Studio-' + version + '-' + arch + '.tar.xz')
-  const xz = arch === 'x64' ? 'xz -T2 --x86 --lzma2=preset=5' : 'xz -T2 -5'
+  const xz = arch === 'x64' ? 'xz -T2 --x86 --lzma2=preset=5' : 'xz -T2 -6'
   run('tar', ['-I', xz, '-cf', 'app.tar.xz', path.basename(app)])
   fs.renameSync(path.join(dir, 'app.tar.xz'), output)
   console.log(output, fs.statSync(output).size, 'bytes')
@@ -94,12 +94,12 @@ async function main([arch, cache, dest = 'dist']) {
     archives[target] = path.resolve(cache, 'electron-v' + devDependencies.electron + '-darwin-' + target + '.zip')
     await checkArchive(archives[target], target)
   }
-  const blood = path.resolve(process.env.BLOOD_ROOT || '.tools/blood')
+  const blood = execFileSync(path.join(root, 'packaging/toolchain.sh'), {encoding:'utf8'}).trim()
   const out = path.resolve(dest)
   fs.mkdirSync(out, { recursive: true })
   const work = fs.mkdtempSync(path.join(out, '.mac-'))
   try {
-    execFileSync('sh', [path.join(__dirname, 'native.sh'), blood, work, ...arches], {stdio:'inherit'})
+    execFileSync('sh', [path.join(__dirname, 'native.sh'), work, ...arches], {stdio:'inherit', env:{...process.env, MAC_WORKERS:''}})
     for (const target of arches) bundle(target, archives[target], blood, work, out)
   } finally {
     fs.rmSync(work, { recursive: true, force: true })

@@ -367,12 +367,12 @@ test('only verified builds issue receipts and cache hits retain the original dig
   const hit=build()
   assert.match(hit.log,/APK cache hit/)
   assert.equal(hit.sha256,sha)
-  // Exercise the Gradle handoff with a script that supplies a known output.
-  fs.writeFileSync(path.join(root,'gradlew'),'exit 0\n')
+  // A wrapper cannot vouch for tampered bytes. Require a fresh verified APK.
+  fs.writeFileSync(path.join(root,'gradlew'),'touch ran-wrapper\nexit 0\n')
   assert.equal(build().sha256,sha)
   fs.appendFileSync(first.apk,'tampered')
-  const invalid=build()
-  assert.equal(invalid.ok,false)
-  assert.equal(invalid.sha256,undefined)
-  assert.equal(invalid.apk,'')
+  const repaired=build()
+  assert.ok(repaired.ok,repaired.log)
+  assert.equal(repaired.sha256,digest(fs.readFileSync(repaired.apk)))
+  assert.equal(fs.existsSync(path.join(root,'ran-wrapper')),false)
 })

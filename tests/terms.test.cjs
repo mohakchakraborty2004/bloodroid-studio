@@ -1,9 +1,9 @@
-// Run with BLOOD_ROOT pointing to the pinned Linux seed checkout. Compile a
+// Compile a
 // disposable entry point with fixture pins and a local metadata reader only.
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
-const { join, resolve } = require('node:path')
+const { join } = require('node:path')
 const { tmpdir } = require('node:os')
 const { execFileSync, execFile } = require('node:child_process')
 const { createHash } = require('node:crypto')
@@ -21,11 +21,9 @@ const adb = ['linux', 'mac'].map(host =>
 const hash = text => createHash('sha256').update(text).digest('hex')
 
 function build(dir) {
-  const blood = resolve(process.env.BLOOD_ROOT)
   const source = name => join(__dirname, '..', 'native', name + '.blood')
-  for (const file of ['sys', 'json']) fs.copyFileSync(source(file), join(dir, file + '.blood'))
   const fixture = fs.readFileSync(source('terms'), 'utf8')
-    .replace('args.push("/usr/bin/curl");', `args.push(${JSON.stringify(process.execPath)}); args.push("fetch.cjs");`)
+    .replace('"/usr/bin/curl",', `${JSON.stringify(process.execPath)}, "fetch.cjs",`)
     .replace('f9cfb05d7f81b0de94e757d21ecba55f011a16acec83afda2744649f01aab54a', hash('Download fixture'))
     .replace('1f8729233617b193fd619213792ae16a41b95d2bbbf525dfe66998252ba68b16', hash('Package terms\n'))
     .replace('3e871d81666405886a98eed9c2c6bc5f51b69f4bfd43876f8806428f018fb60e', hash('Phone terms'))
@@ -43,25 +41,22 @@ function build(dir) {
     process.stdout.write(fs.readFileSync(file))
   `)
   fs.writeFileSync(join(dir, 'main.blood'), `
-    mod sys;
-    mod json;
-    mod terms;
-    fn main() -> i32 {
-        let req = json.read();
-        if str_eq(args_get(1), "review") { println_str(terms.review(json.get(req, "component"))); }
-        else if terms.consume(req) { println_str("true"); }
-        else { println_str("false"); }
-        0
+    namespace bs.fixture
+    pub fn main() -> u8 {
+        provide { bs.sys.Host } {
+            let req = bs.json.read()
+            let args = bs.sys.args()
+            let result = if args[0] == "review" { bs.terms.review(bs.json.get(req, "component")) }
+                else if bs.terms.consume(req) { "true" } else { "false" }
+            if bs.sys.write_fd(1, result) { 0 } else { 1 }
+        }
     }
   `)
-  execFileSync(join(blood, 'bootstrap/seed'), ['build', 'main.blood', '--release', '--no-cache',
-    '--build-dir', 'build', '-o', 'driver.ll'], {
-    cwd: dir, env: { ...process.env, BLOOD_RUST_RUNTIME: join(blood, 'bootstrap/libblood_runtime_blood.a') }
-  })
+  require('./blood-fixture.cjs')(dir, 'bs.fixture.main', join(dir, 'driver'))
 }
 
 test('Android agreement review and one-time consent in Blood', {
-  skip: !process.env.BLOOD_ROOT && 'set BLOOD_ROOT to the pinned seed checkout'
+  skip: process.platform !== 'linux' && 'Linux build fixture'
 }, async t => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'terms fixture '))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
@@ -88,12 +83,13 @@ test('Android agreement review and one-time consent in Blood', {
 
   await t.test('reject unknown component or missing session before fetching', async () => {
     assert.ok((await review('guest')).error)
+    assert.ok((await review('gradle')).error)
     assert.ok((await call('review', { component: 'java' }, '')).error)
     assert.ok(!fs.existsSync(join(dir, 'calls')))
   })
 
   await t.test('each SDK component requires its own review and literal booleans', async () => {
-    for (const component of ['java', 'kotlin', 'gradle']) {
+    for (const component of ['java', 'kotlin', 'processors', 'native']) {
       const result = await review(component)
       assert.match(result.text, /Download fixture[\s\S]*Package terms\n$/)
       assert.match(result.review, /^[a-f0-9]{64}$/)

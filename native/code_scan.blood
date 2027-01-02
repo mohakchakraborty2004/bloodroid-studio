@@ -1,174 +1,142 @@
 // Lossless locations for Java and Kotlin names. A delimiter links to its
 // partner and to the enclosing delimiter. Index zero means file scope.
+namespace bs.code_scan
+
+@derive(Copy)
 pub struct Word {
-    pub text: &str,
-    pub id: bool,
-    pub byte: usize,
-    pub start: usize,
-    pub end: usize,
-    pub line: usize,
-    pub column: usize,
-    pub outer: usize,
-    pub mate: usize,
+    pub text: view str = ""
+    pub id: bool = false
+    // UTF-16 offsets in the document.
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub line: u64 = 1
+    pub column: u64 = 1
+    pub outer: u64 = 0
+    pub mate: u64 = 0
 }
 
-pub struct State {
-    pub hidden: bool,
-    pub broken: bool,
-    pub units: usize,
+pub struct Scan {
+    pub words: Vec<Word>
+    // The caret is inside a comment or literal.
+    pub hidden: bool
+    pub broken: bool
+    pub units: u64
 }
 
-pub fn decimal(value: &str, fallback: usize) -> usize {
-    let b = value.as_bytes();
-    if b.len() == 0 || b.len() > 9 { return fallback; }
-    let mut n: usize = 0;
-    let mut i: usize = 0;
+pub fn decimal(value: str, fallback: u64) -> u64 {
+    let b: [u8] = value
+    if b.len() == 0 || b.len() > 9 { return fallback }
+    for c in b { if !digit(c) { return fallback } }
+    bs.mem.decimal(value, 0, value.len())
+}
+
+// CRLF and CR line ends become LF.
+pub fn normalize(move text: str) -> str {
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+}
+
+fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+const RESERVED: str = " _ abstract as assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for fun goto if implements import in instanceof int interface is long native new null object package private protected public return short static strictfp super switch synchronized this throw throws transient true try typealias typeof val var void volatile when while "
+
+// A plain ASCII identifier that is a keyword in neither language.
+pub fn name_ok(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 128 || !letter(b[0]) { return false }
+    for c in b { if c >= 128 || c == '$' || !(letter(c) || digit(c)) { return false } }
+    !RESERVED.contains(" $name ")
+}
+
+pub fn word(t: [Word], i: u64) -> view str { if i < t.len() { t[i].text } else { "" } }
+
+@inline
+pub fn is(t: [Word], i: u64, s: str) -> bool { i < t.len() && t[i].text == s }
+
+@inline
+fn at(b: [u8], i: u64) -> u8 { bs.mem.byte(b, i) }
+
+pub fn scan(text: str, kotlin: bool, caret: u64) -> Scan {
+    let b: [u8] = text
+    let t: Vec<Word> = [Word {}]
+    let cur = bs.coordinates.origin()
+    let hidden = false
+    let broken = false
+    let outer: u64 = 0
+    let i: u64 = 0
     while i < b.len() {
-        if b[i] < 48 || b[i] > 57 { return fallback; }
-        n = n * 10 + (b[i] as usize) - 48;
-        i += 1;
-    }
-    n
-}
-
-pub fn normalize(text: &str) -> &str {
-    if !text.contains("\r") { return text; }
-    let b = text.as_bytes();
-    let mut out = String.new();
-    let mut i: usize = 0;
-    let mut start: usize = 0;
-    while i < b.len() {
-        if b[i] == 13 {
-            out.push_str(sys.slice(text,start,i));
-            out.push('\n');
-            if i+1 < b.len() && b[i+1] == 10 { i += 1; }
-            start = i+1;
-        }
-        i += 1;
-    }
-    out.push_str(sys.slice(text,start,i));
-    out.as_str()
-}
-
-fn at(b: &[u8], i: usize) -> u8 {
-    if i < b.len() { return b[i]; }
-    0
-}
-
-fn letter(c: u8) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128
-}
-
-pub fn reserved(s: &str) -> bool {
-    let words = " _ abstract as assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for fun goto if implements import in instanceof int interface is long native new null object package private protected public return short static strictfp super switch synchronized this throw throws transient true try typealias typeof val var void volatile when while ";
-    words.contains(json.cat(" ",s," "))
-}
-
-pub fn name_ok(name: &str) -> bool {
-    let b = name.as_bytes();
-    if b.len() == 0 || b.len() > 128 || !letter(b[0]) || reserved(name) { return false; }
-    let mut i: usize = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c >= 128 || c == 36 || (!letter(c) && (c < 48 || c > 57)) { return false; }
-        i += 1;
-    }
-    true
-}
-
-pub fn word(t: &Vec<Word>, i: usize) -> &str {
-    if i >= t.len() { return ""; }
-    t[i].text
-}
-
-pub fn is(t: &Vec<Word>, i: usize, s: &str) -> bool {
-    i < t.len() && str_eq(t[i].text,s)
-}
-
-pub fn scan(text: &str, kotlin: bool, caret: usize, t: &mut Vec<Word>) -> State {
-    let b = text.as_bytes();
-    let mut cur = coordinates.origin();
-    let mut hidden = false;
-    let mut broken = false;
-    let mut outer: usize = 0;
-    let mut i: usize = 0;
-    t.push(Word { text:"", id:false, byte:0, start:0, end:0, line:1, column:1, outer:0, mate:0 });
-    while i < b.len() {
-        let first = i;
-        let c = b[i];
-        i += 1;
-        if c <= 32 { continue; }
-        let id = letter(c);
-        let mut comment = false;
-        let mut open = false;
-        let mut literal = false;
-        if c == 47 && at(b,i) == 47 {
-            comment = true;
-            open = true;
-            while i < b.len() && b[i] != 10 { i += 1; }
-        } else if c == 47 && at(b,i) == 42 {
-            comment = true;
-            i += 1;
-            let mut depth: usize = 1;
+        let first = i
+        let c = b[i]
+        i += 1
+        if c <= ' ' { continue }
+        let id = letter(c)
+        let comment = false
+        let open = false
+        let literal = false
+        if c == '/' && at(b, i) == '/' {
+            comment = true
+            open = true
+            i = bs.mem.until(b, i, '\n')
+        } else if c == '/' && at(b, i) == '*' {
+            comment = true
+            i += 1
+            let depth: u64 = 1
             while i < b.len() && depth > 0 {
-                if b[i] == 42 && at(b,i+1) == 47 { depth -= 1; i += 2; }
-                else if kotlin && b[i] == 47 && at(b,i+1) == 42 { depth += 1; i += 2; }
-                else { i += 1; }
+                if b[i] == '*' && at(b, i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else if kotlin && b[i] == '/' && at(b, i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else { i += 1 }
             }
-            open = depth != 0;
-            if open { broken = true; }
-        } else if c == 34 || c == 39 || (kotlin && c == 96) {
-            literal = true;
-            let triple = c == 34 && at(b,i) == 34 && at(b,i+1) == 34;
-            if triple { i += 2; }
-            open = true;
+            open = depth != 0
+            if open { broken = true }
+        } else if c == '"' || c == '\'' || (kotlin && c == '`') {
+            literal = true
+            let triple = c == '"' && at(b, i) == '"' && at(b, i + 1) == '"'
+            if triple { i += 2 }
+            open = true
             while i < b.len() {
-                if !triple && b[i] == 10 { break; }
-                if b[i] == c && (!triple || (at(b,i+1) == c && at(b,i+2) == c)) {
-                    i += 1;
-                    if triple { i += 2; }
-                    open = false;
-                    break;
+                if !triple && b[i] == '\n' { break }
+                if b[i] == c && (!triple || (at(b, i + 1) == c && at(b, i + 2) == c)) {
+                    i += if triple { 3 } else { 1 }
+                    open = false
+                    break
                 }
-                if b[i] == 92 && c != 96 && (!triple || !kotlin) && i+1 < b.len() { i += 1; }
-                i += 1;
+                if b[i] == '\\' && c != '`' && (!triple || !kotlin) && i + 1 < b.len() { i += 1 }
+                i += 1
             }
-            if open { broken = true; }
-        } else if id || (c >= 48 && c <= 57) {
-            while i < b.len() && (letter(b[i]) || (b[i] >= 48 && b[i] <= 57)) { i += 1; }
+            if open { broken = true }
+        } else if id || digit(c) {
+            while i < b.len() && (letter(b[i]) || digit(b[i])) { i += 1 }
         }
-        coordinates.advance(&mut cur,b,first);
-        let start = cur.units;
-        let line = cur.line;
-        let column = cur.column;
-        coordinates.advance(&mut cur,b,i);
-        if (comment || literal) && caret > start && (caret < cur.units || (open && caret == cur.units)) {
-            hidden = true;
-        }
-        if comment { continue; }
-        let index = t.len();
-        let mut mate: usize = 0;
-        if c == 41 || c == 93 || c == 125 {
-            let expected = if c == 41 { "(" } else if c == 93 { "[" } else { "{" };
-            if outer == 0 || !str_eq(t[outer].text,expected) { broken = true; }
-            else {
-                mate = outer;
-                outer = t[outer].outer;
-                t[mate].mate = index;
+        bs.coordinates.advance(mut cur, b, first)
+        let bs.coordinates.Cursor { units: start, line, column, .. } = cur
+        bs.coordinates.advance(mut cur, b, i)
+        if (comment || literal) && caret > start && (caret < cur.units || (open && caret == cur.units)) { hidden = true }
+        if comment { continue }
+        let mate: u64 = 0
+        if c == ')' || c == ']' || c == '}' {
+            let expected = if c == ')' { "(" } else if c == ']' { "[" } else { "{" }
+            if outer == 0 || t[outer].text != expected { broken = true } else {
+                mate = outer
+                outer = t[outer].outer
+                t[mate].mate = t.len()
             }
         }
-        t.push(Word { text:sys.slice(text,first,i), id, byte:first, start, end:cur.units, line, column, outer, mate });
-        if c == 40 || c == 91 || c == 123 { outer = index; }
+        t.push(Word { text: bs.sys.slice(text, first, i), id, start, end: cur.units, line, column, outer, mate })
+        if c == '(' || c == '[' || c == '{' { outer = t.len() - 1 }
     }
-    coordinates.advance(&mut cur,b,b.len());
-    State { hidden, broken:broken || outer != 0, units:cur.units }
+    bs.coordinates.advance(mut cur, b, b.len())
+    Scan { words: t, hidden, broken: broken || outer != 0, units: cur.units }
 }
 
-pub fn selected(t: &Vec<Word>, caret: usize) -> usize {
-    let mut i: usize = 1;
-    while i < t.len() && t[i].start <= caret {
-        if t[i].id && caret <= t[i].end { return i; }
-        i += 1;
+// The name at the caret, or zero.
+pub fn selected(t: [Word], caret: u64) -> u64 {
+    for i in 1..t.len() {
+        if t[i].start > caret { break }
+        if t[i].id && caret <= t[i].end { return i }
     }
     0
 }

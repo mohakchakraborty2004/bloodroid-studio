@@ -1,10 +1,12 @@
-// The resolver's input: the dependency part of a project model. Stage 1's
-// build-file reader produces it. Until then tests and benchmarks supply it.
+// The resolver's input: the dependency part of a project model, from the
+// build-file reader, tests or benchmarks.
 //
 // {"schema":1, "root":":app",
 //  "variant":{"buildType":"debug","flavors":["demo"]},
 //  "catalog":"gradle/libs.versions.toml",
 //  "force":["group:name:version"],
+//  "jitpack":true, "mozilla":true, optional repositories declared by the project
+//  "jvm":true,                    these libraries run on the build tools JVM
 //  "kotlin":true,                 the root applies the Kotlin plugin (default)
 //  "consistentResolution":true,   compile versions follow runtime (default,
 //                                 as the Android plugin did before 9.0)
@@ -20,281 +22,220 @@
 // configuration is a Gradle configuration name, mapped through the variant.
 // Optional per dependency: platform (true or "enforced"), strictly,
 // transitive (false), exclude and constraint (true).
+namespace bs.deps_model
+
 pub struct Options {
-    pub root: usize,
-    pub unpack: bool,
-    pub predex: bool,
-    pub signatures: bool,
-    pub min_sdk: usize,
-    pub consistent: bool,
-    pub fg: Vec<usize>,
-    pub fa: Vec<usize>,
-    pub fv: Vec<usize>,
-    pub prefixes: Vec<usize>,
+    pub root: u64 = 0
+    pub unpack: bool = true
+    pub predex: bool = false
+    pub signatures: bool = false
+    pub licenses: bool = false
+    pub report: bool = false
+    pub min_sdk: u64 = 24
+    pub consistent: bool = true
+    pub forced: Vec<(u64, u64, u64)> = []
+    // Lower-case prefixes of the configurations that feed the variant.
+    prefixes: Vec<str> = []
 }
 
-fn scope(p: *mut u8, n: usize) -> usize {
-    if mem.is(p, n, "implementation") { return 3; }
-    if mem.is(p, n, "api") { return 7; }
-    if mem.is(p, n, "compileonly") { return 2; }
-    if mem.is(p, n, "runtimeonly") { return 1; }
-    if mem.is(p, n, "compileonlyapi") { return 6; }
-    0
-}
-
-fn lowered(w: &mut deps_data.World, id: usize) -> usize {
-    let p = deps_pool.ptr(id);
-    let n = deps_pool.len(id);
-    w.tmp.len = 0;
-    let mut i: usize = 0;
-    while i < n {
-        let c = mem.byte(p, i);
-        mem.push(&mut w.tmp, if c >= 65 && c <= 90 { c + 32 } else { c });
-        i += 1;
+// Row flags of a lower-case scope, or 0.
+fn scoped(name: str) -> u64 {
+    match name {
+        "implementation" => 3
+        "api" => 7
+        "compileonly" => 2
+        "runtimeonly" => 1
+        "compileonlyapi" => 6
+        _ => 0
     }
-    let src = w.tmp.p;
-    let size = w.tmp.len;
-    deps_pool.intern(&mut w.pool, src, size)
 }
 
 // Flags of a configuration name such as demoDebugImplementation, or 0 when
 // it does not feed this variant's classpaths (tests, annotation processors).
-fn configured(w: &mut deps_data.World, o: &mut Options, name: usize) -> usize {
-    let lower = lowered(w, name);
-    let p = deps_pool.ptr(lower);
-    let n = deps_pool.len(lower);
-    let direct = scope(p, n);
-    if direct != 0 { return direct; }
-    let mut i: usize = 0;
-    while i < o.prefixes.len() {
-        let q = deps_pool.ptr(o.prefixes[i]);
-        let m = deps_pool.len(o.prefixes[i]);
-        if m > 0 && n > m && mem.same(p, m, q, m) {
-            let flags = scope(mem.at(p, m), n - m);
-            if flags != 0 { return flags; }
-        }
-        i += 1;
+fn configured(o: Options, name: str) -> u64 {
+    let lower = std.text.ascii_lower_str(name)
+    let flags = scoped(lower)
+    for prefix in o.prefixes {
+        if flags != 0 { break }
+        if prefix.len() > 0 && lower.starts_with(prefix) { flags = scoped(lower[prefix.len()..]) }
     }
-    0
+    flags
 }
 
-fn joined(w: &mut deps_data.World, a: usize, b: usize) -> usize {
-    w.tmp.len = 0;
-    mem.copy(&mut w.tmp, deps_pool.ptr(a), deps_pool.len(a));
-    mem.copy(&mut w.tmp, deps_pool.ptr(b), deps_pool.len(b));
-    let src = w.tmp.p;
-    let size = w.tmp.len;
-    deps_pool.intern(&mut w.pool, src, size)
+fn lowered(mut w: bs.deps_data.World, doc: str, value: u64) -> str {
+    let id = bs.deps_module.string(mut w.pool, doc, value)
+    std.text.ascii_lower_str("${bs.deps_data.text(w, id)}")
 }
 
-fn variant(w: &mut deps_data.World, o: &mut Options, value: usize) {
-    let p = w.buf.p;
-    let n = w.buf.len;
-    let build = lowered(w, deps_module.string(w, deps_module.member(p, n, value, "buildType")));
-    let mut all: usize = 0;
-    let mut flavor = deps_module.first(p, n, deps_module.member(p, n, value, "flavors"));
+fn variant(mut w: bs.deps_data.World, mut o: Options, doc: str, value: u64) {
+    let build = lowered(mut w, doc, bs.deps_module.member(doc, value, "buildType"))
+    let all = ""
+    let flavor = bs.deps_module.first(doc, bs.deps_module.member(doc, value, "flavors"))
     while flavor != 0 {
-        let one = lowered(w, deps_module.string(w, flavor));
-        if one != 0 {
-            o.prefixes.push(one);
-            o.prefixes.push(joined(w, one, build));
-            all = joined(w, all, one);
+        let one = lowered(mut w, doc, flavor)
+        if one != "" {
+            all.push(one)
+            o.prefixes.push(one.clone())
+            o.prefixes.push("$one$build")
         }
-        flavor = deps_module.following(p, n, flavor);
+        flavor = bs.deps_module.following(doc, flavor)
     }
-    if build != 0 { o.prefixes.push(build); }
-    if all != 0 {
-        o.prefixes.push(all);
-        o.prefixes.push(joined(w, all, build));
-    }
+    o.prefixes.push(build.clone())
+    o.prefixes.push(all.clone())
+    o.prefixes.push("$all$build")
     // Kotlin Multiplatform source sets that an Android target compiles.
-    o.prefixes.push(deps_data.id(w, "commonmain"));
-    o.prefixes.push(deps_data.id(w, "androidmain"));
-    let android = deps_data.id(w, "android");
-    o.prefixes.push(joined(w, android, build));
+    o.prefixes.push("commonmain")
+    o.prefixes.push("androidmain")
+    o.prefixes.push("android$build")
 }
 
-fn part(w: &mut deps_data.World, id: usize, index: usize) -> usize {
-    let p = deps_pool.ptr(id);
-    let n = deps_pool.len(id);
-    let mut start: usize = 0;
-    let mut k: usize = 0;
-    while k < index {
-        start = mem.until(p, n, start, 58) + 1;
-        if start > n { return 0; }
-        k += 1;
-    }
-    let mut end = mem.until(p, n, start, 58);
+fn part(mut w: bs.deps_data.World, id: u64, index: u64) -> u64 {
+    let text = "${bs.deps_catalog.part(bs.deps_data.text(w, id), index)}"
     // group:name:version@aar names the artifact type, which the library's
     // own metadata already decides.
-    let ext = mem.until(p, n, start, 64);
-    if ext < end { end = ext; }
-    deps_pool.intern(&mut w.pool, mem.at(p, start), end - start)
+    bs.deps_data.id(mut w, text[..bs.mem.until(text, 0, '@')])
 }
 
-fn exclusions(w: &mut deps_data.World, list: usize) -> usize {
-    let p = w.buf.p;
-    let n = w.buf.len;
-    let mut items: Vec<usize> = Vec.new();
-    let mut ex = deps_module.first(p, n, list);
-    while ex != 0 {
-        let g = deps_module.string(w, deps_module.member(p, n, ex, "group"));
-        let m = deps_module.string(w, deps_module.member(p, n, ex, "module"));
-        items.push(deps_data.exclusion(w, g, m));
-        ex = deps_module.following(p, n, ex);
-    }
-    if items.len() == 0 { return 0; }
-    deps_data.set_of(w, &mut items)
-}
-
-fn catalog_row(w: &mut deps_data.World, cat: &mut deps_catalog.Catalog, key: usize, flags: usize, excl: usize) -> bool {
-    let found = deps_pool.get(&cat.libs, key);
-    if found == 0 { return false; }
-    let l = found - 1;
-    deps_data.row(w, cat.lg[l], cat.la[l], deps_pom.plain(w, cat.lv[l]), deps_pom.plain(w, cat.ls[l]), flags, excl);
+fn catalog_row(mut w: bs.deps_data.World, cat: bs.deps_catalog.Catalog, key: u64, flags: u64, excl: u64) -> bool {
+    let .Some(lib) = cat.libs.lookup(key) else { return false }
+    let version = bs.deps_pom.plain(mut w, lib.version)
+    let strict = bs.deps_pom.plain(mut w, lib.strict)
+    w.rows.push(bs.deps_data.Row { group: lib.group, name: lib.name, version, strict, flags, excl })
     true
 }
 
 // libs.androidx.core.ktx or libs.bundles.compose.
-fn catalog(w: &mut deps_data.World, cat: &mut deps_catalog.Catalog, reference: usize, flags: usize, excl: usize) -> bool {
-    let p = deps_pool.ptr(reference);
-    let n = deps_pool.len(reference);
-    let dot = mem.until(p, n, 0, 46);
-    if dot >= n { return false; }
-    let rest = mem.at(p, dot + 1);
-    let size = n - dot - 1;
-    if mem.starts(rest, size, "bundles.") {
-        let key = deps_catalog.alias(&mut w.pool, mem.at(rest, 8), size - 8);
-        let found = deps_pool.get(&cat.bundles, key);
-        if found == 0 { return false; }
-        let mut i = cat.bs[found - 1];
-        while i < cat.be[found - 1] {
-            if !catalog_row(w, cat, cat.bi[i], flags, excl) { return false; }
-            i += 1;
-        }
-        return true;
+fn catalog(mut w: bs.deps_data.World, cat: bs.deps_catalog.Catalog, reference: str, flags: u64, excl: u64) -> bool {
+    let dot = bs.mem.until(reference, 0, '.')
+    if dot >= reference.len() { return false }
+    let rest: view str = reference[dot + 1..]
+    if !rest.starts_with("bundles.") {
+        let key = bs.deps_catalog.alias(mut w.pool, rest)
+        return catalog_row(mut w, cat, key, flags, excl)
     }
-    let key = deps_catalog.alias(&mut w.pool, rest, size);
-    catalog_row(w, cat, key, flags, excl)
+    let key = bs.deps_catalog.alias(mut w.pool, rest[8..])
+    let .Some(items) = cat.bundles.get_view(key) else { return false }
+    for item in items { if !catalog_row(mut w, cat, item, flags, excl) { return false } }
+    true
 }
 
-fn dependency(w: &mut deps_data.World, o: &mut Options, cat: &mut deps_catalog.Catalog, dep: usize) {
-    let p = w.buf.p;
-    let n = w.buf.len;
-    let mut flags: usize = 0;
-    let named = deps_module.string(w, deps_module.member(p, n, dep, "scope"));
+fn dependency(mut w: bs.deps_data.World, o: Options, cat: bs.deps_catalog.Catalog, doc: str, dep: u64) {
+    let named = bs.deps_module.named(mut w.pool, doc, dep, "scope")
+    let flags: u64 = 0
     if named != 0 {
-        let lower = lowered(w, named);
-        flags = scope(deps_pool.ptr(lower), deps_pool.len(lower));
-        if flags == 0 { deps_data.fail(w, "unknown dependency scope ", deps_pool.text(named)); return; }
+        flags = scoped(std.text.ascii_lower_str("${bs.deps_data.text(w, named)}"))
+        if flags == 0 { return bs.deps_data.fail(mut w, "unknown dependency scope ${bs.deps_data.text(w, named)}") }
     } else {
-        let config = deps_module.string(w, deps_module.member(p, n, dep, "configuration"));
-        flags = configured(w, o, config);
-        if flags == 0 { return; }
+        flags = configured(o, bs.deps_data.text(w, bs.deps_module.named(mut w.pool, doc, dep, "configuration")))
+        if flags == 0 { return }
     }
-    let platform = deps_module.member(p, n, dep, "platform");
-    if deps_module.is(p, n, platform, "enforced") { flags = flags | 48; }
-    else if platform != 0 && (deps_pool.byte(p, n, platform) == 116 || deps_module.is(p, n, platform, "platform")) { flags = flags | 16; }
-    if deps_pool.byte(p, n, deps_module.member(p, n, dep, "constraint")) == 116 { flags = flags | 8; }
-    if deps_pool.byte(p, n, deps_module.member(p, n, dep, "transitive")) == 102 { flags = flags | 64; }
-    let excl = exclusions(w, deps_module.member(p, n, dep, "exclude"));
-    let strict = deps_pom.plain(w, deps_module.string(w, deps_module.member(p, n, dep, "strictly")));
-    let path = deps_module.string(w, deps_module.member(p, n, dep, "project"));
+    let platform = bs.deps_module.member(doc, dep, "platform")
+    if bs.deps_module.is(doc, platform, "enforced") { flags |= bs.deps_data.PLATFORM | bs.deps_data.ENFORCED }
+    else if starts(doc, platform, 't') || bs.deps_module.is(doc, platform, "platform") { flags |= bs.deps_data.PLATFORM }
+    if starts(doc, bs.deps_module.member(doc, dep, "constraint"), 't') { flags |= bs.deps_data.CONSTRAINT }
+    if starts(doc, bs.deps_module.member(doc, dep, "transitive"), 'f') { flags |= bs.deps_data.FLAT }
+    let excl = bs.deps_module.exclusions(mut w, doc, bs.deps_module.member(doc, dep, "exclude"))
+    let strictly = bs.deps_module.named(mut w.pool, doc, dep, "strictly")
+    let strict = bs.deps_pom.plain(mut w, strictly)
+    let path = bs.deps_module.named(mut w.pool, doc, dep, "project")
     if path != 0 {
-        deps_data.row(w, 0, path, 0, 0, flags | 128, excl);
-        return;
+        w.rows.push(bs.deps_data.Row { group: 0, name: path, version: 0, strict: 0, flags: flags | bs.deps_data.PROJECT, excl })
+        return
     }
-    let reference = deps_module.string(w, deps_module.member(p, n, dep, "catalog"));
-    if reference != 0 {
-        if !catalog(w, cat, reference, flags, excl) {
-            deps_data.fail(w, "unknown version catalog entry ", deps_pool.text(reference));
-        }
-        return;
+    let listed = bs.deps_module.named(mut w.pool, doc, dep, "catalog")
+    if listed != 0 {
+        let reference = "${bs.deps_data.text(w, listed)}"
+        if !catalog(mut w, cat, reference, flags, excl) { bs.deps_data.fail(mut w, "unknown version catalog entry $reference") }
+        return
     }
-    let mut group = deps_module.string(w, deps_module.member(p, n, dep, "group"));
-    let mut name = deps_module.string(w, deps_module.member(p, n, dep, "name"));
-    let mut version = deps_module.string(w, deps_module.member(p, n, dep, "version"));
-    let whole = deps_module.string(w, deps_module.member(p, n, dep, "module"));
-    if whole != 0 {
-        group = part(w, whole, 0);
-        name = part(w, whole, 1);
-        version = part(w, whole, 2);
-    }
+    let whole = bs.deps_module.named(mut w.pool, doc, dep, "module")
+    let group = if whole != 0 { part(mut w, whole, 0) } else { bs.deps_module.named(mut w.pool, doc, dep, "group") }
+    let name = if whole != 0 { part(mut w, whole, 1) } else { bs.deps_module.named(mut w.pool, doc, dep, "name") }
+    let version = if whole != 0 { part(mut w, whole, 2) } else { bs.deps_module.named(mut w.pool, doc, dep, "version") }
     if group == 0 || name == 0 {
-        if deps_module.member(p, n, dep, "files") != 0 { deps_data.note(w, "Skipped a local file dependency", ""); return; }
-        deps_data.fail(w, "dependency without a coordinate, project or catalog entry", "");
-        return;
+        if bs.deps_module.member(doc, dep, "files") != 0 { return bs.deps_data.note(mut w, "Skipped a local file dependency") }
+        return bs.deps_data.fail(mut w, "dependency without a coordinate, project or catalog entry")
     }
-    let wanted = if version != 0 { deps_pom.plain(w, version) } else { strict };
-    deps_data.row(w, group, name, wanted, strict, flags, excl);
+    let wanted = if version != 0 { bs.deps_pom.plain(mut w, version) } else { strict }
+    w.rows.push(bs.deps_data.Row { group, name, version: wanted, strict, flags, excl })
 }
 
-// Read the request in w.buf into projects and rows.
-pub fn read(w: &mut deps_data.World, project_root: &str) -> Options {
-    let mut o = Options { root: 0, unpack: true, predex: false, signatures: false, min_sdk: 24, consistent: true,
-        fg: Vec.new(), fa: Vec.new(), fv: Vec.new(), prefixes: Vec.new() };
-    let p = w.buf.p;
-    let n = w.buf.len;
-    let top = deps_module.ws(p, n, 0);
-    if deps_pool.byte(p, n, top) != 123 || deps_module.skip(p, n, top) > n {
-        deps_data.fail(w, "expected a JSON object", "");
-        return o;
+// True when the value at a position of the document, if any, starts with c.
+fn starts(b: [u8], value: u64, c: u8) -> bool { value != 0 && bs.mem.byte(b, value) == c }
+
+// Read the request into projects and rows.
+pub fn read(mut w: bs.deps_data.World, doc: str, project_root: str) -> Options needs { bs.sys.Host } {
+    let o = Options {}
+    let b: [u8] = doc
+    let top = bs.deps_module.ws(b, 0)
+    if bs.mem.byte(b, top) != '{' || bs.deps_module.skip(b, top) > b.len() {
+        bs.deps_data.fail(mut w, "expected a JSON object")
+        return o
     }
-    variant(w, &mut o, deps_module.top(p, n, top, "variant"));
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "unpack")) == 102 { o.unpack = false; }
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "predex")) == 116 { o.predex = true; }
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "signatures")) == 116 { o.signatures = true; }
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "offline")) == 116 { w.offline = true; }
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "kotlin")) == 102 { w.kotlin = false; }
-    if deps_pool.byte(p, n, deps_module.top(p, n, top, "consistentResolution")) == 102 { o.consistent = false; }
-    let sdk = deps_module.top(p, n, top, "minSdk");
-    if sdk != 0 && deps_pool.digit(deps_pool.byte(p, n, sdk)) {
-        o.min_sdk = mem.decimal(p, sdk, deps_module.skip(p, n, sdk));
-    }
-    let mut cat = deps_catalog.empty();
-    let listed = deps_module.string(w, deps_module.top(p, n, top, "catalog"));
+    variant(mut w, mut o, doc, bs.deps_module.top(b, top, "variant"))
+    if starts(b, bs.deps_module.top(b, top, "unpack"), 'f') { o.unpack = false }
+    if starts(b, bs.deps_module.top(b, top, "dependencyReport"), 't') { o.report = true }
+    if starts(b, bs.deps_module.top(b, top, "licenses"), 't') { o.licenses = true }
+    if starts(b, bs.deps_module.top(b, top, "predex"), 't') { o.predex = true }
+    if starts(b, bs.deps_module.top(b, top, "signatures"), 't') { o.signatures = true }
+    if starts(b, bs.deps_module.top(b, top, "offline"), 't') { w.offline = true }
+    w.jitpack = starts(b, bs.deps_module.top(b, top, "jitpack"), 't')
+    w.mozilla = starts(b, bs.deps_module.top(b, top, "mozilla"), 't')
+    if starts(b, bs.deps_module.top(b, top, "jvm"), 't') { w.jvm = true }
+    if starts(b, bs.deps_module.top(b, top, "kotlin"), 'f') { w.kotlin = false }
+    if starts(b, bs.deps_module.top(b, top, "consistentResolution"), 'f') { o.consistent = false }
+    let sdk = bs.deps_module.top(b, top, "minSdk")
+    if sdk != 0 && bs.deps_pool.digit(bs.mem.byte(b, sdk)) { o.min_sdk = bs.mem.decimal(b, sdk, bs.deps_module.skip(b, sdk)) }
+    let cat = bs.deps_catalog.empty()
+    let listed = bs.deps_module.string(mut w.pool, doc, bs.deps_module.top(b, top, "catalog"))
     if listed != 0 {
-        let rel = deps_pool.text(listed);
-        if rel.starts_with("/") || rel.contains("..") || str_len(project_root) == 0 {
-            deps_data.fail(w, "version catalog must be a path inside the project", "");
-            return o;
+        let rel = "${bs.deps_data.text(w, listed)}"
+        if rel.starts_with("/") || rel.contains("..") || project_root == "" {
+            bs.deps_data.fail(mut w, "version catalog must be a path inside the project")
+            return o
         }
-        cat = deps_catalog.load(&mut w.pool, sys.join(project_root, rel));
-        if !cat.ok { deps_data.fail(w, "cannot read version catalog ", rel); return o; }
+        cat = bs.deps_catalog.load(mut w.pool, bs.sys.join(project_root, rel))
+        if !cat.ok {
+            bs.deps_data.fail(mut w, "cannot read version catalog $rel")
+            return o
+        }
     }
-    let mut forced = deps_module.first(p, n, deps_module.top(p, n, top, "force"));
+    let forced = bs.deps_module.first(b, bs.deps_module.top(b, top, "force"))
     while forced != 0 {
-        let whole = deps_module.string(w, forced);
-        o.fg.push(part(w, whole, 0));
-        o.fa.push(part(w, whole, 1));
-        o.fv.push(part(w, whole, 2));
-        forced = deps_module.following(p, n, forced);
+        let whole = bs.deps_module.string(mut w.pool, doc, forced)
+        let group = part(mut w, whole, 0)
+        let name = part(mut w, whole, 1)
+        o.forced.push((group, name, part(mut w, whole, 2)))
+        forced = bs.deps_module.following(b, forced)
     }
-    let modules = deps_module.top(p, n, top, "modules");
-    if deps_pool.byte(p, n, modules) != 123 { deps_data.fail(w, "expected modules", ""); return o; }
-    let mut i = deps_module.ws(p, n, modules + 1);
-    while deps_pool.byte(p, n, i) == 34 && !deps_data.failed(w) {
-        let path = deps_module.string(w, i);
-        let mut body = deps_module.ws(p, n, deps_module.string_end(p, n, i));
-        body = deps_module.ws(p, n, body + 1);
-        let stop = deps_module.skip(p, n, body);
-        if path == 0 || stop > n { deps_data.fail(w, "invalid module entry", ""); return o; }
-        let index = deps_data.project(w, path);
-        w.pexcl[index] = exclusions(w, deps_module.member(p, n, body, "exclude"));
-        w.prow[index] = w.rg.len();
-        let mut dep = deps_module.first(p, n, deps_module.member(p, n, body, "dependencies"));
-        while dep != 0 && !deps_data.failed(w) {
-            dependency(w, &mut o, &mut cat, dep);
-            dep = deps_module.following(p, n, dep);
+    let modules = bs.deps_module.top(b, top, "modules")
+    if bs.mem.byte(b, modules) != '{' {
+        bs.deps_data.fail(mut w, "expected modules")
+        return o
+    }
+    let i = bs.deps_module.ws(b, modules + 1)
+    while bs.mem.byte(b, i) == '"' && !bs.deps_data.failed(w) {
+        let path = bs.deps_module.string(mut w.pool, doc, i)
+        let body = bs.deps_module.ws(b, bs.deps_module.ws(b, bs.deps_module.string_end(b, i)) + 1)
+        let stop = bs.deps_module.skip(b, body)
+        if path == 0 || stop > b.len() {
+            bs.deps_data.fail(mut w, "invalid module entry")
+            return o
         }
-        w.prow_end[index] = w.rg.len();
-        i = deps_module.ws(p, n, stop);
-        if deps_pool.byte(p, n, i) != 44 { break; }
-        i = deps_module.ws(p, n, i + 1);
+        let index = bs.deps_data.project(mut w, path)
+        w.projects[index].excl = bs.deps_module.exclusions(mut w, doc, bs.deps_module.member(b, body, "exclude"))
+        w.projects[index].row = w.rows.len()
+        let dep = bs.deps_module.first(b, bs.deps_module.member(b, body, "dependencies"))
+        while dep != 0 && !bs.deps_data.failed(w) {
+            dependency(mut w, o, cat, doc, dep)
+            dep = bs.deps_module.following(b, dep)
+        }
+        w.projects[index].row_end = w.rows.len()
+        i = bs.deps_module.ws(b, stop)
+        if bs.mem.byte(b, i) != ',' { break }
+        i = bs.deps_module.ws(b, i + 1)
     }
-    let root = deps_module.string(w, deps_module.top(p, n, top, "root"));
-    let found = deps_pool.get(&w.by_path, root);
-    if found == 0 { deps_data.fail(w, "the root module is not in modules", ""); return o; }
-    o.root = found - 1;
+    let root = bs.deps_module.string(mut w.pool, doc, bs.deps_module.top(b, top, "root"))
+    if w.by_path.lookup(root) is .Some(found) { o.root = found } else { bs.deps_data.fail(mut w, "the root module is not in modules") }
     o
 }

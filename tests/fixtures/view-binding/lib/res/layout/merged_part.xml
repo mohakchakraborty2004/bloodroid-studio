@@ -1,0 +1,7 @@
+<merge xmlns:android="http://schemas.android.com/apk/res/android">
+    <ImageView android:id="@+id/part_icon" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <!-- a comment with <tags> and android:id="@+id/not_real" -->
+    <TextView
+        android:id='@+id/part_title'
+        android:layout_width="wrap_content" android:layout_height="wrap_content" />
+</merge>

@@ -1,161 +1,147 @@
-// Fixed-size log store. Every byte is allocated once at start, so memory is
-// bounded however long the stream runs: an entry table, one byte ring for
-// tags and messages, and the index of entries the current filter matches.
-// The oldest entries are overwritten. Nothing here allocates after create().
-bridge "C" RingOS {
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn memcpy(dst: *mut u8, src: *const u8, n: i64) -> *mut u8;
-}
-
-pub fn g16(p: *mut u8, off: usize) -> usize { @unsafe { *(mem.at(p, off) as *mut u16) as usize } }
-pub fn s16(p: *mut u8, off: usize, v: usize) { @unsafe { *(mem.at(p, off) as *mut u16) = v as u16; } }
-pub fn g32(p: *mut u8, off: usize) -> i32 { @unsafe { *(mem.at(p, off) as *mut i32) } }
-pub fn s32(p: *mut u8, off: usize, v: i32) { @unsafe { *(mem.at(p, off) as *mut i32) = v; } }
-pub fn g64(p: *mut u8, off: usize) -> i64 { @unsafe { *(mem.at(p, off) as *mut i64) } }
-pub fn s64(p: *mut u8, off: usize, v: i64) { @unsafe { *(mem.at(p, off) as *mut i64) = v; } }
+// Fixed-size log store: an entry table, one byte ring for tags and messages,
+// and the index of entries the current filter matches. All three are reserved
+// once and never grow past that, so memory is bounded however long the stream
+// runs. The oldest entries are overwritten.
+namespace bs.logcat_ring
 
 // Entry flags.
-pub fn crash() -> usize { 1 }
-pub fn stack() -> usize { 2 }
-pub fn cut() -> usize { 4 }
+pub const CRASH: u8 = 1
+pub const STACK: u8 = 2
+pub const CUT: u8 = 4
 
+@derive(Copy)
+pub struct Entry {
+    // Where tag and message start, counted from the first byte ever stored.
+    pub at: u64 = 0
+    pub time: i64
+    pub pid: i32
+    pub tid: i32
+    pub size: u32 = 0
+    pub lines: u32
+    pub tag: u16 = 0
+    pub process: u16
+    pub level: u8
+    pub flags: u8
+}
+
+// A matching entry and the row after its last line. Rows are counted from the
+// first match since the last reset.
+@derive(Copy)
+pub struct Hit { pub seq: u64, pub end: i64 }
+
+// Entries and matches are numbered for good: number i lives in cell i % cap.
 pub struct Ring {
-    // 48 bytes per entry: data offset, time, pid, tid, message bytes, lines,
-    // tag bytes, process index, level, flags, log buffer.
-    pub slots: *mut u8,
-    pub data: *mut u8,
-    // 16 bytes per matching entry: its sequence number and the row after its
-    // last line. Rows are counted from the first match since the last reset.
-    pub hits: *mut u8,
-    pub cap: i64,
-    pub size: i64,
-    pub first: i64,
-    pub next: i64,
-    pub head: i64,
-    pub hit_first: i64,
-    pub hit_next: i64,
-    pub row_base: i64,
-    pub row_end: i64,
-    pub dropped: i64,
-    pub crashes: i64,
+    entries: Vec<Entry>
+    data: std.bytes.Bytes
+    hits: Vec<Hit>
+    cap: u64
+    size: u64
+    head: u64
+    pub first: u64
+    pub next: u64
+    pub hit_first: u64
+    pub hit_next: u64
+    pub row_base: i64
+    pub row_end: i64
+    pub dropped: u64
+    pub crashes: u64
 }
 
-pub fn create(entries: i64, bytes: i64) -> Ring {
-    Ring { slots: RingOS.calloc(entries, 48), data: RingOS.calloc(bytes, 1),
-        hits: RingOS.calloc(entries, 16), cap: entries, size: bytes,
-        first: 0, next: 0, head: 0, hit_first: 0, hit_next: 0,
-        row_base: 0, row_end: 0, dropped: 0, crashes: 0 }
+pub fn create(entries: u64, bytes: u64) -> Ring {
+    Ring {
+        // Reserved, not filled: pages that no entry has reached yet cost nothing.
+        entries: Vec.with_capacity<Entry>(entries),
+        data: std.bytes.Bytes.with_capacity(bytes),
+        hits: Vec.with_capacity<Hit>(entries),
+        cap: entries, size: bytes, head: 0,
+        first: 0, next: 0, hit_first: 0, hit_next: 0,
+        row_base: 0, row_end: 0, dropped: 0, crashes: 0,
+    }
 }
 
-pub fn ready(r: &mut Ring) -> bool { !mem.null(r.slots) && !mem.null(r.data) && !mem.null(r.hits) }
+// Cells are used in order, so a new one is always the next to append.
+fn put<T: Copy>(mut cells: Vec<T>, at: u64, value: T) {
+    if at < cells.len() { cells[at] = value } else { cells.push(value) }
+}
 
-pub fn slot(r: &mut Ring, seq: i64) -> *mut u8 { mem.at(r.slots, ((seq % r.cap) as usize) * 48) }
-fn hit(r: &mut Ring, i: i64) -> *mut u8 { mem.at(r.hits, ((i % r.cap) as usize) * 16) }
+pub fn Ring.entry(r: Ring, seq: u64) -> Entry { r.entries[seq % r.cap] }
+pub fn Ring.set_process(mut r: Ring, seq: u64, index: u16) { r.entries[seq % r.cap].process = index }
 
-pub fn time(e: *mut u8) -> i64 { g64(e, 8) }
-pub fn pid(e: *mut u8) -> i32 { g32(e, 16) }
-pub fn tid(e: *mut u8) -> i32 { g32(e, 20) }
-pub fn length(e: *mut u8) -> usize { g32(e, 24) as usize }
-pub fn lines(e: *mut u8) -> i64 { g32(e, 28) as i64 }
-pub fn tag_length(e: *mut u8) -> usize { g16(e, 32) }
-pub fn process(e: *mut u8) -> usize { g16(e, 34) }
-pub fn set_process(e: *mut u8, index: usize) { s16(e, 34, index); }
-pub fn level(e: *mut u8) -> usize { mem.byte(e, 36) as usize }
-pub fn flags(e: *mut u8) -> usize { mem.byte(e, 37) as usize }
-pub fn buffer(e: *mut u8) -> usize { mem.byte(e, 38) as usize }
-pub fn tag(r: &mut Ring, e: *mut u8) -> *mut u8 { mem.at(r.data, (g64(e, 0) % r.size) as usize) }
-pub fn message(r: &mut Ring, e: *mut u8) -> *mut u8 { mem.at(tag(r, e), tag_length(e)) }
+pub fn Ring.tag(r: Ring, e: Entry) -> [u8] {
+    let at = e.at % r.size
+    r.data.view_range(at, at + e.tag.to_u64())
+}
 
-pub fn count(r: &mut Ring) -> i64 { r.next - r.first }
-pub fn matched(r: &mut Ring) -> i64 { r.hit_next - r.hit_first }
+pub fn Ring.message(r: Ring, e: Entry) -> [u8] {
+    let at = e.at % r.size + e.tag.to_u64()
+    r.data.view_range(at, at + e.size.to_u64())
+}
 
-// The same cells for functions that hold the ring mutably.
-fn entry(r: &mut Ring, seq: i64) -> *mut u8 { mem.at(r.slots, ((seq % r.cap) as usize) * 48) }
-fn mark(r: &mut Ring, i: i64) -> *mut u8 { mem.at(r.hits, ((i % r.cap) as usize) * 16) }
-
-fn evict(r: &mut Ring) {
-    let e = entry(r, r.first);
+fn Ring.evict(mut r: Ring) {
     if r.hit_first < r.hit_next {
-        let h = mark(r, r.hit_first);
-        if g64(h, 0) == r.first {
-            r.row_base = g64(h, 8);
-            r.hit_first += 1;
+        let hit = r.hits[r.hit_first % r.cap]
+        if hit.seq == r.first {
+            r.row_base = hit.end
+            r.hit_first += 1
         }
     }
-    if (flags(e) & 1) != 0 { r.crashes -= 1; }
-    r.first += 1;
-    r.dropped += 1;
+    if (r.entry(r.first).flags & CRASH) != 0 { r.crashes -= 1 }
+    r.first += 1
+    r.dropped += 1
 }
 
 // Tag and message stay contiguous: an entry that would straddle the end of
-// the byte ring starts at its beginning instead. Returns the new sequence.
-pub fn push(r: &mut Ring, stamp: i64, pid: i32, tid: i32, level: usize, flags: usize,
-            buffer: usize, process: usize, tag: *mut u8, tag_n: usize,
-            text: *mut u8, text_n: usize, lines: i64) -> i64 {
-    let need = (tag_n + text_n) as i64;
-    let mut start = r.head;
-    if (start % r.size) + need > r.size { start = (start / r.size + 1) * r.size; }
-    while r.first < r.next && (r.next - r.first >= r.cap || g64(entry(r, r.first), 0) + r.size < start + need) {
-        evict(r);
-    }
-    let at = mem.at(r.data, (start % r.size) as usize);
-    if tag_n > 0 { RingOS.memcpy(at, tag as *const u8, tag_n as i64); }
-    if text_n > 0 { RingOS.memcpy(mem.at(at, tag_n), text as *const u8, text_n as i64); }
-    let seq = r.next;
-    let e = entry(r, seq);
-    s64(e, 0, start);
-    s64(e, 8, stamp);
-    s32(e, 16, pid);
-    s32(e, 20, tid);
-    s32(e, 24, text_n as i32);
-    s32(e, 28, lines as i32);
-    s16(e, 32, tag_n);
-    s16(e, 34, process);
-    mem.set(e, 36, level as u8);
-    mem.set(e, 37, flags as u8);
-    mem.set(e, 38, buffer as u8);
-    if (flags & 1) != 0 { r.crashes += 1; }
-    r.head = start + need;
-    r.next = seq + 1;
+// the byte ring starts at its beginning instead. Returns the new number.
+pub fn Ring.push(mut r: Ring, e: Entry, tag: [u8], text: [u8]) -> u64 {
+    let need = tag.len() + text.len()
+    let start = r.head
+    if start % r.size + need > r.size { start = (start / r.size + 1) * r.size }
+    while r.first < r.next && (r.next - r.first >= r.cap || r.entry(r.first).at + r.size < start + need) { r.evict() }
+    let at = start % r.size
+    if at + need > r.data.len() { r.data.resize(at + need, 0) }
+    r.data.copy_from_slice(at, tag, 0, tag.len())
+    r.data.copy_from_slice(at + tag.len(), text, 0, text.len())
+    let seq = r.next
+    put(mut r.entries, seq % r.cap, Entry { at: start, size: text.len().to_u32(), tag: tag.len().to_u16(), ..e })
+    if (e.flags & CRASH) != 0 { r.crashes += 1 }
+    r.head = start + need
+    r.next = seq + 1
     seq
 }
 
-pub fn add_hit(r: &mut Ring, seq: i64, lines: i64) {
-    let h = mark(r, r.hit_next);
-    r.row_end += lines;
-    s64(h, 0, seq);
-    s64(h, 8, r.row_end);
-    r.hit_next += 1;
+pub fn Ring.add_hit(mut r: Ring, seq: u64, lines: u32) {
+    r.row_end += lines.to_i64()
+    put(mut r.hits, r.hit_next % r.cap, Hit { seq, end: r.row_end })
+    r.hit_next += 1
 }
 
 // Forget which entries match. Rows restart at zero for the next filter.
-pub fn reset_hits(r: &mut Ring) {
-    r.hit_first = r.hit_next;
-    r.row_base = 0;
-    r.row_end = 0;
+pub fn Ring.reset_hits(mut r: Ring) {
+    r.hit_first = r.hit_next
+    r.row_base = 0
+    r.row_end = 0
 }
 
-pub fn clear(r: &mut Ring) {
-    r.first = r.next;
-    r.dropped = 0;
-    r.crashes = 0;
-    reset_hits(r);
+pub fn Ring.clear(mut r: Ring) {
+    r.first = r.next
+    r.dropped = 0
+    r.crashes = 0
+    r.reset_hits()
 }
 
-pub fn hit_seq(r: &mut Ring, i: i64) -> i64 { g64(hit(r, i), 0) }
-pub fn hit_end(r: &mut Ring, i: i64) -> i64 { g64(hit(r, i), 8) }
-pub fn hit_start(r: &mut Ring, i: i64) -> i64 {
-    if i == r.hit_first { return r.row_base; }
-    g64(hit(r, i - 1), 8)
+// The entry of a match, and the row its first line is in.
+pub fn Ring.hit(r: Ring, i: u64) -> Entry { r.entry(r.hits[i % r.cap].seq) }
+pub fn Ring.hit_start(r: Ring, i: u64) -> i64 {
+    if i == r.hit_first { r.row_base } else { r.hits[(i - 1) % r.cap].end }
 }
 
 // The match that holds a row, or hit_next when the row is past the end.
-pub fn find(r: &mut Ring, row: i64) -> i64 {
-    let mut low = r.hit_first;
-    let mut high = r.hit_next;
+pub fn Ring.find(r: Ring, row: i64) -> u64 {
+    let low = r.hit_first
+    let high = r.hit_next
     while low < high {
-        let mid = low + (high - low) / 2;
-        if hit_end(r, mid) > row { high = mid; } else { low = mid + 1; }
+        let mid = low + (high - low) / 2
+        if r.hits[mid % r.cap].end > row { high = mid } else { low = mid + 1 }
     }
     low
 }

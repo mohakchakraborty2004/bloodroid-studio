@@ -1,452 +1,388 @@
 // One trusted, project-scoped request. The renderer never supplies a Git
 // argument, path, revision or executable. Selections refer to status rows.
-mod sys;
-mod json;
-mod mem;
-mod files;
+namespace bs.vcs
 
-bridge "C" Scope {
-    fn fchdir(fd: i32) -> i32;
+pub extern service Scope {
+    fn fchdir(fd: i32) -> i32 = "fchdir"
 }
 
-fn end_of(s: &str, start: usize, sep: u8) -> usize {
-    let b = s.as_bytes();
-    let mut i = start;
-    while i < b.len() && b[i] != sep { i += 1; }
-    i
-}
-
-fn line(s: &str) -> &str { sys.slice(s,0,end_of(s,0,10)) }
-
-fn printable(s: &str) -> bool {
-    if str_len(s) == 0 || files.failed(files.checked(s)) { return false; }
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] < 32 || b[i] == 127 { return false; }
-        i += 1;
-    }
+fn printable(s: [u8]) -> bool {
+    if s.len() == 0 || bs.mem.utf8(s) != 0 { return false }
+    for c in s { if c < ' ' || c == 127 { return false } }
     true
 }
+
+// The first line of Git output.
+fn line(s: [u8]) -> [u8] { s[..bs.mem.until(s, 0, '\n')] }
 
 // Start with an empty environment, including GIT_DIR, GIT_INDEX_FILE,
 // config overrides, trace files, askpass and alternate object directories.
-fn command(global: bool) -> Vec<&str> {
-    let mut args: Vec<&str> = Vec.new();
-    args.push("/usr/bin/env"); args.push("-i");
-    args.push("PATH=/usr/bin:/bin"); args.push("LC_ALL=C");
-    args.push("GIT_CONFIG_NOSYSTEM=1"); args.push("GIT_TERMINAL_PROMPT=0");
-    args.push("GIT_ALLOW_PROTOCOL="); args.push("GIT_NO_LAZY_FETCH=1");
-    args.push("GIT_NO_REPLACE_OBJECTS=1"); args.push("GIT_OPTIONAL_LOCKS=0");
+fn command(global: bool) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = [
+        "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1",
+        "GIT_NO_REPLACE_OBJECTS=1", "GIT_OPTIONAL_LOCKS=0",
+    ]
     if global {
-        args.push(str_concat("HOME=",sys.env("HOME")));
-        let xdg = sys.env("XDG_CONFIG_HOME");
-        if xdg.starts_with("/") { args.push(str_concat("XDG_CONFIG_HOME=",xdg)); }
-    } else {
-        args.push("GIT_CONFIG_GLOBAL=/dev/null");
-        args.push("HOME=/dev/null");
-    }
-    args.push("/usr/bin/git"); args.push("--no-pager"); args.push("--literal-pathspecs");
+        args.push("HOME=${bs.sys.env("HOME")}")
+        let xdg = bs.sys.env("XDG_CONFIG_HOME")
+        if xdg.starts_with("/") { args.push("XDG_CONFIG_HOME=$xdg") }
+    } else { args.append_move(["GIT_CONFIG_GLOBAL=/dev/null", "HOME=/dev/null"]) }
+    args.append_move(["/usr/bin/git", "--no-pager", "--literal-pathspecs"])
     args
 }
 
-fn option(args: &mut Vec<&str>, setting: &str) {
-    args.push("-c"); args.push(setting);
-}
+const SETTINGS: [str; 11] = [
+    "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.attributesFile=/dev/null", "core.excludesFile=/dev/null",
+    "core.untrackedCache=false", "core.bigFileThreshold=1m", "submodule.recurse=false", "maintenance.auto=false",
+    "gc.auto=0", "commit.gpgSign=false", "user.useConfigOnly=true",
+]
 
-fn git() -> Vec<&str> {
-    let mut args = command(false);
-    args.push("--git-dir=.git"); args.push("--work-tree=.");
-    option(&mut args,"core.hooksPath=/dev/null");
-    option(&mut args,"core.fsmonitor=false");
-    option(&mut args,"core.attributesFile=/dev/null");
-    option(&mut args,"core.excludesFile=/dev/null");
-    option(&mut args,"core.untrackedCache=false");
-    option(&mut args,"core.bigFileThreshold=1m");
-    option(&mut args,"submodule.recurse=false");
-    option(&mut args,"maintenance.auto=false");
-    option(&mut args,"gc.auto=0");
-    option(&mut args,"commit.gpgSign=false");
-    option(&mut args,"user.useConfigOnly=true");
+fn git(move more: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let args = command(false)
+    args.append_move(["--git-dir=.git", "--work-tree=."])
+    for setting in SETTINGS { args.append_move(["-c", setting.clone()]) }
+    args.append_move(move more)
     args
 }
 
-fn ok(r: &sys.Output) -> bool { r.code == 0 && !r.timed_out && !r.truncated }
+fn ok(r: bs.sys.RawOutput) -> bool { r.code == 0 && !r.timed_out && !r.truncated }
 
-fn run(args: &Vec<&str>, input: &str) -> sys.Output {
-    // Inherit the pinned directory instead of resolving the project again.
-    sys.run(args,"",input,10000,262144)
+// Inherit the pinned directory instead of resolving the project again.
+// Output stays bytes: file names and diffs need not be UTF-8.
+fn run(args: [str], input: [u8]) -> bs.sys.RawOutput needs { bs.sys.Host } {
+    bs.sys.run_bytes(args, "", input, 10000, 262144)
 }
 
-fn local(path: &str) -> bool { !sys.is_link(path) && str_eq(sys.real(path),path) }
+fn local(path: str) -> bool needs { bs.sys.Host } { !bs.sys.is_link(path) && bs.sys.real(path) == path }
 
-fn metadata(dir: &str, name: &str) -> bool {
-    let path = sys.join(dir,name);
-    !sys.is_link(path) && (!sys.exists(path) || local(path))
+fn metadata(dir: str, name: str) -> bool needs { bs.sys.Host } {
+    let path = bs.sys.join(dir, name)
+    !bs.sys.is_link(path) && (!bs.sys.exists(path) || local(path))
 }
 
-fn local_objects() -> bool {
+fn all_local(dir: str) -> bool needs { bs.sys.Host } {
+    for name in [
+        "HEAD", "config", "index", "info", "objects", "objects/info", "objects/pack", "refs", "refs/heads",
+        "packed-refs", "logs", "logs/HEAD", "logs/refs", "logs/refs/heads", "COMMIT_EDITMSG", "info/attributes", "info/exclude",
+    ] { if !metadata(dir, name) { return false } }
+    true
+}
+
+fn local_objects() -> bool needs { bs.sys.Host } {
     // Git creates loose objects in a two-hex-digit directory. Check the
     // bounded set of destinations without enumerating the object database.
-    let digits = "0123456789abcdef";
-    let mut i: usize = 0;
-    while i < 256 {
-        let first = i/16;
-        let last = i%16;
-        let dir = json.cat(".git/objects/",sys.slice(digits,first,first+1),sys.slice(digits,last,last+1));
-        if sys.is_link(dir) { return false; }
-        i += 1;
+    for i in 0u64..256 {
+        let dir = ".git/objects/"
+        std.text.push_hex_u64(mut dir, i, 2)
+        if bs.sys.is_link(dir) { return false }
     }
     true
 }
 
-fn repository(root: &str, write: bool) -> &str {
-    let fd = files.root_fd(root);
-    if fd < 0 || Scope.fchdir(fd) != 0 { return "Cannot access this project folder."; }
-    sys.close(fd);
-    let dir = sys.join(root,".git");
-    if !printable(root) || !str_eq(sys.cwd(),root) || !local(root) ||
-       !sys.is_dir(dir) || !local(dir) {
-        return "Open a local Git repository at its root. Linked worktrees are unsupported.";
+// Settings that run programs, read other files or move the work tree.
+fn unsupported(key: [u8]) -> bool {
+    for prefix in ["include.", "includeif.", "filter."] { if bs.mem.starts(key, prefix) { return true } }
+    for name in ["core.worktree", "extensions.worktreeconfig", "extensions.partialclone"] { if bs.mem.is(key, name) { return true } }
+    bs.mem.ends(key, ".promisor")
+}
+
+// Enters the project and returns why it cannot be used, or "".
+fn repository(root: str, write: bool) -> str needs { bs.sys.Host, Scope } {
+    let fd = bs.files.root_fd(root)
+    if fd < 0 || Scope.fchdir(fd) != 0 { return "Cannot access this project folder." }
+    bs.sys.close(fd)
+    let dir = bs.sys.join(root, ".git")
+    if !printable(root) || bs.sys.cwd() != root || !local(root) || !bs.sys.is_dir(dir) || !local(dir) {
+        return "Open a local Git repository at its root. Linked worktrees are unsupported."
     }
-    if !sys.is_file(sys.join(dir,"HEAD")) || !sys.is_file(sys.join(dir,"config")) ||
-       !sys.is_dir(sys.join(dir,"objects")) || !sys.is_dir(sys.join(dir,"refs")) ||
-       sys.exists(sys.join(dir,"commondir")) || sys.exists(sys.join(dir,"objects/info/alternates")) ||
-       !metadata(dir,"HEAD") || !metadata(dir,"config") || !metadata(dir,"index") ||
-       !metadata(dir,"info") || !metadata(dir,"objects") || !metadata(dir,"objects/info") ||
-       !metadata(dir,"objects/pack") || !metadata(dir,"refs") || !metadata(dir,"refs/heads") ||
-       !metadata(dir,"packed-refs") || !metadata(dir,"logs") || !metadata(dir,"logs/HEAD") ||
-       !metadata(dir,"logs/refs") || !metadata(dir,"logs/refs/heads") || !metadata(dir,"COMMIT_EDITMSG") ||
-       !metadata(dir,"info/attributes") || !metadata(dir,"info/exclude") || (write && !local_objects()) {
-        return "Git metadata is missing or redirects outside this repository.";
+    if !bs.sys.is_file("$dir/HEAD") || !bs.sys.is_file("$dir/config") || !bs.sys.is_dir("$dir/objects") || !bs.sys.is_dir("$dir/refs") || bs.sys.exists("$dir/commondir") || bs.sys.exists("$dir/objects/info/alternates") || !all_local(dir) || (write && !local_objects()) {
+        return "Git metadata is missing or redirects outside this repository."
     }
     // Inspect keys without entering the checkout or expanding includes. A
     // driver selected by .gitattributes could otherwise execute during status.
-    let mut args = command(false);
-    args.push("config"); args.push("--no-includes"); args.push("--null");
-    args.push("--name-only"); args.push("--file"); args.push(sys.join(dir,"config"));
-    args.push("--list");
-    let config = sys.run(&args,"/","",5000,65536);
-    if !ok(&config) { return "Cannot read repository settings. Check the system Git installation."; }
-    let mut i: usize = 0;
-    while i < str_len(config.out) as usize {
-        let end = end_of(config.out,i,0);
-        let key = sys.slice(config.out,i,end);
-        if key.starts_with("include.") || key.starts_with("includeif.") || key.starts_with("filter.") ||
-           str_eq(key,"core.worktree") || str_eq(key,"extensions.worktreeconfig") ||
-           str_eq(key,"extensions.partialclone") || key.ends_with(".promisor") {
-            return "Unsupported Git configuration. Includes, filters, redirected worktrees and partial clones are disabled.";
+    let args = command(false)
+    args.append_move(["config", "--no-includes", "--null", "--name-only", "--file", "$dir/config", "--list"])
+    let config = bs.sys.run_bytes(args, "/", "", 5000, 65536)
+    if !ok(config) { return "Cannot read repository settings. Check the system Git installation." }
+    let keys: [u8] = config.out
+    let i: u64 = 0
+    while i < keys.len() {
+        let end = bs.mem.until(keys, i, 0)
+        if unsupported(keys[i..end]) {
+            return "Unsupported Git configuration. Includes, filters, redirected worktrees and partial clones are disabled."
         }
-        i = end+1;
+        i = end + 1
     }
-    let mut check = command(false);
-    check.push("--git-dir=.git"); check.push("rev-parse");
-    check.push("--show-toplevel"); check.push("--absolute-git-dir");
-    let scope = sys.run(&check,"","",5000,8192);
-    if !ok(&scope) || !str_eq(scope.out,json.cat(root,"\n",str_concat(dir,"\n"))) {
-        return "Open the top level of a non-bare Git working tree.";
-    }
+    let check = command(false)
+    check.append_move(["--git-dir=.git", "rev-parse", "--show-toplevel", "--absolute-git-dir"])
+    let scope = bs.sys.run_bytes(check, "", "", 5000, 8192)
+    if !ok(scope) || !bs.mem.is(scope.out, "$root\n$dir\n") { return "Open the top level of a non-bare Git working tree." }
     ""
 }
 
-fn digest(data: &str, tree: bool) -> &str {
-    let mut args = git();
-    args.push("hash-object");
-    if tree { args.push("-t"); args.push("tree"); }
-    args.push("--stdin");
-    let r = run(&args,data);
-    if !ok(&r) { return ""; }
-    line(r.out)
+fn digest(data: [u8], tree: bool) -> str needs { bs.sys.Host } {
+    let args: Vec<str> = if tree { ["hash-object", "-t", "tree", "--stdin"] } else { ["hash-object", "--stdin"] }
+    let r = run(git(args), data)
+    if ok(r) { bs.mem.text(line(r.out)) } else { "" }
 }
 
 // Validate each existing ancestor, even for deleted files. Never turn a
 // single-file operation into a recursive add of a replacement directory.
-fn safe_path(root: &str, path: &str) -> bool {
-    if !printable(path) || str_len(path) > 2048 || path.contains("\\") || path.ends_with("/") { return false; }
-    let mut i: usize = 0;
-    let mut base = root;
-    let mut depth = 0;
-    while i < str_len(path) as usize {
-        depth += 1;
-        if depth > 64 { return false; }
-        let end = end_of(path,i,47);
-        let part = sys.slice(path,i,end);
-        if str_len(part) == 0 || str_eq(part,".") || str_eq(part,"..") || str_eq(part,".git") { return false; }
-        base = sys.join(base,part);
-        if sys.is_link(base) { return false; }
-        if sys.exists(base) {
-            if end == str_len(path) as usize { return sys.is_file(base); }
-            if !sys.is_dir(base) || sys.exists(sys.join(base,".git")) { return false; }
+fn safe_path(root: str, path: str) -> bool needs { bs.sys.Host } {
+    if !printable(path) || path.len() > 2048 || path.contains("\\") || path.ends_with("/") { return false }
+    let base = "$root"
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        depth += 1
+        if depth > 64 { return false }
+        let end = bs.mem.until(path, i, '/')
+        let part: view str = path[i..end]
+        if part.len() == 0 || part == "." || part == ".." || part == ".git" { return false }
+        base = bs.sys.join(base, part)
+        if bs.sys.is_link(base) { return false }
+        if bs.sys.exists(base) {
+            if end == path.len() { return bs.sys.is_file(base) }
+            if !bs.sys.is_dir(base) || bs.sys.exists("$base/.git") { return false }
         }
-        i = end+1;
+        i = end + 1
     }
     true
 }
 
-fn snapshot() -> sys.Output {
-    let mut args = git();
-    args.push("status"); args.push("--porcelain=v2"); args.push("-z");
-    args.push("--branch"); args.push("--no-ahead-behind"); args.push("--no-renames");
-    args.push("--untracked-files=all"); args.push("--ignore-submodules=dirty");
-    run(&args,"")
+fn snapshot() -> bs.sys.RawOutput needs { bs.sys.Host } {
+    run(git(["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty"]), "")
 }
 
-fn field_start(record: &str, count: i32) -> usize {
-    let mut offset: usize = 0;
-    let mut n = 0;
-    while n < count {
-        offset = end_of(record,offset,32)+1;
-        n += 1;
-    }
-    offset
+// The rest of a record after count space-separated fields.
+fn after_fields(record: [u8], count: u64) -> [u8] {
+    let at: u64 = 0
+    for _ in 0..count { at = bs.mem.until(record, at, ' ') + 1 }
+    bs.mem.part(record, at, record.len())
 }
 
+// One status row. The path is empty if its name cannot be shown.
 struct Change {
-    path: &str,
-    index: &str,
-    work: &str,
-    blocked: bool,
+    path: str
+    index: u8
+    work: u8
+    blocked: bool
 }
 
-fn parse(record: &str, root: &str) -> Change {
-    let untracked = record.starts_with("? ");
-    let conflict = record.starts_with("u ");
-    let offset: usize = if untracked { 2 } else if conflict { field_start(record,10) }
-        else { field_start(record,8) };
-    let path = sys.slice(record,offset,str_len(record) as usize);
-    let modes = sys.slice(record,5,30);
-    let blocked = conflict || (!untracked && (!modes.starts_with("N...") ||
-        modes.contains("120000") || modes.contains("160000"))) || !safe_path(root,path);
-    let index = if untracked { "." } else { sys.slice(record,2,3) };
-    let work = if untracked { "?" } else { sys.slice(record,3,4) };
-    Change { path:path, index:index, work:work, blocked:blocked }
+fn parse(record: [u8], root: str) -> Change needs { bs.sys.Host } {
+    let untracked = bs.mem.starts(record, "? ")
+    let conflict = bs.mem.starts(record, "u ")
+    let name = after_fields(record, if untracked { 1 } else if conflict { 10 } else { 8 })
+    let path = if printable(name) { bs.mem.text(name) } else { "" }
+    let modes = bs.mem.part(record, 5, 30)
+    let regular = bs.mem.starts(modes, "N...") && bs.mem.find(modes, 0, "120000") == modes.len() && bs.mem.find(modes, 0, "160000") == modes.len()
+    let blocked = conflict || (!untracked && !regular) || !safe_path(root, path)
+    if untracked { return Change { path, index: '.', work: '?', blocked } }
+    Change { path, index: bs.mem.byte(record, 2), work: bs.mem.byte(record, 3), blocked }
 }
 
-fn preview(req: &str, change: &Change, staged: bool, stage: bool) -> &str {
-    let path = change.path;
-    let untracked = !staged && str_eq(change.work,"?");
-    if !staged && !str_eq(change.work,"D") {
-        let full = sys.join(sys.env("BS_PROJECT"),path);
-        let dir = files.root_fd(sys.parent(full));
-        if dir < 0 { return json.error("File changed. Refresh Git."); }
-        let fd = files.open_source(dir,files.basename(path));
-        sys.close(dir);
-        if fd < 0 { return json.error("File changed. Refresh Git."); }
-        let size = sys.seek(fd,0,2);
-        sys.close(fd);
-        if size < 0 || size > 524288 { return json.error("Select a file up to 512 KiB."); }
+fn push_row(mut rows: str, change: Change) {
+    rows.push(if rows.len() > 0 { ",{\"path\":" } else { "{\"path\":" })
+    bs.json.push_quoted(mut rows, if change.path.len() > 0 { change.path } else { "(unsupported filename)" })
+    rows.push(",\"index\":${bs.json.quote(bs.mem.text([change.index]))},\"work\":${bs.json.quote(bs.mem.text([change.work]))},\"blocked\":${change.blocked}}")
+}
+
+fn preview(req: str, change: Change, staged: bool, stage: bool) -> str needs { bs.sys.Host } {
+    let path: view str = change.path
+    let untracked = !staged && change.work == '?'
+    if !staged && change.work != 'D' {
+        let changed = bs.json.error("File changed. Refresh Git.")
+        let dir = bs.files.root_fd(bs.sys.parent(bs.sys.join(bs.sys.env("BS_PROJECT"), path)))
+        if dir < 0 { return changed }
+        let fd = bs.files.open_source(dir, bs.files.basename(path))
+        bs.sys.close(dir)
+        if fd < 0 { return changed }
+        let size = bs.sys.seek(fd, 0, 2)
+        bs.sys.close(fd)
+        if size < 0 || size > 524288 { return bs.json.error("Select a file up to 512 KiB.") }
     }
-    let mut args = git();
-    args.push("diff"); args.push("--no-ext-diff"); args.push("--no-textconv");
-    args.push("--no-color"); args.push("--no-renames"); args.push("--unified=3");
-    if staged { args.push("--cached"); }
-    if untracked { args.push("--no-index"); }
-    args.push("--");
-    if untracked { args.push("/dev/null"); args.push(str_concat("./",path)); }
-    else { args.push(path); }
-    let r = run(&args,"");
+    let args = git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=3"])
+    if staged { args.push("--cached") }
+    if untracked { args.append_move(["--no-index", "--", "/dev/null", "./$path"]) } else { args.append_move(["--", "$path"]) }
+    let r = run(args, "")
     if r.truncated {
-        if staged { return "{\"unavailable\":\"Diff exceeds 256 KiB.\"}"; }
-        return json.error("Diff exceeds 256 KiB.");
+        if staged { return "{\"unavailable\":\"Diff exceeds 256 KiB.\"}" }
+        return bs.json.error("Diff exceeds 256 KiB.")
     }
-    if r.timed_out || (r.code != 0 && !(untracked && r.code == 1)) {
-        return json.error("Cannot read this diff. Refresh Git.");
+    if r.timed_out || (r.code != 0 && !(untracked && r.code == 1)) { return bs.json.error("Cannot read this diff. Refresh Git.") }
+    if bs.mem.utf8(r.out) != 0 || bs.mem.find(r.out, 0, "\nBinary files ") < r.out.len() {
+        if staged { return "{\"unavailable\":\"Binary or non-UTF-8 diff unavailable.\"}" }
+        return bs.json.error("Binary or non-UTF-8 diff unavailable.")
     }
-    if files.failed(files.checked(r.out)) || r.out.contains("\nBinary files ") {
-        if staged { return "{\"unavailable\":\"Binary or non-UTF-8 diff unavailable.\"}"; }
-        return json.error("Binary or non-UTF-8 diff unavailable.");
-    }
-    let view = digest(r.out,false);
-    if str_len(view) == 0 { return json.error("Could not verify preview."); }
+    let seen = digest(r.out, false)
+    if seen.len() == 0 { return bs.json.error("Could not verify preview.") }
     if stage {
-        if !str_eq(json.get(req,"view"),view) || !safe_path(sys.env("BS_PROJECT"),path) {
-            return json.error("File changed. Review the diff again before staging.");
+        if bs.json.get(req, "view") != seen || !safe_path(bs.sys.env("BS_PROJECT"), path) {
+            return bs.json.error("File changed. Review the diff again before staging.")
         }
-        let mut add = git();
-        add.push("add"); add.push("--"); add.push(path);
-        let result = run(&add,"");
-        if !ok(&result) { return json.error("Could not stage this file. Refresh Git."); }
-        return "{\"ok\":true}";
+        if !ok(run(git(["add", "--", "$path"]), "")) { return bs.json.error("Could not stage this file. Refresh Git.") }
+        return "{\"ok\":true}"
     }
-    json.cat("{\"view\":",json.quote(view),json.cat(",\"diff\":",json.quote(r.out),"}"))
+    let out = "{\"view\":${bs.json.quote(seen)},\"diff\":"
+    bs.json.push_quoted(mut out, bs.mem.text(r.out))
+    out.push("}")
+    out
 }
 
 // Index only, including the first commit where HEAD does not exist yet.
-fn unstage(path: &str, initial: bool) -> &str {
-    let mut args = git();
-    args.push("restore"); args.push("--staged");
+fn unstage(path: str, initial: bool) -> str needs { bs.sys.Host } {
+    let args = git(["restore", "--staged"])
     if initial {
-        let empty = digest("",true);
-        if str_len(empty) == 0 { return json.error("Cannot read the empty tree."); }
-        args.push(str_concat("--source=",empty));
+        let empty = digest("", true)
+        if empty.len() == 0 { return bs.json.error("Cannot read the empty tree.") }
+        args.push("--source=$empty")
     }
-    args.push("--"); args.push(path);
-    let r = run(&args,"");
-    if !ok(&r) { return json.error("Could not unstage this file. Refresh Git."); }
+    args.append_move(["--", "$path"])
+    if !ok(run(args, "")) { return bs.json.error("Could not unstage this file. Refresh Git.") }
     "{\"ok\":true}"
 }
 
 // Only borrow the user's identity, never their executable Git settings.
-fn identity(args: &mut Vec<&str>, key: &str) {
-    let mut local_args = git();
-    local_args.push("config"); local_args.push("--local"); local_args.push("--get"); local_args.push(key);
-    let value = run(&local_args,"");
-    if ok(&value) { return; }
-    let mut global = command(true);
-    global.push("config"); global.push("--global"); global.push("--no-includes");
-    global.push("--get"); global.push(key);
-    let r = sys.run(&global,"/","",3000,1024);
-    if ok(&r) && printable(line(r.out)) { option(args,json.cat(key,"=",line(r.out))); }
+fn identity(mut args: Vec<str>, key: str) needs { bs.sys.Host } {
+    if ok(run(git(["config", "--local", "--get", "$key"]), "")) { return }
+    let global = command(true)
+    global.append_move(["config", "--global", "--no-includes", "--get", "$key"])
+    let r = bs.sys.run_bytes(global, "/", "", 3000, 1024)
+    if ok(r) && printable(line(r.out)) { args.append_move(["-c", "$key=${bs.mem.text(line(r.out))}"]) }
 }
 
-fn commit(req: &str) -> &str {
-    let msg = json.get(req,"message");
-    if !json.field(req,"message").starts_with("\"") || !printable(msg) || str_len(msg) > 512 ||
-       msg.starts_with(" ") || msg.ends_with(" ") {
-        return json.error("Use a single-line commit message up to 512 bytes without surrounding spaces.");
+fn commit(req: str) -> str needs { bs.sys.Host } {
+    let msg = bs.json.get(req, "message")
+    if !bs.json.field(req, "message").starts_with("\"") || !printable(msg) || msg.len() > 512 || msg.starts_with(" ") || msg.ends_with(" ") {
+        return bs.json.error("Use a single-line commit message up to 512 bytes without surrounding spaces.")
     }
-    let mut args = git();
-    identity(&mut args,"user.name");
-    identity(&mut args,"user.email");
-    args.push("commit"); args.push("--quiet"); args.push("--no-gpg-sign");
-    args.push("--cleanup=verbatim"); args.push("--file=-");
-    let r = run(&args,str_concat(msg,"\n"));
-    if !ok(&r) { return json.error("Commit failed. Check Git user.name and user.email, then refresh Git."); }
+    let args = git([])
+    identity(mut args, "user.name")
+    identity(mut args, "user.email")
+    args.append_move(["commit", "--quiet", "--no-gpg-sign", "--cleanup=verbatim", "--file=-"])
+    if !ok(run(args, "$msg\n")) { return bs.json.error("Commit failed. Check Git user.name and user.email, then refresh Git.") }
     "{\"ok\":true}"
 }
 
-fn writable(root: &str, branch: &str) -> bool {
-    let dir = sys.join(root,".git");
-    if !printable(branch) || branch.starts_with("(") || branch.contains("..") ||
-       !str_eq(sys.read(sys.join(dir,"HEAD"),2048),json.cat("ref: refs/heads/",branch,"\n")) ||
-       sys.exists(sys.join(dir,"MERGE_HEAD")) || sys.exists(sys.join(dir,"REBASE_HEAD")) ||
-       sys.exists(sys.join(dir,"CHERRY_PICK_HEAD")) || sys.exists(sys.join(dir,"REVERT_HEAD")) ||
-       sys.exists(sys.join(dir,"rebase-merge")) || sys.exists(sys.join(dir,"rebase-apply")) ||
-       sys.exists(sys.join(dir,"sequencer")) { return false; }
-    let mut i: usize = 0;
-    while i < str_len(branch) as usize {
-        let end = end_of(branch,i,47);
-        let name = sys.slice(branch,0,end);
-        if !metadata(dir,str_concat("refs/heads/",name)) || !metadata(dir,str_concat("logs/refs/heads/",name)) {
-            return false;
-        }
-        i = end+1;
+// A plain branch is checked out and no merge, rebase or pick is in progress.
+fn writable(root: str, branch: str) -> bool needs { bs.sys.Host } {
+    let dir = bs.sys.join(root, ".git")
+    if branch.starts_with("(") || branch.contains("..") || bs.sys.read("$dir/HEAD", 2048) != "ref: refs/heads/$branch\n" { return false }
+    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] {
+        if bs.sys.exists("$dir/$name") { return false }
+    }
+    let i: u64 = 0
+    while i < branch.len() {
+        let end = bs.mem.until(branch, i, '/')
+        let name: view str = branch[..end]
+        if !metadata(dir, "refs/heads/$name") || !metadata(dir, "logs/refs/heads/$name") { return false }
+        i = end + 1
     }
     true
 }
 
-fn respond(req: &str, root: &str, action: &str) -> &str {
-    let status = str_eq(action,"status");
-    let r = snapshot();
-    if r.truncated { return json.error("Git status exceeds 256 KiB."); }
-    if !ok(&r) { return json.error("Cannot read Git status. Check the repository and system Git."); }
-    let revision = digest(r.out,false);
-    if str_len(revision) == 0 || (!status && !str_eq(json.get(req,"revision"),revision)) {
-        return json.error("Git status changed. Refresh before continuing.");
+fn respond(req: str, root: str, action: str) -> str needs { bs.sys.Host } {
+    let status = action == "status"
+    let r = snapshot()
+    if r.truncated { return bs.json.error("Git status exceeds 256 KiB.") }
+    if !ok(r) { return bs.json.error("Cannot read Git status. Check the repository and system Git.") }
+    let revision = digest(r.out, false)
+    if revision.len() == 0 || (!status && bs.json.get(req, "revision") != revision) {
+        return bs.json.error("Git status changed. Refresh before continuing.")
     }
-    let mut rows = String.new();
-    let mut selected = Change { path:"", index:".", work:".", blocked:true };
-    let mut initial = false;
-    let mut branch = "";
-    let mut staged = false;
-    let mut blocked = false;
-    let mut count = 0;
-    let mut i: usize = 0;
-    let id = json.field(req,"id");
-    while i < str_len(r.out) as usize {
-        let end = end_of(r.out,i,0);
-        if end >= str_len(r.out) as usize { return json.error("Incomplete Git status."); }
-        let record = sys.slice(r.out,i,end);
-        i = end+1;
-        if record.starts_with("# ") {
-            if str_eq(record,"# branch.oid (initial)") { initial = true; }
-            if record.starts_with("# branch.head ") { branch = sys.slice(record,14,str_len(record) as usize); }
-            continue;
+    let out: [u8] = r.out
+    let rows = ""
+    let selected = Change { path: "", index: '.', work: '.', blocked: true }
+    let initial = false
+    let branch: [u8] = ""
+    let staged = false
+    let blocked = false
+    let count: u64 = 0
+    let id = bs.json.field(req, "id")
+    let i: u64 = 0
+    while i < out.len() {
+        let end = bs.mem.until(out, i, 0)
+        if end == out.len() { return bs.json.error("Incomplete Git status.") }
+        let record = out[i..end]
+        i = end + 1
+        if bs.mem.starts(record, "# ") {
+            if bs.mem.is(record, "# branch.oid (initial)") { initial = true }
+            if bs.mem.starts(record, "# branch.head ") { branch = record[14..] }
+            continue
         }
-        if count >= 500 { return json.error("Git status exceeds 500 changed paths."); }
-        if !record.starts_with("1 ") && !record.starts_with("? ") && !record.starts_with("u ") {
-            return json.error("Unsupported Git status record.");
+        if count >= 500 { return bs.json.error("Git status exceeds 500 changed paths.") }
+        if !bs.mem.starts(record, "1 ") && !bs.mem.starts(record, "? ") && !bs.mem.starts(record, "u ") {
+            return bs.json.error("Unsupported Git status record.")
         }
-        let change = parse(record,root);
-        if !str_eq(change.index,".") {
-            staged = true;
-            if change.blocked { blocked = true; }
+        let change = parse(record, root)
+        if change.index != '.' {
+            staged = true
+            if change.blocked { blocked = true }
         }
-        if status {
-            if count > 0 { rows.push_str(","); }
-            let name = if printable(change.path) { change.path } else { "(unsupported filename)" };
-            rows.push_str(json.cat("{\"path\":",json.quote(name),",\"index\":"));
-            rows.push_str(json.quote(change.index));
-            rows.push_str(json.cat(",\"work\":",json.quote(change.work),",\"blocked\":"));
-            rows.push_str(if change.blocked { "true}" } else { "false}" });
-        }
-        if str_eq(id,int_to_string(count)) { selected = change; }
-        count += 1;
+        if status { push_row(mut rows, change) }
+        if id == "$count" { selected = change }
+        count += 1
     }
-    if !printable(branch) { return json.error("Unsupported Git branch."); }
-    let write = writable(root,branch);
+    if !printable(branch) { return bs.json.error("Unsupported Git branch.") }
+    let name = bs.mem.text(branch)
+    let write = writable(root, name)
     if status {
-        let mut result = String.new();
-        result.push_str(json.cat("{\"revision\":",json.quote(revision),",\"branch\":"));
-        result.push_str(json.quote(branch));
-        result.push_str(if write { ",\"writable\":true" } else { ",\"writable\":false" });
-        result.push_str(",\"changes\":["); result.push_str(rows.as_str()); result.push_str("]}");
-        return result.as_str();
+        return "{\"revision\":${bs.json.quote(revision)},\"branch\":${bs.json.quote(name)},\"writable\":$write,\"changes\":[$rows]}"
     }
-    if !write && !str_eq(action,"diff") { return json.error("Use a branch with no Git operation in progress."); }
-    if str_eq(action,"commit") {
-        if blocked || !staged { return json.error("Review the staged files before committing."); }
-        return commit(req);
+    if !write && action != "diff" { return bs.json.error("Use a branch with no Git operation in progress.") }
+    if action == "commit" {
+        if blocked || !staged { return bs.json.error("Review the staged files before committing.") }
+        return commit(req)
     }
-    let cached = str_eq(action,"unstage") || json.boolval(req,"staged");
-    if selected.blocked || (cached && str_eq(selected.index,".")) || (!cached && str_eq(selected.work,".")) {
-        return json.error("Choose an available change from Git status.");
+    let cached = action == "unstage" || bs.json.boolval(req, "staged")
+    if selected.blocked || (if cached { selected.index } else { selected.work }) == '.' {
+        return bs.json.error("Choose an available change from Git status.")
     }
-    if str_eq(action,"unstage") { return unstage(selected.path,initial); }
-    preview(req,&selected,cached,str_eq(action,"stage"))
+    if action == "unstage" { return unstage(selected.path, initial) }
+    preview(req, selected, cached, action == "stage")
 }
 
-fn allowed(req: &str, action: &str) -> bool {
-    let mut keys = "|key|trust|action|";
-    if str_eq(action,"diff") { keys = str_concat(keys,"revision|id|staged|"); }
-    else if str_eq(action,"stage") { keys = str_concat(keys,"revision|id|view|confirm|"); }
-    else if str_eq(action,"unstage") { keys = str_concat(keys,"revision|id|confirm|"); }
-    else if str_eq(action,"commit") { keys = str_concat(keys,"revision|message|confirm|"); }
-    else if !str_eq(action,"status") { return false; }
-    let names = json.keys(req);
-    let mut i: usize = 0;
-    while i < names.len() {
-        if names[i].contains("|") || !keys.contains(json.cat("|",names[i],"|")) { return false; }
-        i += 1;
+// Only the fields of the action, so nothing the renderer sends is ignored.
+fn allowed(req: str, action: str) -> bool {
+    let extra = match action {
+        "status" => ""
+        "diff" => "revision|id|staged|"
+        "stage" => "revision|id|view|confirm|"
+        "unstage" => "revision|id|confirm|"
+        "commit" => "revision|message|confirm|"
+        _ => return false
+    }
+    let fields = "|key|trust|action|$extra"
+    for name in bs.json.keys(req) {
+        if name.contains("|") || !fields.contains("|$name|") { return false }
     }
     true
 }
 
-fn request(req: &str) -> &str {
-    if args_count() != 2 || !str_eq(args_get(1),"vcs") || str_len(req) > 8192 ||
-       files.failed(files.checked(req)) || !json.request(req) {
-        return json.error("Invalid Git request.");
+fn request(input: [u8], args: [str]) -> str needs { bs.sys.Host, Scope } {
+    let invalid = bs.json.error("Invalid Git request.")
+    if args.len() != 1 || args[0] != "vcs" || input.len() > 8192 || bs.mem.utf8(input) != 0 { return invalid }
+    let req = bs.mem.text(input)
+    if !bs.json.request(req) { return invalid }
+    let session = bs.sys.env("BS_SESSION")
+    let key = bs.sys.env("BS_KEY")
+    if !session.starts_with("/") || !bs.sys.is_dir(session) || key.len() == 0 || !bs.json.field(req, "key").starts_with("\"") || bs.json.get(req, "key") != key || !bs.json.boolval(req, "trust") {
+        return bs.json.error("Confirm Git trust for the current project.")
     }
-    let session = sys.env("BS_SESSION");
-    let key = sys.env("BS_KEY");
-    if !session.starts_with("/") || !sys.is_dir(session) || str_len(key) == 0 ||
-       !json.field(req,"key").starts_with("\"") || !str_eq(json.get(req,"key"),key) ||
-       !json.boolval(req,"trust") {
-        return json.error("Confirm Git trust for the current project.");
-    }
-    let action = json.get(req,"action");
-    if !allowed(req,action) { return json.error("Unknown Git operation or field."); }
-    let write = !str_eq(action,"status") && !str_eq(action,"diff");
-    if write && !json.boolval(req,"confirm") { return json.error("Confirm this Git change first."); }
-    if sys.lock(sys.join(session,"writer.lock"),write,false) < 0 { return json.error("Another edit is in progress. Retry."); }
-    let root = sys.env("BS_PROJECT");
-    let problem = repository(root,write);
-    if str_len(problem) > 0 { return json.error(problem); }
-    respond(req,root,action)
+    let action = bs.json.get(req, "action")
+    if !allowed(req, action) { return bs.json.error("Unknown Git operation or field.") }
+    let write = action != "status" && action != "diff"
+    if write && !bs.json.boolval(req, "confirm") { return bs.json.error("Confirm this Git change first.") }
+    if bs.sys.lock(bs.sys.join(session, "writer.lock"), write, false) < 0 { return bs.json.error("Another edit is in progress. Retry.") }
+    let root = bs.sys.env("BS_PROJECT")
+    let problem = repository(root, write)
+    if problem.len() > 0 { return bs.json.error(problem) }
+    respond(req, root, action)
 }
 
-fn main() -> i32 {
-    let result = request(sys.read_fd(0,8193));
-    if !sys.write_fd(1,result) { return 1; }
-    0
+pub fn main() -> u8 {
+    provide { bs.sys.Host, Scope } {
+        if bs.sys.write_fd(1, request(bs.sys.read_fd_bytes(0, 8193), bs.sys.args())) { 0 } else { 1 }
+    }
 }

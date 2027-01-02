@@ -5,7 +5,7 @@ const { name } = require('../package.json')
 
 const { stageApp, bloodNotices, projectNotices } = require('./package-app.cjs')
 
-function stage(root, runtime, output, blood = process.env.BLOOD_ROOT || path.join(root, '.tools/blood')) {
+function stage(root, runtime, output, blood = execFileSync(path.join(root, 'packaging/toolchain.sh'), {encoding:'utf8'}).trim()) {
   fs.rmSync(output, { recursive: true, force: true })
   fs.cpSync(runtime, output, {
     recursive: true,

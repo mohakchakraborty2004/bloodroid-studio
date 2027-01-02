@@ -2,7 +2,7 @@
 // indexing, folder listings, resumable search and index-backed code actions.
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const { join, dirname, resolve } = require('node:path')
 const { tmpdir } = require('node:os')
@@ -331,6 +331,15 @@ test('code actions use the index once a project exceeds the listing limit', t =>
     [['Screen2x7', 'class', 'm2/src/main/java/com/app/m2/Screen2x7.kt']])
 })
 
+test('a memory ceiling below the worker footprint forces resumable indexing', t => {
+  const { write, index } = project(t)
+  app(write, 1, 4)
+  const stepped = index({ BS_INDEX_MEMORY_MB: '1' })
+  assert.ok(stepped.steps > 1, 'the ceiling splits the pass')
+  assert.equal(stepped.result.symbols.length, 4)
+  assert.deepEqual(stepped.result.diagnostics, [])
+})
+
 test('a step stays within its memory ceiling', { skip: !fs.existsSync('/usr/bin/time') }, t => {
   const { base, root, data, write } = project(t)
   const body = Array.from({ length: 120 }, (_, i) => `    fun f${i}(a: Int, b: Int): Int { val s = a + b * ${i}; return s }`).join('\n')
@@ -338,16 +347,25 @@ test('a step stays within its memory ceiling', { skip: !fs.existsSync('/usr/bin/
   const report = join(base, 'rss')
   let peak = 0, steps = 0, done = false
   while (!done) {
-    const out = execFileSync('/usr/bin/time', ['-f', '%M', '-o', report, bin('analysis'), 'index'], {
+    const darwin = process.platform === 'darwin'
+    const options = darwin ? ['-l'] : ['-f', '%M', '-o', report]
+    const result = spawnSync('/usr/bin/time', [...options, bin('analysis'), 'index'], {
       env: { ...process.env, BS_PROJECT: root, BS_SESSION: join(base, 'session'), BS_DATA: data, BS_KEY: 'exam',
         BS_INDEX_MEMORY_MB: '32' },
       input: '{"progress":true}', maxBuffer: 64 * 1024 * 1024
     })
-    done = !JSON.parse(out).pending
-    peak = Math.max(peak, Number(fs.readFileSync(report, 'utf8').trim().split('\n').pop()))
+    assert.ifError(result.error)
+    assert.equal(result.status, 0, result.stderr.toString())
+    done = !JSON.parse(result.stdout).pending
+    // Darwin reports bytes on stderr. GNU time writes KiB to the report.
+    const kib = darwin ? Number(/(\d+)\s+maximum resident set size/.exec(result.stderr)?.[1]) / 1024
+      : Number(fs.readFileSync(report, 'utf8').trim().split('\n').pop())
+    assert.ok(kib > 0, 'expected a peak RSS measurement')
+    peak = Math.max(peak, kib)
     assert.ok(++steps < 2000)
   }
-  assert.ok(steps > 1, 'the ceiling splits the pass')
+  // A worker that reuses scratch memory may finish below the limit in a single pass.
+  assert.ok(steps > 1 || peak < 32 * 1024, `single pass used ${peak} KiB`)
   // One file may be read past the ceiling before the step yields.
   assert.ok(peak < 48 * 1024, `peak ${peak} KiB`)
 })

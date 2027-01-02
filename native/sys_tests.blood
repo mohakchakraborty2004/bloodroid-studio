@@ -1,102 +1,88 @@
-// Run in an empty scratch directory, using the executable's absolute path.
-mod sys;
-bridge "C" Clock {
-    fn usleep(micros: i32) -> i32;
+namespace bs.sys
+
+fn sh(script: str) -> Vec<str> { ["/bin/sh", "-c", "$script"] }
+
+test "sys text and paths" {
+    assert slice("héllo", 0, 2) == "h" && slice("abc", 2, 9) == "" && slice("abc", 1, 1) == ""
+    assert join("a", "b") == "a/b" && join("a/", "b") == "a/b" && join("a", "/b") == "/b" && join("", "b") == "b"
+    assert parent("a/b") == "a" && parent("/a") == "/" && parent("a") == "." && parent("a/b/") == "a"
 }
 
-fn fixture(mode: &str) -> i32 {
-    if str_eq(mode,"--echo") {
-        if args_count() != 4 || !str_eq(args_get(2),"a b $HOME | ; ' *") ||
-           !str_eq(args_get(3),"") { return 31; }
-        sys.write_fd(1,sys.read_fd(0,16777216));
-        sys.write_fd(2,"diagnostic");
-        return 17;
+test "sys files" {
+    provide { Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-sys")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = real(t.path())
+        let path = "$dir/text ⛵.bin"
+        assert create(path, "hello") && !create(path, "bad") && is_file(path) && !is_dir(path) && is_dir(dir)
+        assert read(path, 4) == "hell" && tail(path, 2) == "lo" && read(path, 99) == "hello"
+        assert atomic(path, "ab\0c") && read_bytes(path, 8).len() == 4 && read(path, 8) == "ab\0c"
+        let fd = lock(path, true, false)
+        assert fd >= 0 && lock(path, false, false) < 0
+        unlock(fd)
+        assert list(dir) == ["text ⛵.bin"]
+        assert !exists("$path\0x") && open("$path\0x", 0) < 0 && !write("$dir/none/x", "")
+        assert rename(path, "$dir/b") && remove("$dir/b") && !exists("$dir/b")
+        assert mkdirs("$dir/x/y/z") && is_dir("$dir/x/y/z")
+        assert setenv("BLOODROID_TEST", "π") && env("BLOODROID_TEST") == "π" && env("BLOODROID_NONE") == ""
+        assert which("sh").starts_with("/") && which("no such tool") == "" && which("/bin/sh") == "/bin/sh"
     }
-    if str_eq(mode,"--flood") {
-        let mut buf = "x";
-        for i in 0..14 { buf = str_concat(buf,buf); }
-        for i in 0..32 {
-            sys.write_fd(1,buf);
-            sys.write_fd(2,buf);
+}
+
+test "publish preserves the last APK on failure and streams across file systems" {
+    provide { Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-publish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = real(t.path())
+        let output = "$dir/debug.apk"
+        assert create(output, "previous")
+        assert !publish("$dir/missing", output) && read(output, 20) == "previous"
+        assert create("$dir/current", "local") && publish("$dir/current", output)
+        assert !exists("$dir/current") && read(output, 20) == "local"
+        if !mac() && is_dir("/dev/shm") {
+            let stage = mkstemp("/dev/shm/bs-publish.XXXXXX")
+            assert stage.fd >= 0
+            let data = Vec.filled<u8>(131073, 173)
+            assert write_fd(stage.fd, data) && close(stage.fd) == 0
+            assert mkdirs("$dir/blocked") && !publish(stage.path, "$dir/blocked")
+            assert is_file(stage.path) && is_dir("$dir/blocked") && list(dir).len() == 2
+            assert publish(stage.path, output) && !exists(stage.path)
+            assert read_bytes(output, 131074) == data && list(dir).len() == 2
         }
-        sys.write_fd(1,"END\n");
-        sys.write_fd(2,"error detail");
-        return 0;
     }
-    if str_eq(mode,"--sleep") {
-        sys.write_fd(1,"partial");
-        Clock.usleep(800000);
-        return 42;
-    }
-    99
 }
 
-fn files() -> bool {
-    let path = "text ⛵.bin";
-    if !sys.create(path,"hello") || sys.create(path,"bad") || !sys.is_file(path) ||
-       !str_eq(sys.read(path,4),"hell") || !str_eq(sys.tail(path,2),"lo") ||
-       !sys.atomic(path,"ab\0c") || !str_eq(sys.read(path,8),"ab\0c") ||
-       str_len(sys.read(path,8)) != 4 { return false; }
-    let fd = sys.lock(path,true,false);
-    if fd < 0 || sys.lock(path,false,false) >= 0 { return false; }
-    sys.unlock(fd);
-    let names = sys.list(".");
-    let mut found = false;
-    let mut i: usize = 0;
-    while i < names.len() {
-        if str_eq(names[i],path) { found = true; }
-        i += 1;
+test "sys children" {
+    provide { Host } {
+        let input = "a\0b!"
+        for _ in 0..18 { input = "$input$input" }
+        let echoed = run(sh("cat; echo diagnostic >&2; exit 17"), "/", input, 20000, 1048576)
+        assert echoed.code == 17 && !echoed.truncated && !echoed.timed_out && echoed.err == "diagnostic\n"
+        assert echoed.out == input
+        assert run(sh("read a; echo \"<$$a>\"; pwd"), "/", "small\n", 5000, 100).out == "<small>\n/\n"
+        let flood = sh("i=0; while [ $$i -lt 9000 ]; do echo 0123456789; i=$$((i+1)); done; echo END")
+        let large = run(flood, "", "", 9000, 12345)
+        assert large.code == 0 && large.truncated && large.out.len() == 12345 && large.out.starts_with("0123")
+        let last = run_tail(flood, "", "", 9000, 4096)
+        assert last.truncated && last.out.len() == 4096 && last.out.ends_with("789\nEND\n")
+        let timed = run(sh("printf partial; sleep 5"), "", "", 200, 1024)
+        assert timed.code == 124 && timed.timed_out && timed.out == "partial"
+        assert run(sh("kill -9 $$$$"), "", "", 2000, 10).code == 137
+        assert run(["echo", "unsafe\0suffix"], "", "", 1000, 100).code == 127
+        assert run(["no such tool"], "", "", 1000, 100).err == "Cannot launch process"
+        assert run_bytes(sh("printf '\\377\\000'"), "", "", 2000, 10).out == [255, 0]
     }
-    found && sys.remove(path) && !sys.exists(path) &&
-    str_eq(sys.parent(sys.join(sys.cwd(),path)),sys.cwd()) &&
-    str_eq(sys.real("."),sys.cwd()) && sys.is_dir(".") &&
-    sys.setenv("BLOODROID_TEST","π") && str_eq(sys.env("BLOODROID_TEST"),"π")
 }
 
-fn children(exe: &str) -> bool {
-    let mut args: Vec<&str> = Vec.new();
-    args.push(exe);
-    args.push("--echo");
-    args.push("a b $HOME | ; ' *");
-    args.push("");
-    let mut input = "a\0b!";
-    for i in 0..18 { input = str_concat(input,input); }
-    let echoed = sys.run(&args,"/",input,5000,1048576);
-    if echoed.code != 17 || echoed.truncated || echoed.timed_out ||
-       !str_eq(echoed.err,"diagnostic") || str_len(echoed.out) != 1048576 ||
-       !str_eq(echoed.out,input) { return false; }
-    let mut flood: Vec<&str> = Vec.new();
-    flood.push(exe);
-    flood.push("--flood");
-    let large = sys.run(&flood,"","",5000,12345);
-    if large.code != 0 || !large.truncated || str_len(large.err) != 12345 ||
-       str_len(large.out) != 12345 { return false; }
-    let tail = sys.run_tail(&flood,"","",5000,65536);
-    if tail.code != 0 || !tail.truncated || !tail.out.ends_with("xEND\n") ||
-       !tail.err.ends_with("xerror detail") || str_len(tail.err) != 65536 ||
-       str_len(tail.out) != 65536 || large.out.ends_with("END\n") { return false; }
-    let mut nap: Vec<&str> = Vec.new();
-    nap.push(exe);
-    nap.push("--sleep");
-    let timed = sys.run(&nap,"","",100,1024);
-    if timed.code != 124 || !timed.timed_out || !str_eq(timed.out,"partial") { return false; }
-    let pid = sys.start(&nap,"","job.log");
-    Clock.usleep(100000);
-    if !sys.alive(pid) || !sys.stop(pid) || !str_eq(sys.read("job.log",100),"partial") ||
-       !sys.remove("job.log") { return false; }
-    let immediate = sys.start(&nap,"","job.log");
-    if immediate < 2 || !sys.stop(immediate) || !sys.remove("job.log") { return false; }
-    let mut bad: Vec<&str> = Vec.new();
-    bad.push("echo");
-    bad.push("unsafe\0suffix");
-    let no = sys.run(&bad,"","",1000,100);
-    no.code == 127 && str_len(no.out) == 0
-}
-
-fn main() -> i32 {
-    if args_count() > 1 { return fixture(args_get(1)); }
-    if !files() { println_str("File tests failed"); return 1; }
-    if !children(sys.real(args_get(0))) { println_str("Process tests failed"); return 2; }
-    println_str("Native system tests passed");
-    0
+test "sys jobs stop with their group" {
+    provide { Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-job")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let log = "${t.path()}/job.log"
+        let pid = start(sh("printf partial; sleep 9 & wait"), "", log)
+        sleep_ms(100)
+        assert alive(pid) && stop(pid) && !alive(pid) && read(log, 100) == "partial"
+        let now = start(sh("sleep 9"), "", log)
+        assert now > 1 && stop(now)
+    }
 }

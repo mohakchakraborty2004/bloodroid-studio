@@ -1,100 +1,104 @@
-// Preserve UTF-8 bytes across ASCII-delimited template substitutions.
-pub fn part(s: &str, lo: usize, hi: usize) -> &str { sys.slice(s, lo, hi) }
+// Files of a generated project and the text rules they depend on.
+namespace bs.scaffold
 
-pub fn find(s: &str, at: usize, needle: &str) -> usize {
-    let a = s.as_bytes();
-    let b = needle.as_bytes();
-    let mut i = at;
-    while i + b.len() <= a.len() {
-        let mut j: usize = 0;
-        while j < b.len() && a[i+j] == b[j] { j += 1; }
-        if j == b.len() { return i; }
-        i += 1;
+// Offset of needle at or after at, or the length of s if absent.
+pub fn find(s: str, at: u64, needle: str) -> u64 { bs.mem.find(s, at, needle) }
+
+// The text without blanks and control characters at either end.
+pub fn trim(s: str) -> view str {
+    let b: [u8] = s
+    let i: u64 = 0
+    let j = b.len()
+    while i < j && b[i] <= ' ' { i += 1 }
+    while j > i && b[j - 1] <= ' ' { j -= 1 }
+    s[i..j]
+}
+
+// Whether w is one of the words in a list such as " a b c ".
+pub fn word(list: str, w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    let l: [u8] = list
+    let at = bs.mem.find(l, 1, w)
+    while at < l.len() {
+        if l[at - 1] == ' ' && bs.mem.byte(l, at + w.len()) == ' ' { return true }
+        at = bs.mem.find(l, at + 1, w)
     }
-    a.len()
+    false
 }
 
-pub fn replace(s: &str, old: &str, new: &str) -> &str {
-    if str_len(old) == 0 || !s.contains(old) { return s; }
-    let n = str_len(s) as usize;
-    let mut i: usize = 0;
-    let mut out = String.new();
-    while i < n {
-        let end = find(s, i, old);
-        out.push_str(part(s, i, end));
-        if end == n { break; }
-        out.push_str(new);
-        i = end + str_len(old) as usize;
-    }
-    out.as_str()
-}
+const JAVA_WORDS: str = " abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null "
+const KOTLIN_WORDS: str = " as fun in is object typealias val var when typeof "
 
-pub fn trim(s: &str) -> &str {
-    let a = s.as_bytes();
-    let mut i: usize = 0;
-    let mut j = a.len();
-    while i < j && a[i] <= 32 { i += 1; }
-    while j > i && a[j-1] <= 32 { j -= 1; }
-    part(s, i, j)
-}
-
-pub fn valid_id(s: &str, kotlin: bool) -> bool {
-    let a = s.as_bytes();
-    if a.len() < 3 || a.len() > 150 || !s.contains(".") { return false; }
-    let java_words = " abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null ";
-    let kt_words = " as fun in is object typealias val var when typeof ";
-    let mut i: usize = 0;
-    let mut start: usize = 0;
-    while i <= a.len() {
-        if i == a.len() || a[i] == 46 {
-            if i == start { return false; }
-            let word = str_concat(str_concat(" ", part(s, start, i)), " ");
-            if java_words.contains(word) || (kotlin && kt_words.contains(word)) { return false; }
-            start = i + 1;
-        } else {
-            let c = a[i];
-            let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-            if !letter && (i == start || !(c == 95 || (c >= 48 && c <= 57))) { return false; }
-        }
-        i += 1;
+pub fn valid_id(s: str, kotlin: bool) -> bool {
+    let b: [u8] = s
+    if b.len() < 3 || b.len() > 150 || !s.contains(".") { return false }
+    let start: u64 = 0
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == '.' {
+            let part = b[start..i]
+            if part.len() == 0 || word(JAVA_WORDS, part) || (kotlin && word(KOTLIN_WORDS, part)) { return false }
+            start = i + 1
+        } else if !std.text.is_ascii_alpha(b[i]) && (i == start || !(b[i] == '_' || std.text.is_ascii_digit(b[i]))) { return false }
     }
     true
 }
 
-pub fn printable(s: &str) -> bool {
-    let a = s.as_bytes();
-    let mut i: usize = 0;
-    while i < a.len() {
-        if a[i] < 32 || a[i] == 127 { return false; }
-        i += 1;
-    }
+pub fn printable(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < ' ' || c == 127 { return false } }
     true
 }
 
-pub fn label(name: &str) -> &str {
-    let xml = replace(replace(replace(name, "&", "&amp;"), "<", "&lt;"), ">", "&gt;");
-    let text = replace(replace(xml, "\\", "\\\\"), "\"", "\\\"");
-    if name.starts_with("@") || name.starts_with("?") || name.contains("'") ||
-       name.contains("  ") || !str_eq(trim(name), name) {
-        return str_concat(str_concat("\"", text), "\"");
-    }
+// An app name as the value of an Android string resource.
+pub fn label(name: str) -> str {
+    let text = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\\", "\\\\").replace("\"", "\\\"")
+    if name.starts_with("@") || name.starts_with("?") || name.contains("'") || name.contains("  ") || trim(name) != name { return "\"$text\"" }
     text
 }
 
-pub fn settings() -> &str {
-    "pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\n\ndependencyResolutionManagement {\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\n\nrootProject.name = 'AndroidApp'\ninclude ':app'\n"
+pub fn settings() -> str {
+    """
+    pluginManagement {
+        repositories {
+            google()
+            mavenCentral()
+            gradlePluginPortal()
+        }
+    }
+
+    dependencyResolutionManagement {
+        repositories {
+            google()
+            mavenCentral()
+        }
+    }
+
+    rootProject.name = 'AndroidApp'
+    include ':app'
+
+    """
 }
 
-pub fn gradle(id: &str, kotlin: bool) -> &str {
-    let mut out = String.new();
-    out.push_str("plugins {\n    id 'com.android.application' version '8.7.3'\n");
-    if kotlin { out.push_str("    id 'org.jetbrains.kotlin.android' version '2.1.21'\n"); }
-    out.push_str("}\n\nandroid {\n    namespace '");
-    out.push_str(id);
-    out.push_str("'\n    compileSdk 35\n\n    defaultConfig {\n        applicationId '");
-    out.push_str(id);
-    out.push_str("'\n        minSdk 23\n        targetSdk 35\n        versionCode 1\n        versionName '1.0'\n    }\n");
-    if kotlin { out.push_str("    kotlinOptions { jvmTarget = '1.8' }\n"); }
-    out.push_str("}\n");
-    out.as_str()
+pub fn gradle(id: str, kotlin: bool) -> str {
+    let plugin = if kotlin { "    id 'org.jetbrains.kotlin.android' version '2.1.21'\n" } else { "" }
+    let options = if kotlin { "    kotlinOptions { jvmTarget = '1.8' }\n" } else { "" }
+    """
+    plugins {
+        id 'com.android.application' version '8.7.3'
+    $plugin}
+
+    android {
+        namespace '$id'
+        compileSdk 35
+
+        defaultConfig {
+            applicationId '$id'
+            minSdk 23
+            targetSdk 35
+            versionCode 1
+            versionName '1.0'
+        }
+    $options}
+
+    """
 }

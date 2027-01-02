@@ -1,0 +1,30 @@
+namespace bs.mirror
+
+test "mirror reads the display size" {
+    assert dimension("  init=1080x2400 420dpi cur=1080x2400 app=1080x2337") is .Some((1080, 2400))
+    assert dimension("cur=\ncur=0x5 cur=99999x5 cur=7x9") is .Some((7, 9))
+    assert dimension("cur=5x40000").is_none() && dimension("cur=12").is_none() && dimension("").is_none()
+}
+
+test "mirror sizes suit every encoder" {
+    assert smaller(1280, 720) == "" && smaller(1080, 2400) == "576x1280" && smaller(2400, 1080) == "1280x576"
+    assert smaller(32767, 1) == ""
+}
+
+test "mirror children are reaped after a probe was replaced" {
+    provide { bs.sys.Host } {
+        let null = bs.sys.open("/dev/null", std.os.O_RDWR)
+        let pids = replaced(null)
+        for pid in pids { assert bs.sys.C.kill(pid, 0) != 0 }
+        let _ = bs.sys.close(null)
+    }
+}
+
+fn replaced(null: i32) -> [i32; 2] needs { bs.sys.Host } {
+    let child = launch(["/bin/sleep", "9"], null)
+    defer stop(child)
+    let first = child.pid
+    stop(child)
+    child = launch(["/bin/sleep", "9"], null)
+    [first, child.pid]
+}

@@ -1,405 +1,243 @@
-// Sorted project traversal in constant memory. One directory is listed at a
-// time: its files first, then each subdirectory in byte order. A cursor names
-// the last finished directory, so a later process can continue from there.
-bridge "C" Tree {
-    fn openat(parent: i32, name: *const u8, flags: i32, mode: i32) -> i32;
-    fn fstatat(parent: i32, name: *const u8, buf: *mut u8, flags: i32) -> i32;
-    fn dup(fd: i32) -> i32;
-    fn close(fd: i32) -> i32;
-    fn fdopendir(fd: i32) -> *mut u8;
-    fn readdir(dir: *mut u8) -> *mut u8;
-    fn closedir(dir: *mut u8) -> i32;
-    fn strcmp(a: *const u8, b: *const u8) -> i32;
-    fn malloc(n: i64) -> *mut u8;
-    fn free(p: *mut u8);
-}
+// Sorted project traversal. One directory is listed at a time: its files
+// first, then each subdirectory in byte order. A cursor names the last
+// finished directory, so a later process can continue from there.
+namespace bs.tree
+
+// Hex digits in one file stamp, see files.push_stamp.
+const STAMP: u64 = 96
+
+struct File { name: str, size: u64, stamp: u64 }
+
+// An open directory, its listed subdirectories and the next one to enter.
+// len is the length of its path.
+struct Frame { fd: i32, subs: Vec<str>, next: u64, len: u64 }
+
+// One line of .bloodroidignore: a folder name, or a path when it has a slash.
+struct Rule { keep: bool, path: bool, text: Vec<u8> }
 
 pub struct Walk {
-    pub os: i32,
-    pub resources: bool,
-    pub pending: bool,
-    pub entries: usize,
+    resources: bool
+    pending: bool
     // "" for the root, otherwise "app/src/" with a trailing slash.
-    pub path: mem.Buf,
-    // Files of the current directory. order holds sorted positions.
-    pub names: mem.Buf,
-    pub stamps: mem.Buf,
-    pub sizes: Vec<usize>,
-    pub offs: Vec<usize>,
-    pub order: Vec<usize>,
-    pub width: usize,
-    // Scratch for the subdirectories of the directory being listed.
-    pub dnames: mem.Buf,
-    pub doffs: Vec<usize>,
-    pub dorder: Vec<usize>,
-    // One frame per open ancestor: descriptor, sorted names, position.
-    pub fds: Vec<i32>,
-    pub subs: Vec<usize>,
-    pub next: Vec<usize>,
-    pub ends: Vec<usize>,
-    pub lens: Vec<usize>,
-    // Extra directory rules from .bloodroidignore, NUL separated.
-    pub ignore: mem.Buf,
+    pub path: std.bytes.Bytes
+    // Files of the current directory in byte order.
+    files: Vec<File>
+    stamps: std.bytes.Bytes
+    frames: Vec<Frame>
+    rules: Vec<Rule>
 }
 
-fn address(value: usize) -> *mut u8 { @unsafe { value as *mut u8 } }
-fn number(p: *mut u8) -> usize { @unsafe { p as usize } }
-
-fn dir_flags(os: i32) -> i32 {
-    // O_DIRECTORY | O_NOFOLLOW
-    if os == 0 { return 0x30000; }
-    0x100100
+fn open_file(dir: i32, name: str) -> i32 needs { std.os.Libc } {
+    // Non-blocking, so a swapped FIFO cannot block.
+    bs.files.open_at(dir, name, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)
 }
 
-fn before(base: *mut u8, a: usize, b: usize) -> bool {
-    Tree.strcmp(mem.at(base, a) as *const u8, mem.at(base, b) as *const u8) < 0
+fn in_sources(path: [u8]) -> bool {
+    bs.mem.starts(path, "src/") || bs.mem.find(path, 0, "/src/") < path.len()
 }
 
-// Heapsort keeps sorted checkouts linear in depth and free of recursion.
-fn sift(v: &mut Vec<usize>, offs: &Vec<usize>, base: *mut u8, start: usize, stop: usize) {
-    let mut i = start;
-    while 2 * i + 1 < stop {
-        let mut child = 2 * i + 1;
-        if child + 1 < stop && before(base, offs[v[child]], offs[v[child + 1]]) { child += 1; }
-        if !before(base, offs[v[i]], offs[v[child]]) { return; }
-        let tmp = v[i];
-        v[i] = v[child];
-        v[child] = tmp;
-        i = child;
+fn parse(text: [u8]) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = bs.mem.until(text, at, '\n')
+        at = end + 1
+        while start < end && text[start] <= ' ' { start += 1 }
+        while end > start && text[end - 1] <= ' ' { end -= 1 }
+        if start == end || text[start] == '#' { continue }
+        let keep = text[start] == '!'
+        if keep { start += 1 }
+        while start < end && text[start] == '/' { start += 1 }
+        while end > start && text[end - 1] == '/' { end -= 1 }
+        if start == end { continue }
+        let name: [u8] = text[start..end]
+        rules.push(Rule { keep, path: bs.mem.until(name, 0, '/') < name.len(), text: std.slice.to_vec(name) })
     }
+    rules
 }
 
-fn sort(v: &mut Vec<usize>, offs: &Vec<usize>, base: *mut u8) {
-    let mut n = v.len();
-    let mut i = n / 2;
-    while i > 0 {
-        i -= 1;
-        sift(v, offs, base, i, n);
-    }
-    while n > 1 {
-        n -= 1;
-        let tmp = v[0];
-        v[0] = v[n];
-        v[n] = tmp;
-        sift(v, offs, base, 0, n);
-    }
-}
-
-// Device/inode, size, mtime and ctime as in files.stamp. Omit atime.
-fn stamp(out: &mut mem.Buf, buf: &[u16; 128], os: i32) {
-    let mut i: usize = 0;
-    while i < 60 {
-        let include = if os == 0 { i < 8 || (i >= 24 && i < 28) || i >= 44 }
-            else if os == 1 { i < 4 || (i >= 20 && i < 40) }
-            else { i < 8 || (i >= 24 && i < 40) || (i >= 48 && i < 52) };
-        if include {
-            let mut n = buf[i] as usize;
-            let mut j = 0;
-            while j < 4 {
-                let d = (n % 16) as u8;
-                mem.push(out, if d < 10 { 48 + d } else { 87 + d });
-                n /= 16;
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-}
-
-fn size_of(buf: &[u16; 128], os: i32) -> usize {
-    let word: usize = if os == 0 { 24 } else if os == 1 { 36 } else { 48 };
-    (buf[word] as usize) + (buf[word + 1] as usize) * 65536 + (buf[word + 2] as usize) * 4294967296
-}
-
-fn in_sources(w: &mut Walk) -> bool {
-    mem.starts(w.path.p, w.path.len, "src/") || mem.seek(w.path.p, w.path.len, 0, "/src/") < w.path.len
-}
-
-// 0 no rule, 1 ignored, 2 kept. The last matching line wins.
-fn rule(w: &mut Walk, name: *mut u8, n: usize) -> i32 {
-    let mut result: i32 = 0;
-    let mut i: usize = 0;
-    while i < w.ignore.len {
-        let mut start = i;
-        let end = mem.until(w.ignore.p, w.ignore.len, i, 0);
-        i = end + 1;
-        let keep = mem.byte(w.ignore.p, start) == 33;
-        if keep { start += 1; }
-        let pattern = mem.at(w.ignore.p, start);
-        let m = end - start;
-        let mut hit = false;
-        if mem.until(pattern, m, 0, 47) < m {
-            hit = m == w.path.len + n && mem.same(pattern, w.path.len, w.path.p, w.path.len) &&
-                mem.same(mem.at(pattern, w.path.len), n, name, n);
-        } else { hit = mem.same(pattern, m, name, n); }
-        if hit { result = if keep { 2 } else { 1 }; }
-    }
-    result
+fn rules(root: i32) -> Vec<Rule> needs { std.os.Libc, bs.sys.C } {
+    let fd = open_file(root, ".bloodroidignore")
+    if fd < 0 { return [] }
+    let text = bs.mem.new(4096)
+    let n = bs.mem.fill(mut text, fd, 65537)
+    bs.mem.close(fd)
+    if n < 0 || n > 65536 || bs.mem.utf8(text) != 0 { [] } else { parse(text) }
 }
 
 // Directories shown in the tree, searched and indexed. Generated output
 // outside a source root is skipped unless .bloodroidignore keeps it.
-fn listed(w: &mut Walk, name: *mut u8, n: usize) -> bool {
-    if !files.allowed_at(name, n) { return false; }
-    let user = rule(w, name, n);
-    if user != 0 { return user == 2; }
-    !files.generated_at(name, n) || in_sources(w)
-}
-
-fn rules(w: &mut Walk, root: i32) {
-    // O_RDONLY | O_NOFOLLOW
-    let flags: i32 = if w.os == 0 { 0x20000 } else { 0x100 };
-    let fd = Tree.openat(root, sys.c(".bloodroidignore"), flags, 0);
-    if fd < 0 { return; }
-    let mut text = mem.new(4096);
-    let n = mem.fill(&mut text, fd, 65537);
-    Tree.close(fd);
-    if n >= 0 && n <= 65536 && mem.utf8(text.p, text.len) == 0 {
-        let mut i: usize = 0;
-        while i < text.len {
-            let mut start = i;
-            let mut end = mem.until(text.p, text.len, i, 10);
-            i = end + 1;
-            while start < end && mem.byte(text.p, start) <= 32 { start += 1; }
-            while end > start && mem.byte(text.p, end - 1) <= 32 { end -= 1; }
-            if start == end || mem.byte(text.p, start) == 35 { continue; }
-            let keep = mem.byte(text.p, start) == 33;
-            if keep { start += 1; }
-            while start < end && mem.byte(text.p, start) == 47 { start += 1; }
-            while end > start && mem.byte(text.p, end - 1) == 47 { end -= 1; }
-            if start == end { continue; }
-            if keep { mem.push(&mut w.ignore, 33); }
-            mem.copy(&mut w.ignore, mem.at(text.p, start), end - start);
-            mem.push(&mut w.ignore, 0);
-        }
+fn listed(path: [u8], rules: [Rule], name: [u8]) -> bool {
+    if !bs.files.allowed_at(name) { return false }
+    // The last matching line wins.
+    for i in 0..rules.len() {
+        let rule = rules[rules.len() - 1 - i]
+        let text: [u8] = rule.text
+        let hit = if rule.path { text.len() == path.len() + name.len() && bs.mem.starts(text, path) && bs.mem.ends(text, name) } else { bs.mem.is(text, name) }
+        if hit { return rule.keep }
     }
-    mem.release(&mut text);
+    !bs.files.generated_at(name) || in_sources(path)
 }
 
-fn push_frame(w: &mut Walk, fd: i32) {
-    w.fds.push(fd);
-    w.subs.push(0);
-    w.next.push(0);
-    w.ends.push(0);
-    w.lens.push(w.path.len);
-    w.pending = true;
+fn push_frame(mut w: Walk, fd: i32) {
+    w.frames.push(Frame { fd, subs: [], next: 0, len: w.path.len() })
+    w.pending = true
 }
 
-fn pop_frame(w: &mut Walk) {
-    let top = w.fds.len() - 1;
-    Tree.close(w.fds[top]);
-    if w.subs[top] != 0 { Tree.free(address(w.subs[top])); }
-    w.fds.pop();
-    w.subs.pop();
-    w.next.pop();
-    w.ends.pop();
-    w.lens.pop();
+fn pop_frame(mut w: Walk) needs { bs.sys.C } {
+    if w.frames.try_pop() is .Some(frame) { bs.mem.close(frame.fd) }
 }
 
 // Read the top directory once: its indexable files and listed folders.
-fn list(w: &mut Walk) {
-    let top = w.fds.len() - 1;
-    let fd = w.fds[top];
-    w.path.len = w.lens[top];
-    w.pending = false;
-    w.names.len = 0;
-    w.stamps.len = 0;
-    w.sizes.clear();
-    w.offs.clear();
-    w.order.clear();
-    w.dnames.len = 0;
-    w.doffs.clear();
-    w.dorder.clear();
-    let os = w.os;
-    let assets = w.resources && (mem.starts(w.path.p, w.path.len, "res/") ||
-        mem.seek(w.path.p, w.path.len, 0, "/res/") < w.path.len);
-    let dir = Tree.fdopendir(Tree.dup(fd));
-    if mem.null(dir) { return; }
-    let offset: usize = if os == 0 { 19 } else if os == 1 { 8 } else { 21 };
-    let nofollow: i32 = if os == 0 { 256 } else { 32 };
-    let mode: usize = if os == 0 { 12 } else if os == 1 { 4 } else { 2 };
+fn list(mut w: Walk) needs { std.os.Libc } {
+    let top = w.frames.len() - 1
+    let subs: Vec<str> = []
+    w.path.truncate(w.frames[top].len)
+    w.pending = false
+    w.files.clear()
+    w.stamps.clear()
+    let assets = w.resources && (bs.mem.starts(w.path, "res/") || bs.mem.find(w.path, 0, "/res/") < w.path.len())
+    let dir = std.os.DirFd.from_raw(w.frames[top].fd)
+    let chunk = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
     loop {
-        let entry = Tree.readdir(dir);
-        if mem.null(entry) { break; }
-        let name = mem.at(entry, offset);
-        let n = mem.length(name);
-        w.entries += 1;
-        if n == 0 || (mem.byte(name, 0) == 46 && (n == 1 || (n == 2 && mem.byte(name, 1) == 46))) { continue; }
-        if mem.utf8(name, n) != 0 { continue; }
-        let mut buf = [0u16; 128];
-        if Tree.fstatat(fd, name as *const u8, &mut buf as *mut u8, nofollow) != 0 { continue; }
-        let kind = (buf[mode] as i32) & 0xf000;
+        let next: Option<std.os.RawDirent> = cursor.next(dir, mut chunk, 32768) catch { std.os.Errno { .. } => .None }
+        let .Some(entry) = next else { break }
+        let name: [u8] = chunk.view_range(entry.name_off, entry.name_off + entry.name_len)
+        // DT_UNKNOWN 0, DT_DIR 4, DT_REG 8. Some file systems do not report the type.
+        let known = entry.dtype != 0
+        if known && entry.dtype != 4 && entry.dtype != 8 { continue }
+        let wanted = assets || bs.files.source_at(name)
+        if (entry.dtype == 8 && !wanted) || bs.mem.utf8(name) != 0 { continue }
+        let info = std.sys.stat_of(0x4000, 0)
+        if entry.dtype != 4 {
+            info = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => continue }
+        }
+        let kind = std.sys.stat_mode(info) & 0xf000
         if kind == 0x4000 {
-            if listed(w, name, n) {
-                w.dorder.push(w.doffs.len());
-                w.doffs.push(w.dnames.len);
-                mem.copy(&mut w.dnames, name, n);
-                mem.push(&mut w.dnames, 0);
-            }
-        } else if kind == 0x8000 && (assets || files.source_at(name, n)) {
-            w.order.push(w.offs.len());
-            w.offs.push(w.names.len);
-            mem.copy(&mut w.names, name, n);
-            mem.push(&mut w.names, 0);
-            let had = w.stamps.len;
-            stamp(&mut w.stamps, &buf, os);
-            w.width = w.stamps.len - had;
-            w.sizes.push(size_of(&buf, os));
+            if listed(w.path, w.rules, name) { subs.push(bs.mem.text(name)) }
+        } else if kind == 0x8000 && wanted {
+            w.files.push(File { name: bs.mem.text(name), size: std.sys.stat_size(info).to_u64(), stamp: w.stamps.len() })
+            bs.files.push_stamp(mut w.stamps, info)
         }
     }
-    Tree.closedir(dir);
-    sort(&mut w.order, &w.offs, w.names.p);
-    sort(&mut w.dorder, &w.doffs, w.dnames.p);
-    if w.dorder.len() > 0 {
-        let arena = Tree.malloc((w.dnames.len + 1) as i64);
-        let mut used: usize = 0;
-        let mut i: usize = 0;
-        while i < w.dorder.len() {
-            let name = mem.at(w.dnames.p, w.doffs[w.dorder[i]]);
-            let n = mem.length(name) + 1;
-            let mut j: usize = 0;
-            while j < n { mem.set(arena, used + j, mem.byte(name, j)); j += 1; }
-            used += n;
-            i += 1;
-        }
-        w.subs[top] = number(arena);
-        w.ends[top] = used;
-    }
+    std.os.DirFd.into_raw(move dir)
+    w.files.sort_unstable_by { a, b => a.name.cmp(b.name) }
+    subs.sort_unstable()
+    w.frames[top].subs = move subs
 }
 
-pub fn open(root: &str, resources: bool) -> Walk {
-    let mut w = Walk { os: sys.platform(), resources: resources, pending: false, entries: 0,
-        path: mem.new(512), names: mem.new(4096), stamps: mem.new(4096),
-        sizes: Vec.new(), offs: Vec.new(), order: Vec.new(), width: 0,
-        dnames: mem.new(1024), doffs: Vec.new(), dorder: Vec.new(),
-        fds: Vec.new(), subs: Vec.new(), next: Vec.new(), ends: Vec.new(), lens: Vec.new(),
-        ignore: mem.new(64) };
-    let fd = files.root_fd(root);
+pub fn open(root: str, resources: bool) -> Walk needs { bs.sys.Host } {
+    let w = Walk { resources, pending: false, path: bs.mem.new(512), files: [], stamps: bs.mem.new(4096), frames: [], rules: [] }
+    let fd = bs.files.root_fd(root)
     if fd >= 0 {
-        rules(&mut w, fd);
-        push_frame(&mut w, fd);
+        w.rules = rules(fd)
+        push_frame(mut w, fd)
     }
     w
 }
 
-pub fn close(w: &mut Walk) {
-    while w.fds.len() > 0 { pop_frame(w); }
+pub fn close(mut w: Walk) needs { bs.sys.C } { while w.frames.len() > 0 { pop_frame(mut w) } }
+
+// Open the next subdirectory of the top one and make it the top.
+fn enter(mut w: Walk) -> bool needs { std.os.Libc } {
+    let top = w.frames.len() - 1
+    let at = w.frames[top].next
+    w.frames[top].next = at + 1
+    let fd = bs.files.open_at(w.frames[top].fd, w.frames[top].subs[at], bs.files.dir_flags(), 0)
+    if fd < 0 { return false }
+    w.path.truncate(w.frames[top].len)
+    w.path.push_str(w.frames[top].subs[at])
+    w.path.push_byte('/')
+    push_frame(mut w, fd)
+    true
 }
 
 // Advance to the next directory. False once the project is exhausted.
-pub fn next(w: &mut Walk) -> bool {
-    loop {
-        if w.fds.len() == 0 { return false; }
+pub fn next(mut w: Walk) -> bool needs { std.os.Libc, bs.sys.C } {
+    while w.frames.len() > 0 {
         if w.pending {
-            list(w);
-            return true;
+            list(mut w)
+            return true
         }
-        let top = w.fds.len() - 1;
-        if w.next[top] >= w.ends[top] {
-            pop_frame(w);
-            continue;
+        let top = w.frames.len() - 1
+        if w.frames[top].next < w.frames[top].subs.len() { enter(mut w) } else {
+            pop_frame(mut w)
+            true
         }
-        let name = mem.at(address(w.subs[top]), w.next[top]);
-        let n = mem.length(name);
-        w.next[top] = w.next[top] + n + 1;
-        let fd = Tree.openat(w.fds[top], name as *const u8, dir_flags(w.os), 0);
-        if fd < 0 { continue; }
-        w.path.len = w.lens[top];
-        mem.copy(&mut w.path, name, n);
-        mem.push(&mut w.path, 47);
-        push_frame(w, fd);
     }
+    false
 }
 
 // Continue after a finished directory ("/" is the root, "/app/src/" a
 // folder). With inclusive the named directory itself comes next. Missing
 // folders resume at the next existing one in order.
-pub fn resume(w: &mut Walk, cursor: &str, inclusive: bool) {
-    let c = mem.ptr(cursor);
-    let total = str_len(cursor) as usize;
-    if total == 0 || w.fds.len() == 0 { return; }
-    if inclusive && total == 1 { return; }
-    list(w);
-    let mut i: usize = 1;
+pub fn resume(mut w: Walk, cursor: str, inclusive: bool) needs { std.os.Libc } {
+    let total = cursor.len()
+    if total == 0 || w.frames.len() == 0 || (inclusive && total == 1) { return }
+    list(mut w)
+    let i: u64 = 1
     while i < total {
-        let end = mem.until(c, total, i, 47);
-        let last = end + 1 >= total;
-        let top = w.fds.len() - 1;
-        let mut matched = false;
-        while w.next[top] < w.ends[top] {
-            let name = mem.at(address(w.subs[top]), w.next[top]);
-            let n = mem.length(name);
-            let cmp = mem.order(name, n, mem.at(c, i), end - i);
-            if cmp > 0 || (cmp == 0 && inclusive && last) { break; }
-            w.next[top] = w.next[top] + n + 1;
-            if cmp < 0 { continue; }
-            let fd = Tree.openat(w.fds[top], name as *const u8, dir_flags(w.os), 0);
-            if fd < 0 { break; }
-            w.path.len = w.lens[top];
-            mem.copy(&mut w.path, name, n);
-            mem.push(&mut w.path, 47);
-            push_frame(w, fd);
-            list(w);
-            matched = true;
-            break;
-        }
-        if !matched { return; }
-        i = end + 1;
+        let end = bs.mem.until(cursor, i, '/')
+        let wanted = bs.sys.slice(cursor, i, end)
+        let top = w.frames.len() - 1
+        let subs = w.frames[top].subs
+        let at: u64 = 0
+        while at < subs.len() && subs[at] < wanted { at += 1 }
+        w.frames[top].next = at
+        if at == subs.len() || subs[at] != wanted || (inclusive && end + 1 >= total) { return }
+        if !enter(mut w) { return }
+        list(mut w)
+        i = end + 1
     }
 }
 
-pub fn count(w: &mut Walk) -> usize { w.order.len() }
-pub fn dir_count(w: &mut Walk) -> usize { w.dorder.len() }
-pub fn dir_name(w: &mut Walk, i: usize) -> *mut u8 { mem.at(w.dnames.p, w.doffs[w.dorder[i]]) }
-pub fn file_name(w: &mut Walk, i: usize) -> *mut u8 { mem.at(w.names.p, w.offs[w.order[i]]) }
-pub fn file_stamp(w: &mut Walk, i: usize) -> *mut u8 { mem.at(w.stamps.p, w.order[i] * w.width) }
-pub fn file_size(w: &mut Walk, i: usize) -> usize { w.sizes[w.order[i]] }
-pub fn dir_fd(w: &mut Walk) -> i32 { w.fds[w.fds.len() - 1] }
+pub fn count(w: Walk) -> u64 { w.files.len() }
+pub fn file_name(w: Walk, i: u64) -> view str { w.files[i].name }
+pub fn file_size(w: Walk, i: u64) -> u64 { w.files[i].size }
+pub fn file_stamp(w: Walk, i: u64) -> [u8] { w.stamps.view_range(w.files[i].stamp, w.files[i].stamp + STAMP) }
+
+// The listed folders of the directory that next() just reported.
+pub fn dirs(w: Walk) -> [str] { w.frames[w.frames.len() - 1].subs }
+pub fn dir_fd(w: Walk) -> i32 { w.frames[w.frames.len() - 1].fd }
 
 // Read one listed file into a reused buffer.
 // 0 text loaded, 1 unreadable, 2 too large, 3 binary, 4 malformed UTF-8.
-pub fn load(src: &mut mem.Buf, dir: i32, name: *mut u8, os: i32) -> i32 {
-    src.len = 0;
-    // O_RDONLY | O_NOFOLLOW | O_NONBLOCK, so a swapped FIFO cannot block.
-    let flags: i32 = if os == 0 { 0x20800 } else { 0x104 };
-    let fd = Tree.openat(dir, name as *const u8, flags, 0);
-    if fd < 0 { return 1; }
-    let n = mem.fill(src, fd, 524289);
-    mem.close(fd);
-    if n < 0 { return 1; }
-    if n > 524288 { return 2; }
-    let state = mem.utf8(src.p, src.len);
-    if state == 1 { return 3; }
-    if state == 2 { return 4; }
-    0
+pub fn load(mut src: std.bytes.Bytes, dir: i32, name: str) -> i32 needs { std.os.Libc, bs.sys.C } {
+    src.clear()
+    let fd = open_file(dir, name)
+    if fd < 0 { return 1 }
+    let n = bs.mem.fill(mut src, fd, 524289)
+    bs.mem.close(fd)
+    if n < 0 { return 1 }
+    if n > 524288 { return 2 }
+    match bs.mem.utf8(src) {
+        0 => 0
+        1 => 3
+        _ => 4
+    }
 }
 
 // Up to this many files are handled as one complete listing. Larger
 // projects are listed by folder and analysed from the persistent index.
-pub fn eager() -> usize {
-    let value = sys.env("BS_EAGER_FILES");
-    if str_len(value) == 0 { return 10000; }
-    let n = mem.decimal(mem.ptr(value), 0, str_len(value) as usize);
-    if n > 10000 { return 10000; }
-    n
+pub fn eager() -> u64 needs { std.sys.Env } {
+    let value = bs.sys.env("BS_EAGER_FILES")
+    let n = bs.mem.decimal(value, 0, value.len())
+    if value.len() == 0 || n > 10000 { 10000 } else { n }
 }
 
 // Editable paths in project order, stopping one past limit.
-pub fn paths(root: &str, limit: usize) -> Vec<&str> {
-    let mut result: Vec<&str> = Vec.new();
-    let mut w = open(root, false);
-    let mut full = mem.new(512);
-    while result.len() <= limit && next(&mut w) {
-        let mut i: usize = 0;
-        while i < count(&mut w) && result.len() <= limit {
-            let item = file_name(&mut w, i);
-            full.len = 0;
-            mem.copy(&mut full, w.path.p, w.path.len);
-            mem.copy(&mut full, item, mem.length(item));
-            result.push(mem.keep(full.p, full.len));
-            i += 1;
+pub fn paths(root: str, limit: u64) -> Vec<str> needs { bs.sys.Host } {
+    let found: Vec<str> = []
+    let w = open(root, false)
+    while found.len() <= limit && next(mut w) {
+        let folder = bs.mem.text(w.path)
+        for i in 0..count(w) {
+            if found.len() > limit { break }
+            found.push("$folder${file_name(w, i)}")
         }
     }
-    close(&mut w);
-    result
+    close(mut w)
+    found
 }

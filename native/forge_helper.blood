@@ -2,614 +2,496 @@
 // The JVM signs, verifies and merges manifests without a process start per
 // step. It is optional: every caller keeps a command-line path for when the
 // helper is absent, still starting, stale or returns an error.
-bridge "C" HelperOS {
-    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-    fn connect(fd: i32, address: *const u8, size: i32) -> i32;
-    fn shutdown(fd: i32, how: i32) -> i32;
-    fn lstat(path: *const u8, dst: *mut u8) -> i32;
-    fn execv(path: *const u8, args: *mut u8) -> i32;
-    fn poll(fds: *mut i32, n: i32, ms: i32) -> i32;
-    fn read(fd: i32, dst: *mut u8, n: i64) -> i64;
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn usleep(micros: i32) -> i32;
-}
+namespace bs.forge_helper
 
 // state: 0 done, 1 the helper reported an error, 2 no usable helper.
 pub struct Reply {
-    pub state: i32,
-    pub text: &str,
+    pub state: i32
+    pub text: str
 }
 
-fn none() -> Reply { Reply { state:2, text:"" } }
+fn none() -> Reply { Reply { state: 2, text: "" } }
 
-pub fn enabled() -> bool { !str_eq(sys.env("BS_FORGE_HELPER"), "0") }
+pub fn enabled() -> bool needs { bs.sys.Host } { bs.sys.env("BS_FORGE_HELPER") != "0" }
 
 // The helper exits when a build ends. Keeping it loaded makes the next
 // Kotlin build several times faster and holds about 260 MiB until it has
 // been idle, so that is for the user to switch on.
-pub fn warm() -> bool { str_eq(sys.env("BS_FORGE_WARM"), "1") }
+pub fn warm() -> bool needs { bs.sys.Host } { bs.sys.env("BS_FORGE_WARM") == "1" }
 
-pub fn pause(ms: i32) { HelperOS.usleep(ms * 1000); }
-
-fn home() -> &str {
-    let data = sys.env("BS_DATA");
-    if !data.starts_with("/") || sys.is_link(data) { return ""; }
-    let dir = sys.join(data, "forge-helper");
-    if sys.is_link(dir) || !sys.mkdirs(dir) { return ""; }
-    dir
+fn home() -> str needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
+    let dir = bs.sys.join(data, "forge-helper")
+    if bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) { "" } else { dir }
 }
 
 // One helper per Studio window. The window removes its session directory on
 // exit and the helper stops when its socket disappears.
-pub fn socket_path() -> &str {
-    let session = sys.env("BS_SESSION");
-    let dir = if session.starts_with("/") && sys.is_dir(session) && !sys.is_link(session) { session } else { home() };
+pub fn socket_path() -> str needs { bs.sys.Host } {
+    let session = bs.sys.env("BS_SESSION")
+    let dir = if session.starts_with("/") && bs.sys.is_dir(session) && !bs.sys.is_link(session) { session } else { home() }
     // sockaddr_un holds 104 bytes on Darwin and 108 on Linux, with a NUL.
-    if str_len(dir) == 0 || str_len(dir) > 90 { return ""; }
-    sys.join(dir, "forge.sock")
+    if dir.len() == 0 || dir.len() > 90 { "" } else { bs.sys.join(dir, "forge.sock") }
+}
+
+// The word of `struct stat` where the access time starts.
+fn access_word() -> u64 {
+    if !bs.sys.mac() { return 9 }
+    if std.os.host_arch_raw() is .Some(.X86_64) { 3 } else { 4 }
 }
 
 // Everything except the access time, which changes whenever a JVM reads a jar.
-pub fn stat_id(path: &str) -> &str {
-    let mut info = [0i64; 32];
-    if HelperOS.lstat(sys.c(path), &mut info as *mut u8) != 0 { return ""; }
-    let platform = sys.platform();
-    let access: usize = if platform == 0 { 9 } else if platform == 1 { 3 } else { 4 };
-    let mut result = path;
-    let mut i: usize = 0;
-    while i < 15 {
-        if i != access && i != access + 1 {
-            result = json.cat(result, ":", json.cat(int_to_string(info[i] as i32), "/", int_to_string((info[i] >> 32) as i32)));
-        }
-        i += 1;
+pub fn stat_id(path: str) -> str needs { bs.sys.Host } {
+    let .Some(info) = bs.sys.lstat(path) else { return "" }
+    let access = access_word()
+    let result = "$path"
+    for i in 0..15 {
+        if i != access && i != access + 1 { result.push(":${info[i].to_i32()}/${(info[i] >> 32).to_i32()}") }
     }
     result
 }
 
-pub fn signer_jar() -> &str {
-    let path = sys.real(apk.tool("apksigner"));
-    if str_len(path) == 0 { return ""; }
-    let jar = sys.join(sys.parent(path), "lib/apksigner.jar");
-    if sys.is_file(jar) && !sys.is_link(jar) { return jar; }
-    let flat = sys.join(sys.parent(path), "apksigner.jar");
-    if sys.is_file(flat) && !sys.is_link(flat) { return flat; }
+// Two 31-bit hashes as 16 hex digits. Names cache entries, not trusted content.
+pub fn hash16(data: [u8]) -> str {
+    let out = bs.mem.new(16)
+    bs.mem.hash(mut out, data)
+    bs.mem.text(out)
+}
+
+pub fn signer_jar() -> str needs { bs.sys.Host } {
+    let path = bs.sys.real(bs.apk.tool("apksigner"))
+    if path.len() == 0 { return "" }
+    for name in ["lib/apksigner.jar", "apksigner.jar"] {
+        let jar = bs.sys.join(bs.sys.parent(path), name)
+        if regular(jar) { return jar }
+    }
     ""
 }
 
 // Google's manifest merger 31.7.3 and what it loads, as shipped with the
 // Android Gradle plugin 8.7.3 that Studio installs. Only these exact files
-// may join the helper classpath.
-fn pin(index: i32) -> &str {
-    if index == 0 { return "com.android.tools.build manifest-merger 31.7.3 f1a6e56adbd557d6bf34447a62ff4680642c799c397a4bc14a81256bd961e6ab"; }
-    if index == 1 { return "com.android.tools common 31.7.3 abb5b2f28954ac09dcfb5d192e355af41236c8337afc08b16aa1adc0e8aebf63"; }
-    if index == 2 { return "com.android.tools sdk-common 31.7.3 4fa44a7d9675df13da614dee512df90ad3e4308d0addb32ead99f57ce58f675f"; }
-    if index == 3 { return "com.android.tools sdklib 31.7.3 0a3f7097a4a00b384046b783b7053a59ec0bd92256ab84baa6bd807aa02858b3"; }
-    if index == 4 { return "com.google.code.gson gson 2.11.0 57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b"; }
-    if index == 5 { return "com.google.guava guava 32.0.1-jre bd7fa227591fb8509677d0d1122cf95158f3b8a9f45653f58281d879f6dc48c5"; }
-    if index == 6 { return "com.google.guava failureaccess 1.0.1 a171ee4c734dd2da837e4b16be9df4661afab72a41adaf31eb84dfdaf936ca26"; }
-    if index == 7 { return "net.sf.kxml kxml2 2.3.0 f264dd9f79a1fde10ce5ecc53221eff24be4c9331c830b7d52f2f08a7b633de2"; }
-    if index == 8 { return "org.jetbrains.kotlin kotlin-stdlib 2.1.21 263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8"; }
-    ""
-}
+// may join the helper classpath. Group, artifact, version and SHA-256.
+pub const PINS: [str; 9] = [
+    "com.android.tools.build manifest-merger 31.7.3 f1a6e56adbd557d6bf34447a62ff4680642c799c397a4bc14a81256bd961e6ab",
+    "com.android.tools common 31.7.3 abb5b2f28954ac09dcfb5d192e355af41236c8337afc08b16aa1adc0e8aebf63",
+    "com.android.tools sdk-common 31.7.3 4fa44a7d9675df13da614dee512df90ad3e4308d0addb32ead99f57ce58f675f",
+    "com.android.tools sdklib 31.7.3 0a3f7097a4a00b384046b783b7053a59ec0bd92256ab84baa6bd807aa02858b3",
+    "com.google.code.gson gson 2.11.0 57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b",
+    "com.google.guava guava 32.0.1-jre bd7fa227591fb8509677d0d1122cf95158f3b8a9f45653f58281d879f6dc48c5",
+    "com.google.guava failureaccess 1.0.1 a171ee4c734dd2da837e4b16be9df4661afab72a41adaf31eb84dfdaf936ca26",
+    "net.sf.kxml kxml2 2.3.0 f264dd9f79a1fde10ce5ecc53221eff24be4c9331c830b7d52f2f08a7b633de2",
+    "org.jetbrains.kotlin kotlin-stdlib 2.1.21 263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8",
+]
 
 // Kotlin Build Tools API 2.1.21 and what it loads besides the compiler.
 // Studio installs these next to the compiler jars.
-fn kotlin_pin(index: i32) -> &str {
-    if index == 0 { return "org.jetbrains.kotlin kotlin-build-tools-api 2.1.21 06bb6b3671d4bc3ba74c0e0efabbdcd555ccc2d4cc2ef67cd309c5738c8d1e54"; }
-    if index == 1 { return "org.jetbrains.kotlin kotlin-build-tools-impl 2.1.21 e6c7f18a3228f56ca91400a54ddad21e1d789a9f9a07263b560c8c95347c63cd"; }
-    if index == 2 { return "org.jetbrains.kotlin kotlin-compiler-runner 2.1.21 70a8972bb7be1b2bb098c9a5da70bec1dd44cb104d4da1aa6e33dc551028d49a"; }
-    if index == 3 { return "org.jetbrains.kotlin kotlin-daemon-client 2.1.21 3070dd0359efe4a1348c0ce9b95b0324799765598bb7b6876f1549ab5347e94f"; }
-    ""
-}
+const KOTLIN_PINS: [str; 4] = [
+    "org.jetbrains.kotlin kotlin-build-tools-api 2.1.21 06bb6b3671d4bc3ba74c0e0efabbdcd555ccc2d4cc2ef67cd309c5738c8d1e54",
+    "org.jetbrains.kotlin kotlin-build-tools-impl 2.1.21 e6c7f18a3228f56ca91400a54ddad21e1d789a9f9a07263b560c8c95347c63cd",
+    "org.jetbrains.kotlin kotlin-compiler-runner 2.1.21 70a8972bb7be1b2bb098c9a5da70bec1dd44cb104d4da1aa6e33dc551028d49a",
+    "org.jetbrains.kotlin kotlin-daemon-client 2.1.21 3070dd0359efe4a1348c0ce9b95b0324799765598bb7b6876f1549ab5347e94f",
+]
 
-fn word(text: &str, index: usize) -> &str {
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    loop {
-        let end = scaffold.find(text, start, " ");
-        if i == index { return sys.slice(text, start, end); }
-        if end >= str_len(text) as usize { return ""; }
-        start = end + 1;
-        i += 1;
+fn regular(path: str) -> bool needs { bs.sys.Host } { path.starts_with("/") && bs.sys.is_file(path) && !bs.sys.is_link(path) }
+
+// The pinned artifact in a flat directory of jars, or in a Gradle module
+// cache with one directory per artifact checksum.
+fn locate(root: str, pin: str) -> str needs { bs.sys.Host } {
+    if !root.starts_with("/") { return "" }
+    let word = pin.split(" ")
+    let name = "${word[1]}-${word[2]}.jar"
+    let flat = bs.sys.join(root, name)
+    if regular(flat) { return flat }
+    let dir = bs.sys.join(root, "modules-2/files-2.1/${word[0]}/${word[1]}/${word[2]}")
+    for sum in bs.sys.list(dir) {
+        let file = "$dir/$sum/$name"
+        if regular(file) { return file }
     }
     ""
 }
 
-fn regular(path: &str) -> bool { path.starts_with("/") && sys.is_file(path) && !sys.is_link(path) }
-
-// A flat directory of jars, or a Gradle module cache with one directory
-// per artifact checksum.
-fn locate(root: &str, group: &str, artifact: &str, release: &str) -> &str {
-    if !root.starts_with("/") { return ""; }
-    let name = str_concat(json.cat(artifact, "-", release), ".jar");
-    let flat = sys.join(root, name);
-    if regular(flat) { return flat; }
-    let dir = sys.join(sys.join(sys.join(sys.join(root, "modules-2/files-2.1"), group), artifact), release);
-    let sums = sys.list(dir);
-    let mut i: usize = 0;
-    while i < sums.len() {
-        let file = sys.join(sys.join(dir, sums[i]), name);
-        if regular(file) { return file; }
-        i += 1;
+// One jar per pin from the first root that has it, or nothing.
+fn jars(pins: [str], roots: [str]) -> Vec<str> needs { bs.sys.Host } {
+    let found: Vec<str> = []
+    for pin in pins {
+        let jar = ""
+        for root in roots { if jar.len() == 0 { jar = locate(root, pin) } }
+        if jar.len() == 0 || jar.contains(":") || !bs.scaffold.printable(jar) { return [] }
+        found.push(jar)
     }
-    ""
+    found
 }
 
 // The complete merger classpath, or nothing.
-pub fn merger() -> Vec<&str> {
-    let mut roots: Vec<&str> = Vec.new();
-    roots.push(sys.env("BS_MERGER_DIR"));
-    roots.push(sys.join(sys.env("BS_DATA"), "manifest-merger/31.7.3"));
-    roots.push(sys.join(sys.env("BS_DATA"), "kotlin/2.1.21"));
-    roots.push(sys.join(sys.env("BS_DATA"), "gradle-home/caches"));
-    if str_len(sys.env("GRADLE_USER_HOME")) > 0 { roots.push(sys.join(sys.env("GRADLE_USER_HOME"), "caches")); }
-    roots.push(sys.env("GRADLE_RO_DEP_CACHE"));
-    let mut jars: Vec<&str> = Vec.new();
-    let mut i: i32 = 0;
-    loop {
-        let item = pin(i);
-        if str_len(item) == 0 { break; }
-        let mut found = "";
-        let mut r: usize = 0;
-        while r < roots.len() && str_len(found) == 0 {
-            found = locate(roots[r], word(item, 0), word(item, 1), word(item, 2));
-            r += 1;
-        }
-        if str_len(found) == 0 || found.contains(":") || !scaffold.printable(found) { return Vec.new(); }
-        jars.push(found);
-        i += 1;
-    }
-    jars
+pub fn merger() -> Vec<str> needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    let roots: Vec<str> = [
+        bs.sys.env("BS_MERGER_DIR"), bs.sys.join(data, "manifest-merger/31.7.3"), bs.sys.join(data, "kotlin/2.1.21"),
+        bs.sys.join(data, "gradle-home/caches"),
+    ]
+    let gradle = bs.sys.env("GRADLE_USER_HOME")
+    if gradle.len() > 0 { roots.push(bs.sys.join(gradle, "caches")) }
+    roots.push(bs.sys.env("GRADLE_RO_DEP_CACHE"))
+    jars(PINS, roots)
 }
 
 // The Build Tools API jars in order: API, implementation, runner, daemon
 // client. Empty unless the compiler itself is installed and all four exist.
-pub fn kotlin_tools() -> Vec<&str> {
-    let mut jars: Vec<&str> = Vec.new();
-    let stdlib = sys.env("BS_KOTLIN_STDLIB");
-    if !regular(stdlib) || str_len(sys.env("BS_KOTLIN_CP")) == 0 { return jars; }
-    let mut i: i32 = 0;
-    loop {
-        let item = kotlin_pin(i);
-        if str_len(item) == 0 { break; }
-        let mut found = locate(sys.parent(stdlib), word(item, 0), word(item, 1), word(item, 2));
-        if str_len(found) == 0 { found = locate(sys.join(sys.env("BS_DATA"), "kotlin/2.1.21"), word(item, 0), word(item, 1), word(item, 2)); }
-        if str_len(found) == 0 || found.contains(":") || !scaffold.printable(found) { return Vec.new(); }
-        jars.push(found);
-        i += 1;
-    }
-    jars
+pub fn kotlin_tools() -> Vec<str> needs { bs.sys.Host } {
+    let stdlib = bs.sys.env("BS_KOTLIN_STDLIB")
+    if !regular(stdlib) || bs.sys.env("BS_KOTLIN_CP").len() == 0 { return [] }
+    jars(KOTLIN_PINS, [bs.sys.parent(stdlib).to_owned(), bs.sys.join(bs.sys.env("BS_DATA"), "kotlin/2.1.21")])
 }
 
 // D8 as a library: the verified R8 distribution or the build tools copy.
-pub fn d8_jar() -> &str {
-    let r8 = sys.env("BS_R8");
-    if regular(r8) && !r8.contains(":") { return r8; }
-    let tool = apk.tool("d8");
-    if str_len(tool) == 0 { return ""; }
-    let jar = sys.join(sys.parent(sys.real(tool)), "lib/d8.jar");
-    if regular(jar) && !jar.contains(":") { return jar; }
-    ""
+pub fn d8_jar() -> str needs { bs.sys.Host } {
+    let r8 = bs.sys.env("BS_R8")
+    if regular(r8) && !r8.contains(":") { return r8 }
+    let tool = bs.apk.tool("d8")
+    if tool.len() == 0 { return "" }
+    let jar = bs.sys.join(bs.sys.parent(bs.sys.real(tool)), "lib/d8.jar")
+    if regular(jar) && !jar.contains(":") { jar } else { "" }
 }
 
-fn pin_of(kotlin: bool, index: i32) -> &str { if kotlin { kotlin_pin(index) } else { pin(index) } }
+// Reads the digest of one line of checksum tool output and moves to the next
+// line. Returns "" when none is left.
+pub fn next_digest(list: str, mut at: u64) -> view str from { list } {
+    // GNU sha256sum marks a line with an escaped name with a backslash.
+    if bs.mem.byte(list, at) == '\\' { at += 1 }
+    let digest = bs.sys.slice(list, at, at + 64)
+    at = bs.mem.until(list, at, '\n') + 1
+    digest
+}
 
-fn pinned(jars: &Vec<&str>, kotlin: bool) -> bool {
-    if jars.len() == 0 { return false; }
-    let mut args = artifact_digest.checksum();
-    apk.extend(&mut args, jars);
-    let list = sys.run(&args, "", "", 60000, 65536);
-    if list.code != 0 || list.truncated || list.timed_out { return false; }
-    let mut at: usize = 0;
-    let mut i: i32 = 0;
-    let mut n: usize = 0;
-    while n < jars.len() {
-        if at < str_len(list.out) as usize && list.out.as_bytes()[at] == 92 { at += 1; }
-        if !str_eq(sys.slice(list.out, at, at + 64), word(pin_of(kotlin, i), 3)) { return false; }
-        at = scaffold.find(list.out, at, "\n") + 1;
-        i += 1;
-        n += 1;
-    }
+fn pinned(found: [str], pins: [str]) -> bool needs { bs.sys.Host } {
+    if found.len() == 0 { return false }
+    let args = bs.artifact_digest.checksum()
+    bs.apk.extend(mut args, found)
+    let list = bs.sys.run(args, "", "", 60000, 65536)
+    if list.code != 0 || list.truncated || list.timed_out { return false }
+    let at: u64 = 0
+    for pin in pins { if !pin.ends_with(" ${next_digest(list.out, mut at)}") { return false } }
     true
 }
 
-fn source(name: &str) -> &str { sys.join(sys.join(sys.env("BS_APP"), "forge"), name) }
+fn source(name: str) -> str needs { bs.sys.Host } { bs.sys.join(bs.sys.env("BS_APP"), "forge/$name") }
 
-fn files(merger: &Vec<&str>) -> Vec<&str> {
-    let mut list: Vec<&str> = Vec.new();
-    list.push(sys.real(sys.which("java")));
-    list.push(sys.real(sys.which("javac")));
-    list.push(source("ForgeHelper.java"));
-    list.push(source("ForgeSign.java"));
-    list.push(source("ForgeMerge.java"));
-    list.push(source("ForgeCompile.java"));
-    list.push(source("ForgeKotlin.java"));
-    list.push(source("ForgeD8.java"));
-    list.push(source("ForgeTrain.java"));
-    let jar = signer_jar();
-    if str_len(jar) > 0 { list.push(jar); }
-    apk.extend(&mut list, merger);
-    let kotlin = kotlin_tools();
-    apk.extend(&mut list, &kotlin);
-    if kotlin.len() > 0 { list.push(sys.env("BS_KOTLIN_STDLIB")); }
-    let d8 = d8_jar();
-    if str_len(d8) > 0 { list.push(d8); }
+fn files(merger: [str]) -> Vec<str> needs { bs.sys.Host } {
+    let list: Vec<str> = [bs.sys.real(bs.sys.which("java")), bs.sys.real(bs.sys.which("javac"))]
+    for name in ["ForgeHelper", "ForgeSign", "ForgeMerge", "ForgeCompile", "ForgeKotlin", "ForgeD8", "ForgeTrain"] { list.push(source("$name.java")) }
+    let jar = signer_jar()
+    if jar.len() > 0 { list.push(jar) }
+    bs.apk.extend(mut list, merger)
+    let kotlin = kotlin_tools()
+    if kotlin.len() > 0 {
+        bs.apk.extend(mut list, kotlin)
+        list.push(bs.sys.env("BS_KOTLIN_STDLIB"))
+    }
+    let d8 = d8_jar()
+    if d8.len() > 0 { list.push(d8) }
     list
 }
 
 // A cheap name for the exact tools a running helper was started with. It is
 // not a content digest. The launcher verifies pinned jars before use.
-pub fn identity(merger: &Vec<&str>) -> &str {
-    let list = files(merger);
-    let mut all = mem.new(4096);
-    mem.put(&mut all, "forge-helper-v3\n");
-    let mut i: usize = 0;
-    while i < list.len() {
-        let id = stat_id(list[i]);
-        if i < 3 && str_len(id) == 0 { return ""; }
-        mem.put(&mut all, id);
-        mem.push(&mut all, 10);
-        i += 1;
+pub fn identity(merger: [str]) -> str needs { bs.sys.Host } {
+    let list = files(merger)
+    let all = "forge-helper-v3\n"
+    for i in 0..list.len() {
+        let id = stat_id(list[i])
+        if i < 3 && id.len() == 0 { return "" }
+        all.push("$id\n")
     }
-    let mut out = mem.new(64);
-    mem.hash(&mut out, all.p, all.len);
-    mem.keep(out.p, out.len)
+    hash16(all)
 }
 
-fn connect() -> i32 {
-    let path = socket_path();
-    if str_len(path) == 0 || !sys.is_socket(path) { return -1; }
-    let fd = HelperOS.socket(1, 1, 0);
-    if fd < 0 { return -1; }
-    let address = HelperOS.calloc(112, 1);
-    let mac = sys.mac();
-    if mac { mem.set(address, 0, 106); mem.set(address, 1, 1); } else { mem.set(address, 0, 1); }
-    let bytes = path.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        mem.set(address, i + 2, bytes[i]);
-        i += 1;
-    }
-    if HelperOS.connect(fd, address as *const u8, 110) != 0 {
-        sys.close(fd);
-        return -1;
-    }
-    fd
+fn connect() -> Option<std.os.Fd> needs { bs.sys.Host } {
+    let path = socket_path()
+    if path.len() == 0 || !bs.sys.is_socket(path) { return .None }
+    (try std.os.unix_connect(path)).ok()
 }
 
-pub fn running() -> bool {
-    let fd = connect();
-    if fd < 0 { return false; }
-    sys.close(fd);
+pub fn running() -> bool needs { bs.sys.Host } {
+    let .Some(fd) = connect() else { return false }
+    std.os.close_quiet(move fd)
     true
 }
 
-fn body(lines: &Vec<&str>, id: &str) -> &str {
-    let mut text = mem.new(1024);
-    mem.put(&mut text, id);
-    mem.push(&mut text, 10);
-    let mut i: usize = 0;
-    while i < lines.len() {
-        // One argument per line. Reject anything that could start another.
-        if lines[i].contains("\n") { return ""; }
-        mem.put(&mut text, lines[i]);
-        mem.push(&mut text, 10);
-        i += 1;
+// One argument per line, or "" when one could start another.
+fn body(lines: [str], id: str) -> str {
+    let text = "$id\n"
+    for line in lines {
+        if line.contains("\n") { return "" }
+        text.push("$line\n")
     }
-    mem.keep(text.p, text.len)
+    text
 }
 
-// Send without waiting for the result, e.g. to warm the signer while the
-// compilers run.
-pub fn post(lines: &Vec<&str>, id: &str) -> bool {
-    let text = body(lines, id);
-    if !enabled() || str_len(id) == 0 || str_len(text) == 0 { return false; }
-    let fd = connect();
-    if fd < 0 { return false; }
-    let sent = sys.write_fd(fd, text);
-    HelperOS.shutdown(fd, 1);
-    sys.close(fd);
-    sent
+// A connection that has received the whole request, or -1.
+fn send(lines: [str], id: str) -> i32 needs { bs.sys.Host } {
+    let text = body(lines, id)
+    if !enabled() || id.len() == 0 || text.len() == 0 { return -1 }
+    let .Some(fd) = connect() else { return -1 }
+    let sent = bs.sys.write_fd(fd.borrow().raw_fd(), text) && (try { std.os.shutdown_write(fd)?; true } catch { std.os.Errno { .. } => false })
+    if sent { return std.os.into_raw(move fd) }
+    std.os.close_quiet(move fd)
+    -1
 }
 
-pub fn request(lines: &Vec<&str>, id: &str, timeout_ms: i32) -> Reply {
-    let text = body(lines, id);
-    if !enabled() || str_len(id) == 0 || str_len(text) == 0 { return none(); }
-    let fd = connect();
-    if fd < 0 { return none(); }
-    if !sys.write_fd(fd, text) || HelperOS.shutdown(fd, 1) != 0 {
-        sys.close(fd);
-        return none();
-    }
-    let end = sys.now_ms() + timeout_ms as i64;
-    let cap: i64 = 65536;
-    let buffer = HelperOS.calloc(cap + 1, 1);
-    let mut size: i64 = 0;
-    let mut complete = false;
+pub fn request(lines: [str], id: str, timeout_ms: i64) -> Reply needs { bs.sys.Host } {
+    let fd = send(lines, id)
+    if fd < 0 { return none() }
+    let end = bs.sys.now_ms() + timeout_ms
+    let cap: u64 = 65536
+    let data = bs.mem.new(cap)
+    let complete = false
+    // struct pollfd { int fd; short events, revents; }, POLLIN.
+    let fds: [i32; 2] = [fd, 1]
     loop {
-        let left = end - sys.now_ms();
-        if left <= 0 { break; }
-        let mut fds = [fd, 1];
-        if HelperOS.poll(&mut fds as *mut i32, 1, left as i32) <= 0 { continue; }
-        if size == cap { complete = true; break; }
-        let n = HelperOS.read(fd, mem.at(buffer, size as usize), cap - size);
-        if n < 0 { break; }
-        if n == 0 { complete = true; break; }
-        size += n;
+        let left = end - bs.sys.now_ms()
+        if left <= 0 { break }
+        if bs.sys.C.poll(mut fds, 1, left.to_i32()) <= 0 { continue }
+        if data.len() == cap {
+            complete = true
+            break
+        }
+        let at = data.len()
+        data.resize(cap, 0)
+        let n = bs.sys.C.read(fd, mut data.slice_mut(at, cap))
+        data.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+        if n <= 0 {
+            complete = n == 0
+            break
+        }
     }
-    sys.close(fd);
-    if !complete { return none(); }
-    let reply = mem.keep(buffer, size as usize);
-    if reply.starts_with("ok\n") { return Reply { state:0, text:sys.slice(reply, 3, str_len(reply) as usize) }; }
-    if reply.starts_with("error\n") { return Reply { state:1, text:sys.slice(reply, 6, str_len(reply) as usize) }; }
+    bs.sys.close(fd)
+    if !complete { return none() }
+    let reply = bs.mem.text(data)
+    if reply.starts_with("ok\n") { return Reply { state: 0, text: reply[3..].clone() } }
+    if reply.starts_with("error\n") { return Reply { state: 1, text: reply[6..].clone() } }
     none()
 }
 
 // Ends the helper with the build. Nothing is sent when no helper runs.
-pub fn quit() {
-    if warm() || !enabled() { return; }
-    let mut lines: Vec<&str> = Vec.new();
-    lines.push("quit");
-    post(&lines, id());
+pub fn quit() needs { bs.sys.Host } {
+    if warm() || !enabled() { return }
+    let fd = send(["quit"], id())
+    bs.mem.close(fd)
 }
 
 // Start the launcher without waiting for it. It compiles the helper once per
 // tool set and then becomes the JVM. Concurrent starts leave one helper.
-pub fn start() { begin(""); }
+pub fn start() needs { bs.sys.Host } { begin("") }
 
 // Compile the helper classes for later builds without starting the JVM.
-pub fn stage() { begin("classes"); }
+pub fn stage() needs { bs.sys.Host } { begin("classes") }
 
 // A helper for the compilers. One that was started for signing alone is
 // leaving by now and still holds the start lock, so the caller retries.
-pub fn start_code() { begin("code"); }
+pub fn start_code() needs { bs.sys.Host } { begin("code") }
 
-fn begin(mode: &str) {
-    let code = str_eq(mode, "code");
-    let path = socket_path();
-    if !enabled() || str_len(path) == 0 || (!code && running()) { return; }
-    let program = sys.join(sys.env("BS_BIN"), "builder");
-    if str_len(sys.which(program)) == 0 || !sys.is_file(source("ForgeHelper.java")) { return; }
-    let mut args = apk.command(program);
-    args.push("forge-helper");
-    if str_len(mode) > 0 { args.push(mode); }
-    sys.start(&args, sys.parent(path), sys.join(sys.parent(path), "forge.log"));
+fn begin(mode: str) needs { bs.sys.Host } {
+    let path = socket_path()
+    if !enabled() || path.len() == 0 || (mode != "code" && running()) { return }
+    let program = bs.sys.join(bs.sys.env("BS_BIN"), "builder")
+    if bs.sys.which(program).len() == 0 || !bs.sys.is_file(source("ForgeHelper.java")) { return }
+    let args: Vec<str> = [program, "forge-helper"]
+    if mode.len() > 0 { args.push("$mode") }
+    let dir = bs.sys.parent(path)
+    let _ = bs.sys.start(args, dir, bs.sys.join(dir, "forge.log"))
+}
+
+fn digits_only(text: [u8]) -> bool {
+    for c in text { if c < '0' || c > '9' { return false } }
+    true
 }
 
 // A whole number from the environment, or the default.
-fn setting(name: &str, fallback: &str, digits: usize) -> &str {
-    let value = sys.env(name);
-    let bytes = value.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        if bytes[i] < 48 || bytes[i] > 57 { return fallback; }
-        i += 1;
-    }
-    if bytes.len() == 0 || bytes.len() > digits { return fallback; }
-    value
+fn setting(name: str, fallback: str, digits: u64) -> str needs { bs.sys.Host } {
+    let value = bs.sys.env(name)
+    if value.len() == 0 || value.len() > digits { return "$fallback" }
+    if digits_only(value) { value } else { "$fallback" }
 }
 
 // Two minutes cover the pause between an edit and the next build. A weak
 // laptop gets the memory back soon after.
 // A helper that is not kept warm is told to exit by the build. The short
 // limit only covers a builder that died before it could.
-fn idle_ms() -> &str { setting("BS_FORGE_IDLE_MS", if warm() { "120000" } else { "5000" }, 7) }
+fn idle_ms() -> str needs { bs.sys.Host } { setting("BS_FORGE_IDLE_MS", if warm() { "120000" } else { "5000" }, 7) }
 
 // The heap limit follows free memory: a quarter of what is available, at
 // least 256 MiB and at most 768 MiB. Signing alone uses a few MiB of it. The
 // collector returns what a compilation used once the helper is quiet.
-fn heap() -> &str {
-    let mut megabytes = available_mb() / 4;
-    if megabytes < 256 { megabytes = 256; }
-    if megabytes > 768 { megabytes = 768; }
-    json.cat("-Xmx", setting("BS_FORGE_HEAP_MB", int_to_string(megabytes as i32), 4), "m")
+fn heap() -> str needs { bs.sys.Host } {
+    let megabytes = std.num.clamp(available_mb() / 4, 256, 768)
+    "-Xmx${setting("BS_FORGE_HEAP_MB", "$megabytes", 4)}m"
 }
 
 // Memory the system can still hand out, 2048 MiB when it does not say.
-pub fn available_mb() -> usize {
-    let mut megabytes: usize = 2048;
-    let fd = mem.source(sys.c("/proc/meminfo"));
-    if fd >= 0 {
-        let info = sys.read_fd(fd, 4096);
-        mem.close(fd);
-        let at = scaffold.find(info, 0, "MemAvailable:");
-        if at < str_len(info) as usize {
-            let mut p = at + 13;
-            let bytes = info.as_bytes();
-            while p < bytes.len() && bytes[p] == 32 { p += 1; }
-            let mut kb: usize = 0;
-            while p < bytes.len() && bytes[p] >= 48 && bytes[p] <= 57 && kb < 1000000000 {
-                kb = kb * 10 + (bytes[p] - 48) as usize;
-                p += 1;
-            }
-            megabytes = kb / 1024;
-        }
-    }
-    megabytes
+pub fn available_mb() -> u64 needs { bs.sys.Host } {
+    let info = bs.sys.read("/proc/meminfo", 4096)
+    let at = bs.mem.find(info, 0, "MemAvailable:")
+    if at == info.len() { return 2048 }
+    at += 13
+    while bs.mem.byte(info, at) == ' ' { at += 1 }
+    bs.mem.decimal(info, at, info.len()) / 1024
 }
 
 // Moves the classes of one tool into their own directory, where the helper
 // loads them together with the jars of that tool only.
-fn tool_classes(work: &str, name: &str, folder: &str) -> bool {
-    let dir = sys.join(work, folder);
-    if !sys.mkdirs(dir) { return false; }
-    let names = sys.list(work);
-    let mut i: usize = 0;
-    while i < names.len() {
-        if names[i].starts_with(name) && names[i].ends_with(".class") &&
-           !sys.rename(sys.join(work, names[i]), sys.join(dir, names[i])) { return false; }
-        i += 1;
+fn tool_classes(work: str, name: str, folder: str) -> bool needs { bs.sys.Host } {
+    let dir = bs.sys.join(work, folder)
+    if !bs.sys.mkdirs(dir) { return false }
+    for file in bs.sys.list(work) {
+        if file.starts_with(name) && file.ends_with(".class") && !bs.sys.rename("$work/$file", "$dir/$file") { return false }
     }
-    sys.is_file(sys.join(dir, str_concat(name, ".class")))
+    bs.sys.is_file("$dir/$name.class")
 }
 
-fn exec(args: &Vec<&str>) {
-    let argv = HelperOS.calloc((args.len() as i64) + 1, 8);
-    let mut i: usize = 0;
-    while i < args.len() {
-        @unsafe { ptr_write_i64((argv as usize) as u64 + (i as u64) * 8, (sys.c(args[i]) as usize) as i64); }
-        i += 1;
-    }
-    HelperOS.execv(sys.c(args[0]), argv);
-}
-
-fn classpath(dir: &str, merger: &Vec<&str>) -> &str {
+fn classpath(dir: str, merger: [str]) -> str needs { bs.sys.Host } {
     // The JVM shares class data only for a class path made of archives.
-    let packed = sys.join(dir, "helper.jar");
-    let mut cp = if sys.is_file(packed) { packed } else { dir };
-    let jar = signer_jar();
-    if str_len(jar) > 0 { cp = json.cat(cp, ":", jar); }
-    let mut i: usize = 0;
-    while i < merger.len() {
-        cp = json.cat(cp, ":", merger[i]);
-        i += 1;
-    }
+    let packed = bs.sys.join(dir, "helper.jar")
+    let cp = if bs.sys.is_file(packed) { packed } else { "$dir" }
+    let jar = signer_jar()
+    if jar.len() > 0 { cp.push(":$jar") }
+    for lib in merger { cp.push(":$lib") }
     cp
 }
 
 // Whether a start only has to boot the JVM.
-pub fn compiled(id: &str) -> bool {
-    let root = home();
-    str_len(id) > 0 && str_len(root) > 0 && str_len(socket_path()) > 0 &&
-        sys.is_file(sys.join(sys.join(root, id), "ForgeHelper.class"))
+pub fn compiled(id: str) -> bool needs { bs.sys.Host } {
+    let root = home()
+    id.len() > 0 && root.len() > 0 && socket_path().len() > 0 && bs.sys.is_file("$root/$id/ForgeHelper.class")
 }
 
-pub fn id() -> &str {
-    if !enabled() { return ""; }
-    identity(&merger())
-}
+pub fn id() -> str needs { bs.sys.Host } { if enabled() { identity(merger()) } else { "" } }
 
 // Runs detached as `builder forge-helper`. Returns only on failure.
-pub fn launch(mode: &str) -> &str { jvm(str_eq(mode, "code") || warm(), if str_eq(mode, "classes") { mode } else { "" }) }
+pub fn launch(mode: str) -> str needs { bs.sys.Host } { jvm(mode == "code" || warm(), if mode == "classes" { mode } else { "" }) }
 
 // Setup runs this once after it installs tools: a JVM compiles the project
 // that the request names and writes the compiler classes it loaded to a class
 // data archive. Returns "" when the archive is in place.
-pub fn archive(request: &str) -> &str { jvm(false, request) }
+pub fn archive(request: str) -> str needs { bs.sys.Host } { jvm(false, request) }
 
-fn jvm(code: bool, train: &str) -> &str {
-    let training = str_len(train) > 0;
-    let path = socket_path();
-    let root = home();
-    let merger = merger();
-    let id = identity(&merger);
-    if !enabled() || (!training && str_len(path) == 0) || str_len(root) == 0 || str_len(id) == 0 { return "Helper unavailable"; }
-    // The descriptor stays open in the JVM, so one helper holds the lock.
-    if !training && sys.lock(sys.join(sys.parent(path), "forge.lock"), true, false) < 0 { return "Helper already starting"; }
-    let java = sys.real(sys.which("java"));
-    let javac = sys.real(sys.which("javac"));
-    let dir = sys.join(root, id);
+// Compiles the helper into `dir`. Returns "" or what failed.
+fn build_classes(root: str, dir: str, libs: [str]) -> str needs { bs.sys.Host } {
+    let javac = bs.sys.real(bs.sys.which("javac"))
+    let kotlin = kotlin_tools()
+    let with_kotlin = pinned(kotlin, KOTLIN_PINS)
+    let d8 = d8_jar()
+    let work = bs.apk.temp(root)
+    if work.len() == 0 { return "Cannot stage helper classes" }
+    let cp = classpath(work, libs)
+    if with_kotlin { cp.push(":${kotlin[0]}:${bs.sys.env("BS_KOTLIN_STDLIB")}") }
+    if d8.len() > 0 { cp.push(":$d8") }
+    let args: Vec<str> = [
+        javac.clone(), "-J-XX:TieredStopAtLevel=1", "-proc:none", "-nowarn", "-encoding", "UTF-8",
+        "-d", work.clone(), "-cp", cp, source("ForgeHelper.java"), source("ForgeCompile.java"),
+    ]
+    if with_kotlin { bs.apk.extend(mut args, [source("ForgeKotlin.java"), source("ForgeTrain.java")]) }
+    if d8.len() > 0 { args.push(source("ForgeD8.java")) }
+    if signer_jar().len() > 0 { args.push(source("ForgeSign.java")) }
+    if libs.len() > 0 { args.push(source("ForgeMerge.java")) }
+    let error = bs.apk.step(args, work)
+    if error.len() > 0 || !bs.sys.is_file("$work/ForgeHelper.class") {
+        bs.apk.cleanup(work)
+        return "Cannot compile helper. $error"
+    }
+    if (libs.len() > 0 && !bs.sys.write("$work/merger", "verified\n")) || (with_kotlin && !tool_classes(work, "ForgeKotlin", "kotlin")) || (d8.len() > 0 && !tool_classes(work, "ForgeD8", "d8")) {
+        return "Cannot stage helper classes"
+    }
+    // Packed, so that the JVM can keep a class data archive for them.
+    let tool = bs.sys.join(bs.sys.parent(javac), "jar")
+    if bs.sys.is_file(tool) {
+        let packed = "$work.jar"
+        let failed = bs.apk.step([tool, "--create", "--file", packed.clone(), "-C", work.clone(), "."], work)
+        if failed.len() > 0 || !bs.sys.rename(packed, "$work/helper.jar") { bs.sys.remove(packed) }
+    }
+    // Another launcher may have published the same classes first.
+    if !bs.sys.rename(work, dir) { bs.apk.cleanup(work) }
+    if bs.sys.is_file("$dir/ForgeHelper.class") { "" } else { "Cannot publish helper classes" }
+}
+
+fn jvm(code: bool, train: str) -> str needs { bs.sys.Host } {
+    let training = train.len() > 0
+    let path = socket_path()
+    let root = home()
+    let merger = merger()
+    let id = identity(merger)
+    if !enabled() || (!training && path.len() == 0) || root.len() == 0 || id.len() == 0 { return "Helper unavailable" }
+    if !training {
+        let lock = bs.sys.lock(bs.sys.join(bs.sys.parent(path), "forge.lock"), true, false)
+        if lock < 0 { return "Helper already starting" }
+        // The JVM inherits this copy, so one helper holds the lock.
+        bs.sys.C.dup2(lock, lock + 1)
+    }
+    let dir = bs.sys.join(root, id)
     // The classes exist only for jars that matched their pins when compiled.
-    let stamp = sys.join(dir, "merger");
-    let mut libs: Vec<&str> = Vec.new();
-    let built = sys.is_file(sys.join(dir, "ForgeHelper.class"));
-    if sys.is_file(stamp) || (!built && pinned(&merger, false)) { libs = merger; }
-    let kotlin = kotlin_tools();
-    let with_kotlin = !built && pinned(&kotlin, true);
-    let d8 = d8_jar();
-    if !sys.is_file(sys.join(dir, "ForgeHelper.class")) {
-        let work = apk.temp(root);
-        if str_len(work) == 0 { return "Cannot stage helper classes"; }
-        let mut args = apk.command(javac);
-        args.push("-J-XX:TieredStopAtLevel=1");
-        args.push("-proc:none"); args.push("-nowarn");
-        args.push("-encoding"); args.push("UTF-8");
-        args.push("-d"); args.push(work);
-        let mut cp = classpath(work, &libs);
-        if with_kotlin { cp = json.cat(json.cat(cp, ":", kotlin[0]), ":", sys.env("BS_KOTLIN_STDLIB")); }
-        if str_len(d8) > 0 { cp = json.cat(cp, ":", d8); }
-        args.push("-cp"); args.push(cp);
-        args.push(source("ForgeHelper.java"));
-        args.push(source("ForgeCompile.java"));
-        if with_kotlin { args.push(source("ForgeKotlin.java")); args.push(source("ForgeTrain.java")); }
-        if str_len(d8) > 0 { args.push(source("ForgeD8.java")); }
-        if str_len(signer_jar()) > 0 { args.push(source("ForgeSign.java")); }
-        if libs.len() > 0 { args.push(source("ForgeMerge.java")); }
-        let error = apk.step(&args, work);
-        if str_len(error) > 0 || !sys.is_file(sys.join(work, "ForgeHelper.class")) {
-            apk.cleanup(work);
-            return str_concat("Cannot compile helper. ", error);
-        }
-        if libs.len() > 0 && !sys.write(sys.join(work, "merger"), "verified\n") { return "Cannot stage helper classes"; }
-        if (with_kotlin && !tool_classes(work, "ForgeKotlin", "kotlin")) ||
-           (str_len(d8) > 0 && !tool_classes(work, "ForgeD8", "d8")) { return "Cannot stage helper classes"; }
-        // Packed, so that the JVM can keep a class data archive for them.
-        let tool = sys.join(sys.parent(javac), "jar");
-        if sys.is_file(tool) {
-            let packed = str_concat(work, ".jar");
-            let mut pack = apk.command(tool);
-            pack.push("--create"); pack.push("--file"); pack.push(packed);
-            pack.push("-C"); pack.push(work); pack.push(".");
-            if str_len(apk.step(&pack, work)) > 0 || !sys.rename(packed, sys.join(work, "helper.jar")) { sys.remove(packed); }
-        }
-        // Another launcher may have published the same classes first.
-        if !sys.rename(work, dir) { apk.cleanup(work); }
-        if !sys.is_file(sys.join(dir, "ForgeHelper.class")) { return "Cannot publish helper classes"; }
+    let built = bs.sys.is_file("$dir/ForgeHelper.class")
+    let libs = if bs.sys.is_file("$dir/merger") || (!built && pinned(merger, PINS)) { merger } else { [] }
+    if !built {
+        let error = build_classes(root, dir, libs)
+        if error.len() > 0 { return error }
     }
     // Setup compiles the helper here even when it cannot spare the memory
     // for the archive, so the first build does not pay for it.
-    if str_eq(train, "classes") { return ""; }
-    let mut args = apk.command(java);
+    if train == "classes" { return "" }
     // A small start heap, the light compiler and two malloc arenas keep the
     // idle helper near 50 MiB. Signing takes about 20 ms longer for it.
-    sys.setenv("MALLOC_ARENA_MAX", "2");
-    args.push(heap()); args.push("-Xms4m"); args.push("-Xss512k");
-    args.push("-XX:TieredStopAtLevel=1"); args.push("-XX:CICompilerCount=1"); args.push("-XX:-UsePerfData");
-    args.push("-XX:+UseSerialGC");
+    bs.sys.setenv("MALLOC_ARENA_MAX", "2")
     // The heap starts small and stays close to what is live: the limit above
     // is a ceiling for large modules, not a size. The young generation is an
     // eighth of the heap in use, so a small project never fills a large one
     // with garbage before the first collection.
-    args.push("-XX:NewRatio=7");
-    args.push("-XX:MinHeapFreeRatio=5"); args.push("-XX:MaxHeapFreeRatio=15");
+    let args: Vec<str> = [
+        bs.sys.real(bs.sys.which("java")), heap(), "-Xms4m", "-Xss512k",
+        "-XX:TieredStopAtLevel=1", "-XX:CICompilerCount=1", "-XX:-UsePerfData", "-XX:+UseSerialGC",
+        "-XX:NewRatio=7", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=15",
+    ]
+    // A helper that stays compiles only code that is really hot, which
+    // halves the machine code it keeps.
     if warm() {
-        // A helper that stays compiles only code that is really hot, which
-        // halves the machine code it keeps.
-        args.push("-XX:Tier3InvocationThreshold=1000"); args.push("-XX:Tier3MinInvocationThreshold=500");
-        args.push("-XX:Tier3CompileThreshold=5000"); args.push("-XX:Tier3BackEdgeThreshold=100000");
+        bs.apk.extend(mut args, [
+            "-XX:Tier3InvocationThreshold=1000", "-XX:Tier3MinInvocationThreshold=500",
+            "-XX:Tier3CompileThreshold=5000", "-XX:Tier3BackEdgeThreshold=100000",
+        ])
     }
+    if code { args.push("-Dforge.code=1") }
     // Compiler classes come parsed and verified from a class data archive.
     // Setup writes it; a build only ever maps one that is already there, and
     // compiles without it otherwise.
-    if code { args.push("-Dforge.code=1"); }
-    let archive = sys.join(dir, "helper.jsa");
-    let fresh = str_concat(archive, ".new");
+    let archive = "$dir/helper.jsa"
+    let fresh = "$archive.new"
+    let packed = bs.sys.is_file("$dir/helper.jar")
+    // Mapped where it was written, only the pages in use are read.
+    let fixed: [str; 2] = ["-XX:+UnlockDiagnosticVMOptions", "-XX:ArchiveRelocationMode=0"]
     if training {
-        if !sys.is_file(sys.join(dir, "helper.jar")) { return "Helper classes are not packed"; }
-        if sys.is_file(archive) { return ""; }
-        args.push("-XX:+UnlockDiagnosticVMOptions"); args.push("-XX:ArchiveRelocationMode=0");
-        args.push(str_concat("-XX:ArchiveClassesAtExit=", fresh));
-        args.push("-Xlog:disable");
-    } else if code && sys.is_file(archive) && sys.is_file(sys.join(dir, "helper.jar")) && !str_eq(sys.env("BS_FORGE_ARCHIVE"), "0") {
-        // Mapped where it was written, only the pages in use are read.
-        args.push("-XX:+UnlockDiagnosticVMOptions"); args.push("-XX:ArchiveRelocationMode=0");
-        args.push(str_concat("-XX:SharedArchiveFile=", archive));
+        if !packed { return "Helper classes are not packed" }
+        if bs.sys.is_file(archive) { return "" }
+        bs.apk.extend(mut args, fixed)
+        bs.apk.extend(mut args, ["-XX:ArchiveClassesAtExit=$fresh", "-Xlog:disable"])
+    } else if code && packed && bs.sys.is_file(archive) && bs.sys.env("BS_FORGE_ARCHIVE") != "0" {
+        bs.apk.extend(mut args, fixed)
+        args.push("-XX:SharedArchiveFile=$archive")
     }
-    args.push("-XX:MaxMetaspaceSize=320m");
-    args.push("-XX:ReservedCodeCacheSize=48m");
-    args.push("-XX:-UsePerfData");
-    args.push("-Djava.awt.headless=true");
-    args.push("-cp"); args.push(classpath(dir, &libs));
+    bs.apk.extend(mut args, [
+        "-XX:MaxMetaspaceSize=320m", "-XX:ReservedCodeCacheSize=48m", "-XX:-UsePerfData",
+        "-Djava.awt.headless=true", "-cp", classpath(dir, libs),
+    ])
     if training {
-        args.push("ForgeTrain"); args.push(train);
-        let error = apk.step(&args, dir);
-        if str_len(error) == 0 && sys.is_file(fresh) && sys.rename(fresh, archive) {
+        bs.apk.extend(mut args, ["ForgeTrain", "$train"])
+        let error = bs.apk.step(args, dir)
+        if error.len() == 0 && bs.sys.is_file(fresh) && bs.sys.rename(fresh, archive) {
             // Archives of tools that were replaced are about 100 MB each.
-            let others = sys.list(root);
-            let mut i: usize = 0;
-            while i < others.len() {
-                if !str_eq(others[i], id) { sys.remove(sys.join(sys.join(root, others[i]), "helper.jsa")); }
-                i += 1;
-            }
-            return "";
+            for other in bs.sys.list(root) { if other != id { bs.sys.remove("$root/$other/helper.jsa") } }
+            return ""
         }
-        sys.remove(fresh);
-        return if str_len(error) > 0 { error } else { "No class archive was written" };
+        bs.sys.remove(fresh)
+        return if error.len() > 0 { error } else { "No class archive was written" }
     }
-    args.push("ForgeHelper");
-    args.push(path);
-    args.push(idle_ms());
-    args.push(id);
-    exec(&args);
+    bs.apk.extend(mut args, ["ForgeHelper", path, idle_ms(), id])
+    bs.sys.exec(args)
     "Cannot start helper"
 }

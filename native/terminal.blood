@@ -1,231 +1,210 @@
 // One process, one PTY. Only the parent handles Studio descriptors and keys.
-mod sys;
-mod json;
+namespace bs.terminal
 
-bridge "C" Pty {
-    fn forkpty(master: *mut i32, name: *mut u8, settings: *mut u8, size: *mut u16) -> i32;
-    fn execve(path: *const u8, args: *mut u8, env: *mut u8) -> i32;
-    fn _exit(code: i32);
-    fn chdir(path: *const u8) -> i32;
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn memcmp(a: *const u8, b: *const u8, n: i64) -> i32;
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn ioctl(fd: i32, request: i64, arg: *mut u8) -> i32;
-    fn tcgetpgrp(fd: i32) -> i32;
-    fn poll(fds: *mut i32, count: i32, ms: i32) -> i32;
-    fn fcntl(fd: i32, cmd: i32, flags: i32) -> i32;
-    fn read(fd: i32, data: *mut u8, n: i64) -> i64;
-    fn write(fd: i32, data: *const u8, n: i64) -> i64;
-    fn kill(pid: i32, signal: i32) -> i32;
-    fn signal(number: i32, handler: i64) -> i64;
-    fn waitid(kind: i32, pid: i32, info: *mut i32, flags: i32) -> i32;
-    fn getsid(pid: i32) -> i32;
-    fn getpgid(pid: i32) -> i32;
-    fn atoi(text: *const u8) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn usleep(micros: i32) -> i32;
+pub extern service Pty {
+    fn forkpty(mut master: i32, @ptr name: Option<[u8]>, @ptr settings: Option<[u8]>, @ptr size: [u16]) -> i32 = "forkpty"
+    fn execve(@ptr path: [u8], @ptr args: [u64], @ptr env: [u64]) -> i32 = "execve"
+    fn ioctl(fd: i32, request: u64, ...@ptr size: [u16]) -> i32 = "ioctl"
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+    fn waitid(kind: i32, pid: i32, @ptr mut info: [i32], flags: i32) -> i32 = "waitid"
+    fn getsid(pid: i32) -> i32 = "getsid"
+    fn getpgid(pid: i32) -> i32 = "getpgid"
 }
 
-fn address(s: &str) -> i64 {
-    @unsafe { (sys.c(s) as usize) as i64 }
+layer Host = { bs.sys.Host, Pty }
+
+fn address(text: [u8]) -> u64 needs { std.mem.Arena } {
+    (std.ffi.CStr.from_bytes(text) catch { std.Malformed { .. } => c"" }).as_ptr()
 }
 
-fn variable(name: &str) -> i64 {
-    address(json.cat(name, "=", sys.env(name)))
-}
-
-fn shell(master: *mut i32) -> i32 {
-    // No evaluated command, user startup files, inherited functions, prompt
-    // hooks, inputrc bindings, shell history, or Studio internal environment.
-    let bash = address("/bin/bash");
-    let mut args = [bash, address("--noprofile"), address("--norc"), address("-i"), 0i64];
-    let mut env = [
-        variable("HOME"), variable("PATH"), variable("LANG"), variable("USER"),
-        variable("TMPDIR"), variable("JAVA_HOME"), variable("ANDROID_HOME"),
-        variable("ANDROID_SDK_ROOT"), variable("GRADLE_USER_HOME"),
-        address("SHELL=/bin/bash"), address("TERM=dumb"), address("PS1=$ "),
-        address("PS2=> "), address("HISTFILE=/dev/null"), address("INPUTRC=/dev/null"), 0i64
-    ];
-    let mut size = [24u16, 80u16, 0u16, 0u16];
-    let none = @unsafe { 0 as *mut u8 };
-    let pid = Pty.forkpty(master, none, none, &mut size as *mut u16);
-    if pid == 0 {
-        Pty.execve(@unsafe { (bash as usize) as *const u8 }, &mut args as *mut u8, &mut env as *mut u8);
-        Pty._exit(127);
+// No evaluated command, user startup files, inherited functions, prompt
+// hooks, inputrc bindings, shell history, or Studio internal environment.
+fn shell(mut master: i32) -> i32 needs { Host } {
+    provide { std.mem.Arena } {
+        let args: [u64; 5] = [address("/bin/bash"), address("--noprofile"), address("--norc"), address("-i"), 0]
+        let env: Vec<u64> = []
+        for name in ["HOME", "PATH", "LANG", "USER", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME"] {
+            let entry = std.bytes.Bytes.new()
+            entry.push_str("$name=")
+            if std.os.env_bytes(name) is .Some(value) { entry.push_bytes(value) }
+            env.push(address(entry))
+        }
+        for entry in ["SHELL=/bin/bash", "TERM=dumb", "PS1=$ ", "PS2=> ", "HISTFILE=/dev/null", "INPUTRC=/dev/null"] { env.push(address(entry)) }
+        env.push(0)
+        let size: [u16; 4] = [24, 80, 0, 0]
+        let pid = Pty.forkpty(mut master, .None, .None, size)
+        if pid == 0 {
+            Pty.execve(b"/bin/bash\0", args, env)
+            bs.sys.C.exit(127)
+        }
+        pid
     }
-    pid
 }
 
 // WEXITED | WNOHANG | WNOWAIT. Keep the session leader's PID reserved
 // until cleanup, even when a background job still holds the slave open.
-fn exited(pid: i32, darwin: bool) -> bool {
-    let mut info = [0i32; 32];
-    let flags = if darwin { 37 } else { 16777221 };
-    Pty.waitid(1, pid, &mut info as *mut i32, flags) == 0 && info[0] != 0
+fn exited(pid: i32) -> bool needs { Pty } {
+    let info: [i32; 32] = [0; 32]
+    Pty.waitid(1, pid, mut info, if bs.sys.mac() { 37 } else { 16777221 }) == 0 && info[0] != 0
 }
 
-fn stop_job(pid: i32, child: i32) {
-    if child < 2 || child == pid || Pty.getsid(child) != pid { return; }
-    let group = Pty.getpgid(child);
-    if group > 1 && group != pid && Pty.getsid(child) == pid { Pty.kill(-group, 9); }
+fn stop_job(pid: i32, child: i32) needs { Host } {
+    if child < 2 || child == pid || Pty.getsid(child) != pid { return }
+    let group = Pty.getpgid(child)
+    if group > 1 && group != pid && Pty.getsid(child) == pid { let _ = bs.sys.C.kill(-group, 9) }
 }
 
-fn stop_jobs(pid: i32) {
-    // Bash does not send SIGHUP on normal interactive exit. Limit cleanup
-    // to this PTY's session, excluding jobs deliberately detached with setsid.
-    if sys.mac() {
+// Bash does not send SIGHUP on normal interactive exit. Limit cleanup
+// to this PTY's session, excluding jobs deliberately detached with setsid.
+fn stop_jobs(pid: i32) needs { Host } {
+    if bs.sys.mac() {
         // Darwin has no procfs and caps process identifiers at 99999.
-        for i in 2..100000 { stop_job(pid, i as i32); }
+        for child in 2i32..100000 { stop_job(pid, child) }
     } else {
-        let names = sys.list("/proc");
-        let mut i: usize = 0;
-        while i < names.len() {
-            stop_job(pid, Pty.atoi(sys.c(names[i])));
-            i += 1;
-        }
+        for name in bs.sys.list("/proc") { stop_job(pid, bs.mem.decimal(name, 0, name.len()).to_i32()) }
     }
 }
 
-fn shutdown(pid: i32, master: i32) {
+fn shutdown(pid: i32, master: i32) needs { Host } {
     // A foreground pipeline normally has its own process group. Bash also
     // forwards SIGHUP to jobs when it receives a hangup.
-    let group = Pty.tcgetpgrp(master);
-    if group > 1 && group != pid { Pty.kill(-group, 9); }
-    Pty.kill(pid, 1);
-    sys.close(master);
-    let darwin = sys.mac();
-    for i in 0..20 {
-        if exited(pid, darwin) { break; }
-        Pty.usleep(5000);
+    let group = Pty.tcgetpgrp(master)
+    if group > 1 && group != pid { bs.sys.C.kill(-group, 9) }
+    bs.sys.C.kill(pid, 1)
+    bs.sys.close(master)
+    for _ in 0..20 {
+        if exited(pid) { break }
+        bs.sys.sleep_ms(5)
     }
-    Pty.kill(-pid, 9);
-    Pty.kill(pid, 9);
-    stop_jobs(pid);
-    let mut status = 0;
-    Pty.waitpid(pid, &mut status as *mut i32, 0);
+    bs.sys.C.kill(-pid, 9)
+    bs.sys.C.kill(pid, 9)
+    stop_jobs(pid)
+    let status: i32 = 0
+    let _ = bs.sys.C.waitpid(pid, mut status, 0)
 }
 
-// Compare with the router's atomic project snapshot without allocating in
-// the input loop. A reopened project has a new key even at the same path.
-fn current(path: *const u8, identity: &str, buf: *mut u8) -> bool {
-    let fd = Pty.open(path, 0, 0);
-    if fd < 0 { return false; }
-    let n = Pty.read(fd, buf, 65536);
-    sys.close(fd);
-    n == str_len(identity) && Pty.memcmp(buf as *const u8, @unsafe { identity as *const u8 }, n) == 0
+// The router's atomic project snapshot as it was at the start. A reopened
+// project has a new key even at the same path.
+struct Project { path: str, identity: Vec<u8>, scratch: Vec<u8> }
+
+fn Project.current(mut p: Project) -> bool needs { bs.sys.Host } {
+    let fd = bs.sys.open(p.path, std.os.O_RDONLY)
+    if fd < 0 { return false }
+    // One byte of room past the identity shows a longer file.
+    let n = bs.sys.C.read(fd, mut p.scratch)
+    bs.sys.close(fd)
+    n == p.identity.len().to_i64() && std.bytes.eq(p.scratch.view_of()[..p.identity.len()], p.identity)
 }
 
-fn resize(master: i32, cols: i32, rows: i32, request: i64) -> bool {
-    if cols < 10 || cols > 500 || rows < 2 || rows > 200 { return false; }
-    let mut size = [rows as u16, cols as u16, 0u16, 0u16];
-    Pty.ioctl(master, request, &mut size as *mut u8) == 0
+// Four bytes: big endian columns, then rows.
+fn winsize(packet: [u8]) -> Option<[u16; 4]> {
+    let cols = packet[0].to_u16() * 256 + packet[1].to_u16()
+    let rows = packet[2].to_u16() * 256 + packet[3].to_u16()
+    if cols < 10 || cols > 500 || rows < 2 || rows > 200 { return .None }
+    .Some([rows, cols, 0, 0])
 }
 
 // stdin: one byte length + keystroke bytes, or zero + big endian cols/rows.
 // stdout: uninterpreted PTY bytes. Never queue more than one output block.
-fn relay(pid: i32, master: i32, path: *const u8, identity: &str) -> bool {
-    let darwin = sys.mac();
-    let nonblock = if darwin { 4 } else { 2048 };
-    let winsize: i64 = if darwin { 2148037735i64 } else { 21524i64 };
-    Pty.signal(13, 1); // SIGPIPE: handle closed output like stdin EOF.
-    if Pty.fcntl(1, 4, nonblock) < 0 || Pty.fcntl(master, 4, nonblock) < 0 { return false; }
-    let output = Pty.calloc(8192, 1);
-    let snapshot = Pty.calloc(65536, 1);
-    if @unsafe { output as usize } == 0 || @unsafe { snapshot as usize } == 0 { return false; }
-    let mut pending: i64 = 0;
-    let mut offset: i64 = 0;
-    let mut packet = [0u8; 32];
-    let mut filled: i64 = 0;
-    let mut length: i64 = 0;
-    let mut next_check = sys.now_ms() + 500;
+fn relay(pid: i32, master: i32, mut project: Project) -> bool needs { Host } {
+    // SIGPIPE: handle closed output like stdin EOF.
+    Pty.signal(13, 1)
+    try {
+        std.os.fcntl_nonblocking(1, true)?
+        std.os.fcntl_nonblocking(master, true)?
+    } catch { std.os.Errno { .. } => return false }
+    let output = Vec.filled<u8>(8192, 0)
+    let pending: u64 = 0
+    let offset: u64 = 0
+    let packet = Vec.filled<u8>(32, 0)
+    let filled: u64 = 0
+    let length: u64 = 0
+    let resizing = false
+    let next_check = bs.sys.now_ms() + 500
     loop {
-        let reading = offset == pending;
-        let fd = if reading { master } else { 1 };
-        let events = if reading { 1 } else { 4 };
-        let mut fds = [0, 1, fd, events];
-        let result = Pty.poll(&mut fds as *mut i32, 2, 500);
-        if result < 0 { return false; }
-        let now = sys.now_ms();
+        let reading = offset == pending
+        // struct pollfd { int fd; short events, revents; } twice, POLLIN and POLLOUT.
+        let fds: [i32; 4] = [0, 1, if reading { master } else { 1 }, if reading { 1 } else { 4 }]
+        if bs.sys.C.poll(mut fds, 2, 500) < 0 { return false }
+        let now = bs.sys.now_ms()
         if now >= next_check {
-            if exited(pid, darwin) { return true; }
-            if !current(path, identity, snapshot) { return true; }
-            next_check = now + 500;
+            if exited(pid) || !project.current() { return true }
+            next_check = now + 500
         }
-        if (fds[1] >> 16) != 0 {
-            if length == 0 && filled == 0 {
-                if Pty.read(0, &mut packet as *mut u8, 1) != 1 { return true; }
-                length = packet[0] as i64;
-                if length > 32 { return false; }
-                // A negative length distinguishes the four resize bytes.
-                if length == 0 { length = -4; }
+        if fds[1] >> 16 != 0 {
+            if length == 0 {
+                if bs.sys.C.read(0, mut packet.slice_mut(0, 1)) != 1 { return true }
+                length = packet[0].to_u64()
+                if length > 32 { return false }
+                resizing = length == 0
+                if resizing { length = 4 }
             } else {
-                let total = if length < 0 { 4i64 } else { length };
-                let dst = @unsafe { (((&mut packet as *mut u8) as usize) + (filled as usize)) as *mut u8 };
-                let n = Pty.read(0, dst, total - filled);
-                if n <= 0 { return false; }
-                filled += n;
-                if filled == total {
-                    if !current(path, identity, snapshot) { return true; }
-                    if length < 0 {
-                        let cols = (packet[0] as i32)*256 + packet[1] as i32;
-                        let rows = (packet[2] as i32)*256 + packet[3] as i32;
-                        if !resize(master, cols, rows, winsize) { return false; }
-                    } else if Pty.write(master, &packet as *const u8, total) != total {
-                        return false;
-                    }
-                    length = 0;
-                    filled = 0;
+                let n = bs.sys.C.read(0, mut packet.slice_mut(filled, length))
+                if n <= 0 { return false }
+                filled += n.to_u64()
+                if filled == length {
+                    if !project.current() { return true }
+                    if resizing {
+                        let .Some(size) = winsize(packet) else { return false }
+                        if Pty.ioctl(master, if bs.sys.mac() { 2148037735 } else { 21524 }, size) != 0 { return false }
+                    } else if bs.sys.C.write(master, packet.view_of()[..length]) != length.to_i64() { return false }
+                    length = 0
+                    filled = 0
                 }
             }
         }
-        if (fds[3] >> 16) != 0 {
+        if fds[3] >> 16 != 0 {
             if reading {
-                pending = Pty.read(master, output, 8192);
-                if pending <= 0 { return true; }
-                offset = 0;
+                let n = bs.sys.C.read(master, mut output)
+                if n <= 0 { return true }
+                pending = n.to_u64()
+                offset = 0
             } else {
-                let src = @unsafe { ((output as usize) + (offset as usize)) as *const u8 };
-                let n = Pty.write(1, src, pending - offset);
-                if n <= 0 { return false; }
-                offset += n;
+                let n = bs.sys.C.write(1, output.view_of()[offset..pending])
+                if n <= 0 { return false }
+                offset += n.to_u64()
             }
         }
     }
-    false
 }
 
-fn handshake() -> &str {
-    let mut line = String.new();
-    for i in 0..256 {
-        let ch = sys.read_fd(0, 1);
-        if str_eq(ch, "\n") { return line.as_str(); }
-        if str_len(ch) == 0 { break; }
-        line.push_str(ch);
+// One line of at most 255 bytes. Later bytes belong to the relay.
+fn handshake() -> str needs { bs.sys.C } {
+    let line: Vec<u8> = []
+    for _ in 0..256 {
+        let byte = bs.sys.read_fd_bytes(0, 1)
+        if byte.len() == 0 { break }
+        if byte[0] == '\n' { return bs.sys.text(move line) }
+        line.push(byte[0])
     }
     ""
 }
 
-fn main() -> i32 {
-    let session = sys.env("BS_SESSION");
-    if args_count() != 1 || !session.starts_with("/") { return 1; }
-    let request = handshake();
-    if !json.request(request) || json.keys(request).len() != 2 || !json.boolval(request, "trust") ||
-       !json.field(request, "key").starts_with("\"") { return 1; }
-    let key = json.get(request, "key");
-    let lock = sys.lock(sys.join(session, "project.lock"), false, false);
-    if lock < 0 || Pty.fcntl(lock, 2, 1) < 0 { return 1; } // FD_CLOEXEC
-    let path = sys.join(session, "project.json");
-    let identity = sys.read(path, 65536);
-    let root = json.get(identity, "root");
-    if !json.request(identity) || str_len(key) == 0 || !str_eq(key, json.get(identity, "key")) ||
-       !root.starts_with("/") || str_eq(root, "/") || !str_eq(sys.real(root), root) ||
-       Pty.chdir(sys.c(root)) != 0 || !str_eq(sys.cwd(), root) { return 1; }
-    let mut master = -1;
-    let pid = shell(&mut master as *mut i32);
-    sys.unlock(lock);
-    if pid < 1 { return 1; }
-    let ok = relay(pid, master, sys.c(path), identity);
-    shutdown(pid, master);
-    if ok { return 0; }
-    1
+fn run() -> bool needs { Host } {
+    let session = bs.sys.env("BS_SESSION")
+    if bs.sys.args().len() != 0 || !session.starts_with("/") { return false }
+    let request = handshake()
+    if !bs.json.request(request) || bs.json.keys(request).len() != 2 || !bs.json.boolval(request, "trust") || !bs.json.field(request, "key").starts_with("\"") { return false }
+    let key = bs.json.get(request, "key")
+    let lock = bs.sys.lock(bs.sys.join(session, "project.lock"), false, false)
+    if lock < 0 { return false }
+    let path = bs.sys.join(session, "project.json")
+    let identity = bs.sys.read_bytes(path, 65536)
+    let info = bs.mem.text(identity)
+    let root = bs.json.get(info, "root")
+    if !bs.json.request(info) || key.len() == 0 || key != bs.json.get(info, "key") || !root.starts_with("/") || root == "/" || bs.sys.real(root) != root || bs.sys.C.chdir(bs.sys.c(root)) != 0 || bs.sys.cwd() != root { return false }
+    let master: i32 = -1
+    let pid = shell(mut master)
+    bs.sys.unlock(lock)
+    if pid < 1 { return false }
+    let scratch = Vec.filled<u8>(identity.len() + 1, 0)
+    let project = Project { path, identity, scratch }
+    let ok = relay(pid, master, mut project)
+    shutdown(pid, master)
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { Host } { if run() { 0 } else { 1 } }
 }

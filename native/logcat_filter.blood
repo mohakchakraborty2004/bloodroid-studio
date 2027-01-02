@@ -7,551 +7,422 @@
 //   message:"two words" is:crash age:5m        quoted value, crashes, recent
 //   (tag:a | tag:b) & timeout                  grouping, or, and, plain text
 //
-// Text matches ignore ASCII case unless the key is exact. Everything lives in
-// fixed tables: compiling a query allocates nothing.
-bridge "C" FilterOS {
-    fn calloc(n: i64, size: i64) -> *mut u8;
-    fn regcomp(re: *mut u8, pattern: *const u8, flags: i32) -> i32;
-    fn regexec(re: *mut u8, text: *const u8, count: i64, spans: *mut u8, flags: i32) -> i32;
-    fn regfree(re: *mut u8);
+// Text matches ignore ASCII case unless the key is exact.
+namespace bs.logcat_filter
+
+priv const MAX_TERMS: u64 = 32
+priv const MAX_PATTERNS: u64 = 8
+priv const MAX_DEPTH: u64 = 8
+priv const TOO_LONG: str = "Filter is too long"
+
+// A regex_t is 64 bytes with glibc and 32 on Darwin.
+pub extern service Regex {
+    fn compile(@ptr mut re: [u64], @ptr pattern: [u8], flags: i32) -> i32 = "regcomp"
+    fn run(@ptr re: [u64], @ptr text: [u8], count: u64, @ptr mut span: [u64], flags: i32) -> i32 = "regexec"
+    fn free(@ptr mut re: [u64]) = "regfree"
+}
+
+@derive(Copy, Eq)
+enum Field { Line, Tag, Package, Process, Message }
+
+enum Match {
+    // Lower case.
+    Contains { text: Vec<u8> },
+    Exact { text: Vec<u8> },
+    // An index into the filter's patterns.
+    Pattern { index: u64, required: u8 },
+    Mine,
+}
+
+enum Rule {
+    Level { least: u8 },
+    Flag { mask: u8 },
+    Age { within: i64 },
+    Text { field: Field, how: Match },
+}
+
+enum Node {
+    Term { rule: Rule, negated: bool },
+    All { of: Vec<Node> },
+    Any { of: Vec<Node> },
 }
 
 pub struct Filter {
-    // 32 bytes per term: key, mode, negated, small value, text offset and
-    // length, expression index, number.
-    pub terms: *mut u8,
-    pub n_terms: usize,
-    // 12 bytes per node: 0 term, 1 and, 2 or, then two operands.
-    pub nodes: *mut u8,
-    pub n_nodes: usize,
-    pub root: i32,
-    pub text: *mut u8,
-    pub n_text: usize,
-    pub rx: *mut u8,
-    pub n_rx: usize,
-    pub span: *mut u8,
-    pub stack: *mut u8,
-    pub top: usize,
-    pub src: *mut u8,
-    pub n: usize,
-    pub pos: usize,
-    pub depth: usize,
-    pub error: usize,
-    pub error_at: usize,
-    pub mine: *mut u8,
-    pub n_mine: usize,
-    pub by_process: bool,
-    pub by_mine: bool,
-    pub mac: bool,
-    v_off: usize,
-    v_len: usize,
+    root: Option<Node>
+    patterns: Vec<[u64; 32]>
+    // Process names and the project's application ID take part.
+    pub by_process: bool
+    pub by_mine: bool
+    // What "package:mine" stands for. Empty matches nothing.
+    pub mine: Vec<u8>
 }
 
-fn max_terms() -> usize { 32 }
-fn max_nodes() -> usize { 96 }
-fn max_text() -> usize { 4096 }
-fn max_rx() -> usize { 8 }
-fn max_stack() -> usize { 128 }
+// What is wrong with a query, and where.
+pub struct Problem { pub message: str, pub at: u64 }
 
-pub fn create(mac: bool) -> Filter {
-    Filter { terms: FilterOS.calloc(32, 32), n_terms: 0, nodes: FilterOS.calloc(96, 12), n_nodes: 0,
-        root: -1, text: FilterOS.calloc(1, 4096 + 16), n_text: 0, rx: FilterOS.calloc(8, 256), n_rx: 0,
-        span: FilterOS.calloc(1, 64), stack: FilterOS.calloc(128, 4), top: 0,
-        src: FilterOS.calloc(1, 16), n: 0, pos: 0, depth: 0, error: 0, error_at: 0,
-        mine: FilterOS.calloc(1, 256), n_mine: 0, by_process: false, by_mine: false, mac: mac,
-        v_off: 0, v_len: 0 }
+fn empty() -> Filter { Filter { root: .None, patterns: [], by_process: false, by_mine: false, mine: [] } }
+
+pub fn create() -> Filter { empty() }
+
+pub fn Filter.release(mut f: Filter) needs { Regex } {
+    for re in mut f.patterns { Regex.free(mut re) }
+    f.patterns.clear()
 }
 
-pub fn ready(f: &mut Filter) -> bool {
-    !mem.null(f.terms) && !mem.null(f.nodes) && !mem.null(f.text) && !mem.null(f.rx) &&
-    !mem.null(f.span) && !mem.null(f.stack) && !mem.null(f.mine)
-}
+// A query being read, and the filter it becomes.
+struct Query { text: Vec<u8>, pos: u64, depth: u64, terms: u64, filter: Filter }
 
-pub fn problem(code: usize) -> &str {
-    if code == 1 { return "Unbalanced parenthesis"; }
-    if code == 2 { return "Invalid regular expression"; }
-    if code == 3 { return "Unknown level. Use verbose, debug, info, warn, error or assert"; }
-    if code == 4 { return "Filter is too long"; }
-    if code == 5 { return "Use is:crash or is:stacktrace"; }
-    if code == 6 { return "Invalid age. Use a number and s, m, h or d, such as age:5m"; }
-    if code == 7 { return "Missing closing quote"; }
-    if code == 8 { return "Expected a filter term"; }
-    ""
-}
-
-fn fail(f: &mut Filter, code: usize, at: usize) {
-    if f.error == 0 {
-        f.error = code;
-        f.error_at = at;
-    }
-}
-
-fn clear(f: &mut Filter) {
-    let mut i: usize = 0;
-    while i < f.n_rx {
-        FilterOS.regfree(mem.at(f.rx, i * 256));
-        i += 1;
-    }
-    f.n_rx = 0;
-    f.n_terms = 0;
-    f.n_nodes = 0;
-    f.n_text = 0;
-    f.top = 0;
-    f.depth = 0;
-    f.root = -1;
-    f.by_process = false;
-    f.by_mine = false;
-}
-
-// The application ID that "package:mine" stands for. Empty matches nothing.
-pub fn set_mine(f: &mut Filter, text: *mut u8, n: usize) {
-    f.n_mine = if n > 255 { 0 } else { n };
-    let mut i: usize = 0;
-    while i < f.n_mine {
-        mem.set(f.mine, i, mem.byte(text, i));
-        i += 1;
-    }
-}
-
-fn at(f: &mut Filter, i: usize) -> u8 {
-    if i >= f.n { return 0; }
-    mem.byte(f.src, i)
-}
-
-fn skip(f: &mut Filter) {
-    while f.pos < f.n && at(f, f.pos) <= 32 { f.pos += 1; }
-}
-
-fn put(f: &mut Filter, c: u8) {
-    if f.n_text >= max_text() { fail(f, 4, f.pos); return; }
-    mem.set(f.text, f.n_text, c);
-    f.n_text += 1;
-}
-
-fn node(f: &mut Filter, kind: i32, a: i32, b: i32) -> i32 {
-    if f.n_nodes >= max_nodes() { fail(f, 4, f.pos); return 0; }
-    let p = mem.at(f.nodes, f.n_nodes * 12);
-    logcat_ring.s32(p, 0, kind);
-    logcat_ring.s32(p, 4, a);
-    logcat_ring.s32(p, 8, b);
-    f.n_nodes += 1;
-    (f.n_nodes - 1) as i32
-}
+fn Query.peek(q: Query, i: u64) -> u8 { bs.mem.byte(q.text, i) }
+fn Query.more(q: Query) -> bool { q.pos < q.text.len() }
+fn Query.skip(mut q: Query) { while q.more() && q.text[q.pos] <= ' ' { q.pos += 1 } }
 
 // A quoted value ends at its quote. A bare one ends at white space or at a
 // parenthesis that closes a group, so a pattern may hold balanced ones.
-fn value(f: &mut Filter) {
-    f.v_off = f.n_text;
-    let quote = at(f, f.pos);
-    if f.pos < f.n && (quote == 34 || quote == 39) {
-        let open = f.pos;
-        f.pos += 1;
-        loop {
-            if f.pos >= f.n { fail(f, 7, open); break; }
-            let c = at(f, f.pos);
-            f.pos += 1;
-            if c == quote { break; }
-            if c == 92 && at(f, f.pos) == quote {
-                put(f, quote);
-                f.pos += 1;
-            } else { put(f, c); }
+fn Query.value(mut q: Query) -> Vec<u8> fails { Problem } {
+    let out: Vec<u8> = []
+    let quote = q.peek(q.pos)
+    if quote == '"' || quote == '\'' {
+        let open = q.pos
+        q.pos += 1
+        while true {
+            if !q.more() { fail Problem { message: "Missing closing quote", at: open } }
+            let c = q.text[q.pos]
+            q.pos += 1
+            if c == quote { break }
+            if c == '\\' && q.peek(q.pos) == quote {
+                out.push(quote)
+                q.pos += 1
+            } else { out.push(c) }
         }
-    } else {
-        let mut depth: usize = 0;
-        while f.pos < f.n {
-            let c = at(f, f.pos);
-            if c <= 32 { break; }
-            if c == 92 && at(f, f.pos + 1) == 32 {
-                put(f, 32);
-                f.pos += 2;
-                continue;
-            }
-            if c == 40 { depth += 1; }
-            if c == 41 {
-                if depth == 0 { break; }
-                depth -= 1;
-            }
-            put(f, c);
-            f.pos += 1;
+        return out
+    }
+    let depth: u64 = 0
+    while q.more() {
+        let c = q.text[q.pos]
+        if c <= ' ' { break }
+        if c == '\\' && q.peek(q.pos + 1) == ' ' {
+            out.push(' ')
+            q.pos += 2
+            continue
         }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        out.push(c)
+        q.pos += 1
     }
-    f.v_len = f.n_text - f.v_off;
+    out
 }
 
-fn lower(c: u8) -> u8 {
-    if c >= 65 && c <= 90 { return c + 32; }
-    c
+fn lowered(value: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(value.len())
+    for c in value { out.push(std.text.ascii_lower(c)) }
+    out
 }
 
-fn word(f: &mut Filter, name: &str) -> bool {
-    let n = str_len(name) as usize;
-    if n != f.v_len { return false; }
-    let mut i: usize = 0;
-    while i < n {
-        if lower(mem.byte(f.text, f.v_off + i)) != mem.byte(mem.ptr(name), i) { return false; }
-        i += 1;
-    }
-    true
+fn one_of(value: [u8], names: [str]) -> bool {
+    for name in names { if bs.mem.is(value, name) { return true } }
+    false
 }
 
-fn keyword(f: &mut Filter, start: usize, end: usize) -> i32 {
-    let p = mem.at(f.src, start);
-    let n = end - start;
-    if mem.is(p, n, "line") { return 0; }
-    if mem.is(p, n, "tag") { return 1; }
-    if mem.is(p, n, "package") { return 2; }
-    if mem.is(p, n, "process") { return 3; }
-    if mem.is(p, n, "message") { return 4; }
-    if mem.is(p, n, "level") { return 5; }
-    if mem.is(p, n, "age") { return 6; }
-    if mem.is(p, n, "is") { return 7; }
-    -1
-}
-
-fn level(f: &mut Filter) -> usize {
-    if word(f, "verbose") || word(f, "v") { return 2; }
-    if word(f, "debug") || word(f, "d") { return 3; }
-    if word(f, "info") || word(f, "i") { return 4; }
-    if word(f, "warn") || word(f, "warning") || word(f, "w") { return 5; }
-    if word(f, "error") || word(f, "e") { return 6; }
-    if word(f, "assert") || word(f, "fatal") || word(f, "a") || word(f, "f") { return 7; }
+fn level(value: [u8]) -> u8 {
+    if one_of(value, ["verbose", "v"]) { return 2 }
+    if one_of(value, ["debug", "d"]) { return 3 }
+    if one_of(value, ["info", "i"]) { return 4 }
+    if one_of(value, ["warn", "warning", "w"]) { return 5 }
+    if one_of(value, ["error", "e"]) { return 6 }
+    if one_of(value, ["assert", "fatal", "a", "f"]) { return 7 }
     0
 }
 
-fn age(f: &mut Filter) -> i64 {
-    if f.v_len < 2 || f.v_len > 10 { return -1; }
-    let mut total: i64 = 0;
-    let mut i: usize = 0;
-    while i + 1 < f.v_len {
-        let c = mem.byte(f.text, f.v_off + i);
-        if c < 48 || c > 57 { return -1; }
-        total = total * 10 + (c as i64) - 48;
-        i += 1;
+// Milliseconds, or -1.
+fn age(value: [u8]) -> i64 {
+    if value.len() < 2 || value.len() > 10 { return -1 }
+    let total: i64 = 0
+    for c in value[..value.len() - 1] {
+        if c < '0' || c > '9' { return -1 }
+        total = total * 10 + (c - '0').to_i64()
     }
-    let unit = lower(mem.byte(f.text, f.v_off + i));
-    if unit == 115 { return total * 1000; }
-    if unit == 109 { return total * 60000; }
-    if unit == 104 { return total * 3600000; }
-    if unit == 100 { return total * 86400000; }
-    -1
+    match value[value.len() - 1] {
+        's' => total * 1000
+        'm' => total * 60000
+        'h' => total * 3600000
+        'd' => total * 86400000
+        _ => -1
+    }
 }
 
 // POSIX extended syntax. \d and \D are spelled out for C libraries without
-// them. The pattern is stored NUL-terminated after the value.
-fn pattern(f: &mut Filter, start: usize) -> i32 {
-    if f.n_rx >= max_rx() { fail(f, 4, start); return -1; }
-    let from = f.n_text;
-    let mut i: usize = 0;
-    let mut class = false;
-    while i < f.v_len {
-        let c = mem.byte(f.text, f.v_off + i);
-        let after = if i + 1 < f.v_len { mem.byte(f.text, f.v_off + i + 1) } else { 0 };
-        if c == 92 && !class && !f.mac && (after == 100 || after == 68) {
-            put(f, 91);
-            if after == 68 { put(f, 94); }
-            put(f, 48); put(f, 45); put(f, 57); put(f, 93);
-            i += 2;
-            continue;
+// them. Returns the index of the compiled pattern.
+fn Query.pattern(mut q: Query, value: [u8], start: u64) -> u64 needs { Regex } fails { Problem } {
+    if q.filter.patterns.len() >= MAX_PATTERNS { fail Problem { message: TOO_LONG, at: start } }
+    let text: Vec<u8> = []
+    let set = false
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value[i]
+        let after = bs.mem.byte(value, i + 1)
+        if c == '\\' && !set && !bs.sys.mac() && (after == 'd' || after == 'D') {
+            text.push_bytes(if after == 'd' { "[0-9]" } else { "[^0-9]" })
+            i += 2
+            continue
         }
-        if c == 92 && after != 0 {
-            put(f, c); put(f, after);
-            i += 2;
-            continue;
+        if c == '\\' && after != 0 {
+            text.push(c)
+            text.push(after)
+            i += 2
+            continue
         }
-        if c == 0 { fail(f, 2, start); return -1; }
-        if c == 91 { class = true; }
-        if c == 93 { class = false; }
-        put(f, c);
-        i += 1;
+        if c == 0 { fail Problem { message: "Invalid regular expression", at: start } }
+        if c == '[' { set = true }
+        if c == ']' { set = false }
+        text.push(c)
+        i += 1
     }
-    put(f, 0);
-    if f.error != 0 { return -1; }
+    text.push(0)
     // REG_EXTENDED | REG_ICASE | REG_NOSUB, and REG_ENHANCED on Darwin.
-    let flags = if f.mac { 1 + 2 + 4 + 256 } else { 1 + 2 + 8 };
-    let slot = mem.at(f.rx, f.n_rx * 256);
-    if FilterOS.regcomp(slot, mem.at(f.text, from) as *const u8, flags) != 0 {
-        fail(f, 2, start);
-        return -1;
-    }
-    f.n_rx += 1;
-    (f.n_rx - 1) as i32
+    let flags: i32 = if bs.sys.mac() { 1 + 2 + 4 + 256 } else { 1 + 2 + 8 }
+    let re: [u64; 32] = [0; 32]
+    if Regex.compile(mut re, text, flags) != 0 { fail Problem { message: "Invalid regular expression", at: start } }
+    q.filter.patterns.push(re)
+    q.filter.patterns.len() - 1
 }
 
-fn term(f: &mut Filter) -> i32 {
-    let start = f.pos;
-    let mut i = f.pos;
-    let negated = at(f, i) == 45;
-    if negated { i += 1; }
-    let name = i;
-    while i < f.n && at(f, i) >= 97 && at(f, i) <= 122 { i += 1; }
-    let mut key = keyword(f, name, i);
-    let mut mode: usize = 0;
-    if at(f, i) == 126 { mode = 2; i += 1; }
-    else if at(f, i) == 61 { mode = 1; i += 1; }
-    let mut neg = negated;
-    if key >= 0 && at(f, i) == 58 && i < f.n {
-        f.pos = i + 1;
-    } else {
-        key = 0;
-        mode = 0;
-        neg = false;
+// A leading literal is mandatory unless it can be skipped or another branch
+// can match. Keep the test conservative even for escaped or bracketed pipes.
+// Only use characters whose value is independent of case folding.
+fn required_byte(pattern: [u8]) -> u8 {
+    let c = bs.mem.byte(pattern, 0)
+    if (c < '0' || c > '9') && c != '_' && c != '-' && c != '/' && c != ':' { return 0 }
+    let next = bs.mem.byte(pattern, 1)
+    if next == '*' || next == '+' || next == '?' || next == '{' || bs.mem.until(pattern, 0, '|') < pattern.len() { return 0 }
+    c
+}
+
+fn Query.term(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let start = q.pos
+    let i = start
+    let negated = q.peek(i) == '-'
+    if negated { i += 1 }
+    let name = i
+    while q.peek(i) >= 'a' && q.peek(i) <= 'z' { i += 1 }
+    let key = bs.mem.text(q.text.view_of()[name..i])
+    let mode = q.peek(i)
+    if mode == '~' || mode == '=' { i += 1 }
+    if q.peek(i) == ':' && one_of(key, ["line", "tag", "package", "process", "message", "level", "age", "is"]) { q.pos = i + 1 } else {
+        key = "line"
+        mode = 0
+        negated = false
     }
-    value(f);
-    if f.error != 0 { return 0; }
-    if f.n_terms >= max_terms() { fail(f, 4, start); return 0; }
-    let mut small: usize = 0;
-    let mut number: i64 = 0;
-    let mut rx: i32 = -1;
-    if key == 5 {
-        small = level(f);
-        if small == 0 { fail(f, 3, start); return 0; }
-    } else if key == 6 {
-        number = age(f);
-        if number < 0 { fail(f, 6, start); return 0; }
-    } else if key == 7 {
-        if word(f, "crash") { small = 1; }
-        else if word(f, "stacktrace") { small = 2; }
-        else { fail(f, 5, start); return 0; }
-    } else {
-        // Plain text is looked for in the process name as well.
-        if key == 0 || key == 2 || key == 3 { f.by_process = true; }
-        if key == 2 && mode == 0 && word(f, "mine") {
-            mode = 3;
-            f.by_mine = true;
-        } else if mode == 2 {
-            rx = pattern(f, start);
-            if rx < 0 { return 0; }
-        } else if mode == 0 {
-            let mut k: usize = 0;
-            while k < f.v_len {
-                mem.set(f.text, f.v_off + k, lower(mem.byte(f.text, f.v_off + k)));
-                k += 1;
-            }
+    let value = q.value()?
+    if q.terms >= MAX_TERMS { fail Problem { message: TOO_LONG, at: start } }
+    q.terms += 1
+    let low = lowered(value)
+    if key == "level" {
+        let least = level(low)
+        if least == 0 { fail Problem { message: "Unknown level. Use verbose, debug, info, warn, error or assert", at: start } }
+        return .Term { rule: .Level { least }, negated }
+    }
+    if key == "age" {
+        let within = age(low)
+        if within < 0 { fail Problem { message: "Invalid age. Use a number and s, m, h or d, such as age:5m", at: start } }
+        return .Term { rule: .Age { within }, negated }
+    }
+    if key == "is" {
+        let crash = bs.mem.is(low, "crash")
+        if !crash && !bs.mem.is(low, "stacktrace") { fail Problem { message: "Use is:crash or is:stacktrace", at: start } }
+        return .Term { rule: .Flag { mask: if crash { bs.logcat_ring.CRASH } else { bs.logcat_ring.STACK } }, negated }
+    }
+    let field: Field = match key {
+        "tag" => .Tag
+        "package" => .Package
+        "process" => .Process
+        "message" => .Message
+        _ => .Line
+    }
+    // Plain text is looked for in the process name as well.
+    if field != .Tag && field != .Message { q.filter.by_process = true }
+    let mine = mode != '~' && mode != '=' && field == .Package && bs.mem.is(low, "mine")
+    if mine { q.filter.by_mine = true }
+    let how: Match = if mine { .Mine } else {
+        match mode {
+            '~' => .Pattern { index: q.pattern(value, start)?, required: required_byte(value) }
+            '=' => .Exact { text: move value }
+            _ => .Contains { text: move low }
         }
     }
-    let t = mem.at(f.terms, f.n_terms * 32);
-    mem.set(t, 0, key as u8);
-    mem.set(t, 1, mode as u8);
-    mem.set(t, 2, if neg { 1 } else { 0 });
-    mem.set(t, 3, small as u8);
-    logcat_ring.s32(t, 4, f.v_off as i32);
-    logcat_ring.s32(t, 8, f.v_len as i32);
-    logcat_ring.s32(t, 12, rx);
-    logcat_ring.s64(t, 16, number);
-    f.n_terms += 1;
-    node(f, 0, (f.n_terms - 1) as i32, 0)
+    .Term { rule: .Text { field, how: move how }, negated }
 }
 
 // A positive tag, package, process or message term. Two of the same kind
 // side by side widen the match instead of narrowing it.
-fn widening(f: &mut Filter, id: i32, key: usize) -> bool {
-    let p = mem.at(f.nodes, (id as usize) * 12);
-    if logcat_ring.g32(p, 0) != 0 { return false; }
-    let t = mem.at(f.terms, (logcat_ring.g32(p, 4) as usize) * 32);
-    (mem.byte(t, 0) as usize) == key && mem.byte(t, 2) == 0
+fn widens(node: Node, wanted: Field) -> bool {
+    match node {
+        .Term { rule: .Text { field, .. }, negated } => field == wanted && !negated
+        _ => false
+    }
 }
 
-fn sequence(f: &mut Filter) -> i32 {
-    let base = f.top;
-    loop {
-        skip(f);
-        if f.error != 0 || f.pos >= f.n { break; }
-        let c = at(f, f.pos);
-        if c == 41 || c == 124 { break; }
-        if c == 38 { f.pos += 1; continue; }
-        let mut item: i32 = 0;
-        if c == 40 {
-            let open = f.pos;
-            f.pos += 1;
-            f.depth += 1;
-            if f.depth > 8 { fail(f, 4, open); break; }
-            item = choice(f);
-            skip(f);
-            if f.error == 0 && at(f, f.pos) != 41 { fail(f, 1, open); }
-            f.pos += 1;
-            f.depth -= 1;
-        } else {
-            item = term(f);
+// One node for several. A single one stays as it is, so a term in parentheses
+// can still widen its neighbour.
+fn joined(move items: Vec<Node>, any: bool) -> Node {
+    if items.len() == 1 { return items.pop() ?? .All { of: [] } }
+    if any { .Any { of: move items } } else { .All { of: move items } }
+}
+
+fn Query.sequence(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let items: Vec<Node> = []
+    while true {
+        q.skip()
+        let c = q.peek(q.pos)
+        if !q.more() || c == ')' || c == '|' { break }
+        if c == '&' {
+            q.pos += 1
+            continue
         }
-        if f.error != 0 { break; }
-        if f.top >= max_stack() { fail(f, 4, f.pos); break; }
-        logcat_ring.s32(f.stack, f.top * 4, item);
-        f.top += 1;
-    }
-    if f.error == 0 && f.top == base { fail(f, 8, f.pos); }
-    if f.error != 0 {
-        f.top = base;
-        return 0;
-    }
-    let mut key: usize = 1;
-    while key <= 4 {
-        let mut merged: i32 = -1;
-        let mut home: usize = 0;
-        let mut out = base;
-        let mut i = base;
-        while i < f.top {
-            let id = logcat_ring.g32(f.stack, i * 4);
-            if widening(f, id, key) {
-                if merged < 0 {
-                    merged = id;
-                    home = out;
-                    logcat_ring.s32(f.stack, out * 4, id);
-                    out += 1;
-                } else {
-                    merged = node(f, 2, merged, id);
-                    logcat_ring.s32(f.stack, home * 4, merged);
-                }
-            } else {
-                logcat_ring.s32(f.stack, out * 4, id);
-                out += 1;
-            }
-            i += 1;
+        if c != '(' {
+            items.push(q.term()?)
+            continue
         }
-        f.top = out;
-        key += 1;
+        let open = q.pos
+        q.pos += 1
+        q.depth += 1
+        if q.depth > MAX_DEPTH { fail Problem { message: TOO_LONG, at: open } }
+        items.push(q.choice()?)
+        q.skip()
+        if q.peek(q.pos) != ')' { fail Problem { message: "Unbalanced parenthesis", at: open } }
+        q.pos += 1
+        q.depth -= 1
     }
-    let mut result = logcat_ring.g32(f.stack, base * 4);
-    let mut i = base + 1;
-    while i < f.top {
-        result = node(f, 1, result, logcat_ring.g32(f.stack, i * 4));
-        i += 1;
+    if items.len() == 0 { fail Problem { message: "Expected a filter term", at: q.pos } }
+    for field in [Field.Tag, Field.Package, Field.Process, Field.Message] {
+        let count: u64 = 0
+        for item in items { if widens(item, field) { count += 1 } }
+        if count < 2 { continue }
+        let same: Vec<Node> = []
+        let rest: Vec<Node> = []
+        for item in move items { if widens(item, field) { same.push(move item) } else { rest.push(move item) } }
+        rest.push(joined(move same, true))
+        items = move rest
     }
-    f.top = base;
-    result
+    joined(move items, false)
 }
 
-fn choice(f: &mut Filter) -> i32 {
-    let mut left = sequence(f);
-    loop {
-        skip(f);
-        if f.error != 0 || f.pos >= f.n || at(f, f.pos) != 124 { break; }
-        f.pos += 1;
-        let right = sequence(f);
-        if f.error != 0 { break; }
-        left = node(f, 2, left, right);
+fn Query.choice(mut q: Query) -> Node needs { Regex } fails { Problem } {
+    let items: Vec<Node> = [q.sequence()?]
+    while true {
+        q.skip()
+        if q.peek(q.pos) != '|' { break }
+        q.pos += 1
+        items.push(q.sequence()?)
     }
-    left
+    joined(move items, true)
 }
 
-// False leaves the filter matching everything, with error and error_at set.
-pub fn compile(f: &mut Filter, src: *mut u8, n: usize) -> bool {
-    clear(f);
-    f.error = 0;
-    f.error_at = 0;
-    f.src = src;
-    f.n = n;
-    f.pos = 0;
-    skip(f);
-    if f.pos >= f.n { return true; }
-    let root = choice(f);
-    skip(f);
-    if f.error == 0 && f.pos < f.n { fail(f, 1, f.pos); }
-    if f.error != 0 {
-        clear(f);
-        return false;
-    }
-    f.root = root;
-    true
-}
-
-fn contains(text: *mut u8, n: usize, wanted: *mut u8, m: usize) -> bool {
-    if m == 0 { return true; }
-    if m > n { return false; }
-    let first = mem.byte(wanted, 0);
-    let last = n - m;
-    let mut i: usize = 0;
-    while i <= last {
-        if lower(mem.byte(text, i)) == first {
-            let mut j: usize = 1;
-            while j < m && lower(mem.byte(text, i + j)) == mem.byte(wanted, j) { j += 1; }
-            if j == m { return true; }
+pub fn compile(text: [u8]) -> Filter needs { Regex } fails { Problem } {
+    let q = Query { text: text.to_vec(), pos: 0, depth: 0, terms: 0, filter: empty() }
+    try {
+        q.skip()
+        if q.more() {
+            q.filter.root = .Some(q.choice()?)
+            q.skip()
+            if q.more() { fail Problem { message: "Unbalanced parenthesis", at: q.pos } }
         }
-        i += 1;
+    } catch { Problem { message, at } => {
+        q.filter.release()
+        fail Problem { message, at }
+    } }
+    std.mem.replace(mut q.filter, empty())
+}
+
+fn contains(text: [u8], wanted: [u8]) -> bool {
+    let m = wanted.len()
+    if m == 0 { return true }
+    if m > text.len() { return false }
+    let low = wanted[0]
+    let high = if low >= 'a' && low <= 'z' { low - 32 } else { low }
+    let end = text.len() - m + 1
+    let i: u64 = 0
+    while i < end {
+        i = std.bytes.find_byte2(text, i, end, low, high)
+        if i == end { return false }
+        let j: u64 = 1
+        while j < m && std.text.ascii_lower(text[i + j]) == wanted[j] { j += 1 }
+        if j == m { return true }
+        i += 1
     }
     false
 }
 
-fn found(f: &mut Filter, t: *mut u8, text: *mut u8, n: usize) -> bool {
-    let mode = mem.byte(t, 1);
-    let wanted = mem.at(f.text, logcat_ring.g32(t, 4) as usize);
-    let m = logcat_ring.g32(t, 8) as usize;
-    if mode == 0 { return contains(text, n, wanted, m); }
-    if mode == 1 { return mem.same(text, n, wanted, m); }
-    if mode == 3 { return f.n_mine > 0 && mem.same(text, n, f.mine, f.n_mine); }
-    // REG_STARTEND takes the range from the first span, so NUL is ordinary.
-    if f.mac {
-        logcat_ring.s64(f.span, 0, 0);
-        logcat_ring.s64(f.span, 8, n as i64);
-    } else {
-        logcat_ring.s32(f.span, 0, 0);
-        logcat_ring.s32(f.span, 4, n as i32);
+fn Filter.found(f: Filter, how: Match, text: [u8]) -> bool needs { Regex } {
+    match how {
+        .Contains { text: wanted } => contains(text, wanted)
+        .Exact { text: wanted } => bs.mem.is(text, wanted)
+        .Mine => f.mine.len() > 0 && bs.mem.is(text, f.mine)
+        .Pattern { index, required } => {
+            if required != 0 && bs.mem.until(text, 0, required) == text.len() { return false }
+            // REG_STARTEND takes the range from the first span, so NUL is
+            // ordinary. Offsets are 64 bits wide on Darwin and 32 elsewhere.
+            let n = text.len()
+            let span: [u64; 2] = if bs.sys.mac() { [0, n] } else { [n << 32, 0] }
+            let subject: [u8] = if n == 0 { b"\0" } else { text }
+            Regex.run(f.patterns[index], subject, 1, mut span, 4) == 0
+        }
     }
-    let subject = if n == 0 { f.span } else { text };
-    FilterOS.regexec(mem.at(f.rx, (logcat_ring.g32(t, 12) as usize) * 256), subject as *const u8, 1, f.span, 4) == 0
 }
 
 // Milliseconds on a plain calendar, so ages work across the end of a month.
 fn calendar(stamp: i64) -> i64 {
-    if stamp >= logcat_parse.counter() { return stamp - logcat_parse.counter(); }
-    let clock = stamp % 86400000;
-    let date = stamp / 86400000;
-    let month = date / 32;
-    let day = date % 32;
-    let mut before: i64 = 0;
-    let mut m: i64 = 1;
-    while m < month {
-        before += if m == 2 { 28 } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 };
-        m += 1;
-    }
-    (before + day) * 86400000 + clock
+    if stamp >= bs.logcat_parse.COUNTER { return stamp - bs.logcat_parse.COUNTER }
+    let date = stamp / 86400000
+    let before: i64 = 0
+    for m in 1..date / 32 { before += if m == 2 { 28 } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+    (before + date % 32) * 86400000 + stamp % 86400000
 }
 
 // How long before "now" an entry was logged. Log times have no year, so an
 // entry that seems to come from the future is from the year before.
 pub fn elapsed(stamp: i64, now: i64) -> i64 {
-    let mut gap = calendar(now) - calendar(stamp);
-    if stamp < logcat_parse.counter() && gap < -15768000000 { gap += 31536000000; }
+    let gap = calendar(now) - calendar(stamp)
+    if stamp < bs.logcat_parse.COUNTER && gap < -15768000000 { gap += 31536000000 }
     gap
 }
 
-fn test(f: &mut Filter, r: &mut logcat_ring.Ring, p: &mut logcat_procs.Procs, e: *mut u8, now: i64, index: usize) -> bool {
-    let t = mem.at(f.terms, index * 32);
-    let key = mem.byte(t, 0);
-    let small = mem.byte(t, 3) as usize;
-    let mut hit = false;
-    if key == 5 { hit = logcat_ring.level(e) >= small; }
-    else if key == 7 { hit = (logcat_ring.flags(e) & small) != 0; }
-    else if key == 6 { hit = elapsed(logcat_ring.time(e), now) <= logcat_ring.g64(t, 16); }
-    else if key == 1 { hit = found(f, t, logcat_ring.tag(r, e), logcat_ring.tag_length(e)); }
-    else if key == 4 { hit = found(f, t, logcat_ring.message(r, e), logcat_ring.length(e)); }
-    else {
-        let index = logcat_ring.process(e);
-        let name = logcat_procs.name(p, index);
-        let mut size = logcat_procs.name_length(p, index);
-        if key == 2 { size = mem.until(name, size, 0, 58); }
-        if key == 0 {
-            hit = found(f, t, logcat_ring.message(r, e), logcat_ring.length(e)) ||
-                found(f, t, logcat_ring.tag(r, e), logcat_ring.tag_length(e)) ||
-                (size > 0 && found(f, t, name, size));
-        } else {
-            hit = size > 0 && found(f, t, name, size);
+fn Filter.holds(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64, rule: Rule) -> bool needs { Regex } {
+    match rule {
+        .Level { least } => e.level >= least
+        .Flag { mask } => (e.flags & mask) != 0
+        .Age { within } => elapsed(e.time, now) <= within
+        .Text { field, how } => {
+            if field == .Tag { return f.found(how, r.tag(e)) }
+            if field == .Message { return f.found(how, r.message(e)) }
+            let name = p.name(e.process)
+            if field == .Package { name = name[..bs.mem.until(name, 0, ':')] }
+            if field == .Line && (f.found(how, r.message(e)) || f.found(how, r.tag(e))) { return true }
+            name.len() > 0 && f.found(how, name)
         }
     }
-    if mem.byte(t, 2) != 0 { return !hit; }
-    hit
 }
 
-fn check(f: &mut Filter, r: &mut logcat_ring.Ring, p: &mut logcat_procs.Procs, e: *mut u8, now: i64, id: i32) -> bool {
-    let node = mem.at(f.nodes, (id as usize) * 12);
-    let kind = logcat_ring.g32(node, 0);
-    let a = logcat_ring.g32(node, 4);
-    if kind == 0 { return test(f, r, p, e, now, a as usize); }
-    let b = logcat_ring.g32(node, 8);
-    if kind == 1 { return check(f, r, p, e, now, a) && check(f, r, p, e, now, b); }
-    check(f, r, p, e, now, a) || check(f, r, p, e, now, b)
+fn Filter.check(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64, node: Node) -> bool needs { Regex } {
+    match node {
+        .Term { rule, negated } => f.holds(r, p, e, now, rule) != negated
+        .All { of } => {
+            for item in of { if !f.check(r, p, e, now, item) { return false } }
+            true
+        }
+        .Any { of } => {
+            for item in of { if f.check(r, p, e, now, item) { return true } }
+            false
+        }
+    }
 }
 
-pub fn matches(f: &mut Filter, r: &mut logcat_ring.Ring, p: &mut logcat_procs.Procs, e: *mut u8, now: i64) -> bool {
-    if f.root < 0 { return true; }
-    check(f, r, p, e, now, f.root)
+@inline
+pub fn Filter.unfiltered(f: Filter) -> bool { f.root is .None }
+
+pub fn Filter.matches(f: Filter, r: bs.logcat_ring.Ring, p: bs.logcat_procs.Procs, e: bs.logcat_ring.Entry, now: i64) -> bool needs { Regex } {
+    if f.root is .Some(root) { f.check(r, p, e, now, root) } else { true }
 }

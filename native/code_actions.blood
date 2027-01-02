@@ -1,279 +1,278 @@
 // One action per analysis process; all paths are matched against the project listing.
 // Completions are immutable text edits, in the same UTF-16 coordinates as rename.
-fn add_import(path: &str, h: &code_model.Header, qualified: &str) -> &str {
-    let after = str_len(h.pkg) != 0 || h.first > 1 && h.insert > 0;
-    let prefix = if after { "\nimport " } else { "import " };
-    let suffix = if path.ends_with(".java") { ";" } else { "" };
-    let line = json.cat(prefix,qualified,suffix);
-    let value = if after { line } else { str_concat(line,"\n") };
-    code_navigation.change(path,h.insert,h.insert,"",value)
+namespace bs.code_actions
+
+fn add_import(path: str, h: bs.code_model.Header, qualified: str) -> str {
+    let after = !h.pkg.is_empty() || h.first > 1 && h.insert > 0
+    let prefix = if after { "\nimport " } else { "import " }
+    let suffix = if path.ends_with(".java") { ";" } else { "" }
+    let line = "$prefix$qualified$suffix"
+    let value = if after { line } else { "$line\n" }
+    bs.code_navigation.change(path,h.insert,h.insert,"",value)
 }
 
-fn complete(path: &str, caret: usize, token: usize, t: &Vec<code_scan.Word>,
-            h: &code_model.Header, imports: &Vec<code_model.Import>, defs: &Vec<code_model.Symbol>) -> &str {
-    let mut start = caret;
-    let mut end = caret;
-    let mut prefix = "";
-    let mut prev: usize = 0;
+fn complete(path: str, caret: u64, token: u64, t: [bs.code_scan.Word],
+            h: bs.code_model.Header, defs: [bs.code_model.Symbol]) -> str {
+    let start = caret
+    let end = caret
+    let prefix = ""
+    let prev: u64 = 0
     if token != 0 {
-        start = t[token].start;
-        end = t[token].end;
-        if !code_scan.name_ok(t[token].text) { return "{\"items\":[]}"; }
-        prefix = sys.slice(t[token].text,0,caret-start);
-        prev = token-1;
+        start = t[token].start
+        end = t[token].end
+        if !bs.code_scan.name_ok(t[token].text) { return "{\"items\":[]}" }
+        prefix = bs.text.sub(t[token].text,0,caret-start)
+        prev = token-1
     } else {
-        while prev+1 < t.len() && t[prev+1].end <= caret { prev += 1; }
+        while prev+1 < t.len() && t[prev+1].end <= caret { prev += 1 }
     }
-    let member = code_scan.is(t,prev,".");
-    let owner = if member { code_resolve.receiver(t,prev,path,h.pkg,imports,defs) } else { "" };
-    let mut out = String.new();
-    let mut count: usize = 0;
+    let member = bs.code_scan.is(t,prev,".")
+    let owner = if member { bs.code_resolve.receiver(t,prev,path,h,defs) } else { "" }
+    let out = ""
+    let count: u64 = 0
     // Visible declarations come first. Offer imports only for a typed prefix.
-    let mut pass: usize = 0;
+    let pass: u64 = 0
     while pass < 2 && count < 40 {
-        let mut i: usize = 0;
+        let i: u64 = 0
         while i < defs.len() && count < 40 {
-            let s = defs[i];
-            i += 1;
-            if !s.name.starts_with(prefix) || (s.private && !str_eq(path,s.path)) { continue; }
+            let s = defs[i]
+            i += 1
+            if !s.name.starts_with(prefix) || (s.private && path != s.path) { continue }
             if member {
-                if str_len(owner) == 0 || str_len(s.owner) == 0 ||
-                   !str_eq(owner,code_model.qualified(s.pkg,s.owner)) { continue; }
+                if owner.is_empty() || s.owner.is_empty() ||
+                   owner != bs.code_model.qualified(s.pkg,s.owner) { continue }
             } else {
-                let rank = code_resolve.rank(&s,path,h.pkg,imports,caret);
-                if pass == 0 && rank == 0 { continue; }
-                if pass == 1 && (rank != 0 || !code_resolve.can_import(&s) ||
-                   (!path.ends_with(".kt") && !code_model.type_kind(s.kind)) || start <= h.insert ||
-                   str_len(code_resolve.alias(imports,s.name)) > 0) { continue; }
+                let rank = bs.code_resolve.rank(s,path,h,caret)
+                if pass == 0 && rank == 0 { continue }
+                if pass == 1 && (rank != 0 || !bs.code_resolve.can_import(s) ||
+                   (!path.ends_with(".kt") && !bs.code_model.type_kind(s.kind)) || start <= h.insert ||
+                   !bs.code_resolve.alias(h.imports,s.name).is_empty()) { continue }
             }
-            let qualified = code_model.full(&s);
-            if count != 0 { out.push(','); }
-            count += 1;
-            out.push_str(code_navigation.range(path,start,end));
-            out.push_str(",\"name\":"); out.push_str(json.quote(s.name));
-            out.push_str(",\"kind\":"); out.push_str(json.quote(s.kind));
-            out.push_str(",\"qualified\":"); out.push_str(json.quote(qualified));
+            let qualified = bs.code_model.full(s)
+            if count != 0 { out.push(",") }
+            count += 1
+            out.push(bs.code_navigation.range(path,start,end))
+            out.push(",\"name\":"); out.push(bs.json.quote(s.name))
+            out.push(",\"kind\":"); out.push(bs.json.quote(s.kind))
+            out.push(",\"qualified\":"); out.push(bs.json.quote(qualified))
             if pass == 1 {
-                out.push_str(",\"importEdit\":");
-                out.push_str(add_import(path,h,qualified));
+                out.push(",\"importEdit\":")
+                out.push(add_import(path,h,qualified))
             }
-            out.push('}');
+            out.push("}")
         }
-        if member || str_len(prefix) == 0 { break; }
-        pass += 1;
+        if member || prefix.is_empty() { break }
+        pass += 1
     }
-    json.cat("{\"items\":[",out.as_str(),"]}")
+    "{\"items\":[$out]}"
 }
 
 // Restrict suggestions to unresolved, unqualified type names with a unique
 // project definition. The editor previews each insertion before applying it.
-fn diagnostics(path: &str, t: &Vec<code_scan.Word>, h: &code_model.Header,
-               imports: &Vec<code_model.Import>, defs: &Vec<code_model.Symbol>) -> &str {
-    let mut out = String.new();
-    let mut i = h.first;
-    let mut checks: usize = 0;
+fn diagnostics(path: str, t: [bs.code_scan.Word], h: bs.code_model.Header,
+               defs: [bs.code_model.Symbol]) -> str {
+    let out = ""
+    let i = h.first
+    let checks: u64 = 0
     while i < t.len() && out.len() < 65536 {
-        let w = t[i];
-        i += 1;
-        if !w.id || w.start <= h.insert || code_scan.is(t,i-2,".") { continue; }
-        let c = w.text.as_bytes()[0];
-        if c < 65 || c > 90 { continue; }
-        checks += defs.len();
-        if checks > 1000000 { break; }
-        if code_resolve.resolve(t,i-1,path,h,imports,defs) != 0 { continue; }
-        let mut target = "";
-        let mut n: usize = 0;
+        let w = t[i]
+        i += 1
+        if !w.id || w.start <= h.insert || bs.code_scan.is(t,i-2,".") { continue }
+        let c = w.text.byte(0)
+        if c < 65 || c > 90 { continue }
+        checks += defs.len()
+        if checks > 1000000 { break }
+        if bs.code_resolve.resolve(t,i-1,path,h,defs) != 0 { continue }
+        let target = ""
+        let n: u64 = 0
         while n < defs.len() {
-            let s = defs[n];
-            n += 1;
-            if !str_eq(s.name,w.text) || !code_model.type_kind(s.kind) || !code_resolve.can_import(&s) { continue; }
-            if str_len(target) != 0 { target = ""; break; }
-            target = code_model.full(&s);
+            let s = defs[n]
+            n += 1
+            if s.name != w.text || !bs.code_model.type_kind(s.kind) || !bs.code_resolve.can_import(s) { continue }
+            if !target.is_empty() { target = ""; break }
+            target = bs.code_model.full(s)
         }
-        if str_len(target) == 0 { continue; }
-        if out.len() != 0 { out.push(','); }
-        let title = json.quote(str_concat("Import ",target));
-        out.push_str(code_navigation.position(path,w.start,w.end,w.line,w.column));
-        out.push_str(",\"severity\":\"warning\",\"message\":"); out.push_str(title);
-        out.push_str(",\"fixes\":[{\"title\":"); out.push_str(title);
-        out.push_str(",\"changes\":["); out.push_str(add_import(path,h,target));
-        out.push_str("]}]}");
+        if target.is_empty() { continue }
+        if out.len() != 0 { out.push(",") }
+        let title = bs.json.quote("Import $target")
+        out.push(bs.code_navigation.position(path,w.start,w.end,w.line,w.column))
+        out.push(",\"severity\":\"warning\",\"message\":"); out.push(title)
+        out.push(",\"fixes\":[{\"title\":"); out.push(title)
+        out.push(",\"changes\":["); out.push(add_import(path,h,target))
+        out.push("]}]}")
     }
-    json.cat("{\"diagnostics\":[",out.as_str(),"]}")
+    "{\"diagnostics\":[$out]}"
 }
 
 // Every source that mentions the target, in project order, read in full.
-fn mentions(sc: &mut code_store.Scope, root: &str, edits: &str, keys: &Vec<&str>, active: &str,
-            name: &str, rename: bool, docs: &mut Vec<code_index.Source>,
-            defs: &mut Vec<code_model.Symbol>) -> &str {
-    let overlays = keys.len();
-    let word = mem.ptr(name);
-    let m = str_len(name) as usize;
-    let mut w = tree.open(root, false);
-    let mut src = mem.new(65536);
-    let mut full = mem.new(512);
-    let mut bytes: usize = 0;
-    let mut error = "";
-    while str_len(error) == 0 && tree.next(&mut w) {
-        let total = tree.count(&mut w);
-        let mut i: usize = 0;
+fn mentions(mut sc: bs.code_store.Scope, root: str, edits: str, keys: [str], active: str,
+            name: str, rename: bool, mut docs: Vec<bs.code_index.Source>,
+            mut defs: Vec<bs.code_model.Symbol>) -> str needs { bs.sys.Host } {
+    let overlays = keys.len()
+    let word = name
+    let m = name.len()
+    let w = bs.tree.open(root, false)
+    let src = bs.mem.new(65536)
+    let full = bs.mem.new(512)
+    let bytes: u64 = 0
+    let error = ""
+    while error.is_empty() && bs.tree.next(mut w) {
+        let total = bs.tree.count(w)
+        let i: u64 = 0
         while i < total {
-            let item = tree.file_name(&mut w, i);
-            let slot = i;
-            i += 1;
-            let n = mem.length(item);
-            let java = mem.ends(item, n, ".java");
-            if !java && !mem.ends(item, n, ".kt") { continue; }
-            full.len = 0;
-            mem.copy(&mut full, w.path.p, w.path.len);
-            mem.copy(&mut full, item, n);
-            let mut edited = false;
-            let mut text = "";
-            let mut k: usize = 0;
-            while k < overlays {
-                if mem.is(full.p, full.len, keys[k]) {
-                    let value = json.field(edits, keys[k]);
-                    if !value.starts_with("\"") { error = "Expected unsaved text"; }
-                    text = json.unquote(value);
-                    edited = true;
-                    break;
+            let item = bs.tree.file_name(w, i)
+            let slot = i
+            i += 1
+            let n = item.len()
+            let java = bs.mem.ends(item, ".java")
+            if !java && !bs.mem.ends(item, ".kt") { continue }
+            full.clear()
+            bs.mem.copy(mut full, w.path)
+            bs.mem.copy(mut full, item)
+            let edited = false
+            let text = ""
+            for k in 0..overlays {
+                if bs.mem.is(full, keys[k]) {
+                    let value = bs.json.field(edits, keys[k])
+                    if !value.starts_with("\"") { error = "Expected unsaved text" }
+                    text = bs.json.unquote(value)
+                    edited = true
+                    break
                 }
-                k += 1;
             }
-            let current = mem.is(full.p, full.len, active);
+            let current = bs.mem.is(full, active)
             if !edited {
-                let failure = tree.load(&mut src, tree.dir_fd(&mut w), item, w.os);
+                let failure = bs.tree.load(mut src, bs.tree.dir_fd(w), item)
                 if failure != 0 {
-                    if current || rename { error = "Cannot safely read all required project sources"; }
-                    continue;
+                    if current || rename { error = "Cannot safely read all required project sources" }
+                    continue
                 }
-                let hit = mem.find(src.p, src.len, 0, word, m) < src.len ||
-                    (rename && java && mem.seek(src.p, src.len, 0, "\\u") < src.len);
-                if !hit && !current { continue; }
-                text = mem.keep(src.p, src.len);
+                let hit = bs.mem.find(src, 0, word) < src.len() ||
+                    (rename && java && bs.mem.find(src, 0, "\\u") < src.len())
+                if !hit && !current { continue }
+                text = bs.mem.text(src)
             }
-            bytes += str_len(text) as usize;
-            if docs.len() >= 4000 || bytes > 67108864 { error = "Too many candidate references"; break; }
-            let stamp = if edited { "" } else { mem.keep(tree.file_stamp(&mut w, slot), w.width) };
-            code_store.add(sc, mem.keep(full.p, full.len), text, stamp, edited, true, docs, defs);
+            bytes += text.len()
+            if docs.len() >= 4000 || bytes > 67108864 { error = "Too many candidate references"; break }
+            let stamp = if edited { "" } else { bs.mem.text(bs.tree.file_stamp(w,slot)) }
+            bs.code_store.add(mut sc, bs.mem.text(full), text, stamp, edited, true, mut docs, mut defs)
         }
     }
-    tree.close(&mut w);
+    bs.tree.close(mut w)
     error
 }
 
 // The same actions for a project beyond the in-memory limits. Results
 // reflect the persistent index for every file that is not open.
-fn large(root: &str, request: &str, action: &str, path: &str, edits: &str, all: bool) -> &str {
-    let keys = json.keys(edits);
-    if keys.len() > 100 { return json.error("Too many unsaved documents"); }
-    let mut sc = code_store.open(root);
-    if str_eq(action,"symbols") { return code_store.symbols(&mut sc, json.get(request,"query")); }
-    let mut docs: Vec<code_index.Source> = Vec.new();
-    let mut defs: Vec<code_model.Symbol> = Vec.new();
-    let mut text = "";
-    let mut edited = false;
-    let mut i: usize = 0;
+fn large(root: str, request: str, action: str, path: str, edits: str, all: bool) -> str needs { bs.sys.Host } {
+    let keys = bs.json.keys(edits)
+    if keys.len() > 100 { return bs.json.error("Too many unsaved documents") }
+    let sc = bs.code_store.open(root)
+    if action == "symbols" { return bs.code_store.symbols(mut sc, bs.json.get(request,"query")) }
+    let docs: Vec<bs.code_index.Source> = []
+    let defs: Vec<bs.code_model.Symbol> = []
+    let text = ""
+    let edited = false
+    let i: u64 = 0
     while i < keys.len() {
-        let key = keys[i];
-        i += 1;
-        if !code_index.source(key) || !files.valid(key) { continue; }
-        let value = json.field(edits,key);
-        if !value.starts_with("\"") { return json.error("Expected unsaved text"); }
-        let body = json.unquote(value);
-        if str_len(body) > 524288 || files.failed(files.checked(body)) { return json.error("Invalid or oversized project source"); }
-        if str_eq(key,path) { text = body; edited = true; continue; }
-        code_store.add(&mut sc,key,body,"",true,false,&mut docs,&mut defs);
+        let key = keys[i]
+        i += 1
+        if !bs.code_index.source(key) || !bs.files.valid(key) { continue }
+        let value = bs.json.field(edits,key)
+        if !value.starts_with("\"") { return bs.json.error("Expected unsaved text") }
+        let body = bs.json.unquote(value)
+        if body.len() > 524288 || bs.mem.utf8(body) != 0 { return bs.json.error("Invalid or oversized project source") }
+        if key == path { text = body; edited = true; continue }
+        bs.code_store.add(mut sc,key,body,"",true,false,mut docs,mut defs)
     }
     if !edited {
-        text = files.read(root,path);
-        if files.failed(text) { return json.error("Unknown project source"); }
+        text = bs.files.read(root,path)
+        if bs.files.failed(text) { return bs.json.error("Unknown project source") }
     }
-    let stamp = if edited { "" } else { files.stamp(root,path) };
-    code_store.add(&mut sc,path,text,stamp,edited,true,&mut docs,&mut defs);
-    code_store.settle(&mut sc,&mut defs);
-    text = docs[docs.len()-1].text;
-    let offset_value = json.field(request,"offset");
-    let caret = if str_len(offset_value) == 0 { 0usize } else { code_scan.decimal(offset_value,1000000) };
-    let mut t: Vec<code_scan.Word> = Vec.new();
-    let mut imports: Vec<code_model.Import> = Vec.new();
-    let state = code_scan.scan(text,path.ends_with(".kt"),caret,&mut t);
-    if caret > state.units { return json.error("Invalid UTF-16 offset"); }
-    let h = code_model.header(text,&t,&mut imports);
-    let token = code_scan.selected(&t,caret);
-    if str_eq(action,"complete") {
-        if state.hidden { return "{\"items\":[]}"; }
-        if token != 0 && code_scan.name_ok(t[token].text) && caret > t[token].start {
-            code_store.named(&mut sc,sys.slice(t[token].text,0,caret-t[token].start),true,200,&mut defs);
+    let stamp = if edited { "" } else { bs.files.stamp(root,path) }
+    bs.code_store.add(mut sc,path,text,stamp,edited,true,mut docs,mut defs)
+    bs.code_store.settle(mut sc,mut defs)
+    text = docs[docs.len()-1].text.clone()
+    let offset_value = bs.json.field(request,"offset")
+    let caret = if offset_value.is_empty() { 0u64 } else { bs.code_scan.decimal(offset_value,1000000) }
+    let state = bs.code_scan.scan(text,path.ends_with(".kt"),caret)
+    let t = state.words
+    if caret > state.units { return bs.json.error("Invalid UTF-16 offset") }
+    let h = bs.code_model.header(t)
+    let token = bs.code_scan.selected(t,caret)
+    if action == "complete" {
+        if state.hidden { return "{\"items\":[]}" }
+        if token != 0 && bs.code_scan.name_ok(t[token].text) && caret > t[token].start {
+            bs.code_store.named(mut sc,bs.text.sub(t[token].text,0,caret-t[token].start),true,200,mut defs)
         }
-        return complete(path,caret,token,&t,&h,&imports,&defs);
+        return complete(path,caret,token,t,h,defs)
     }
-    if str_eq(action,"diagnostics") {
+    if action == "diagnostics" {
         // Import suggestions need every project type with an unresolved name.
-        let mut asked = index_link.exact(256);
-        let mut k = h.first;
-        while k < t.len() && asked.count < 400 {
-            let w = t[k];
-            k += 1;
-            if !w.id || w.start <= h.insert { continue; }
-            let c = mem.byte(mem.ptr(w.text),0);
-            if c < 65 || c > 90 { continue; }
-            if index_link.add(&mut asked,mem.ptr(w.text),str_len(w.text) as usize) {
-                code_store.named(&mut sc,w.text,false,8,&mut defs);
+        let asked = Set.new<str>()
+        let k = h.first
+        while k < t.len() && asked.len() < 400 {
+            let w = t[k]
+            k += 1
+            if !w.id || w.start <= h.insert { continue }
+            let c = bs.mem.byte(w.text,0)
+            if c < 65 || c > 90 { continue }
+            if asked.insert_str_view(w.text) {
+                bs.code_store.named(mut sc,w.text,false,8,mut defs)
             }
         }
-        return diagnostics(path,&t,&h,&imports,&defs);
+        return diagnostics(path,t,h,defs)
     }
-    let id = code_resolve.resolve(&t,token,path,&h,&imports,&defs);
-    if !all || id == 0 || id > defs.len() || code_model.local(&defs[id-1]) || defs[id-1].private {
-        return code_navigation.navigate(root,action,id,json.get(request,"newName"),&defs,&docs);
+    let id = bs.code_resolve.resolve(t,token,path,h,defs)
+    if !all || id == 0 || id > defs.len() || bs.code_model.local(defs[id-1]) || defs[id-1].private {
+        return bs.code_navigation.navigate(root,action,id,bs.json.get(request,"newName"),defs,docs)
     }
     // Start again with every source that mentions the name read in full.
-    let name = defs[id-1].name;
-    let mut wide = code_store.open(root);
-    let mut sources: Vec<code_index.Source> = Vec.new();
-    let mut found: Vec<code_model.Symbol> = Vec.new();
-    let error = mentions(&mut wide,root,edits,&keys,path,name,str_eq(action,"rename"),&mut sources,&mut found);
-    if str_len(error) > 0 { return json.error(error); }
-    code_store.settle(&mut wide,&mut found);
-    let target = code_resolve.resolve(&t,token,path,&h,&imports,&found);
-    code_navigation.navigate(root,action,target,json.get(request,"newName"),&found,&sources)
+    let name = defs[id-1].name
+    let wide = bs.code_store.open(root)
+    let sources: Vec<bs.code_index.Source> = []
+    let found: Vec<bs.code_model.Symbol> = []
+    let error = mentions(mut wide,root,edits,keys,path,name,action == "rename",mut sources,mut found)
+    if !error.is_empty() { return bs.json.error(error) }
+    bs.code_store.settle(mut wide,mut found)
+    let target = bs.code_resolve.resolve(t,token,path,h,found)
+    bs.code_navigation.navigate(root,action,target,bs.json.get(request,"newName"),found,sources)
 }
 
-pub fn run(root: &str, request: &str) -> &str {
-    let action = json.get(request,"action");
-    let path = json.get(request,"path");
-    let project = str_eq(action,"symbols");
-    let all = str_eq(action,"rename") || str_eq(action,"references");
-    if !project && !all && !str_eq(action,"definition") && !str_eq(action,"diagnostics") &&
-       !str_eq(action,"complete") { return json.error("Unknown code action"); }
-    if !project && !code_index.source(path) { return json.error("Select a Java or Kotlin source"); }
-    let edits = json.field(request,"edits");
-    if str_len(edits) > 0 && !json.is_object(edits) { return json.error("Expected document map"); }
-    let mut docs: Vec<code_index.Source> = Vec.new();
-    let mut defs: Vec<code_model.Symbol> = Vec.new();
-    let error = code_index.project(root,path,edits,all,&mut docs,&mut defs);
-    if str_eq(error,code_index.large()) { return large(root,request,action,path,edits,all); }
-    if str_len(error) > 0 { return json.error(error); }
-    if project { return code_navigation.symbols(&defs); }
-    let mut i: usize = 0;
-    while i < docs.len() && !str_eq(docs[i].path,path) { i += 1; }
-    if i == docs.len() { return json.error("Unknown project source"); }
-    let text = docs[i].text;
-    let offset_value = json.field(request,"offset");
-    let caret = if str_len(offset_value) == 0 { 0usize } else { code_scan.decimal(offset_value,1000000) };
-    let mut t: Vec<code_scan.Word> = Vec.new();
-    let mut imports: Vec<code_model.Import> = Vec.new();
-    let state = code_scan.scan(text,path.ends_with(".kt"),caret,&mut t);
-    if caret > state.units { return json.error("Invalid UTF-16 offset"); }
-    let h = code_model.header(text,&t,&mut imports);
-    let token = code_scan.selected(&t,caret);
-    if str_eq(action,"complete") {
-        if state.hidden { return "{\"items\":[]}"; }
-        return complete(path,caret,token,&t,&h,&imports,&defs);
+pub fn run(root: str, request: str) -> str needs { bs.sys.Host } {
+    let action = bs.json.get(request,"action")
+    let path = bs.json.get(request,"path")
+    let project = action == "symbols"
+    let all = action == "rename" || action == "references"
+    if !project && !all && action != "definition" && action != "diagnostics" &&
+       action != "complete" { return bs.json.error("Unknown code action") }
+    if !project && !bs.code_index.source(path) { return bs.json.error("Select a Java or Kotlin source") }
+    let edits = bs.json.field(request,"edits")
+    if !edits.is_empty() && !bs.json.is_object(edits) { return bs.json.error("Expected document map") }
+    let snapshot = bs.code_index.project(root, path, edits, all) catch {
+        bs.code_index.Large {} => return large(root,request,action,path,edits,all)
+        bs.code_index.Refused { message } => return bs.json.error(message)
     }
-    if str_eq(action,"diagnostics") { return diagnostics(path,&t,&h,&imports,&defs); }
-    if !all && !str_eq(action,"definition") { return json.error("Unknown code action"); }
-    let id = code_resolve.resolve(&t,token,path,&h,&imports,&defs);
-    code_navigation.navigate(root,action,id,json.get(request,"newName"),&defs,&docs)
+    let docs = snapshot.docs
+    let defs = snapshot.defs
+    if project { return bs.code_navigation.symbols(defs) }
+    let i: u64 = 0
+    while i < docs.len() && docs[i].path != path { i += 1 }
+    if i == docs.len() { return bs.json.error("Unknown project source") }
+    let text = docs[i].text
+    let offset_value = bs.json.field(request,"offset")
+    let caret = if offset_value.is_empty() { 0u64 } else { bs.code_scan.decimal(offset_value,1000000) }
+    let state = bs.code_scan.scan(text,path.ends_with(".kt"),caret)
+    let t = state.words
+    if caret > state.units { return bs.json.error("Invalid UTF-16 offset") }
+    let h = bs.code_model.header(t)
+    let token = bs.code_scan.selected(t,caret)
+    if action == "complete" {
+        if state.hidden { return "{\"items\":[]}" }
+        return complete(path,caret,token,t,h,defs)
+    }
+    if action == "diagnostics" { return diagnostics(path,t,h,defs) }
+    if !all && action != "definition" { return bs.json.error("Unknown code action") }
+    let id = bs.code_resolve.resolve(t,token,path,h,defs)
+    bs.code_navigation.navigate(root,action,id,bs.json.get(request,"newName"),defs,docs)
 }
