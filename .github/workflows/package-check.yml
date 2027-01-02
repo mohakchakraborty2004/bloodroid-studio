@@ -1,0 +1,158 @@
+name: Test installed packages
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Expected full commit SHA of the selected ref
+        required: true
+        type: string
+      run_macos:
+        description: Cross-build Mac archives and test on native Mac hosts
+        type: boolean
+        default: false
+  push:
+    branches: [orchestrator/bloodroid-release/v0.4.0]
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos && inputs.source_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: packaging/toolchain.sh release
+      - run: bash packaging/macos/ci-build.sh "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-${{ matrix.arch }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+  mac:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos && inputs.source_sha == github.sha
+    needs: cross-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-${{ matrix.arch }}
+          path: dist/
+      - name: Select JDK and Android SDK from runner image
+        run: |
+          echo "JAVA_HOME=$(/usr/libexec/java_home -v 17)" >> "$GITHUB_ENV"
+          test -s "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - run: bash packaging/macos/ci-install.sh "${{ matrix.arch }}"
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check the selected commit before building candidates
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: test "$SOURCE_SHA" = "$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y rpm squashfs-tools xvfb xauth clang-18 lld-18
+          bash packaging/linux/check-runtime.sh "$RUNNER_TEMP/runtime-x86_64"
+          echo "APPIMAGE_RUNTIME=$RUNNER_TEMP/runtime-x86_64" >> "$GITHUB_ENV"
+      - name: Build and verify packages
+        run: |
+          packaging/toolchain.sh release
+          npm ci
+          dpkg-query -W clang-18 lld-18
+          /usr/bin/ld.lld-18 --version
+          BLOOD_CC="$PWD/packaging/linux/clang-lld.sh" sh build.sh
+          node --test tests/toolchain.test.cjs tests/installer.test.cjs tests/release-packages.test.cjs
+          for format in deb rpm linux appimage; do node "electron/package-$format.cjs"; done
+          rpm -qpR dist/*.rpm
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE"/dist/*.AppImage --appimage-extract >/dev/null)
+          diff -r dist/bloodroid-studio-linux-x64/resources/app "$RUNNER_TEMP/squashfs-root/resources/app"
+          mkdir "$RUNNER_TEMP/candidates"
+          cp dist/*.{deb,rpm,tar.xz} "$RUNNER_TEMP/candidates/"
+          node packaging/release.cjs prepare "$RUNNER_TEMP/candidates" "$GITHUB_SHA"
+          (cd "$RUNNER_TEMP/candidates" && sha256sum -c SHA256SUMS)
+      - name: Install fresh, upgrade 0.3.2 and launch as an ordinary user
+        run: |
+          old=bloodroid-studio_0.3.2_amd64.deb
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$old" "https://github.com/mohakchakraborty2004/bloodroid-studio/releases/download/v0.3.2/$old"
+          echo "bbabf60a005635befced82c4b12366d1d971cdee9aeae8194999bde3f2d88718  $RUNNER_TEMP/$old" | sha256sum -c -
+          sudo apt-get install -y ./dist/*.deb
+          test "$(dpkg-query -W -f='${Version}' bloodroid-studio)" = "$(node -p "require('./package.json').version")"
+          sudo apt-get purge -y bloodroid-studio
+          sudo apt-get install -y "$RUNNER_TEMP/$old"
+          test "$(dpkg-query -W -f='${Version}' bloodroid-studio)" = 0.3.2
+          bash packaging/linux/installed-size.sh 0.3.2
+          home=$(node tests/upgrade-fixture.cjs /opt/bloodroid-studio/resources)
+          sudo apt-get install -y ./dist/*.deb
+          bash packaging/linux/installed-size.sh "$(node -p "require('./package.json').version")"
+          test "$(stat -c '%u:%g:%a' /opt/bloodroid-studio/chrome-sandbox)" = 0:0:4755
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          xvfb-run -a node tests/installed-desktop.cjs /usr/bin/bloodroid-studio /opt/bloodroid-studio/resources --upgrade "$home"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-linux
+          path: ${{ runner.temp }}/candidates/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+  distros:
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian12, debian13, fedora43]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-linux
+          path: dist/
+      - name: Install packages in a clean distribution root and build from the editor
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS unshare --mount --pid --fork \
+            bash packaging/linux/ci-install.sh "${{ matrix.distro }}" "$(command -v node)" "$ANDROID_HOME"

@@ -11,7 +11,7 @@ const { name, version } = require('../package.json')
 const depends = [
   // apksigner needs a full JRE. Select 17 before Ubuntu adds a second JVM.
   'openjdk-17-jdk-headless | default-jdk-headless', 'openjdk-17-jre | default-jre',
-  'android-sdk-build-tools', 'adb', 'qemu-system-x86',
+  'libc6 (>= 2.36)', 'android-sdk-build-tools', 'adb', 'qemu-system-x86',
   'e2fsprogs', 'coreutils', 'curl', 'unzip', 'ca-certificates',
   'libgtk-3-0t64 | libgtk-3-0', 'libnss3', 'libgbm1', 'libasound2t64 | libasound2',
   'libcups2t64 | libcups2', 'libxkbcommon0', 'libatspi2.0-0t64 | libatspi2.0-0',
@@ -22,7 +22,7 @@ const depends = [
 // default on Ubuntu and skips them on Debian, where Setup provides the tools.
 const recommends = ['android-sdk-platform-23', 'dalvik-exchange']
 
-function prepare(root, runtime, target, blood) {
+function installTree(root, runtime, target, blood) {
   const app = path.join(target, 'opt', name)
   stage(root, runtime, app, blood)
   // dpkg-deb records root ownership. Keep the helper and all its parents
@@ -42,7 +42,10 @@ function prepare(root, runtime, target, blood) {
   fs.copyFileSync(path.join(app, 'resources/app/electron/icon.png'), path.join(icons, name + '.png'))
   fs.chmodSync(path.join(desktop, name + '.desktop'), 0o644)
   fs.symlinkSync(`/opt/${name}/${name}`, path.join(bin, name))
+}
 
+function prepare(root, runtime, target, blood) {
+  installTree(root, runtime, target, blood)
   const size = execFileSync('du', ['-sk', target], { encoding: 'utf8' }).split(/\s/)[0]
   fs.mkdirSync(path.join(target, 'DEBIAN'))
   fs.writeFileSync(path.join(target, 'DEBIAN/control'), `Package: ${name}
@@ -84,4 +87,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { prepare, depends, recommends }
+module.exports = { prepare, installTree, depends, recommends }

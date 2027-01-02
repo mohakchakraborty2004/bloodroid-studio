@@ -1,7 +1,7 @@
 {
   "name": "bloodroid-studio",
   "productName": "Bloodroid Studio",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "private": true,
   "license": "Apache-2.0",
   "main": "electron/main.cjs",
@@ -15,6 +15,8 @@
     "check:native": "sh packaging/check.sh",
     "package:linux": "npm run build:native && node electron/package-linux.cjs",
     "package:mac": "node packaging/macos/package.cjs",
+    "package:rpm": "npm run build:native && node electron/package-rpm.cjs",
+    "package:appimage": "npm run build:native && node electron/package-appimage.cjs",
     "package:deb": "npm run build:native && node electron/package-deb.cjs"
   },
   "engines": {

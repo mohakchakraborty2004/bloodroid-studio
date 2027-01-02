@@ -70,7 +70,8 @@ function fixture(t, extra = {}) {
   fs.writeFileSync(path.join(root, 'adb'), '#!' + process.execPath + '\n' + adb, {mode:0o700})
   const env = {
     HOME:root, PATH:root + ':/usr/bin:/bin', BS_BIN:bin, BS_APP:app, BS_SESSION:session, BS_DATA:data,
-    BS_PROJECT:project, BS_ADB:path.join(root, 'adb'), BS_ARCH:process.arch, BS_OS:'linux',
+    BS_PROJECT:project, BS_ADB:path.join(root, 'adb'), BS_ARCH:process.arch,
+    BS_OS:process.platform === 'darwin' ? 'mac' : 'linux',
     RECORD:path.join(root, 'events'), STATE:state, ...extra
   }
   // Every logcat process is one connection, newest last.

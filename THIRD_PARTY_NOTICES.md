@@ -70,3 +70,11 @@ Maven Central under their own licenses.
 The Ubuntu package depends on system packages such as OpenJDK 17, the Android
 build tools, ADB and QEMU. APT installs them separately under their own
 licenses.
+
+## AppImage only
+
+The optional Linux AppImage embeds the x86-64
+[Type 2 runtime, 20251108](https://github.com/AppImage/type2-runtime/tree/dd6cebedcbddde9c82f89b011e8e1d40b6e43868).
+Its MIT license and the list of statically linked libraries are reproduced in
+`Notices/AppImage-LICENSE`. The runtime project includes
+[build instructions](https://github.com/AppImage/type2-runtime/blob/dd6cebedcbddde9c82f89b011e8e1d40b6e43868/BUILD.md).

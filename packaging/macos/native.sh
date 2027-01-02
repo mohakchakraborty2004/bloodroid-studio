@@ -66,6 +66,9 @@ for arch do
             echo "native.sh: $binary failed macOS 13 deployment checks" >&2
             exit 1
         fi
+        if [ "$worker" = debugger ] && [ -n "${MAC_WAIT_PROBE:-}" ]; then
+            bash tests/macos-wait.sh "$ir" "$zig" "$triple" "$MAC_WAIT_PROBE"
+        fi
         rm -rf "$ir"
     done
 done

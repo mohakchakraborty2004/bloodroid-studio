@@ -1,11 +1,28 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
-const { name } = require('../package.json')
+const { hash } = require('node:crypto')
+const { name, version } = require('../package.json')
 
 const { stageApp, bloodNotices, projectNotices } = require('./package-app.cjs')
 
-function stage(root, runtime, output, blood = execFileSync(path.join(root, 'packaging/toolchain.sh'), {encoding:'utf8'}).trim()) {
+function checkWorkers(root) {
+  if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Linux packages require Linux x86-64')
+  const verify = path.join(root, 'packaging/toolchain.sh')
+  const blood = execFileSync(verify, {encoding:'utf8'}).trim()
+  const stamp = execFileSync(verify, ['stamp'], {encoding:'utf8'}).trim()
+  const [compiler, ...entries] = fs.readFileSync(path.join(root, 'build/toolchain.txt'), 'utf8').trim().split('\n')
+  if (compiler !== stamp) throw new Error('Rebuild workers with the pinned compiler')
+  const programs = fs.readFileSync(path.join(root, 'packaging/native.list'), 'utf8').trim().split(/\s+/)
+  for (const program of programs) {
+    const worker = path.join(root, 'build', program)
+    const digest = hash('sha256', fs.readFileSync(worker))
+    if (!entries.includes(program + ' ' + digest)) throw new Error('Unchecked worker: ' + program)
+  }
+  return blood
+}
+
+function stage(root, runtime, output, blood = checkWorkers(root)) {
   fs.rmSync(output, { recursive: true, force: true })
   fs.cpSync(runtime, output, {
     recursive: true,
@@ -26,11 +43,11 @@ if (require.main === module) {
   const root = path.resolve(__dirname, '..')
   const dist = path.join(root, 'dist')
   const folder = `${name}-linux-${process.arch}`
-  const archive = path.join(dist, folder + '.tar.xz')
+  const archive = path.join(dist, `${name}-${version}-linux-x64.tar.xz`)
   stage(root, path.dirname(require('electron')), path.join(dist, folder))
-  const compressor = process.arch === 'x64' ? 'xz -T2 --x86 --lzma2=preset=5' : 'xz -T2 -5'
+  const compressor = 'xz -T2 --x86 --lzma2=preset=5'
   execFileSync('tar', ['-I', compressor, '-cf', archive, '-C', dist, folder])
   console.log(`${archive} (${(fs.statSync(archive).size / 1048576).toFixed(1)} MiB)`)
 }
 
-module.exports = { stage }
+module.exports = { stage, checkWorkers }
