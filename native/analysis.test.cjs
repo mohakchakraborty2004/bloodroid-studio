@@ -12,6 +12,15 @@ function call(op, request, env = {}) {
   return JSON.parse(stdout)
 }
 
+test('plain and escaped JSON documents produce the same token ranges', () => {
+  const plain = call('analyze', {path:'A.java', text:'class Café {}'})
+  const escaped = execFileSync(resolve(__dirname, '../build/analysis'), ['analyze'], {
+    input: String.raw`{"path":"A.java","text":"cl\u0061ss Caf\u00e9 {}"}`
+  })
+  assert.equal(plain.tokens[0].kind, 'keyword')
+  assert.deepEqual(JSON.parse(escaped), plain)
+})
+
 test('UTF-16 token ranges and symbol positions', () => {
   const text = '/* 🌻 */ fun café() { println("}") }'
   const result = call('analyze', { path: 'Main.kt', text })
