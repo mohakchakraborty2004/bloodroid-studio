@@ -3825,7 +3825,13 @@ pub fn archive() -> str needs { bs.sys.Host } {
 
 // `java` for a tool, as `apk.java` starts it, with extra JVM flags.
 fn tool(cp: str, entry: str, flags: [str]) -> Vec<str> {
-    let a: Vec<str> = ["java", "-XX:TieredStopAtLevel=1", "-Xmx512m"]
+    let a: Vec<str> = ["java", "-XX:TieredStopAtLevel=1"]
+    // Large Compose modules can exhaust the 48 MiB C1 code cache while
+    // creating JVM adapters. Keep the extra space within the same budget.
+    if entry == "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler" {
+        a.push("-Xmx496m")
+        a.push("-XX:ReservedCodeCacheSize=64m")
+    } else { a.push("-Xmx512m") }
     bs.apk.extend(mut a, flags)
     bs.apk.extend(mut a, ["-cp", cp.clone(), entry.clone()])
     a
