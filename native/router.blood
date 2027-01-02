@@ -48,7 +48,7 @@ fn configure() -> str needs { bs.sys.Host } {
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
     if std.os.target() is .Windows {
-        for name in ["BS_WIN_BUILD_TOOLS", "BS_R8", "BS_ANDROID_JAR", "BS_ADB", "BS_EMULATOR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        for name in ["BS_WIN_BUILD_TOOLS", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_ANDROID_JAR", "BS_ADB", "BS_EMULATOR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
             if !bs.sys.setenv(name, bs.json.get(env, name)) { return bs.json.error("Cannot select Windows build tools") }
         }
         return ""

@@ -1,21 +1,34 @@
 # Experimental Windows x64 verification
 
-Run `./packaging/windows/probe.ps1` from the repo root in PowerShell 7 on a disposable Windows x64 machine. The Windows feasibility workflow runs this check on Windows Server 2025. It uses a fresh temporary directory, runs `npm ci` in the checkout and deletes the temporary files when it exits. It does not upload a package.
+Run `./packaging/windows/probe.ps1` from the repository root with PowerShell 7 on a disposable Windows x64 machine. The Windows feasibility workflow runs this script on Windows Server 2025. It runs `npm ci` in the checkout and creates a temporary workspace, including a portable ZIP and a new profile. It deletes the workspace when finished. No package is uploaded.
 
-The check needs Node 22, LLVM with clang and lld-link, the Windows SDK and a JDK with `JAVA_HOME` set. Set `ANDROID_HOME` to an SDK with platform 35 and stable Android Build Tools. CI uses JDK 17 and Build Tools 37.0.0. An internet connection is needed to fetch the locked Electron dependencies and the official Anomaly Blood v0.0.30 Windows x64 archive. The script checks the archive SHA-256 before extraction and builds Studio workers offline.
+## Prerequisites
 
-## Scope
+- Node 22, LLVM with clang and lld-link, and the Windows SDK
+- JDK 17 in `JAVA_HOME`
+- An Android SDK in `ANDROID_HOME` with platform 35, stable Android Build Tools and Platform Tools. CI uses Build Tools 37.0.0.
+- An internet connection for Electron, the official Anomaly Blood v0.0.30 Windows x64 archive, and Kotlin and R8 jars from Maven Central and Google Maven. The script verifies the compiler archive before extraction and builds the Studio workers offline. Kotlin setup requires network consent and checks the shared jar pins in `native/kotlin_jars.blood`.
 
-The script selects shared sources from `native/` and adds the Windows system layer from `router/` and `apk/` in a separate source directory. It builds five programs.
+## What the workflow verifies
 
-| Worker | Windows coverage |
+The script copies shared sources named in `sources.list` and the Windows adapters from `router/` and `apk/` to an isolated package. Compilation and Electron staging use the same worker list in `native.list`.
+
+| Area | Windows check |
 | --- | --- |
-| router | Session keys, file locks, concurrent requests and child process lifetimes |
-| tools | Discovery of installed SDK and JDK tools |
-| workspace | Local drive projects, file listing, UTF-8 edits, stale revision and linked path rejection |
-| builder | Project creation and trusted direct Java template builds with debug signing |
-| terminal | ConPTY, project confirmation, interactive cmd.exe and resizing |
+| Session and workspace | Concurrent requests, project keys, file locks, process timeout, UTF-8 editing, stale revisions and linked paths |
+| Setup | Discover installed tools, reject incomplete folders, then use native folder dialogs to select a local JDK and SDK with environment hints removed. The desktop test supplies the dialog selections. |
+| Java | Create a template and build a signed APK. Delete it, open the project in Electron, edit and save, then build through the IDE. |
+| Kotlin | Refuse setup without consent, verify downloaded jars, detect a modified jar and build a signed Kotlin template APK. |
+| Module graph | Read the project model, compile a Kotlin Android app and a JVM library, verify a cached rebuild, edit the library and inspect the new DEX files and asset. |
+| Editor | Run the shared analysis suite and check unsaved Java and Kotlin errors and fixes with the installed compilers. |
+| Devices | Query installed ADB and reject an invalid profiler target. A connected device is not required. |
+| Terminal | Confirm trust, launch cmd.exe through ConPTY, exchange split and combined packets, resize and stop. |
+| Packaging | Stage Electron, workers, templates, editor and notices. Extract to a new path, start the production executable and check the project window and clean shutdown. |
 
-The desktop test opens a project with spaces in its path, changes a Java timer value, saves it, accepts the trust dialog and builds a fresh APK. The packaging test stages the five workers, templates, Electron runtime, editor and notices. It extracts the ZIP under a new directory, launches the production executable with a clean profile and checks the project window and shutdown. The logged ZIP and extracted byte counts exclude the JDK, Android SDK and compiler. Electron working sets are summed across processes and may count shared pages more than once.
+The script verifies APK alignment and signatures independently using Android Build Tools. It logs build and startup times, ZIP and extracted bytes, and summed Electron working sets. Shared pages can count more than once. The JDK, Android SDK, Kotlin jars and Blood compiler are outside the portable package.
 
-The Windows subset omits managed downloads, device and emulator workflows, Git, language services and debugging. Only the direct Java template build is tested. Gradle wrappers, Kotlin, incremental cache reuse, UNC paths and other Windows architectures are outside this check. Do not use the temporary test package as a release.
+## Limits
+
+This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
+
+The test does not establish USB deployment, live profiler samples, emulator operation or physical desktop behavior. Git, debugging, Logcat streaming, screen streaming, wireless pairing, the Linux virtual device and the warm build helper are unavailable. Other Windows architectures and UNC projects remain untested.
