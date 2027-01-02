@@ -398,6 +398,14 @@ fn run(args: [str], dir: str, timeout: i32) -> str needs { bs.sys.Host } {
 
 // SHA-256 lines for files, in the order given.
 fn sums(files: [str], mut out: std.bytes.Bytes) -> bool needs { bs.sys.Host } {
+    if std.os.target() is .Windows {
+        for file in files {
+            let digest = bs.artifact_digest.content(file)
+            if digest.is_empty() { return false }
+            bs.mem.put(mut out, "$digest  $file\n")
+        }
+        return true
+    }
     let i: u64 = 0
     while i < files.len() {
         let args = bs.artifact_digest.checksum()
@@ -607,6 +615,9 @@ fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
         let conf = if test_conf(named) { "" } else { bs.forge_variant.base(build_type, flavors, named) }
         if !conf.is_empty() {
             let kind_of = val(d, "kind")
+            if std.os.target() is .Windows && kind_of != "project" {
+                return "${who}Windows supports project dependencies and Studio’s pinned Kotlin runtime only"
+            }
             if processor_conf(conf) && conf != "annotationProcessor" && conf != "ksp" && conf != "coreLibraryDesugaring" { return "$who$named dependencies need Gradle" }
             if kind_of == "files" && items(bs.json.field(d, "files")).len() > 0 { return "${who}file dependencies need Gradle" }
             if !val(d, "classifier").is_empty() || !val(d, "ext").is_empty() || !val(d, "targetConfiguration").is_empty() ||
@@ -778,7 +789,7 @@ fn wanted(g: Graph, i: u64, which: str, mut out: str) -> u64 needs { bs.sys.Host
     let stdlib = kotlin_wanted(g)
     let deps = items(bs.json.field(g.models[i], "dependencies"))
     let count: u64 = 0
-    if !processors && g.kotlin[i] && !stdlib.is_empty() {
+    if !processors && g.kotlin[i] && !stdlib.is_empty() && !(std.os.target() is .Windows) {
         out.push("{\"configuration\":\"api\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:$stdlib\"}")
         count += 1
         // Parcelize adds both a compiler plugin and annotations used by app sources.
@@ -1118,7 +1129,13 @@ fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
                 g.predex.push(val(dex[k], "dex"))
             }
         }
-        g.libs[i] = joined(strings(bs.json.field(reply, "compile")), ":")
+        g.libs[i] = joined(strings(bs.json.field(reply, "compile")), bs.sys.list_sep())
+        // Windows resolves project edges offline. Reuse the CLI's verified
+        // runtime instead of fetching the same library from Maven.
+        if std.os.target() is .Windows && has_kotlin(g) {
+            g.libs[i] = bs.sys.env("BS_KOTLIN_STDLIB")
+            if i == 0 { g.runtime.push(g.libs[i].clone()) }
+        }
         g.procs[i] = bs.sys.read("${answer(g, i)}.processors", 1048576)
         g.ksp[i] = bs.sys.read("${answer(g, i)}.ksp", 1048576)
         if has_at(g.tool_to, i) { g.kits[i] = kit(strings(bs.json.field(reply, "runtime"))) }
@@ -1820,7 +1837,7 @@ fn zip_tree(dir: str, prefix: str, zip: str) -> str needs { bs.sys.Host } {
                     name = "${name}.gz"
                     wrapped.push("${files[i]}.gz")
                 }
-                add.push(name)
+                add.push(if std.os.target() is .Windows { name.replace("\\", "/") } else { name })
                 size += files[i].len()
             }
             i += 1
@@ -1920,10 +1937,11 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     // IDs before R8 can associate their uses with the linked table.
     let own = if g.trace_r { "" } else { "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/" }
     let hashed: Vec<str> = []
+    let own_file = bs.sys.join(own, "R.java")
     let i: u64 = 0
     while i < made.len() {
         let rel = bs.sys.slice(made[i], source.len() + 1, made[i].len())
-        if made[i].ends_with("/R.java") && (g.kinds[0] != 0 || made[i] != "${own}R.java") {
+        if bs.files.basename(made[i]) == "R.java" && (g.kinds[0] != 0 || made[i] != own_file) {
             let text = bs.sys.read(made[i], 67108864)
             let plain = bs.sys.join(bs.sys.join(g.dir, "rstub"), rel)
             let fixed = bs.sys.join(bs.sys.join(g.dir, "rfinal"), rel)
@@ -2045,7 +2063,7 @@ fn protos(g: Graph, i: u64, mut log: str) -> str needs { bs.sys.Host } {
     if exe.starts_with("\u{1}") { return exe }
     let include = "$out-include"
     bs.apk.cleanup(include)
-    let jars = split(g.libs[i], ":")
+    let jars = split(g.libs[i], bs.sys.list_sep())
     d = 0
     while d < jars.len() {
         let unzip: Vec<str> = ["/usr/bin/unzip", "-q", "-n", jars[d].clone(), "*.proto", "-d", include.clone()]
@@ -2696,7 +2714,7 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
         push_lines(mut out, "kplugin", split(plugin_jars(g, i), "\n"))
         push_lines(mut out, "kopt", kotlin_options(g, i))
     }
-    push_lines(mut out, "cp", split(g.libs[i], ":"))
+    push_lines(mut out, "cp", split(g.libs[i], bs.sys.list_sep()))
     push_lines(mut out, "dexcp", g.runtime)
     if i == 0 { push_lines(mut out, "cp", g.extra); push_lines(mut out, "dexcp", g.extra) }
     for e in 0..g.from.len() {
@@ -2924,7 +2942,7 @@ fn app_output(g: Graph) -> str {
 
 fn state_dir(root: str) -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
-    if !data.starts_with("/") || bs.sys.is_link(data) { return "" }
+    if !bs.sys.absolute(data) || bs.sys.is_link(data) { return "" }
     let b = bs.mem.new(64)
     bs.mem.hash(mut b, root)
     let name = bs.mem.text(b)
@@ -4006,7 +4024,7 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     let kt = all(job, "kt")
     let java = all(job, "java")
     let roots = all(job, "root")
-    let classpath = joined(all(job, "cp"), ":")
+    let classpath = joined(all(job, "cp"), bs.sys.list_sep())
     let jvm = one(job, "jvm")
     let platform = bs.apk.platform()
     if all(job, "kspproc").len() > 0 {
@@ -4028,7 +4046,7 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let friends = all(job, "friend")
         if friends.len() > 0 { arg(mut a, "-Xfriend-paths=${joined(friends, ",")}") }
         arg(mut a, "-classpath")
-        arg(mut a, "$platform:$classpath")
+        arg(mut a, "$platform${bs.sys.list_sep()}$classpath")
         arg(mut a, "-d")
         arg(mut a, "classes")
         let plugins = all(job, "kplugin")
@@ -4086,15 +4104,15 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         let wide = all(job, "kspcp")
         let seen = if wide.len() > 0 { "$classpath:${joined(wide, ":")}" } else { classpath }
         if jvm == "8" {
-            arg(mut a, "classes:$seen")
+            arg(mut a, "classes${bs.sys.list_sep()}$seen")
             arg(mut a, "-bootclasspath")
             arg(mut a, bs.apk.boot())
         } else {
-            arg(mut a, "classes:$platform:$seen")
+            arg(mut a, "classes${bs.sys.list_sep()}$platform${bs.sys.list_sep()}$seen")
         }
         if roots.len() > 0 {
             arg(mut a, "-sourcepath")
-            arg(mut a, joined(roots, ":"))
+            arg(mut a, joined(roots, bs.sys.list_sep()))
             arg(mut a, "-implicit:none")
         }
         arg(mut a, "-d")
@@ -4125,7 +4143,7 @@ fn signature(tmp: str, classes: [str], kt: [str]) -> str needs { bs.sys.Host } {
     while i < kt.len() {
         if bs.mem.load(mut data, kt[i], 16777216) && bs.mem.find(data, 0, "inline ") < data.len() {
             let at = kt[i].len()
-            while at > 0 && kt[i].byte(at - 1) != 47 { at -= 1 }
+            while at > 0 && kt[i].byte(at - 1) != 47 && kt[i].byte(at - 1) != 92 { at -= 1 }
             inline.push(bs.text.sub(kt[i], at, kt[i].len()))
         }
         i += 1
@@ -4300,6 +4318,9 @@ fn libraries(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
     if !failed.is_empty() { return failed }
     if !one(job, "desugar").is_empty() { spent(mut log, "Desugared library", l8) }
     let files = bs.sys.now_ms()
+    if std.os.target() is .Windows {
+        return bs.forge_zip.library_resources(jars, bs.sys.join(tmp, "jres.zip"))
+    }
     let tree = bs.sys.join(tmp, "jres")
     for i in 0..jars.len() {
         let stage = bs.sys.join(tmp, "x")
@@ -4403,7 +4424,7 @@ fn carry_out(dir: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
 
 // `builder module DIR`: runs the job the scheduler wrote into DIR.
 pub fn work(dir: str) -> i32 needs { bs.sys.Host } {
-    if !dir.starts_with("/") || !bs.sys.is_file(bs.sys.join(dir, "job")) { return 2 }
+    if !bs.sys.absolute(dir) || !bs.sys.is_file(bs.sys.join(dir, "job")) { return 2 }
     let job = split(bs.sys.read(bs.sys.join(dir, "job"), 268435456), "\n")
     let log = ""
     let error = carry_out(dir, job, mut log)

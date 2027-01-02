@@ -1,0 +1,167 @@
+// Discover a local SDK or use the trusted folders selected during setup.
+namespace bs.tools
+
+fn installed(root: str, relative: str) -> str needs { bs.sys.Host } {
+    if !std.path.is_fully_qualified_win(root) { return "" }
+    let path = bs.sys.join(root, relative)
+    if bs.sys.is_file(path) { path } else { "" }
+}
+
+fn stable(name: str) -> u64 {
+    let version: u64 = 0
+    let part: u64 = 0
+    let digits: u32 = 0
+    let dots: u32 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '.' && dots < 2 && digits > 0 {
+            version = version * 10000 + part
+            part = 0
+            digits = 0
+            dots += 1
+        } else if c >= '0' && c <= '9' && digits < 4 {
+            part = part * 10 + (c - '0').to_u64()
+            digits += 1
+        } else { return 0 }
+    }
+    if dots == 2 && digits > 0 { version * 10000 + part } else { 0 }
+}
+
+// Select the newest complete stable SDK installation. Launcher scripts
+// identify jar locations only. The builder always invokes java.exe directly.
+fn build_tools(sdk: str) -> str needs { bs.sys.Host } {
+    if !bs.sys.absolute(sdk) { return "" }
+    let base = bs.sys.join(sdk, "build-tools")
+    let selected = ""
+    let best: u64 = 0
+    for name in bs.sys.list(base) {
+        let version = stable(name)
+        if version <= best { continue }
+        let dir = bs.sys.join(base, name)
+        let ok = true
+        for tool in ["aapt.exe","aapt2.exe","zipalign.exe","apksigner.bat","d8.bat","lib/apksigner.jar","lib/d8.jar"] {
+            if installed(dir, tool) == "" { ok = false; break }
+        }
+        if ok { best = version; selected = dir.clone() }
+    }
+    selected
+}
+
+fn jdk_ready(root: str) -> bool needs { bs.sys.Host } {
+    for program in ["bin/java.exe", "bin/javac.exe", "bin/keytool.exe"] {
+        if installed(root, program).is_empty() { return false }
+    }
+    true
+}
+
+fn settings() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "windows-sdk.json") }
+
+fn adb_settings() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "windows-adb.json") }
+
+fn local_dir(dir: str) -> bool needs { bs.sys.Host } {
+    bs.sys.absolute(dir) && dir.len() >= 3 && dir.byte(1) == ':' && !dir.contains(";") && !bs.sys.is_link(dir)
+}
+
+fn save(path: str, json: str) -> bool needs { bs.sys.Host } {
+    let data = bs.sys.env("BS_DATA")
+    bs.sys.absolute(data) && !bs.sys.is_link(data) && bs.sys.mkdirs(data) && !bs.sys.is_link(path) && bs.sys.atomic(path, json)
+}
+
+// Keep an independently selected Platform Tools folder when the JDK changes.
+fn platform_adb(dir: str) -> str needs { bs.sys.Host } {
+    if !local_dir(dir) { return "" }
+    let adb = installed(dir, "adb.exe")
+    if adb.is_empty() || bs.sys.is_link(adb) { return "" }
+    adb
+}
+
+fn choose_adb(req: str) -> str needs { bs.sys.Host } {
+    let dir = bs.json.get(req, "folder")
+    let adb = platform_adb(dir)
+    if adb.is_empty() { return bs.json.error("Choose a trusted local Platform Tools folder containing adb.exe.") }
+    let result = bs.sys.run([adb, "version"], dir, "", 10000, 4096)
+    if result.code != 0 || !result.out.starts_with("Android Debug Bridge version ") {
+        return bs.json.error("Cannot verify adb.exe version. Choose a complete Android Platform Tools installation.")
+    }
+    if !save(adb_settings(), "{\"folder\":${bs.json.quote(dir)}}") {
+        return bs.json.error("Cannot save Platform Tools location")
+    }
+    "{\"component\":\"adb\",\"active\":false,\"ok\":true,\"log\":\"Local Android Platform Tools verified.\"}"
+}
+
+fn choose(req: str) -> str needs { bs.sys.Host } {
+    let sdk = bs.json.get(req, "sdk")
+    let jdk = bs.json.get(req, "jdk")
+    for dir in [sdk.clone(), jdk.clone()] {
+        if !local_dir(dir) {
+            return bs.json.error("Select trusted local JDK and SDK folders.")
+        }
+    }
+    if !jdk_ready(jdk) { return bs.json.error("Choose a JDK with java.exe, javac.exe and keytool.exe.") }
+    if installed(sdk, "platforms/android-35/android.jar").is_empty() || build_tools(sdk).is_empty() {
+        return bs.json.error("Choose an Android SDK with platform 35 and stable Android Build Tools.")
+    }
+    if !save(settings(), "{\"jdk\":${bs.json.quote(jdk)},\"sdk\":${bs.json.quote(sdk)}}") {
+        return bs.json.error("Cannot save SDK locations")
+    }
+    "{\"component\":\"java\",\"active\":false,\"ok\":true,\"log\":\"Local JDK and SDK configured.\"}"
+}
+
+fn inspect(env: bool) -> str needs { bs.sys.Host } {
+    let config = bs.sys.read(settings(), 65536)
+    let sdk = bs.json.get(config, "sdk")
+    if sdk.is_empty() {
+        for root in [bs.sys.env("ANDROID_HOME"), bs.sys.env("ANDROID_SDK_ROOT"), bs.sys.join(bs.sys.env("LOCALAPPDATA"), "Android\\Sdk")] {
+            if bs.sys.absolute(root) && bs.sys.is_dir(root) {
+                sdk = root.clone()
+                break
+            }
+        }
+    }
+    let java = bs.json.get(config, "jdk")
+    if java.is_empty() { java = bs.sys.env("JAVA_HOME") }
+    if !jdk_ready(java) { java = "" }
+    let folder = bs.json.get(bs.sys.read(adb_settings(), 65536), "folder")
+    let adb = if folder.is_empty() { installed(sdk, "platform-tools\\adb.exe") } else { platform_adb(folder) }
+    let emulator = installed(sdk, "emulator\\emulator.exe")
+    let jar = installed(sdk, "platforms\\android-35\\android.jar")
+    let tools = build_tools(sdk)
+    let cp = kotlin_cp()
+    if env {
+        let result = ""
+        for (name, value) in [("JAVA_HOME", java), ("ANDROID_HOME", sdk.clone()), ("ANDROID_SDK_ROOT", sdk),
+            ("BS_KOTLIN_CP", cp.clone()), ("BS_KOTLIN_STDLIB", if cp.is_empty() { "" } else { kotlin_jar(STDLIB) }),
+            ("BS_R8", if cp.is_empty() { "" } else { kotlin_jar(R8) }), ("BS_WIN_BUILD_TOOLS", tools), ("BS_ANDROID_JAR", jar), ("BS_ADB", adb), ("BS_EMULATOR", emulator)] {
+            if value.len() == 0 { continue }
+            if result.len() > 0 { result.push(",") }
+            result.push("\"$name\":${bs.json.quote(value)}")
+        }
+        return "{$result}"
+    }
+    let ready = java != "" && jar != "" && tools != ""
+    let details = "Experimental Windows Java and Kotlin builds. JDK 17 and Android SDK 35 must be installed."
+    for (name, value) in [("JDK", java), ("SDK", sdk), ("API 35", jar), ("Build Tools", tools), ("Kotlin", if cp.is_empty() { "" } else { "2.1.21" }), ("ADB", adb.clone()), ("Emulator", emulator)] {
+        details.push("\n$name: ${if value.len() == 0 { "missing" } else { value }}")
+    }
+    "{\"java\":$ready,\"kotlin\":${ready && !cp.is_empty()},\"kotlinPlan\":\"Kotlin 2.1.21 and R8 8.7.18\",\"kotlinMB\":84,\"gradle\":false,\"adb\":${!adb.is_empty()},\"guest\":false,\"processors\":false,\"details\":${bs.json.quote(details)}}"
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let req = bs.json.read()
+        if args.len() != 1 || !bs.json.request(req) { return 1 }
+        let result = match args[0] {
+            "install" => match bs.json.get(req, "component") {
+                "java" => choose(req)
+                "adb" => choose_adb(req)
+                _ => install(req)
+            }
+            "tools" => inspect(false)
+            "env" => inspect(true)
+            "progress" | "cancel" | "close" => "{\"active\":false}"
+            _ => bs.json.error("Managed tool installation is unavailable on Windows.")
+        }
+        if bs.sys.write_fd(1, result) { 0 } else { 1 }
+    }
+}

@@ -1,4 +1,5 @@
 const mac = window.bloodroid?.platform==='darwin'
+const windows = window.bloodroid?.platform==='win32'
 const components = {
   java: ['J', 'Java & XML', 'Direct APK builds', 'Build Java apps locally. Studio reuses your installed JDK and Android tools.'],
   kotlin: ['K', 'Kotlin & XML', 'Direct APK builds', 'Build Kotlin apps locally. Studio shares the Java tools and adds the Kotlin compiler and runtime.'],
@@ -9,6 +10,16 @@ const components = {
 }
 
 if (mac) delete components.guest
+if (windows) {
+  for (const key of Object.keys(components)) {
+    if (!['java','kotlin','adb'].includes(key)) delete components[key]
+  }
+  components.adb[3] = 'Choose your trusted Android platform-tools folder. Studio runs adb.exe version before saving the folder. No JDK or build tools required.'
+  components.java[3] = 'Choose your trusted JDK 17 folder, then your Android SDK folder with platform 35 and stable Build Tools. Studio saves these locations for your account.'
+  components.kotlin[3] = 'Install the Kotlin compiler and runtime. Set up the JDK and Android SDK first.'
+}
+
+const localFolder = key => windows && (key==='java' || key==='adb')
 
 export function createSetup({$,api,node,button,onChange}) {
   const dialog = $('setup'), review = $('review'), list = $('components')
@@ -26,6 +37,12 @@ export function createSetup({$,api,node,button,onChange}) {
     const current = job.component===key
     if (job.active && current) {
       item.append(node('span','Installing…','state'))
+    } else if (localFolder(key)) {
+      if (ready) item.append(node('span','Ready','state ready'))
+      const label = key==='adb'?'Change folder':'Change folders'
+      const choose = button(ready?label:'Set up',()=>short?open(key):confirm(key))
+      choose.dataset.setup = key
+      item.append(choose)
     } else if (!ready && !(key==='guest' && state.guest)) {
       const install = button(current && job.ok===false?'Retry':'Set up',()=>short?open(key):confirm(key))
       install.setAttribute('aria-label',install.textContent+' '+name)
@@ -92,7 +109,8 @@ export function createSetup({$,api,node,button,onChange}) {
     review.hidden = false
     error()
     const actions = node('div','','actions')
-    const reviewTerms = key==='adb' || state[key+'NeedsSDK']
+    const local = localFolder(key)
+    const reviewTerms = !local && (key==='adb' || state[key+'NeedsSDK'])
     const plan = state[key+'Plan'], size = state[key+'MB']
     const next = button(key==='adb'?'Fetch terms':reviewTerms?'Fetch agreements':'Download & install',proceed,'primary')
     actions.append(button('Back',back,'secondary'),next)
@@ -101,7 +119,8 @@ export function createSetup({$,api,node,button,onChange}) {
     if (plan) {
       actions.before(node('p','Studio verifies downloads from Google, Maven Central or GitHub and saves them for your account.'))
     }
-    const request = {component:key,network:true}
+    if (local) next.textContent = key==='adb'?'Choose folder':'Choose folders'
+    const request = local ? {component:key} : {component:key,network:true}
     async function proceed() {
       next.disabled = true
       error()
@@ -154,7 +173,7 @@ export function createSetup({$,api,node,button,onChange}) {
       showJob(progress)
       draw()
       if (job.active) poll()
-      else if (Object.hasOwn(components,key) && (key==='adb' || !state[key])) confirm(key)
+      else if (Object.hasOwn(components,key) && (key==='adb' || localFolder(key) || !state[key])) confirm(key)
     } catch (e) {
       list.replaceChildren(button('Retry',()=>open(key)))
       error(e.message)

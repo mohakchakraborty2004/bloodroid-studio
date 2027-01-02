@@ -50,6 +50,14 @@ fn scan(res: str, mut files: Vec<str>) needs { bs.sys.Host } fails { bs.apk.Refu
 // SHA-256 of every file, in order, in batches that fit a command line.
 fn digests(files: [str]) -> Vec<str> needs { bs.sys.Host } fails { bs.apk.Refused } {
     let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        for file in files {
+            let digest = bs.artifact_digest.content(file)
+            if digest.is_empty() { fail bs.apk.Refused { why: "Cannot fingerprint resources" } }
+            out.push(digest)
+        }
+        return out
+    }
     while out.len() < files.len() {
         let start = out.len()
         let end = start
@@ -76,7 +84,7 @@ fn digests(files: [str]) -> Vec<str> needs { bs.sys.Host } fails { bs.apk.Refuse
 pub fn store() -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
     let project = bs.sys.env("BS_PROJECT")
-    if !data.starts_with("/") || !project.starts_with("/") || bs.sys.is_link(data) { return "" }
+    if !bs.sys.absolute(data) || !bs.sys.absolute(project) || bs.sys.is_link(data) { return "" }
     let root = bs.sys.join(data, "forge-res")
     if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { return "" }
     let dir = bs.sys.join(root, bs.forge_helper.hash16(project))
@@ -549,7 +557,7 @@ fn link(model: str, out: str, mut log: str) needs { bs.sys.Host } fails { bs.apk
     if dir.len() == 0 || aapt2().len() == 0 { fail bs.apk.Refused { why: "Install Android build tools with aapt2 in Studio" } }
     let space = bs.json.get(model, "namespace")
     if !bs.scaffold.valid_id(space, false) { fail bs.apk.Refused { why: "Missing or invalid namespace" } }
-    if !out.starts_with("/") || bs.sys.is_link(out) || !bs.sys.mkdirs(bs.sys.join(out, "gen")) { fail bs.apk.Refused { why: "Cannot create resource output" } }
+    if !bs.sys.absolute(out) || bs.sys.is_link(out) || !bs.sys.mkdirs(bs.sys.join(out, "gen")) { fail bs.apk.Refused { why: "Cannot create resource output" } }
     let raw = bs.json.field(model, "sets").to_owned()
     let sets = bs.json.items(raw)
     let files: Vec<str> = []
@@ -628,7 +636,7 @@ fn collect(sets: [view str], dir: str, out: str, mut files: Vec<str>, mut order:
             if write_values(generated, set)? { scan(generated, mut files)? }
         }
         for res in bs.json.strings(bs.json.field(set, "res")) {
-            if !res.starts_with("/") || !bs.scaffold.printable(res) { fail bs.apk.Refused { why: "Unsupported resource directory $res" } }
+            if !bs.sys.absolute(res) || !bs.scaffold.printable(res) { fail bs.apk.Refused { why: "Unsupported resource directory $res" } }
             if fixed {
                 let path = archive(dir, res, bs.json.get(set, "key"))?
                 if path.len() > 0 { order.push(.Library(path)) }

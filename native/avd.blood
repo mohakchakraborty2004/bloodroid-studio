@@ -4,7 +4,7 @@ namespace bs.avd
 
 pub fn executable() -> str needs { bs.sys.Host } {
     let configured = bs.sys.env("BS_EMULATOR")
-    if configured.starts_with("/") {
+    if bs.sys.absolute(configured) {
         let app = bs.sys.which(configured)
         if app.len() > 0 { return app }
     }

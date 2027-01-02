@@ -202,7 +202,7 @@ pub fn main() -> u8 {
     provide { bs.sys.Host } {
         let args = bs.sys.args()
         let req = bs.sys.read_fd(0, 2049)
-        let ready = args.len() == 1 && args[0] == "profileSample" && bs.sys.env("BS_SESSION").starts_with("/")
+        let ready = args.len() == 1 && args[0] == "profileSample" && bs.sys.absolute(bs.sys.env("BS_SESSION"))
         let out = if ready { sample(req) } else { bs.json.error("Invalid profiler session or operation") }
         out.push("\n")
         bs.sys.write_fd(1, out)

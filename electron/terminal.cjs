@@ -37,8 +37,8 @@ function createTerminal(cwd, env) {
       await closing
       if (pending.cancelled || !await confirm(key) || pending.cancelled) throw new Error('Terminal cancelled')
       const id = randomInt(1, 2 ** 47)
-      const child = spawn(path.join(env.BS_BIN, 'terminal'), [], {
-        cwd, env, detached:true, stdio:['pipe','pipe','ignore']
+      const child = spawn(path.join(env.BS_BIN, process.platform === 'win32' ? 'terminal.exe' : 'terminal'), [], {
+        cwd, env, detached:process.platform !== 'win32', windowsHide:true, stdio:['pipe','pipe','ignore']
       })
       const done = new Promise(resolve => child.once('close', resolve))
       const output = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]()

@@ -1,0 +1,33 @@
+namespace bs.sys.C
+
+pub fn read(raw: i32, mut dst: [u8]) -> i64 needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let n = try { std.os.read(fd, mut dst)?.to_i64() } catch { std.os.Errno { .. } => -1 }
+    std.os.into_raw(move fd)
+    n
+}
+
+pub fn ftruncate(raw: i32, size: i64) -> i32 needs { std.os.Libc } {
+    if size < 0 { return -1 }
+    let fd = std.os.from_raw(raw)
+    let result = try { std.os.ftruncate(mut fd, size.to_u64())?; 0 } catch { std.os.Errno { .. } => -1 }
+    std.os.into_raw(move fd)
+    result
+}
+
+// bs.mem.resident reads field four as KiB on non-Darwin hosts.
+pub fn getrusage(who: i32, mut usage: [i64]) -> i32 needs { bs.sys.Win } {
+    if who != 0 || usage.len() < 5 { return -1 }
+    let counters: [u64; 9] = [0; 9]
+    if bs.sys.Win.memory(0xffffffffffffffff, mut counters, 72) == 0 { return -1 }
+    usage[4] = (counters[1] / 1024).to_i64()
+    0
+}
+
+// Only reachable from the Unix socket client on Unix targets. The Windows
+// build must link without either symbol, even with the full builder present.
+pub fn poll(mut fds: [i32], count: u64, ms: i32) -> i32 needs { bs.sys.Unix } {
+    bs.sys.Unix.poll(mut fds, count, ms)
+}
+
+pub fn dup2(fd: i32, dst: i32) -> i32 needs { bs.sys.Unix } { bs.sys.Unix.dup2(fd, dst) }

@@ -14,6 +14,7 @@ pub extern service C {
     fn dup2(fd: i32, dst: i32) -> i32 = "dup2"
     fn execv(@ptr path: [u8], @ptr argv: [u64]) -> i32 = "execv"
     fn exit(code: i32) = "_exit"
+    fn fchdir(fd: i32) -> i32 = "fchdir"
     fn flock(fd: i32, operation: i32) -> i32 = "flock"
     fn fork() -> i32 = "fork"
     fn ftruncate(fd: i32, size: i64) -> i32 = "ftruncate"
@@ -29,6 +30,7 @@ pub extern service C {
     fn poll(@ptr mut fds: [i32], n: u64, ms: i32) -> i32 = "poll"
     fn read(fd: i32, mut dst: [u8]) -> i64 = "read"
     fn setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "setenv"
+    fn unset(@ptr name: [u8]) -> i32 = "unsetenv"
     fn setsid() -> i32 = "setsid"
     fn usleep(micros: u32) -> i32 = "usleep"
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid"
@@ -70,6 +72,8 @@ pub fn env(name: str) -> str needs { std.sys.Env } {
     if std.os.env_bytes(name) is .Some(value) { return std.text.from_utf8_lossy(value) }
     ""
 }
+
+pub fn clear_option(name: str) -> bool needs { C } { valid(name) && C.unset(c(name)) == 0 }
 
 pub fn setenv(name: str, value: str) -> bool needs { C } {
     valid(name) && valid(value) && C.setenv(c(name), c(value), 1) == 0
@@ -234,6 +238,20 @@ pub fn write(path: str, data: [u8]) -> bool needs { Host } {
 
 // An open private file named by the pattern with its XXXXXX replaced.
 pub struct Temp { pub fd: i32, pub path: str }
+
+pub fn save_replace(dir: std.os.DirFd, tmp: str, root: str, path: str, name: str) -> bool needs { Host } {
+    try { dir.rename_at_bytes(tmp, dir, name)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn save_lock(dir: i32, root: str, path: str) -> bool needs { Host } {
+    C.flock(dir, std.os.LOCK_EX | std.os.LOCK_NB) == 0
+}
+
+// mkstemp has no *at variant, so the one-shot worker changes to the pinned parent.
+pub fn save_temp(dir: i32) -> Temp needs { Host } {
+    if C.fchdir(dir) != 0 { return Temp { fd: -1, path: "" } }
+    mkstemp(".bloodroid-XXXXXX")
+}
 
 pub fn mkstemp(pattern: str) -> Temp needs { Host } {
     if !valid(pattern) { return Temp { fd: -1, path: "" } }

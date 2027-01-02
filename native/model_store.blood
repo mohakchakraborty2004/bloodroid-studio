@@ -119,7 +119,7 @@ fn fresh(root: str) -> str needs { bs.sys.Host } {
     record(root, hash, p.env.inputs, summary(paths, states, whys, hash), modules)
 }
 
-fn usable(dir: str) -> bool needs { bs.sys.Host } { dir.starts_with("/") && !bs.sys.is_link(dir) }
+fn usable(dir: str) -> bool needs { bs.sys.Host } { bs.sys.absolute(dir) && !bs.sys.is_link(dir) }
 
 // The cached record when every recorded input is unchanged, otherwise a new one.
 fn current(root: str, mut cached: Vec<bool>) -> str needs { bs.sys.Host } {
@@ -192,7 +192,7 @@ fn respond(rec: str, cached: bool, start: i64, full: bool, log: str) -> str need
 
 fn project_root() -> str needs { bs.sys.Host } {
     let root = bs.sys.env("BS_PROJECT")
-    if !root.starts_with("/") || !bs.sys.is_dir(root) { return "" }
+    if !bs.sys.absolute(root) || !bs.sys.is_dir(root) { return "" }
     root
 }
 

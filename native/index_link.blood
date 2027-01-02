@@ -59,7 +59,7 @@ fn prune(s: bs.index_store.Index) needs { bs.sys.Host } {
         let folder = "$home/$name"
         if name.len() != 16 || folder == own || bs.sys.is_link(folder) { continue }
         let root = bs.index_store.state_root(bs.sys.read("$folder/state", 65536))
-        if !root.starts_with("/") || bs.sys.exists(root) { continue }
+        if !bs.sys.absolute(root) || bs.sys.exists(root) { continue }
         let records = "$folder/d"
         if bs.sys.is_link(records) { continue }
         for fan in bs.sys.list(records) {
@@ -165,8 +165,8 @@ pub fn link(s: bs.index_store.Index, moved: bool) -> bool needs { bs.sys.Host } 
     ok = finish(mut names) && ok
     ok = bs.sys.rename("${s.base}symbols.tmp", "${s.base}symbols") && ok
     let source = "${s.base}names.tmp"
-    if names.bytes <= 8388608 {
-        ok = sorted(s, "names", bs.sys.read(source, 8388608)) && ok
+    if names.bytes <= 8388608 || (std.os.target() is .Windows && names.bytes <= 33554432) {
+        ok = sorted(s, "names", bs.sys.read(source, names.bytes)) && ok
     } else {
         bs.sys.setenv("LC_ALL", "C")
         let run = bs.sys.run(["/usr/bin/sort", "-u", "-S", "32M", "-o", "${s.base}names", source.clone()], "/", "", 600000, 4096)

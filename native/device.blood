@@ -179,7 +179,7 @@ fn execute(req: str) -> str needs { bs.sys.Host } {
         let component = bs.device_text.component(package, text(artifact, "activity"))
         if component.len() == 0 { return result(false, "Invalid or missing launcher activity.", artifact) }
         let apk = text(artifact, "apk")
-        if !apk.starts_with("/") || !apk.ends_with(".apk") || !bs.sys.is_file(apk) {
+        if !bs.sys.absolute(apk) || !apk.ends_with(".apk") || !bs.sys.is_file(apk) {
             return result(false, "APK not found. Build the app first.", artifact)
         }
         let deployed = bs.deploy.run(t.adb, t.serial, t.cwd, artifact, component, action == "apply")
@@ -219,7 +219,7 @@ fn dispatch(op: str, req: str) -> str needs { bs.sys.Host } {
 pub fn main() -> u8 {
     provide { bs.sys.Host } {
         let args = bs.sys.args()
-        let studio = bs.sys.env("BS_SESSION").starts_with("/")
+        let studio = bs.sys.absolute(bs.sys.env("BS_SESSION"))
         if args.len() == 2 && args[0] == "mirror" {
             if !studio { return bs.mirror.refuse("Missing Studio session") }
             return bs.mirror.run(bs.device_target.select_target(args[1]))

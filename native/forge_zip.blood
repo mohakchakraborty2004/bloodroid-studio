@@ -232,13 +232,20 @@ fn dex_name(index: u64) -> str { if index == 0 { "classes.dex" } else { "classes
 // Copies the entries of one archive. A DEX archive gets the next free
 // classesN.dex names. Any other archive keeps its names, and an entry that an
 // earlier archive already supplied is left out. Returns the DEX count so far.
-fn take(mut z: Out, p: [u8], dex: bool, next: u64) -> u64 needs { bs.sys.C } fails { Refused } {
+fn take(mut z: Out, p: [u8], dex: bool, next: u64, library: bool) -> u64 needs { bs.sys.C } fails { Refused } {
     let input = open(p)?
     let used = next
     for _ in 0..input.count {
         let e = entry(p, mut input)?
         let name = p[e.at + 46..e.name].to_vec()
         let skip = bs.mem.ends(name, "/")
+        if library {
+            let file = bs.mem.text(name)
+            if file.ends_with(".class") || file.ends_with(".kotlin_metadata") || file == "META-INF/MANIFEST.MF" ||
+               (file.starts_with("META-INF/") && (file.ends_with(".kotlin_module") || file.ends_with(".SF") ||
+                file.ends_with(".DSA") || file.ends_with(".RSA") || file.ends_with(".EC") || file.starts_with("META-INF/maven/") ||
+                file.starts_with("META-INF/proguard/") || file.starts_with("META-INF/com.android.tools/") || file.starts_with("META-INF/versions/"))) { continue }
+        }
         if dex {
             if !bs.mem.starts(name, "classes") || !bs.mem.ends(name, ".dex") { skip = true } else {
                 name = std.bytes.of_str(dex_name(used))
@@ -260,13 +267,13 @@ fn take(mut z: Out, p: [u8], dex: bool, next: u64) -> u64 needs { bs.sys.C } fai
     used
 }
 
-fn merge_all(mut z: Out, inputs: [str], dex: [bool]) needs { bs.sys.Host } fails { Refused } {
+fn merge_all(mut z: Out, inputs: [str], dex: [bool], library: bool) needs { bs.sys.Host } fails { Refused } {
     let p = bs.mem.new(0)
     let next: u64 = 0
     for i in 0..inputs.len() {
         let file = inputs[i]
         if bs.sys.is_link(file) || !bs.sys.is_file(file) || !bs.mem.load(mut p, file, 1073741824) { fail Refused { why: "Unreadable archive $file" } }
-        next = take(mut z, p, dex[i], next) catch { Refused { .. } => fail Refused { why: "Unsupported archive $file" } }
+        next = take(mut z, p, dex[i], next, library) catch { Refused { .. } => fail Refused { why: "Unsupported archive $file" } }
     }
     directory(mut z)?
 }
@@ -276,6 +283,14 @@ fn merge_all(mut z: Out, inputs: [str], dex: [bool]) needs { bs.sys.Host } fails
 // whether `inputs[i]` is a DEX archive. One input is in memory at a time.
 pub fn merge(inputs: [str], dex: [bool], output: str) -> str needs { bs.sys.Host } {
     let z = begin(output)
-    let why = try { merge_all(mut z, inputs, dex)?; "" } catch { Refused { why } => why }
+    let why = try { merge_all(mut z, inputs, dex, false)?; "" } catch { Refused { why } => why }
+    finish(z, output, why)
+}
+
+// Copy resources from verified jars without unpacking files onto disk.
+pub fn library_resources(jars: [str], output: str) -> str needs { bs.sys.Host } {
+    let z = begin(output)
+    let flags = Vec.filled<bool>(jars.len(), false)
+    let why = try { merge_all(mut z, jars, flags, true)?; "" } catch { Refused { why } => why }
     finish(z, output, why)
 }

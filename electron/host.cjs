@@ -2,6 +2,7 @@ const { spawn } = require('node:child_process')
 const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
+const { hostPath, workerEnv, workerOptions, killWorker } = require('./platform.cjs')
 const { createMirror } = require('./mirror.cjs')
 const { createTerminal } = require('./terminal.cjs')
 
@@ -14,14 +15,6 @@ function projectPath(args, defaultApp = false) {
   return value ? path.resolve(value) : null
 }
 
-function hostPath(inherited, platform = process.platform) {
-  const defaults = platform === 'darwin'
-    ? ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
-    : ['/usr/lib/android-sdk/build-tools/debian', '/usr/lib/android-sdk/platform-tools', '/usr/sbin', '/usr/bin']
-  const paths = (inherited || '').split(path.delimiter).filter(p => path.isAbsolute(p))
-  return [...new Set([...paths, ...defaults])].join(path.delimiter)
-}
-
 const operations = new Set([
   'info', 'open', 'create', 'refresh', 'list', 'read', 'save', 'analyze', 'index', 'search',
   'tools', 'install', 'license', 'progress', 'cancel', 'virtual', 'execute', 'screen',
@@ -32,25 +25,19 @@ const long = new Set(['execute'])
 const MiB = 1024 * 1024
 
 function startHost(root, project) {
-  const router = path.join(root, 'build/router')
+  const router = path.join(root, 'build', process.platform === 'win32' ? 'router.exe' : 'router')
   try {
     fs.accessSync(router, fs.constants.X_OK)
   } catch {
+    if (process.platform === 'win32') throw new Error('Windows support is experimental. No native router.exe is installed.')
     throw new Error('Cannot start the native router. Repair the installation or run npm run build:native in a source checkout.')
   }
-  const mac = process.platform === 'darwin'
-  const home = os.homedir()
-  const data = mac ? path.join(home, 'Library', 'Application Support') :
-    path.isAbsolute(process.env.XDG_DATA_HOME || '') ? process.env.XDG_DATA_HOME : path.join(home, '.local/share')
   const env = {
-    ...process.env, PATH: hostPath(process.env.PATH),
+    ...workerEnv(process.env, os.homedir()),
     BS_APP: root, BS_BIN: path.join(root, 'build'),
     BS_SESSION: fs.mkdtempSync(path.resolve(os.tmpdir(), 'bloodroid-')),
-    BS_DATA: path.join(data, 'bloodroid-studio'),
-    BS_OS: mac ? 'mac' : 'linux', BS_ARCH: process.arch
+    BS_ARCH: process.arch
   }
-  delete env.BS_PROJECT
-  delete env.BS_KEY
 
   const mirror = createMirror(router, root, env)
   const terminal = createTerminal(root, env)
@@ -71,16 +58,13 @@ function startHost(root, project) {
     }
     return new Promise((resolve, reject) => {
       const child = spawn(router, args, {
-        cwd: root, env, detached: true, stdio: ['pipe', 'pipe', 'inherit']
+        cwd: root, env, ...workerOptions, stdio: ['pipe', 'pipe', 'inherit']
       })
       let output = '', length = 0, error
       function cancel(message) {
         if (error) return
         error = new Error(message)
-        if (child.pid) {
-          // The router and its synchronous children are one process group.
-          try { process.kill(-child.pid, 'SIGKILL') } catch { /* already exited */ }
-        }
+        killWorker(child)
         child.stdin.destroy()
         child.stdout.destroy()
       }

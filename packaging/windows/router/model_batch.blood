@@ -1,0 +1,14 @@
+// No fork on Windows. Evaluate each batch in the one-shot model worker
+// and retain the rendered rows, just as the shared inline path does.
+namespace bs.project_model
+
+fn batch(mut e: bs.gradle_model.Env, root_script: bs.gradle_syntax.Script, from: u64, to: u64, mut rows: Vec<Row>) -> bool needs { bs.sys.Host } {
+    for i in from..to {
+        let file = build_file(mut e, e.dirs[i], e.files[i])
+        if len(file) > 0 {
+            let m = evaluate(mut e, root_script, i, file)
+            rows.push(row(m, e))
+        }
+    }
+    true
+}

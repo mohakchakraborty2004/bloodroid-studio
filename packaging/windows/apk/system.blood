@@ -1,0 +1,109 @@
+// Windows adapters for direct SDK builds. The builder never executes a batch file.
+namespace bs.sys
+
+pub fn now_ms() -> i64 { (std.perf.now_ns() / 1000000).to_i64() }
+
+pub fn parent(path: str) -> view str {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) != '/' && path.byte(n - 1) != '\\' { n -= 1 }
+    if n == 0 { return "." }
+    if n == 3 && path.byte(1) == ':' { return path[..3] }
+    path[..n - 1]
+}
+
+pub fn mkdirs(path: str) -> bool needs { Host } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn list(path: view str) -> Vec<str> needs { Host } {
+    let entries = std.sys.Fs.list(path.to_owned()) catch { std.sys.IoError { .. } => return [] }
+    [entry.name.clone() for entry in entries]
+}
+
+pub fn is_link(path: str) -> bool needs { Host } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+}
+
+pub fn write(path: str, data: [u8]) -> bool needs { Host } { atomic(path, data) }
+
+pub fn mkdtemp(pattern: str) -> str needs { Host } {
+    if !pattern.ends_with("XXXXXX") { return "" }
+    try {
+        let path = "${pattern[..pattern.len() - 6]}${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.os.mkdir(path, 448)?
+        path
+    } catch { std.os.Errno { .. } => "" }
+}
+
+// fchmod maps only the read-only attribute on Windows. The test key's
+// access control comes from the private runner profile, never from mode bits.
+pub fn chmod(path: str, mode: u32) -> bool needs { Host } {
+    let fd = std.os.open_bytes(path, std.os.O_RDWR | std.os.o_nofollow(), 0) catch { std.os.Errno { .. } => return false }
+    let raw = std.os.into_raw(move fd)
+    let ok = try { std.os.fchmod(raw, mode)?; true } catch { std.os.Errno { .. } => false }
+    std.os.close_quiet(std.os.from_raw(raw))
+    ok
+}
+
+pub fn link(from: str, to: str) -> bool needs { Host } {
+    try { std.os.link(from, to)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn which(name: str) -> str needs { Host } {
+    if absolute(name) && name.ends_with(".exe") && is_file(name) { return name.clone() }
+    let dir = match name {
+        "javac" | "java" | "keytool" => join(env("JAVA_HOME"), "bin")
+        "aapt" | "aapt2" | "zipalign" | "d8" | "apksigner" => env("BS_WIN_BUILD_TOOLS")
+        _ => return ""
+    }
+    if !std.path.is_fully_qualified_win(dir) { return "" }
+    // apk.blood locates the jars relative to these launchers. Never execute a batch file.
+    let file = join(dir, if name is "d8" | "apksigner" { "$name.bat" } else { "$name.exe" })
+    if is_file(file) { file } else { "" }
+}
+
+pub struct RawOutput {
+    pub code: i32 = -1
+    pub out: Vec<u8> = []
+    pub err: Vec<u8> = []
+    pub timed_out: bool = false
+    pub truncated: bool = false
+}
+
+pub fn run_bytes(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> RawOutput needs { Host } {
+    if args.len() == 0 || input.len() > 0 || timeout_ms <= 0 { return RawOutput {} }
+    let binary = if std.path.is_fully_qualified_win(args[0]) { args[0].clone() } else { which(args[0]) }
+    if !binary.ends_with(".exe") { return RawOutput {} }
+    let cmd = std.sys.command(binary)
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir.clone())
+    std.sys.timeout(mut cmd, timeout_ms.to_u64() * 1000000)
+    let result = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { kind, .. } => return RawOutput { timed_out: kind is .TimedOut } }
+    let code = match result.status { .Code { code } => code.to_i32(), _ => -1 }
+    RawOutput {
+        code: if result.truncated || result.timed_out { -1 } else { code },
+        timed_out: result.timed_out, truncated: result.truncated,
+        out: result.stdout, err: result.stderr
+    }
+}
+
+pub fn run(args: [str], dir: view str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    if input.len() > 0 { return run_group(args, dir.to_owned(), input, timeout_ms, limit) }
+    let bytes = run_bytes(args, dir.to_owned(), input, timeout_ms, limit)
+    Output {
+        code: bytes.code, timed_out: bytes.timed_out, truncated: bytes.truncated,
+        out: std.text.from_utf8_lossy(bytes.out), err: std.text.from_utf8_lossy(bytes.err)
+    }
+}
+
+// The direct test treats exceeding the capture cap as failure.
+pub fn run_tail(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    run(args, dir, input, timeout_ms, limit)
+}
+
+// The resolver requests traversal (1) or directory listing (5).
+pub fn access(path: str, mode: i32) -> bool needs { Host } {
+    if mode == 1 { return is_dir(path) }
+    if mode != 5 { return false }
+    try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
+}

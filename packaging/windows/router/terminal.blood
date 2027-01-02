@@ -1,0 +1,219 @@
+// Windows x64 ConPTY. The worker owns the only job handle. Closing it
+// (including forced worker termination) terminates the entire shell tree.
+namespace bs.terminal
+
+@derive(Copy)
+@repr(transparent)
+struct Ptr { priv addr: u64 }
+
+extern service Pty {
+    fn pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn create(size: u32, input: u64, output: u64, flags: u32, mut handle: u64) -> i32 = "CreatePseudoConsole"
+    fn resize(handle: u64, size: u32) -> i32 = "ResizePseudoConsole"
+    fn release(handle: u64) = "ClosePseudoConsole"
+    fn std_handle(n: i32) -> Option<Ptr> = "GetStdHandle"
+    fn set_std(n: i32, handle: Option<Ptr>) -> i32 = "SetStdHandle"
+    fn protect(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn peek(handle: u64, buf: u64, n: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn read(handle: Option<Ptr>, @ptr mut buf: [u8], count: u32, mut n: u32, ov: Option<Ptr>) -> i32 = "ReadFile"
+    fn write(handle: Option<Ptr>, @ptr buf: [u8], count: u32, mut n: u32, ov: Option<Ptr>) -> i32 = "WriteFile"
+    fn job(attrs: Option<Ptr>, name: Option<Ptr>) -> u64 = "CreateJobObjectW"
+    fn limit(job: u64, kind: u32, @ptr limits: [u64], bytes: u32) -> i32 = "SetInformationJobObject"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn terminate(process: Option<Ptr>, code: u32) -> i32 = "TerminateProcess"
+    fn alloc(addr: Option<Ptr>, size: u64, flags: u32, mode: u32) -> Option<Ptr> = "VirtualAlloc"
+    fn free(addr: Option<Ptr>, size: u64, flags: u32) -> i32 = "VirtualFree"
+    fn init(list: Option<Ptr>, count: u32, flags: u32, mut bytes: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn attr(list: Option<Ptr>, flags: u32, key: u64, value: Option<Ptr>, bytes: u64, old: Option<Ptr>, size: Option<Ptr>) -> i32 = "UpdateProcThreadAttribute"
+    fn delete(list: Option<Ptr>) = "DeleteProcThreadAttributeList"
+    fn spawn(@ptr app: [u16], @ptr mut cmd: [u16], security: Option<Ptr>, thread: Option<Ptr>, inherit: i32,
+        flags: u32, @ptr env: [u16], @ptr cwd: [u16], @ptr startup: [u64], @ptr mut process: [u64]) -> i32 = "CreateProcessW"
+}
+layer Host = { bs.sys.Host, Pty }
+
+fn size(cols: u32, rows: u32) -> u32 { cols | (rows << 16) }
+
+fn shell(root: str, list: Ptr, job: u64) -> u64 needs { Host } {
+    let system = bs.sys.env("SystemRoot")
+    if !bs.sys.absolute(system) { return 0 }
+    let app = bs.sys.join(system, "System32/cmd.exe")
+    let cmd = std.sys.utf8_to_utf16_nul("cmd.exe /d")
+    let env: Vec<u16> = []
+    for name in ["ANDROID_HOME","ANDROID_SDK_ROOT","APPDATA","COMSPEC","HOME","JAVA_HOME","LOCALAPPDATA","PATH","PATHEXT","SystemRoot","TEMP","TMP","USERPROFILE","windir"] {
+        let value = if name == "COMSPEC" { app.clone() } else { bs.sys.env(name) }
+        if value.len() > 0 {
+            for unit in std.sys.utf8_to_utf16_nul("$name=$value") { env.push(unit) }
+        }
+    }
+    env.push(0)
+    // STARTUPINFOEXW, PROCESS_INFORMATION. Extended startup info,
+    // Unicode environment, suspended until JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    let startup: [u64; 14] = [0; 14]
+    startup[0] = 112
+    startup[13] = list.addr
+    let child: [u64; 3] = [0; 3]
+    if Pty.spawn(std.sys.utf8_to_utf16_nul(app), mut cmd, .None, .None, 0, 0x80404, env,
+                 std.sys.utf8_to_utf16_nul(root), startup, mut child) == 0 { return 0 }
+    let ok = Pty.assign(job, child[0]) != 0 && Pty.resume(child[1]) != 0xffffffff
+    bs.sys.Win.close(child[1])
+    if ok { return child[0] }
+    Pty.terminate(.Some(Ptr { addr: child[0] }), 1)
+    bs.sys.Win.close(child[0])
+    0
+}
+
+fn launch(root: str, console: u64, job: u64) -> u64 needs { Host } {
+    let limits: [u64; 18] = [0; 18]
+    limits[2] = 0x2000
+    if Pty.limit(job, 9, limits, 144) == 0 { return 0 }
+    let bytes: u64 = 0
+    Pty.init(.None, 1, 0, mut bytes)
+    if bytes == 0 { return 0 }
+    let .Some(list) = Pty.alloc(.None, bytes, 0x3000, 4) else { return 0 }
+    let child: u64 = 0
+    if Pty.init(.Some(list), 1, 0, mut bytes) != 0 {
+        if Pty.attr(.Some(list), 0, 0x20016, .Some(Ptr { addr: console }), 8, .None, .None) != 0 {
+            child = shell(root, list, job)
+        }
+        Pty.delete(.Some(list))
+    }
+    Pty.free(.Some(list), 0, 0x8000)
+    child
+}
+
+struct Session {
+    stdin: u64
+    reader: u64
+    writer: u64
+    console: u64
+    child: u64
+    path: str
+    identity: str
+}
+
+fn receive(handle: u64, mut buf: [u8]) -> u32 needs { Pty } {
+    let count: u32 = 0
+    let len = buf.len().to_u32()
+    if Pty.read(.Some(Ptr { addr: handle }), mut buf, len, mut count, .None) == 0 { 0 } else { count }
+}
+
+fn available(handle: u64) -> i64 needs { Pty } {
+    let count: u32 = 0
+    if Pty.peek(handle, 0, 0, 0, mut count, 0) == 0 { -1 } else { count.to_i64() }
+}
+
+fn packet(s: Session, data: [u8], resize: bool) -> bool needs { Host } {
+    if bs.sys.read(s.path, 65536) != s.identity { return false }
+    if resize {
+        let cols = data[0].to_u32() * 256 + data[1].to_u32()
+        let rows = data[2].to_u32() * 256 + data[3].to_u32()
+        return cols >= 10 && cols <= 500 && rows >= 2 && rows <= 200 && Pty.resize(s.console, size(cols, rows)) == 0
+    }
+    let n: u32 = 0
+    Pty.write(.Some(Ptr { addr: s.writer }), data, data.len().to_u32(), mut n, .None) != 0 && n.to_u64() == data.len()
+}
+
+fn relay(s: Session) -> bool needs { Host } {
+    let output = Vec.filled<u8>(8192, 0)
+    let input = Vec.filled<u8>(2048, 0)
+    let frame: Vec<u8> = []
+    let target: u64 = 0
+    let resize = false
+    let next = bs.sys.now_ms()
+    loop {
+        let now = bs.sys.now_ms()
+        if now >= next {
+            if bs.sys.read(s.path, 65536) != s.identity { return true }
+            next = now + 500
+        }
+        let a = available(s.stdin)
+        let b = available(s.reader)
+        if a < 0 || b < 0 { return true }
+        if b > 0 {
+            let n = receive(s.reader, mut output.slice_mut(0, if b > 8192 { 8192 } else { b.to_u64() }))
+            if n == 0 { return true }
+            let .Some(out) = Pty.std_handle(-11) else { return false }
+            let wrote: u32 = 0
+            if Pty.write(.Some(out), output.view_of()[..n.to_u64()], n, mut wrote, .None) == 0 || wrote != n { return false }
+        }
+        if a > 0 {
+            let n = receive(s.stdin, mut input)
+            if n == 0 { return true }
+            for i in 0..n.to_u64() {
+                let byte = input[i]
+                if target == 0 {
+                    if byte > 32 { return false }
+                    resize = byte == 0
+                    target = if resize { 4 } else { byte.to_u64() }
+                } else {
+                    frame.push(byte)
+                    if frame.len() == target {
+                        if !packet(s, frame, resize) { return false }
+                        frame.clear()
+                        target = 0
+                    }
+                }
+            }
+        }
+        if a == 0 && b == 0 {
+            if bs.sys.Win.wait(s.child, 10) != 258 { return true }
+        }
+    }
+}
+
+fn run() -> u8 needs { Host } {
+    let dir = bs.sys.env("BS_SESSION")
+    if !bs.sys.absolute(dir) || bs.sys.args().len() != 0 { return 1 }
+    let .Some(input) = Pty.std_handle(-10) else { return 2 }
+    let line: Vec<u8> = []
+    let one: [u8; 1] = [0]
+    loop {
+        if line.len() > 255 || receive(input.addr, mut one) != 1 { return 3 }
+        if one[0] == '\n' { break }
+        line.push(one[0])
+    }
+    let req = bs.files.checked(move line)
+    if !bs.json.request(req) || bs.json.keys(req).len() != 2 || !bs.json.boolval(req, "trust") { return 4 }
+    let lock = bs.sys.lock(bs.sys.join(dir, "project.lock"), false, false)
+    if lock < 0 { return 5 }
+    let path = bs.sys.join(dir, "project.json")
+    let identity = bs.sys.read(path, 65536)
+    let root = bs.json.get(identity, "root")
+    let key = bs.json.get(req, "key")
+    if key.len() != 32 || key != bs.json.get(identity, "key") || !bs.sys.absolute(root) ||
+       bs.sys.volume_root(root) || bs.sys.real(root) != root || !bs.sys.is_dir(root) { return 6 }
+    // Console children may pick up their parent's standard handles even
+    // without general handle inheritance. Only the relay may consume the
+    // framed IPC stream. Leave all three slots empty during creation.
+    let out = Pty.std_handle(-11)
+    let err = Pty.std_handle(-12)
+    for id in [-10i32, -11i32, -12i32] {
+        if Pty.std_handle(id) is .Some(h) {
+            if h.addr != 0xffffffffffffffff && Pty.protect(h.addr, 1, 0) == 0 { return 11 }
+        }
+        if Pty.set_std(id, .None) == 0 { return 12 }
+    }
+    let src: u64 = 0
+    let writer: u64 = 0
+    let dst: u64 = 0
+    let reader: u64 = 0
+    let console: u64 = 0
+    let job = Pty.job(.None, .None)
+    if job == 0 || Pty.pipe(mut src, mut writer, 0, 0) == 0 || Pty.pipe(mut reader, mut dst, 0, 1048576) == 0 { return 7 }
+    if Pty.create(size(80, 24), src, dst, 0, mut console) != 0 { return 8 }
+    bs.sys.Win.close(src)
+    bs.sys.Win.close(dst)
+    let child = launch(root, console, job)
+    if Pty.set_std(-10, .Some(input)) == 0 || Pty.set_std(-11, out) == 0 || Pty.set_std(-12, err) == 0 { return 13 }
+    bs.sys.unlock(lock)
+    let ok = child != 0 && relay(Session { stdin: input.addr, reader, writer, console, child, path, identity })
+    bs.sys.Win.close(job)
+    if child != 0 { bs.sys.Win.close(child) }
+    bs.sys.Win.close(writer)
+    bs.sys.Win.close(reader)
+    Pty.release(console)
+    if ok { 0 } else if child == 0 { 9 } else { 10 }
+}
+
+pub fn main() -> u8 { provide { Host } { run() } }

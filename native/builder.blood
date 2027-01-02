@@ -24,7 +24,7 @@ fn create(req: str) -> str needs { bs.sys.Host } {
     if root.starts_with("~/") {
         root = bs.sys.join(bs.sys.env("HOME"), bs.sys.slice(root, 2, root.len()))
     }
-    if !root.starts_with("/") || !bs.scaffold.printable(root) || root == "/" ||
+    if !bs.sys.absolute(root) || !bs.scaffold.printable(root) || bs.sys.volume_root(root) ||
        bs.sys.is_link(root) || (bs.sys.exists(root) && (!bs.sys.is_dir(root) || bs.sys.list(root).len() != 0)) {
         return bs.json.error("Choose a new or empty project directory with an absolute path")
     }
@@ -40,7 +40,7 @@ fn create(req: str) -> str needs { bs.sys.Host } {
     while i < paths.len() {
         let path = paths[i]
         let pos = path.len()
-        while pos > 0 && path.byte(pos-1) != 47 { pos -= 1 }
+        while pos > 0 && path.byte(pos-1) != 47 && path.byte(pos-1) != 92 { pos -= 1 }
         let file = bs.sys.join(template, bs.sys.slice(path, pos, path.len()))
         let text = bs.sys.read(file, 1048576)
         if text.is_empty() { return bs.json.error("Missing template $file") }
@@ -295,7 +295,7 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
     let root = bs.sys.env("BS_PROJECT")
-    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    if !bs.sys.absolute(root) || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
     // A project with several apps names the module to build. `abi` limits
     // native code to the connected device.
     let app_module = bs.json.get(req, "module")
@@ -360,7 +360,7 @@ fn build(req: str) -> str needs { bs.sys.Host } {
 fn tests(req: str) -> str needs { bs.sys.Host } {
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Tests require project trust") }
     let root = bs.sys.env("BS_PROJECT")
-    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    if !bs.sys.absolute(root) || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
     let path = bs.json.get(req, "module")
     if bs.json.get(req, "set") == "androidTest" { return bs.forge_graph.device(root, path, abi_of(req)) }
     if bs.json.get(req, "set") == "lint" { return bs.forge_graph.lint(root, path) }
@@ -372,7 +372,7 @@ fn tests(req: str) -> str needs { bs.sys.Host } {
 fn resources(req: str) -> str needs { bs.sys.Host } {
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
     let root = bs.sys.env("BS_PROJECT")
-    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    if !bs.sys.absolute(root) || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
     let model = bs.json.field(req, "model")
     let out = bs.json.get(req, "out")
     if !bs.json.is_object(model) || !out.starts_with("/") || !bs.scaffold.printable(out) {
@@ -389,7 +389,7 @@ fn resources(req: str) -> str needs { bs.sys.Host } {
 fn code(req: str) -> str needs { bs.sys.Host } {
     if !bs.json.boolval(req, "trust") { return bs.apk.fail("Build requires project trust") }
     let root = bs.sys.env("BS_PROJECT")
-    if !root.starts_with("/") || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
+    if !bs.sys.absolute(root) || !bs.sys.is_dir(root) { return bs.apk.fail("Open an Android project first") }
     let model = bs.json.field(req, "model")
     let out = bs.json.get(req, "out")
     if !bs.json.is_object(model) || !out.starts_with("/") || !bs.scaffold.printable(out) {

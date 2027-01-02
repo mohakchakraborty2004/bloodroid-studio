@@ -1,6 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol } = require('electron')
 const { existsSync } = require('node:fs')
-const { readFile } = require('node:fs/promises')
+const { readFile, realpath } = require('node:fs/promises')
 const path = require('node:path')
 const { projectPath, startHost } = require('./host.cjs')
 
@@ -33,8 +33,8 @@ app.on('will-quit', event => {
 })
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => app.quit())
 
-async function chooseDirectory(parent) {
-  const options = { title: 'Open Android project', properties: ['openDirectory'] }
+async function chooseDirectory(parent, title = 'Open Android project') {
+  const options = { title, properties: ['openDirectory'] }
   const result = await dialog.showOpenDialog(parent, options)
   return result.canceled ? null : result.filePaths[0] ?? null
 }
@@ -112,7 +112,29 @@ function restrictWindow(win) {
   web.on('did-start-navigation', disconnect)
   web.on('render-process-gone', disconnect)
   web.on('destroyed', disconnect)
-  bind('request', host.request)
+  bind('request', async (op, args) => {
+    if (process.platform !== 'win32' || op !== 'install' || !['java','adb'].includes(args?.component)) {
+      return host.request(op, args)
+    }
+    // Executable selection must come from the native dialogs. A renderer
+    // cannot provide its own executable directory in a setup request.
+    if (selecting || !visible()) throw new Error('Finish choosing a folder first')
+    selecting = true
+    try {
+      if (args.component === 'adb') {
+        const folder = await chooseDirectory(win, 'Choose a trusted Android Platform Tools folder containing adb.exe')
+        if (!folder) return {active:false}
+        return host.request('install', {component:'adb', folder:await realpath(folder)})
+      }
+      const jdk = await chooseDirectory(win, 'Choose a trusted JDK 17 installation')
+      if (!jdk) return {active:false}
+      const sdk = await chooseDirectory(win, 'Choose a trusted Android SDK with platform 35')
+      if (!sdk) return {active:false}
+      return host.request('install', {component:'java', jdk:await realpath(jdk), sdk:await realpath(sdk)})
+    } finally {
+      selecting = false
+    }
+  })
   bind('mirror-start', args => {
     if (!visible()) throw new Error('Mirror unavailable')
     return host.mirrorStart(args)

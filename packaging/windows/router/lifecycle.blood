@@ -1,0 +1,41 @@
+// Exercise the same grouped process path as bs.router, with a second copy
+// of this test as the contending process. No shell commands or external tools.
+namespace bs.lifecycle
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let args = bs.sys.args()
+        let root = bs.sys.env("STUDIO_SMOKE_ROOT")
+        if !std.path.is_fully_qualified_win(root) { return 1 }
+        let file = bs.sys.join(root, "contended.lock")
+        if args.len() == 2 && args[0] == "pair" && args[1] == "fixture" {
+            if bs.sys.read_fd(0, 64) != "012345\n" { return 9 }
+            return if bs.sys.write_fd(1, "received") { 0 } else { 10 }
+        }
+        if args.len() == 1 {
+            if args[0] == "sleep" {
+                std.sys.Clock.sleep(std.time.millis(3000))
+                return 2
+            }
+            let fd = bs.sys.lock(file, true, false)
+            let reply = if fd < 0 { "blocked" } else { "acquired" }
+            bs.sys.unlock(fd)
+            if !bs.sys.write_fd(1, reply) { return 3 }
+            return 0
+        }
+        let path = bs.sys.join(root, "lifecycle")
+        // Match the ADB command shape. The code belongs only on stdin.
+        let sent = bs.sys.run([path.clone(), "pair", "fixture"], "", "012345\n", 5000, 64)
+        if sent.code != 0 || sent.out != "received" { return 11 }
+        let held = bs.sys.lock(file, false, true)
+        if held < 0 { return 4 }
+        let busy = bs.sys.run_group([path.clone(), "lock"], root, "", 5000, 64)
+        bs.sys.unlock(held)
+        if busy.code != 0 || busy.out != "blocked" { return 5 }
+        let after = bs.sys.run_group([path.clone(), "lock"], root, "", 5000, 64)
+        if after.code != 0 || after.out != "acquired" { return 6 }
+        if !bs.sys.run_group([path.clone(), "lock"], root, "", 5000, 2).truncated { return 7 }
+        if !bs.sys.run_group([path.clone(), "sleep"], root, "", 250, 64).timed_out { return 8 }
+        0
+    }
+}

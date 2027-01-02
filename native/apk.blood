@@ -43,7 +43,7 @@ pub fn lambda_stubs() -> str needs { bs.sys.Host } {
 
 pub fn boot() -> str needs { bs.sys.Host } {
     let stubs = lambda_stubs()
-    if stubs.is_empty() { platform() } else { "${platform()}:$stubs" }
+    if stubs.is_empty() { platform() } else { "${platform()}${bs.sys.list_sep()}$stubs" }
 }
 
 pub fn java(classpath: str, entry: str) -> Vec<str> {
@@ -121,12 +121,12 @@ pub fn timing(mut log: str, label: str, start: i64) { log.push("$label · ${bs.s
 pub fn compile(work: str, sources: [str], kt: [str], libs: [str], mut log: str) -> str needs { bs.sys.Host } {
     if !bs.sys.mkdirs(bs.sys.join(work, "classes")) { return "Cannot create classes directory" }
     let classpath = "classes"
-    for lib in libs { classpath.push(":$lib") }
+    for lib in libs { classpath.push("${bs.sys.list_sep()}$lib") }
     if kt.len() > 0 {
         let kotlin = java(bs.sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler")
         extend(mut kotlin, [
             "-no-jdk", "-no-stdlib", "-no-reflect", "-jvm-target", "1.8",
-            "-classpath", "${platform()}:$classpath", "-d", "classes",
+            "-classpath", "${platform()}${bs.sys.list_sep()}$classpath", "-d", "classes",
         ])
         extend(mut kotlin, kt)
         extend(mut kotlin, sources)

@@ -1,0 +1,6 @@
+Package {
+    name: "bs"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["SetEnvironmentVariableW", "K32GetProcessMemoryInfo", "OpenProcess", "CreateFileW", "GetFileInformationByHandle", "poll", "dup2", "WaitForSingleObject", "CloseHandle",
+        "CreatePipe", "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "SetStdHandle", "SetHandleInformation", "GetStdHandle", "PeekNamedPipe", "ReadFile", "WriteFile", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "ResumeThread", "TerminateProcess", "VirtualAlloc", "VirtualFree", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList", "CreateProcessW"] }
+}

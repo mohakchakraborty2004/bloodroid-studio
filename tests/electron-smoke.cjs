@@ -1,20 +1,39 @@
 // Run in Electron. Substitute only the dialog responses and the router executable.
-const { app, BrowserWindow, dialog } = require('electron')
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { routerFixture } = require('./router-fixture.cjs')
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-desktop-'))
-app.setPath('userData', root)
+// On Windows Chromium keeps the profile locked through the quit event.
+// Have the parent own and remove it after Electron has exited.
+if (!process.versions.electron) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-profile-'))
+  try {
+    const result = require('node:child_process').spawnSync(require('electron'), [__filename], {
+      stdio: 'inherit', timeout: 60000,
+      env: { ...process.env, TEST_NODE_EXE: process.execPath, TEST_ELECTRON_PROFILE: profile }
+    })
+    if (result.error) throw result.error
+    process.exitCode = result.status ?? 1
+  } finally {
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+  }
+  return
+}
+
+const { app, BrowserWindow, dialog } = require('electron')
+const profile = process.env.TEST_ELECTRON_PROFILE
+const root = fs.mkdtempSync(path.join(profile || os.tmpdir(), 'bloodroid-desktop-'))
+app.setPath('userData', profile || root)
 app.getAppPath = () => root
 fs.mkdirSync(path.join(root, 'web'))
 fs.writeFileSync(path.join(root, 'web/index.html'),
   '<title>Studio</title><script type="module" src="/test.js"></script><body>Loading</body>')
 fs.writeFileSync(path.join(root, 'web/test.js'), "document.body.innerText = 'Ready'")
 fs.mkdirSync(path.join(root, 'build'))
-fs.writeFileSync(path.join(root, 'build/router'), `#!/usr/bin/env node
+routerFixture(root, `#!/usr/bin/env node
 const fs = require('node:fs')
 const request = JSON.parse(fs.readFileSync(0, 'utf8'))
 if (process.argv[2] === 'info' && !request.greeting) {
@@ -27,9 +46,9 @@ if (process.argv[2] === 'mirror') {
   setTimeout(() => {}, 60000)
   return
 }
-if (process.argv[2] === 'shutdown') fs.writeFileSync('shutdown', process.env.BS_SESSION)
+if (process.argv[2] === 'shutdown') fs.writeFileSync('shutdown.txt', process.env.BS_SESSION)
 console.log(JSON.stringify({argv:process.argv.slice(2),request}))
-`, { mode: 0o755 })
+`, ['info', 'mirror', 'shutdown'])
 const terminal = path.resolve(__dirname, '../build/terminal')
 if (fs.existsSync(terminal)) fs.copyFileSync(terminal, path.join(root,'build/terminal'))
 const selections = ['/tmp/Second project', null]
@@ -64,6 +83,10 @@ setTimeout(() => { console.error('Desktop test timed out'); app.quit() }, 15000)
 app.once('browser-window-created', async (_event, win) => {
   const web = win.webContents
   await Promise.all([once(win, 'show'), once(web, 'did-finish-load')])
+  console.log('Electron fixture ready', {
+    startupMs: Math.round(process.uptime() * 1000),
+    workingSetKiB: app.getAppMetrics().reduce((sum, proc) => sum + proc.memory.workingSetSize, 0)
+  })
   const prefs = web.getLastWebPreferences()
   assert.equal(prefs.nodeIntegration, false)
   assert.equal(prefs.contextIsolation, true)
@@ -80,7 +103,7 @@ app.once('browser-window-created', async (_event, win) => {
             info, denied, selected, canceled, blocked, popup]
   })()`)
   assert.deepEqual(result, ['app://studio/index.html', 'undefined', 'undefined',
-    ['chooseDirectory', 'mirrorRead', 'mirrorStart', 'mirrorStop', 'platform', 'request',
+    ['chooseDirectory', 'logcatSend', 'logcatStart', 'logcatStop', 'mirrorRead', 'mirrorStart', 'mirrorStop', 'platform', 'request',
       'terminalRead', 'terminalResize', 'terminalStart', 'terminalStop', 'terminalWrite'], {argv:['info'],request:{greeting:'Hello 🧋'}},
     true, '/tmp/Second project', null, true, true])
   await new Promise(resolve => setTimeout(resolve, 100))
@@ -148,14 +171,14 @@ app.on('quit', () => {
   try {
     assert.ok(passed)
     assert.equal(prompts, 2)
-    const session = fs.readFileSync(path.join(root, 'shutdown'), 'utf8')
+    const session = fs.readFileSync(path.join(root, 'shutdown.txt'), 'utf8')
     assert.ok(session && !fs.existsSync(session))
     console.log('Desktop smoke test passed')
   } catch (error) {
     console.error(error)
     process.exit(1)
   } finally {
-    fs.rmSync(root, { recursive: true, force: true })
+    if (!profile) fs.rmSync(root, { recursive: true, force: true })
   }
 })
 

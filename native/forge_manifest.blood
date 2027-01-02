@@ -68,7 +68,7 @@ fn plain(path: str) -> bool needs { bs.sys.Host } {
 fn push(mut lines: Vec<str>, key: str, value: str) { if value.len() > 0 { lines.push("$key=$value") } }
 
 fn valid(path: str) -> bool needs { bs.sys.Host } {
-    path.starts_with("/") && bs.scaffold.printable(path) && bs.sys.is_file(path)
+    bs.sys.absolute(path) && bs.scaffold.printable(path) && bs.sys.is_file(path)
 }
 
 // Waits for a helper that is still starting. The first start after an

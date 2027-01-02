@@ -1,0 +1,78 @@
+name: Windows feasibility
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'electron/**'
+      - 'packaging/windows/**'
+      - 'package*.json'
+      - 'native/**'
+      - 'template/**'
+      - 'web/**'
+      - 'tests/electron*.cjs'
+      - 'tests/router-fixture.cjs'
+      - 'tests/windows.test.cjs'
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full integration commit SHA (defaults to the selected ref)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Require an immutable checkout
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          if ($env:SOURCE_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full commit SHA' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node --test tests/electron.test.cjs tests/windows.test.cjs
+      - name: Start Electron with the test router and measure the shell only
+        run: |
+          node tests/electron-smoke.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = (Get-ChildItem node_modules/electron/dist -File -Recurse | Measure-Object Length -Sum).Sum
+          Write-Host "Unpacked Electron runtime bytes: $bytes"
+  native-probe:
+    needs: shell
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Verify Blood, native welcome, process controls, ConPTY and direct APK stages
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            ./packaging/windows/probe.ps1 -OutputDirectory "$env:RUNNER_TEMP/windows-candidate"
+          } else {
+            ./packaging/windows/probe.ps1
+          }
+      - name: Retain verified Windows x64 candidate
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

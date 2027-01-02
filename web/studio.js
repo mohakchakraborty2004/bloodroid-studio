@@ -12,6 +12,7 @@ import {openMirror} from './mirror.js'
 const $ = id => document.getElementById(id)
 const all = selector => document.querySelectorAll(selector)
 const mac = window.bloodroid?.platform==='darwin'
+const windows = window.bloodroid?.platform==='win32'
 const basename = path => path.split('/').at(-1)
 const ext = path => path.split('.').at(-1)
 const tabs = new Map(), folded = new Set(), resources = new Map()
@@ -931,7 +932,7 @@ function showTool(name) {
     actions.append(button('Refresh devices',refreshDevices,inventory.adbError?'secondary':'primary'))
     actions.append(button('Wireless debugging',()=>wireless.open($('device').value),'secondary'))
     const vm = inventory.virtual, state = vm?.state
-    if (mac) {
+    if (mac || windows) {
       actions.append(button('Studio setup',()=>setup.open(),'secondary'))
     } else if (state==='starting' || state==='ready') {
       actions.append(button('Stop virtual device',()=>virtual('stop'),'secondary'))
@@ -957,7 +958,7 @@ function showTool(name) {
     if (inventory.avdHint) output.append(hint(inventory.avdHint))
     if (inventory.emulatorPath) output.append(node('div','Emulator · '+inventory.emulatorPath,'adb-path'))
     if (inventory.adbError) {
-      actions.append(button(inventory.adbPath?'Repair Platform Tools':'Install Platform Tools',()=>setup.open('adb'),'primary'))
+      actions.append(button(windows?'Choose Platform Tools':inventory.adbPath?'Repair Platform Tools':'Install Platform Tools',()=>setup.open('adb'),'primary'))
       output.append(hint(inventory.adbError))
     } else if (!inventory.devices.length && inventory.virtual?.state!=='starting') {
       output.append(hint('No phone detected. Unlock your phone, enable USB debugging in Developer options and reconnect with a USB data cable.'))

@@ -12,12 +12,14 @@ pub struct Reply {
 
 fn none() -> Reply { Reply { state: 2, text: "" } }
 
-pub fn enabled() -> bool needs { bs.sys.Host } { bs.sys.env("BS_FORGE_HELPER") != "0" }
+// The helper transports requests over a Unix socket and inherits a lock
+// across exec. Windows uses the existing command-line SDK paths instead.
+pub fn enabled() -> bool needs { bs.sys.Host } { !(std.os.target() is .Windows) && bs.sys.env("BS_FORGE_HELPER") != "0" }
 
 // The helper exits when a build ends. Keeping it loaded makes the next
 // Kotlin build several times faster and holds about 260 MiB until it has
 // been idle, so that is for the user to switch on.
-pub fn warm() -> bool needs { bs.sys.Host } { bs.sys.env("BS_FORGE_WARM") == "1" }
+pub fn warm() -> bool needs { bs.sys.Host } { !(std.os.target() is .Windows) && bs.sys.env("BS_FORGE_WARM") == "1" }
 
 fn home() -> str needs { bs.sys.Host } {
     let data = bs.sys.env("BS_DATA")
@@ -44,7 +46,7 @@ fn access_word() -> u64 {
 // Everything except the access time, which changes whenever a JVM reads a jar.
 pub fn stat_id(path: str) -> str needs { bs.sys.Host } {
     let .Some(info) = bs.sys.lstat(path) else { return "" }
-    let access = access_word()
+    let access = if std.os.target() is .Windows { 16 } else { access_word() }
     let result = "$path"
     for i in 0..15 {
         if i != access && i != access + 1 { result.push(":${info[i].to_i32()}/${(info[i] >> 32).to_i32()}") }
@@ -240,6 +242,7 @@ fn send(lines: [str], id: str) -> i32 needs { bs.sys.Host } {
 }
 
 pub fn request(lines: [str], id: str, timeout_ms: i64) -> Reply needs { bs.sys.Host } {
+    if std.os.target() is .Windows { return none() }
     let fd = send(lines, id)
     if fd < 0 { return none() }
     let end = bs.sys.now_ms() + timeout_ms
@@ -415,6 +418,7 @@ fn build_classes(root: str, dir: str, libs: [str]) -> str needs { bs.sys.Host } 
 }
 
 fn jvm(code: bool, train: str) -> str needs { bs.sys.Host } {
+    if std.os.target() is .Windows { return "Unix helper unavailable" }
     let training = train.len() > 0
     let path = socket_path()
     let root = home()

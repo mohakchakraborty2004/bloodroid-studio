@@ -2,10 +2,6 @@
 // key, serializes project switches, and launches the builder for creation.
 namespace bs.workspace
 
-extern service C {
-    fn fchdir(fd: i32) -> i32 = "fchdir"
-}
-
 fn info(root: str) -> str needs { bs.sys.Host } {
     let dir = bs.files.root_fd(root)
     if dir < 0 { return bs.json.error("Select a project folder") }
@@ -87,7 +83,12 @@ fn unchanged(dir: i32, name: str, expected: str) -> i32 needs { bs.sys.Host } {
 fn write(fd: i32, data: str, permissions: i32) -> bool needs { bs.sys.Host } {
     let ok = bs.sys.write_fd(fd, data) && (try {
         std.os.fchmod(fd, permissions.to_u32())?
-        std.os.Libc.fsync(fd)?
+        if std.os.target() is .Windows {
+            let file = std.os.from_raw(fd)
+            let flushed = try std.os.sync(file)
+            std.os.into_raw(move file)
+            flushed?
+        } else { std.os.Libc.fsync(fd)? }
         true
     } catch { std.os.Errno { .. } => false })
     bs.sys.close(fd) == 0 && ok
@@ -101,13 +102,13 @@ fn place(dir: std.os.DirFd, tmp: str, root: str, path: str, stamp: str) -> str n
         return try { dir.link_at_bytes(tmp, dir, name, 0)?; "" } catch { std.os.Errno { .. } => bs.json.error("File already exists or cannot be created") }
     }
     if stamp != bs.files.stamp(root, path) { return stale(path) }
-    try { dir.rename_at_bytes(tmp, dir, name)?; "" } catch { std.os.Errno { .. } => bs.json.error("Could not replace file") }
+    if bs.sys.save_replace(dir, tmp, root, path, name) { "" } else { bs.json.error("Could not replace file") }
 }
 
 // An empty expected revision creates the file.
-fn publish(dir: i32, root: str, path: str, data: str, expected: str) -> str needs { bs.sys.Host, C } {
+fn publish(dir: i32, root: str, path: str, data: str, expected: str) -> str needs { bs.sys.Host } {
     // Serialize the compare-and-replace step across independent Studio windows.
-    if bs.sys.C.flock(dir, std.os.LOCK_EX | std.os.LOCK_NB) != 0 { return bs.json.error("Another save is in progress. Retry.") }
+    if !bs.sys.save_lock(dir, root, path) { return bs.json.error("Another save is in progress. Retry.") }
     let permissions: i32 = 384
     let stamp = ""
     if expected.len() > 0 {
@@ -115,9 +116,7 @@ fn publish(dir: i32, root: str, path: str, data: str, expected: str) -> str need
         permissions = if stamp.len() == 0 { -1 } else { unchanged(dir, bs.files.basename(path), expected) }
         if permissions < 0 { return stale(path) }
     }
-    // mkstemp has no *at variant, so this one-shot worker changes to the pinned parent.
-    if C.fchdir(dir) != 0 { return bs.json.error("Cannot access project folder") }
-    let tmp = bs.sys.mkstemp(".bloodroid-XXXXXX")
+    let tmp = bs.sys.save_temp(dir)
     if tmp.fd < 0 { return bs.json.error("Cannot create temporary file") }
     let folder = std.os.DirFd.from_raw(dir)
     let problem = if write(tmp.fd, data, permissions) { place(folder, tmp.path, root, path, stamp) } else { bs.json.error("Could not write file") }
@@ -127,7 +126,7 @@ fn publish(dir: i32, root: str, path: str, data: str, expected: str) -> str need
     "{\"revision\":\"${bs.artifact_digest.hash(data)}\"}"
 }
 
-fn save(root: str, path: str, req: str) -> str needs { bs.sys.Host, C } {
+fn save(root: str, path: str, req: str) -> str needs { bs.sys.Host } {
     let field = bs.json.field(req, "text")
     let data = bs.json.unquote(field)
     if !field.starts_with("\"") || data.len() > 524288 { return bs.json.error("Save a UTF-8 source file up to 512 KiB") }
@@ -142,11 +141,11 @@ fn save(root: str, path: str, req: str) -> str needs { bs.sys.Host, C } {
     response
 }
 
-fn request(op: str, req: str) -> str needs { bs.sys.Host, C } {
+fn request(op: str, req: str) -> str needs { bs.sys.Host } {
     if bs.files.failed(req) || !bs.json.valid(req) { return bs.json.error("Invalid request") }
     if op == "open" {
         let dir = bs.json.get(req, "root")
-        if !dir.starts_with("/") { return bs.json.error("Use an absolute folder path") }
+        if !bs.sys.absolute(dir) { return bs.json.error("Use an absolute folder path") }
         return info(bs.sys.real(dir))
     }
     let root = bs.sys.env("BS_PROJECT")
@@ -160,7 +159,7 @@ fn request(op: str, req: str) -> str needs { bs.sys.Host, C } {
 }
 
 pub fn main() -> u8 {
-    provide { bs.sys.Host, C } {
+    provide { bs.sys.Host } {
         // Strict UTF-8, so that a save never stores replacement characters.
         let input = bs.sys.read_fd_bytes(0, 16777217)
         let req = if input.len() > 16777216 { "" } else { bs.files.checked(move input) }

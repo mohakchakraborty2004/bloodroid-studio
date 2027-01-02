@@ -1,0 +1,129 @@
+// Blood descriptors are indices into its Windows HANDLE table. Never pass
+// those numbers to the CRT or to a kernel32 HANDLE parameter.
+namespace bs.sys
+
+pub fn mac() -> bool { false }
+
+pub fn open(path: str, flags: i32) -> i32 needs { Host } {
+    try { std.os.into_raw(std.os.open_bytes(path, flags | std.os.O_CLOEXEC, 384)?) }
+    catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn close(raw: i32) -> i32 needs { C } {
+    if raw < 0 { return -1 }
+    try { std.os.close(std.os.from_raw(raw))?; 0 } catch { std.os.Errno { .. } => -1 }
+}
+
+pub fn seek(raw: i32, offset: i64, whence: i32) -> i64 needs { C } {
+    if raw < 0 { return -1 }
+    let file = std.os.from_raw(raw)
+    let result = try { file.lseek(offset, whence)?.to_i64() } catch { std.os.Errno { .. } => -1 }
+    std.os.into_raw(move file)
+    result
+}
+
+pub fn create(path: str, data: [u8]) -> bool needs { Host } {
+    let raw = open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow())
+    if raw < 0 { return false }
+    let written = write_fd(raw, data)
+    close(raw) == 0 && written
+}
+
+pub fn rename(from: str, to: str) -> bool needs { Host } {
+    try { std.os.rename_bytes(from, to)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn read_bytes(path: str, limit: u64) -> Vec<u8> needs { Host } {
+    try { std.sys.Fs.read_regular_bounded_nofollow(path, limit)?.into_vec() }
+    catch { std.sys.IoError { .. } => [] }
+}
+
+pub fn tail(path: str, limit: u64) -> str needs { Host } {
+    let raw = open(path, std.os.O_RDONLY | std.os.o_nofollow())
+    if raw < 0 { return "" }
+    let size = seek(raw, 0, 2)
+    let offset = if size > limit.to_i64() { size - limit.to_i64() } else { 0 }
+    let data = if seek(raw, offset, 0) < 0 { "" } else { text(read_fd_bytes(raw, limit)) }
+    close(raw)
+    data
+}
+
+// The direct APK is already staged on the destination volume. For another
+// volume copy into a fresh sibling first and replace only on complete I/O.
+pub fn publish(source: str, dest: str) -> bool needs { Host } {
+    let error = try { std.os.rename_bytes(source, dest)?; 0 } catch { std.os.Errno { code } => code }
+    if error != 18 { return error == 0 }
+    let nonce = try { std.enc.hex_str(std.sys.Random.bytes(16)?) } catch { std.os.Errno { .. } => return false }
+    let tmp = "$dest.$nonce"
+    let input = open(source, std.os.O_RDONLY | std.os.o_nofollow())
+    if input < 0 { return false }
+    let output = open(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL)
+    if output < 0 { close(input); return false }
+    let buf = Vec.filled<u8>(65536, 0)
+    let ok = false
+    loop {
+        let n = bs.sys.C.read(input, mut buf)
+        if n <= 0 { ok = n == 0; break }
+        if !write_fd(output, buf.view_of()[..n.to_u64()]) { break }
+    }
+    close(input)
+    if close(output) == 0 && ok && rename(tmp, dest) { remove(source); return true }
+    remove(tmp)
+    false
+}
+
+pub fn is_socket(path: str) -> bool needs { Host } { kind(path) == 0xc000 }
+
+// Stable metadata for the optional tool cache, excluding access times.
+pub fn lstat(path: str) -> Option<[i64; 32]> needs { Host } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    let words: [i64; 32] = [0; 32]
+    words[0] = stat.dev.to_i64()
+    words[1] = stat.inode.to_i64()
+    words[2] = stat.inode_hi.to_i64()
+    words[3] = stat.len.to_i64()
+    words[4] = stat.modified.ns
+    words[5] = stat.changed.ns
+    .Some(words)
+}
+
+// DirFd.rename_at_bytes returns ENOSYS on Windows in Blood 0.0.30.
+// Pin every ancestor without FILE_SHARE_DELETE, opening reparse points
+// themselves and refusing them. The one-shot worker holds these handles
+// through publication and cleanup, then exits.
+fn pin(parent_path: str) -> bool needs { Host } {
+    if parent_path.len() < 4 || parent_path.byte(1) != ':' { return false }
+    for i in 3..=parent_path.len() {
+        if i < parent_path.len() && parent_path.byte(i) != '\\' { continue }
+        let wide = std.sys.utf8_to_utf16_nul(parent_path[..i].clone())
+        let handle = Win.open_dir(wide, 0x80, 3, .None, 3, 0x02200000, 0)
+        if handle == 0xffffffffffffffff { return false }
+        let info: [u32; 13] = [0; 13]
+        if Win.info(handle, mut info) == 0 || info[0] & 0x410 != 0x10 { return false }
+    }
+    true
+}
+
+pub fn save_replace(dir: std.os.DirFd, tmp: str, root: str, path: str, name: str) -> bool needs { Host } {
+    let dest = join(root, path)
+    let source = join(parent(dest), tmp)
+    !is_link(source) && is_file(source) && rename(source, dest)
+}
+
+// LockFileEx requires a file. Hold one per user across sessions until the
+// one-shot workspace process exits. No lock files in the project itself.
+pub fn save_lock(dir: i32, root: str, path: str) -> bool needs { Host } {
+    let data = env("BS_DATA")
+    dir >= 0 && pin(parent(join(root, path)).to_owned()) && absolute(data) && mkdirs(data) && lock(join(data, "save.lock"), true, false) >= 0
+}
+
+pub struct Temp { pub fd: i32, pub path: str }
+
+pub fn save_temp(dir: i32) -> Temp needs { Host } {
+    let nonce = try { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+        catch { std.os.Errno { .. } => return Temp { fd: -1, path: "" } }
+    let path = ".bloodroid-$nonce"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = bs.files.open_at(dir, path, flags, 384)
+    Temp { fd, path }
+}

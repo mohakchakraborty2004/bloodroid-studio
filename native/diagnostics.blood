@@ -16,7 +16,7 @@ fn safe_name(path: str) -> bool {
 fn text(req: str, key: str) -> str { if bs.json.field(req, key).starts_with("\"") { bs.json.get(req, key) } else { "" } }
 
 fn check(move input: Vec<u8>) -> str
-    needs { bs.diagnostics.compiler.Environ, bs.sys.Host }
+    needs { bs.sys.Host }
     fails { bs.diagnostics.compiler.Refused }
 {
     let exact = std.bytes.is_valid_utf8(input)
@@ -34,7 +34,9 @@ fn check(move input: Vec<u8>) -> str
         fail refuse("Use LF text up to 512 KiB")
     }
     let session = bs.sys.real(bs.sys.env("BS_SESSION"))
-    if session.len() < 2 || !bs.sys.is_dir(session) || session == root || session.starts_with("$root/") || root.starts_with("$session/") {
+    let scratch = if std.os.target() is .Windows { session.replace("\\", "/") } else { session.clone() }
+    let project = if std.os.target() is .Windows { root.replace("\\", "/") } else { root.clone() }
+    if session.len() < 2 || !bs.sys.is_dir(session) || scratch == project || scratch.starts_with("$project/") || project.starts_with("$scratch/") {
         fail refuse("Cannot isolate compiler scratch")
     }
     // The lock dies with this worker. Reclaim scratch left by process-group
@@ -60,7 +62,7 @@ fn clean(session: str) needs { bs.sys.Host } {
 }
 
 pub fn main() -> u8 {
-    provide { bs.sys.Host, bs.diagnostics.compiler.Environ } {
+    provide { bs.sys.Host } {
         let args = bs.sys.args()
         if args.len() != 1 || args[0] != "diagnostics" { return 1 }
         let input = bs.sys.read_fd_bytes(0, 16777217)

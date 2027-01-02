@@ -20,6 +20,9 @@ fn call(name: str, operation: str, req: str) -> str needs { bs.sys.Host } {
         _ => 110
     }
     let args: Vec<str> = [bs.sys.join(bs.sys.env("BS_BIN"), name), "$operation"]
+    if std.os.target() is .Windows && !bs.sys.is_file("${args[0]}.exe") {
+        return bs.json.error("The $name worker is unavailable in this experimental Windows build.")
+    }
     let result = bs.sys.run_group(args, bs.sys.env("BS_APP"), req, seconds * 1000, 33554432)
     if result.timed_out { return bs.json.error("$name timed out") }
     if result.truncated { return bs.json.error("$name response too large") }
@@ -48,6 +51,12 @@ fn configure() -> str needs { bs.sys.Host } {
     }
     let env = call("tools", "env", "{}")
     if failed(env) { return env }
+    if std.os.target() is .Windows {
+        for name in ["BS_WIN_BUILD_TOOLS", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8", "BS_ANDROID_JAR", "BS_ADB", "BS_EMULATOR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if !bs.sys.setenv(name, bs.json.get(env, name)) { return bs.json.error("Cannot select Windows build tools") }
+        }
+        return ""
+    }
     // Never apply arbitrary environment keys returned by a subprocess.
     for name in ["PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "BS_ADB", "BS_EMULATOR", "BS_ANDROID_JAR", "BS_KOTLIN_CP", "BS_KOTLIN_STDLIB", "BS_R8"] {
         let value = bs.json.get(env, name)
@@ -71,7 +80,7 @@ fn remember(root: str, token: str) -> bool needs { bs.sys.Host } {
 
 fn switch_project(path: str, create: bool, req: str) -> str needs { bs.sys.Host } {
     let root = if path.starts_with("~/") { "${bs.sys.env("HOME")}${path[1..]}" } else { "$path" }
-    if !root.starts_with("/") || root == "/" { return bs.json.error("Use an absolute project folder path") }
+    if !bs.sys.absolute(root) || bs.sys.volume_root(root) { return bs.json.error("Use an absolute project folder path") }
     let token = key()
     if create {
         let language = bs.json.field(req, "language")
@@ -90,7 +99,7 @@ fn switch_project(path: str, create: bool, req: str) -> str needs { bs.sys.Host 
     let info = call("workspace", "open", "{\"root\":${bs.json.quote(root)}}")
     if failed(info) { return info }
     let canonical = bs.json.get(info, "root")
-    if !bs.sys.is_dir(canonical) || canonical == "/" || canonical != bs.sys.real(root) || bs.json.get(info, "key") != token {
+    if !bs.sys.is_dir(canonical) || bs.sys.volume_root(canonical) || canonical != bs.sys.real(root) || bs.json.get(info, "key") != token {
         return bs.json.error("Select a project folder")
     }
     if old.len() > 0 {
@@ -108,7 +117,7 @@ fn guest_ready(status: str) -> bool { bs.json.get(status, "state") == "ready" }
 
 fn inventory() -> str needs { bs.sys.Host } {
     let list = call("device", "devices", "{}")
-    if failed(list) { return list }
+    if failed(list) || std.os.target() is .Windows { return list }
     let guest = call("guest", "status", "{}")
     if failed(guest) { return guest }
     let devices = bs.json.field(list, "devices")
@@ -302,7 +311,7 @@ fn scoped(op: str, req: str) -> str needs { bs.sys.Host } {
 
 fn route(op: str, req: str) -> str needs { bs.sys.Host } {
     let session = bs.sys.env("BS_SESSION")
-    if !session.starts_with("/") || !bs.sys.is_dir(session) || !bs.sys.env("BS_BIN").starts_with("/") || !bs.sys.env("BS_APP").starts_with("/") || !bs.sys.env("BS_DATA").starts_with("/") {
+    if !bs.sys.absolute(session) || !bs.sys.is_dir(session) || !bs.sys.absolute(bs.sys.env("BS_BIN")) || !bs.sys.absolute(bs.sys.env("BS_APP")) || !bs.sys.absolute(bs.sys.env("BS_DATA")) {
         return bs.json.error("Studio session is not configured")
     }
     if req.len() > 8388608 || req.contains("\0") || !bs.json.request(req) { return bs.json.error("Invalid or oversized JSON request") }

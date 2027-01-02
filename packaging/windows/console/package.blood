@@ -1,0 +1,5 @@
+Package {
+    name: "console"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["CreatePipe", "CloseHandle", "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole"] }
+}

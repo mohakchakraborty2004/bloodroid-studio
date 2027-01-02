@@ -211,11 +211,11 @@ fn fallback(reason: str) -> str {
 }
 
 fn safe_path(path: str) -> bool {
-    if !path.starts_with("/") { return false }
+    if !bs.sys.absolute(path) { return false }
     for i in 0..(path.len()) {
         let c = byte(path,i)
         // Classpath separator, control characters and unzip glob syntax.
-        if c < 32 || c == 127 || c == 58 || c == 42 || c == 63 || c == 91 { return false }
+        if c < 32 || c == 127 || (c == 58 && (!(std.os.target() is .Windows) || i != 1)) || (c == 59 && std.os.target() is .Windows) || c == 42 || c == 63 || c == 91 { return false }
     }
     true
 }
@@ -282,7 +282,7 @@ fn resolve() -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let root = bs.sys.env("BS_PROJECT")
     let data = bs.sys.env("BS_DATA")
-    if !root.starts_with("/") || !safe_path(data) || bs.sys.is_link(data) {
+    if !bs.sys.absolute(root) || !safe_path(data) || bs.sys.is_link(data) {
         return fallback("invalid project or cache root")
     }
     let app = bs.sys.join(root,"app")
@@ -495,7 +495,7 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
         return refused(mut w)
     }
     let fetch = !bs.json.boolval(request,"metadataOnly")
-    let options = bs.deps_model.read(mut w,request,if root.starts_with("/") { root } else { "" })
+    let options = bs.deps_model.read(mut w,request,if bs.sys.absolute(root) { root } else { "" })
     if bs.deps_data.failed(w) { return refused(mut w) }
     let ps = bs.deps_pom.poms()
     let runtime = bs.deps_graph.graph(mut w,options.root,false)

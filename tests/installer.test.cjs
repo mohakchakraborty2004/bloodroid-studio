@@ -18,6 +18,7 @@ test('Ubuntu package installs the desktop app, compiler tools and guest executab
     'build/runner', 'build/provision', 'build/image',
     'web/index.html', 'web/studio.css', 'web/studio.js', 'web/setup.js', 'web/editor.js',
     'web/icons.js', 'web/intelligence.js', 'web/profiler.js', 'web/profiler.css', 'web/debugger.js', 'web/debugger.css',
+    'electron/platform.cjs',
     'web/terminal.js', 'web/terminal.css', 'web/vcs.js', 'web/vcs.css',
     'web/wireless.js', 'web/wireless.css',
     'web/logcat.js', 'web/logcat.css', 'web/tests.js', 'web/tests.css',
