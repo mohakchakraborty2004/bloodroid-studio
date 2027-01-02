@@ -2814,7 +2814,7 @@ pub fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) 
     if bs.sys.is_file(file) { inputs.push(file.clone()); dex.push(code) }
 }
 
-fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
+pub fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
     let at = output.clone()
     while at.len() > root.len() {
         if bs.sys.is_link(at) { return true }
@@ -2920,6 +2920,8 @@ pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi
         let name = last_part(val(mods[app], "path"))
         target = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, true))
         plain = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, false))
+        let mapping = bs.sys.join(home, "build/outputs/mapping/${bs.forge_variant.name(pick.build_type, pick.flavors)}/mapping.txt")
+        if output_linked(plain, root) || output_linked(mapping, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
         task = "${val(mods[app], "path")}${if bundle { ":bundle" } else { ":assemble" }}${bs.forge_variant.first_case(bs.forge_variant.name(pick.build_type, pick.flavors), true)}"
         if output_linked(target, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
     }
