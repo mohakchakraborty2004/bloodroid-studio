@@ -466,7 +466,7 @@ expect fun place(): String
 
 object Hello {
     val greeting = com.example.shared.res.Res.string.hello
-    val words: String = place() + "MARK-ME" + greeting.toString()
+    val words: String = place() + "PLUGIN_INPUT_42C7" + greeting.toString()
 }
 `)
   write('shared/src/androidMain/kotlin/com/example/shared/Place.kt', 'package com.example.shared\n\nactual fun place(): String = "on Android " + R.raw.flag_list\n')
@@ -607,8 +607,8 @@ class Marker : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         moduleFragment.transformChildrenVoid(object : IrElementTransformerVoid() {
             override fun visitConst(expression: IrConst): IrExpression =
-                if (expression.value != "MARK-ME") super.visitConst(expression)
-                else IrConstImpl.string(expression.startOffset, expression.endOffset, expression.type, "MARKED")
+                if (expression.value != "PLUGIN_INPUT_42C7") super.visitConst(expression)
+                else IrConstImpl.string(expression.startOffset, expression.endOffset, expression.type, "PLUGIN_ORIGINAL_42C7")
         })
     }
 }
@@ -647,7 +647,7 @@ data class Packet(val message: String) : android.os.Parcelable
   assert.ok(dex.includes('FIXTURE_BEFORE_EDIT') && !dex.includes('FIXTURE_AFTER_EDIT'))
   assert.ok(dex.includes('Lcom/example/feature/Packet$Creator;'))
   assert.ok(dex.includes('Lkotlinx/parcelize/Parcelize;'))
-  assert.ok(dex.includes('MARKED') && !dex.includes('MARK-ME'), 'the compiler plugin ran')
+  assert.ok(dex.includes('PLUGIN_ORIGINAL_42C7') && !dex.includes('PLUGIN_INPUT_42C7'), 'the compiler plugin ran')
   assert.ok(!dex.includes('Lcom/example/rules/'), 'the compiler plugin stays out of the app')
   assert.ok(!names.some(name => name.includes('org.jetbrains.kotlin.compiler.plugin')))
   const strings = 'assets/composeResources/com.example.shared.res/values/strings.commonMain.cvr'
@@ -658,14 +658,16 @@ data class Packet(val message: String) : android.os.Parcelable
   // A changed input runs the tasks again, and a changed plugin compiles its users again.
   edit('shared/src/commonMain/composeResources/values/strings.xml', 'Hello %1$s', 'Welcome %1$s')
   write('flags.txt', 'first\nfixture_after_edit\n')
-  edit('rules/src/main/kotlin/com/example/rules/Rules.kt', '"MARKED"', '"CHANGED"')
+  edit('rules/src/main/kotlin/com/example/rules/Rules.kt', '"PLUGIN_ORIGINAL_42C7"', '"PLUGIN_EDITED_42C7"')
   const again = build()
   assert.equal(again.ok, true, again.log)
   assert.match(again.log, /Generated sources of :shared/)
   assert.equal(packedString(), 'Welcome %1$s')
   const after = run('unzip', '-p', apk, 'classes*.dex')
   assert.ok(after.includes('FIXTURE_AFTER_EDIT') && !after.includes('FIXTURE_BEFORE_EDIT'))
-  assert.ok(after.includes('CHANGED') && !after.includes('MARKED'))
+  assert.ok(after.includes('PLUGIN_EDITED_42C7'), 'edited plugin did not rewrite the literal: ' + again.log)
+  assert.ok(!after.includes('PLUGIN_ORIGINAL_42C7'), 'stale plugin output in edited APK')
+  assert.ok(!after.includes('PLUGIN_INPUT_42C7'), 'plugin was skipped for an edited source')
   // A task that needs more of Gradle is refused by name, with what it uses.
   edit('build-logic/src/main/kotlin/logic/Tasks.kt', 'raw.mkdirs()', 'raw.mkdirs()\n        project.copy { from(list); into(raw) }')
   const refused = build()
