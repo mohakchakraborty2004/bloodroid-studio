@@ -1661,8 +1661,21 @@ fn add_zip(mut inputs: Vec<str>, mut dex: Vec<bool>, file: str, code: bool) need
     if bs.sys.is_file(file) { inputs.push(file.clone()); dex.push(code) }
 }
 
+fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
+    let at = output.clone()
+    while at.len() > root.len() {
+        if bs.sys.is_link(at) { return true }
+        at = bs.sys.parent(at).to_owned()
+    }
+    false
+}
+
 fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.Host } {
-    let work = bs.apk.temp(g.dir)
+    // The app and Studio's cache can be on different volumes. Sign beside
+    // the output so the final rename can replace an older APK atomically.
+    let parent = bs.sys.parent(output)
+    if output_linked(output, g.root) || !bs.sys.mkdirs(parent) { return bs.apk.fail("Cannot stage debug build") }
+    let work = bs.apk.temp(parent)
     if work.is_empty() { return bs.apk.fail("Cannot stage debug build") }
     let start = bs.sys.now_ms()
     let inputs: Vec<str> = []
@@ -1700,7 +1713,7 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
     bs.apk.timing(mut log, "Verify", verify)
     if !bs.json.boolval(result, "ok") { bs.apk.cleanup(work); return result }
     let digest = bs.json.get(result, "sha256")
-    if !bs.sys.mkdirs(bs.sys.parent(output)) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
+    if output_linked(output, g.root) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
     bs.apk.cleanup(work)
     let head = "{\"inputs\":${bs.json.quote(all)},\"apk\":${bs.json.quote(digest)},\"package\":"
     let record = "$head${bs.json.quote(bs.json.get(result, "package"))},\"activity\":${bs.json.quote(bs.json.get(result, "activity"))}}"
@@ -1711,15 +1724,6 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
 fn app_output(g: Graph) -> str {
     let dir = g.dirs[0]
     bs.sys.join(dir, "build/outputs/apk/debug/${bs.sys.slice(dir, bs.sys.parent(dir).len() + 1, dir.len())}-debug.apk")
-}
-
-fn output_linked(output: str, root: str) -> bool needs { bs.sys.Host } {
-    let at = output.clone()
-    while at.len() > root.len() {
-        if bs.sys.is_link(at) { return true }
-        at = bs.sys.parent(at).to_owned()
-    }
-    false
 }
 
 fn state_dir(root: str) -> str needs { bs.sys.Host } {
