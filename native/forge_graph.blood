@@ -2552,7 +2552,11 @@ fn compile(tmp: str, job: [str], mut log: str) -> str needs { bs.sys.Host } {
         args(mut a, java)
         args(mut a, roots)
         if !bs.sys.write(bs.sys.join(tmp, "kotlin.args"), a) { return "Cannot stage Kotlin arguments" }
-        let kotlin = tool(bs.sys.env("BS_KOTLIN_CP"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", share("kotlinc", bs.sys.env("BS_KOTLIN_CP"), ""))
+        let cp = bs.sys.env("BS_KOTLIN_CP")
+        let flags = share("kotlinc", cp, "")
+        // A small initial heap and serial collection limit peak RSS on two cores.
+        if cores() <= 2 { bs.apk.extend(mut flags, ["-Xms32m", "-XX:+UseSerialGC", "-XX:CompileThresholdScaling=0.5"]) }
+        let kotlin = tool(cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", flags)
         kotlin.push("@kotlin.args")
         let error = run(kotlin, tmp, 900000)
         if !error.is_empty() { return error }
