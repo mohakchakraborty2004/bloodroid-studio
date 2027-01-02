@@ -488,15 +488,7 @@ pub fn Plan.aab(p: Plan, key: Option<bs.forge_sign.Key>, work: str, out: str, ta
 pub fn publish(from: str, to: str) -> bool needs { bs.sys.Host } {
     let parent = bs.sys.parent(to).to_owned()
     if bs.sys.is_link(to) || bs.sys.is_link(parent) || !bs.sys.mkdirs(parent) { return false }
-    if bs.sys.rename(from, to) { return true }
-    // The build cache and project can live on different filesystems. Copy
-    // privately on the destination volume, then replace the output atomically.
-    if !bs.sys.is_file(from) || bs.sys.is_link(from) { return false }
-    let tmp = bs.apk.temp(parent)
-    if tmp.is_empty() { return false }
-    defer bs.apk.cleanup(tmp)
-    let copy = bs.sys.join(tmp, "output")
-    bs.apk.step(["/bin/cp", from.clone(), copy.clone()], tmp).is_empty() && !bs.sys.is_link(to) && bs.sys.rename(copy, to)
+    !bs.sys.is_link(from) && bs.sys.publish(from, to)
 }
 
 // --- The last step ----------------------------------------------------------
