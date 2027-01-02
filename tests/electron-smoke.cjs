@@ -1,5 +1,4 @@
 // Run in Electron. Substitute only the dialog responses and the router executable.
-const { app, BrowserWindow, dialog } = require('electron')
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const fs = require('node:fs')
@@ -24,8 +23,10 @@ if (!process.versions.electron) {
   return
 }
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-desktop-'))
-app.setPath('userData', process.env.TEST_ELECTRON_PROFILE || root)
+const { app, BrowserWindow, dialog } = require('electron')
+const profile = process.env.TEST_ELECTRON_PROFILE
+const root = fs.mkdtempSync(path.join(profile || os.tmpdir(), 'bloodroid-desktop-'))
+app.setPath('userData', profile || root)
 app.getAppPath = () => root
 fs.mkdirSync(path.join(root, 'web'))
 fs.writeFileSync(path.join(root, 'web/index.html'),
@@ -182,7 +183,7 @@ app.on('quit', () => {
     console.error(error)
     process.exit(1)
   } finally {
-    fs.rmSync(root, { recursive: true, force: true })
+    if (!profile) fs.rmSync(root, { recursive: true, force: true })
   }
 })
 
