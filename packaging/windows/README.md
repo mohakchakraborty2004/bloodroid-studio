@@ -11,7 +11,7 @@ Run `./packaging/windows/probe.ps1` from the repository root with PowerShell 7 o
 
 ## What the workflow verifies
 
-The script copies shared sources named in `sources.list` and the Windows adapters from `router/` and `apk/` to an isolated package. Compilation and Electron staging use the same worker list in `native.list`.
+The script copies shared sources named in `sources.list` and the Windows adapters from `router/` and `apk/` to an isolated package. Blood compiles every staged worker with `--opt=z`. Compilation and Electron staging use the same worker list in `native.list`.
 
 | Area | Windows check |
 | --- | --- |
@@ -29,9 +29,15 @@ The script verifies APK alignment and signatures independently using Android Bui
 
 ## Comparing packaged startup
 
-Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 runner with Git. The Windows PR runs this comparison automatically. It rebuilds the migrated reference at `1fef5f9` from its pinned Git tree using the same verified Blood compiler and Electron runtime as the current package. Neither ZIP is uploaded.
+Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 host with Git and the Windows `PROCESS_MEMORY_COUNTERS_EX2` API. The Windows PR runs this comparison automatically on Server 2025. The same verified compiler and Electron runtime produce three disposable packages.
 
-The first launch of each extracted executable is logged as pair zero. The current package starts first by default. Add `-ReferenceFirst` to reverse the order on a second fresh host. The summary excludes that pair and reports medians for eight more pairs with alternating order, a fresh profile per launch and the same Orbit project. The timer starts at process launch and records the first visible window and the project title. Every 50 ms the probe samples the combined working set of processes named Bloodroid Studio. Peak is the largest sample through four seconds after the title appears. Idle is the median from seconds three to four. The probe also records idle private bytes to distinguish private allocations from shared working set pages. These samples exclude separate native workers, may double-count shared pages and may miss brief spikes. A fresh profile does not flush the operating system file cache.
+- `reference` rebuilds the migrated sources at `1fef5f9` from their pinned Git tree with the original compiler settings.
+- `control` uses the current sources with the original settings.
+- `current` uses the current sources with `--opt=z` and runs the full verification suite. Compare this with the control to isolate the compiler option.
+
+The probe logs raw PE section sizes for builder and model. It starts each extracted executable once in round zero, starting with the current build. Add `-ReferenceFirst` to start with the reference on a second host. The summary excludes round zero and reports medians for eight rounds with balanced pairwise order, a fresh profile per launch and the same Orbit project. The timer starts at process launch and records the first visible window and the project title. A fresh profile does not flush the operating system file cache.
+
+Every 50 ms the probe samples the combined working set of processes named Bloodroid Studio. Peak is the largest sample through four seconds after the title appears. The private portion at that instant is logged separately. Idle uses medians from seconds three to four for total resident, private resident, remaining resident and private committed bytes. Private commit can include paged-out memory. The remaining working set can count shared pages more than once. A final snapshot groups private resident bytes by Electron process type. Samples exclude separate native workers and may miss brief spikes.
 
 ## Limits
 

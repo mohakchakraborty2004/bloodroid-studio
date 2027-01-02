@@ -26,6 +26,37 @@ try {
     $env:NODE_PATH = $previous
 }
 
+# Isolate the compiler setting from the source changes since the reference.
+$control = Join-Path $Work 'control'
+Write-Host 'Control: current sources, default compiler optimization'
+Build-StudioWorkers "$Work/toolchain/bin/blood.exe" "$PSScriptRoot/../../native" $PSScriptRoot $control "$control/src"
+Expand-StudioPackage $PSScriptRoot $control $control
+
+# PowerShell interop only, never staged. PROCESS_MEMORY_COUNTERS_EX2 separates
+# private resident bytes from the private commit charge, which includes paged data.
+Add-Type -Name StudioCounters -Namespace Probe -MemberDefinition @'
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Counters {
+        public uint Size, Faults;
+        public ulong PeakWS, WS, PeakPaged, Paged, PeakNonPaged, NonPaged;
+        public ulong Pagefile, PeakPagefile, PrivateCommit, PrivateWS, SharedCommit;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool K32GetProcessMemoryInfo(Microsoft.Win32.SafeHandles.SafeProcessHandle handle,
+        ref Counters counters, uint size);
+    public static Counters Read(int id) {
+        using (var handle = OpenProcess(0x1000, false, id)) { // PROCESS_QUERY_LIMITED_INFORMATION
+            var counters = new Counters { Size = (uint)Marshal.SizeOf<Counters>() };
+            if (handle.IsInvalid || !K32GetProcessMemoryInfo(handle, ref counters, counters.Size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return counters;
+        }
+    }
+'@
+if (![Probe.StudioCounters]::Read($PID).PrivateWS) { throw 'Private working set counters unavailable' }
+
 function Get-Median($Values) {
     $sorted = @($Values | Sort-Object)
     $mid = [int][math]::Floor($sorted.Count / 2)
@@ -49,6 +80,9 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
     $start.ArgumentList.Add("$Root\Orbit Project")
     $idle = @()
     $privateIdle = @()
+    $privateResident = @()
+    $nonPrivateResident = @()
+    $peakPrivate = 0
     $peak = 0
     $ready = 0
     $window = 0
@@ -64,26 +98,41 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
             # Use concurrent samples, never the sum of each process's historical peak.
             [long]$bytes = 0
             [long]$privateBytes = 0
+            [long]$privateWS = 0
             $count = 0
             foreach ($proc in [Diagnostics.Process]::GetProcessesByName('Bloodroid Studio')) {
                 try {
-                    $resident = $proc.WorkingSet64
-                    $privateBytes += $proc.PrivateMemorySize64
-                    $bytes += $resident
+                    $sample = [Probe.StudioCounters]::Read($proc.Id)
+                    $privateBytes += $sample.PrivateCommit
+                    $privateWS += $sample.PrivateWS
+                    $bytes += $sample.WS
                     $count++
-                } catch [InvalidOperationException] {
+                } catch {
                     # A transient child can exit between enumeration and sampling.
                     if (!$proc.HasExited) { throw }
                 } finally { $proc.Dispose() }
             }
-            $peak = [math]::Max([long]$peak, $bytes)
+            if ($bytes -gt $peak) {
+                $peak = $bytes
+                $peakPrivate = $privateWS
+            }
             if ($ready -and $clock.ElapsedMilliseconds -ge $ready + 3000) {
                 if ($count -lt 3) { throw 'Incomplete idle Electron process sample' }
                 $idle += $bytes
                 $privateIdle += $privateBytes
+                $privateResident += $privateWS
+                $nonPrivateResident += ($bytes - $privateWS)
             }
         } until ($ready -and $clock.ElapsedMilliseconds -ge $ready + 4000)
         if (!$window -or $idle.Count -lt 5) { throw 'Insufficient startup or memory observations' }
+        # Attribute a final snapshot to Electron roles outside the timing loop.
+        $roles = @{}
+        foreach ($child in Get-CimInstance Win32_Process -Filter "Name='Bloodroid Studio.exe'") {
+            $role = if ($child.ProcessId -eq $studio.Id) { 'browser' }
+                elseif ($child.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'other' }
+            $roles[$role] += [Probe.StudioCounters]::Read($child.ProcessId).PrivateWS / 1KB
+        }
+        if (!$roles.browser -or !$roles.renderer) { throw 'Incomplete process attribution' }
         if (!$studio.CloseMainWindow() -or !$studio.WaitForExit(20000) -or $studio.ExitCode -ne 0) {
             throw 'Packaged Studio did not exit cleanly'
         }
@@ -91,6 +140,10 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
             pair = $Pair; build = $Label; windowMs = $window; startupMs = $ready
             idleKiB = [math]::Round((Get-Median $idle) / 1KB)
             privateIdleKiB = [math]::Round((Get-Median $privateIdle) / 1KB)
+            privateResidentKiB = [math]::Round((Get-Median $privateResident) / 1KB)
+            otherResidentKiB = [math]::Round((Get-Median $nonPrivateResident) / 1KB)
+            rolesKiB = $roles
+            privateAtPeakKiB = [math]::Round($peakPrivate / 1KB)
             peakKiB = [math]::Round($peak / 1KB)
         }
         Write-Host "Studio launch $($sample | ConvertTo-Json -Compress)"
@@ -101,21 +154,46 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
     }
 }
 
-# Separate the first use of each executable from repeated fresh-profile
-# launches. Reverse the order each pair to balance drift on a hosted VM.
-$packages = @{ reference = "$reference/Portable Studio"; current = $Current }
+$packages = @{
+    reference = "$reference/Portable Studio"
+    control = "$control/Portable Studio"
+    current = $Current
+}
+foreach ($label in $packages.Keys) {
+    foreach ($worker in 'builder','model') {
+        $file = [IO.File]::OpenRead("$($packages[$label])/resources/app/build/$worker.exe")
+        try {
+            $reader = [Reflection.PortableExecutable.PEReader]::new($file)
+            try {
+                $sections = [ordered]@{}
+                foreach ($section in $reader.PEHeaders.SectionHeaders) {
+                    $sections[$section.Name] = $section.SizeOfRawData
+                }
+                Write-Host "PE bytes $label $worker $($sections | ConvertTo-Json -Compress)"
+            } finally { $reader.Dispose() }
+        } finally { $file.Dispose() }
+    }
+}
+
+# Discard one primer per build. Rotate the control, and reverse the order
+# every other round so each pair runs in both orders equally often.
 $results = @()
 foreach ($pair in 0..8) {
-    $order = if ($ReferenceFirst -xor ($pair % 2)) { 'reference','current' } else { 'current','reference' }
-    foreach ($label in $order) {
+    $schedule = @('current','reference','control')
+    if ($pair -in 1,2,7,8) { $schedule = @('current','control','reference') }
+    if ($pair -in 5,6) { $schedule = @('control','current','reference') }
+    if (!$pair -and $ReferenceFirst) { $schedule = @('control','current','reference') }
+    if ($ReferenceFirst -xor ($pair % 2)) { [array]::Reverse($schedule) }
+    foreach ($label in $schedule) {
         $sample = Measure-StudioLaunch $packages[$label] $label $pair
         if ($pair) { $results += $sample }
     }
 }
-foreach ($label in 'reference','current') {
+foreach ($label in 'reference','control','current') {
     $rows = @($results | Where-Object build -eq $label)
     $medians = [ordered]@{ build = $label; launches = $rows.Count }
-    foreach ($metric in 'windowMs','startupMs','idleKiB','peakKiB','privateIdleKiB') {
+    foreach ($metric in 'windowMs','startupMs','idleKiB','peakKiB','privateIdleKiB',
+                        'privateResidentKiB','otherResidentKiB','privateAtPeakKiB') {
         $medians[$metric] = Get-Median $rows.$metric
     }
     Write-Host "Studio medians $($medians | ConvertTo-Json -Compress)"
