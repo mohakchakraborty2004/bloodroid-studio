@@ -1,6 +1,6 @@
 # Experimental Windows x64 verification
 
-Run `./packaging/windows/probe.ps1` from the repository root with PowerShell 7 on a disposable Windows x64 machine. The Windows feasibility workflow runs this script on Windows Server 2025. It runs `npm ci` in the checkout and creates a temporary workspace, including a portable ZIP and a new profile. It deletes the workspace when finished. No package is uploaded.
+Run `./packaging/windows/probe.ps1` from the repository root with PowerShell 7 on a disposable Windows x64 machine. The Windows feasibility workflow runs this script on Windows Server 2025. It runs `npm ci` in the checkout and creates a temporary workspace, including a portable ZIP and a new profile. It deletes the workspace when finished. Pull request runs do not upload packages.
 
 ## Prerequisites
 
@@ -32,6 +32,10 @@ The script verifies APK alignment and signatures independently using Android Bui
 ## Retaining a local Windows candidate
 
 On Windows x64, run `./packaging/windows/probe.ps1 -OutputDirectory ../windows-candidate` from a clean checkout of the intended commit. Use a new directory with an existing parent. The default probe deletes its temporary ZIP. With this option, a successful run retains the tested archive, `PROVENANCE.json` and `SHA256SUMS`. The probe hashes the ZIP before extraction and verifies the retained bytes after the build, launch, edit, signature and diagnostic checks. The output is a local unsigned Windows candidate. Nothing is uploaded, signed for Windows or released.
+
+## Hosted Windows validation
+
+The manual Windows feasibility workflow accepts an optional full `source_sha` for the integration checkout. Both jobs use the same commit. With no input they use the selected ref’s commit. The hosted Windows run retains the ZIP, `PROVENANCE.json` and `SHA256SUMS` together for three days after the checks pass. The inventory records the tested Git commit, tree, parent commits, committed lockfile digest, Electron version and compiler archive digest. Check the archive with `sha256sum -c SHA256SUMS` in the downloaded artifact directory. Integration builds are for validation only. A distribution candidate must be built separately from the tested main commit.
 
 ## Comparing packaged startup
 
