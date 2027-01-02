@@ -138,6 +138,7 @@ async function dock(page) {
     window.calls = []
     window.readers = {}
     window.bloodroid = {
+      platform:window.platform || 'linux',
       async terminalStart(args) {
         calls.push(['start',args])
         if (window.defer) return new Promise(resolve => { window.resume = resolve })
@@ -189,6 +190,47 @@ browserSuite('Terminal dock', browserTest => {
     assert.deepEqual(await page.evaluate(() => calls.at(-1)),['stop',1])
   })
 
+  browserTest('POSIX terminal sends Shift+Tab and printable Alt keys, with F6 leaving focus safely', async page => {
+    await dock(page)
+    await page.click('text=Open terminal')
+    await page.waitForFunction(() => readers[1] && calls.some(([op])=>op==='size'))
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Alt+x')
+    await page.keyboard.press('Alt+Shift+X')
+    assert.equal(await page.evaluate(() => document.activeElement.tagName), 'PRE')
+    assert.deepEqual(await page.evaluate(() => calls.filter(([op])=>op==='key')),
+      [['key',1,'\x1b[Z'],['key',1,'\x1bx'],['key',1,'\x1bX']])
+    await page.evaluate(() => {
+      document.querySelector('pre').dispatchEvent(new KeyboardEvent('keydown',{key:'F6'}))
+    })
+    assert.equal(await page.evaluate(() => document.activeElement.tagName), 'PRE')
+    await page.keyboard.press('Control+v')
+    await page.keyboard.press('Shift+Insert')
+    await page.keyboard.press('Control+Alt+v')
+    await page.keyboard.press('F6')
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Close terminal')
+    await page.keyboard.press('x')
+    assert.deepEqual(await page.evaluate(() => calls.filter(([op])=>op==='key')),
+      [['key',1,'\x1b[Z'],['key',1,'\x1bx'],['key',1,'\x1bX']])
+    await page.click('pre')
+    await page.keyboard.press('Control+c')
+    assert.deepEqual(await page.evaluate(() => calls.filter(([op])=>op==='key').at(-1)),['key',1,'\x03'])
+    await page.click('text=Close terminal')
+    assert.deepEqual(await page.evaluate(() => calls.at(-1)),['stop',1])
+  })
+
+  browserTest('Windows retains its prior Shift+Tab focus escape and blocked Alt behavior', async page => {
+    await page.evaluate(() => { window.platform = 'win32' })
+    await dock(page)
+    await page.click('text=Open terminal')
+    await page.waitForFunction(() => readers[1] && calls.some(([op])=>op==='size'))
+    await page.keyboard.press('Alt+x')
+    await page.keyboard.press('Shift+Tab')
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Close terminal')
+    assert.deepEqual(await page.evaluate(() => calls.filter(([op])=>op==='key')),[])
+    await page.click('text=Close terminal')
+  })
+
   browserTest('stale confirmation and stale output never reach a new project', async page => {
     await dock(page)
     await page.evaluate(() => { window.defer = true })
@@ -223,6 +265,13 @@ browserSuite('Terminal dock', browserTest => {
     await page.click('text=Open terminal')
     await view.getByText('$').first().waitFor()
     const first = active
+    // Read the exact key bytes from the real PTY with echo and canonical input off.
+    await page.keyboard.type('old=$(stty -g); stty -icanon -echo; printf "\\nKEY_READY\\n"; dd bs=1 count=5 2>/dev/null | od -An -tx1; stty "$old"')
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => document.querySelector('pre').textContent.includes('\nKEY_READY\n'))
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Alt+x')
+    await page.waitForFunction(() => /1b 5b 5a 1b 78/.test(document.querySelector('pre').textContent))
     await page.keyboard.type('echo $((23+19))')
     await page.keyboard.press('Enter')
     await page.waitForFunction(() => document.querySelector('pre').textContent.includes('\n42\n'))

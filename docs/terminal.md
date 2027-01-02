@@ -6,9 +6,11 @@ you trust that project. Each launch requires fresh approval. Commands run with
 your own account permissions and can affect files outside the project.
 
 Type in the console. Enter submits a line, arrows move through history or
-edit a command, Tab completes, Ctrl+C interrupts and Shift+Tab leaves the
-console. Resizing the panel updates the PTY size. **Close terminal** ends
-the session. Moving to another dock tab preserves it. Switching projects,
+edit a command, Tab completes and Ctrl+C interrupts. On Linux and macOS,
+Shift+Tab and printable Alt-key combinations are sent to the terminal; F6
+moves focus to **Close terminal** without closing the session. On Windows,
+Shift+Tab still leaves the console. Paste stays disabled. Resizing the panel
+updates the PTY size. **Close terminal** ends the session. Moving to another dock tab preserves it. Switching projects,
 closing the window or quitting Studio ends it. A program that deliberately
 detaches into another OS session can outlive the terminal.
 
