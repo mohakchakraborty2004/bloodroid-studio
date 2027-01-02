@@ -11,7 +11,9 @@ extern service Pty {
     fn create(size: u32, input: u64, output: u64, flags: u32, mut handle: u64) -> i32 = "CreatePseudoConsole"
     fn resize(handle: u64, size: u32) -> i32 = "ResizePseudoConsole"
     fn release(handle: u64) = "ClosePseudoConsole"
-    fn stdin(n: i32) -> Option<Ptr> = "GetStdHandle"
+    fn std_handle(n: i32) -> Option<Ptr> = "GetStdHandle"
+    fn set_std(n: i32, handle: Option<Ptr>) -> i32 = "SetStdHandle"
+    fn protect(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
     fn peek(handle: u64, buf: u64, n: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe"
     fn read(handle: Option<Ptr>, @ptr mut buf: [u8], count: u32, mut n: u32, ov: Option<Ptr>) -> i32 = "ReadFile"
     fn write(handle: Option<Ptr>, @ptr buf: [u8], count: u32, mut n: u32, ov: Option<Ptr>) -> i32 = "WriteFile"
@@ -118,7 +120,7 @@ fn packet(s: Session, data: [u8], resize: bool) -> bool needs { Host } {
 }
 
 fn trace(data: str) needs { Pty } {
-    let .Some(err) = Pty.stdin(-12) else { return }
+    let .Some(err) = Pty.std_handle(-12) else { return }
     let n: u32 = 0
     let _ = Pty.write(.Some(err), "$data\n", data.len().to_u32() + 1, mut n, .None)
 }
@@ -145,7 +147,7 @@ fn relay(s: Session) -> bool needs { Host } {
             let n = receive(s.reader, mut output.slice_mut(0, if b > 8192 { 8192 } else { b.to_u64() }))
             trace("Received $n console bytes")
             if n == 0 { return true }
-            let .Some(out) = Pty.stdin(-11) else { return false }
+            let .Some(out) = Pty.std_handle(-11) else { return false }
             let wrote: u32 = 0
             if Pty.write(.Some(out), output.view_of()[..n.to_u64()], n, mut wrote, .None) == 0 || wrote != n { return false }
             trace("To host $wrote")
@@ -179,7 +181,7 @@ fn relay(s: Session) -> bool needs { Host } {
 fn run() -> u8 needs { Host } {
     let dir = bs.sys.env("BS_SESSION")
     if !bs.sys.absolute(dir) || bs.sys.args().len() != 0 { return 1 }
-    let .Some(input) = Pty.stdin(-10) else { return 2 }
+    let .Some(input) = Pty.std_handle(-10) else { return 2 }
     let line: Vec<u8> = []
     let one: [u8; 1] = [0]
     loop {
@@ -197,6 +199,17 @@ fn run() -> u8 needs { Host } {
     let key = bs.json.get(req, "key")
     if key.len() != 32 || key != bs.json.get(identity, "key") || !bs.sys.absolute(root) ||
        bs.sys.volume_root(root) || bs.sys.real(root) != root || !bs.sys.is_dir(root) { return 6 }
+    // Console children may pick up their parent's standard handles even
+    // without general handle inheritance. Only the relay may consume the
+    // framed IPC stream. Leave all three slots empty during creation.
+    let out = Pty.std_handle(-11)
+    let err = Pty.std_handle(-12)
+    for id in [-10i32, -11i32, -12i32] {
+        if Pty.std_handle(id) is .Some(h) {
+            if h.addr != 0xffffffffffffffff && Pty.protect(h.addr, 1, 0) == 0 { return 11 }
+        }
+        if Pty.set_std(id, .None) == 0 { return 12 }
+    }
     let src: u64 = 0
     let writer: u64 = 0
     let dst: u64 = 0
@@ -208,6 +221,9 @@ fn run() -> u8 needs { Host } {
     bs.sys.Win.close(src)
     bs.sys.Win.close(dst)
     let child = launch(root, console, job)
+    Pty.set_std(-10, .Some(input))
+    Pty.set_std(-11, out)
+    Pty.set_std(-12, err)
     bs.sys.unlock(lock)
     let ok = child != 0 && relay(Session { stdin: input.addr, reader, writer, console, child, path, identity })
     bs.sys.Win.close(job)
