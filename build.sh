@@ -35,7 +35,7 @@ for worker; do
         case "$worker" in image|provision|runner) continue ;; esac
         mv "$work/arm64/$worker" "$out/$worker"
     else
-        (cd native && "$root/blood" build "bs.$worker.main" -o "$out/$worker")
+        (cd native && "$root/blood" build "bs.$worker.main" --opt=z -o "$out/$worker")
     fi
     if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$out/$worker"); else sum=$(shasum -a 256 "$out/$worker"); fi
     grep -v "^$worker " "$record" > "$record.new" || :

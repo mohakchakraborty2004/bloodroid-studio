@@ -1566,7 +1566,7 @@ fn package(g: Graph, output: str, all: str, mut log: str) -> str needs { bs.sys.
     bs.apk.timing(mut log, "Verify", verify)
     if !bs.json.boolval(result, "ok") { bs.apk.cleanup(work); return result }
     let digest = bs.json.get(result, "sha256")
-    if output_linked(output, g.root) || !bs.sys.rename(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
+    if output_linked(output, g.root) || !bs.sys.publish(staged, output) { bs.apk.cleanup(work); return bs.apk.fail("Cannot publish debug APK") }
     bs.apk.cleanup(work)
     let head = "{\"inputs\":${bs.json.quote(all)},\"apk\":${bs.json.quote(digest)},\"package\":"
     let record = "$head${bs.json.quote(bs.json.get(result, "package"))},\"activity\":${bs.json.quote(bs.json.get(result, "activity"))}}"

@@ -233,7 +233,7 @@ fn direct(suffix: str, src: str, work: str, id: str, output: str, mut libs: Vec<
     if bs.artifact_digest.content(staged) != digest {
         return bs.apk.fail("APK changed before publication. Build again.")
     }
-    if linked(output,bs.sys.env("BS_PROJECT")) || !bs.sys.rename(staged,output) {
+    if linked(output,bs.sys.env("BS_PROJECT")) || !bs.sys.publish(staged,output) {
         return bs.apk.fail("Cannot publish debug APK")
     }
     bs.build_cache.save(state,key,work,result,generated,stages)
