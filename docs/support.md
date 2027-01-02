@@ -38,7 +38,7 @@ and [Android virtual devices](avd.md).
 | --- | --- | --- |
 | Edit or inspect a project | [Editor](editor.md), [diagnostics](diagnostics.md), [layout preview](preview.md) | Preview is approximate. Check behavior on a device. |
 | Open an existing Gradle project | [Project model](project-model.md) reads supported Groovy, Kotlin DSL, catalogs and local convention plugins | Check unread modules in the Build panel. Reading plugin settings does not imply support for all plugin tasks. |
-| Try the proposed native configuration | [`bloodforge.toml` preview](android-build.md#native-configuration-preview) | Requires the separate PR #69 reader. Keep existing build files for the measured version. |
+| Start without Gradle scripts | [`bloodforge.toml`](bloodforge.md) describes the app, libraries, generated values and JSON resources | Choose a single configuration format. Mixed native and Gradle build settings are rejected. |
 | Build a generated timer | [Direct builder](android-build.md) for Java or Kotlin, XML, assets and class JARs | Review the [dependency rules](dependencies.md) before changing scripts. |
 | Build an app with libraries | [Module graph](module-builds.md) for supported Android and JVM modules, AARs, view binding, AIDL, Java processors and KSP | Minimum SDK 21. Check the graph limits for custom source sets, kapt, data binding and file dependencies. |
 | Choose a variant or produce a bundle | [Build variant and Build App Bundle](release-builds.md) with flavors, R8 and signing | An unsigned release APK needs signing. A bundle cannot be installed directly. Check splits and dynamic features separately. |

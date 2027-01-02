@@ -22,7 +22,9 @@ Chọn gói đã phát hành cho hệ thống của bạn và kiểm tra mã SHA
 
 Studio đọc trực tiếp các tập lệnh Gradle và plugin quy ước được hỗ trợ. Studio có thể dựng ứng dụng gồm nhiều mô-đun ngay cả khi dự án có Gradle Wrapper. Nếu quá trình dựng ứng dụng dừng do trình bổ trợ không được hỗ trợ hoặc tác vụ tùy chỉnh, hãy chạy các tác vụ Gradle cần thiết bên ngoài Studio.
 
-[Hướng dẫn dựng ứng dụng][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Biến thể (APK / AAB)][variants] · [C/C++][ndk] · [Kiểm thử và lint][checks]
+Với dự án không dùng tập lệnh Gradle, hãy đặt [`bloodforge.toml`][config] ở thư mục gốc của dự án.
+
+[Hướng dẫn dựng ứng dụng][build] · [Maven][deps] · [Biến thể (APK / AAB)][variants] · [C/C++][ndk] · [Kiểm thử và lint][checks]
 
 [Thời gian đọc mô hình dự án · trung vị · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio được cấp phép theo [Apache License 2.0][license]. Các g
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

@@ -22,7 +22,9 @@ Wybierz opublikowany pakiet dla swojego systemu i sprawdź sumę SHA-256. Dostę
 
 Studio bezpośrednio odczytuje obsługiwane skrypty Gradle i wtyczki konwencji. Może budować aplikacje wielomodułowe, nawet gdy projekt zawiera wrapper. Jeśli kompilacja zatrzyma się z powodu nieobsługiwanej wtyczki lub niestandardowego zadania, uruchom potrzebne zadania Gradle poza Studio.
 
-[Instrukcja budowania][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Warianty (APK / AAB)][variants] · [C/C++][ndk] · [Testy i lint][checks]
+W projekcie bez skryptów Gradle umieść plik [`bloodforge.toml`][config] w katalogu głównym projektu.
+
+[Instrukcja budowania][build] · [Maven][deps] · [Warianty (APK / AAB)][variants] · [C/C++][ndk] · [Testy i lint][checks]
 
 [Odczyt modelu projektu · mediana · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio jest udostępniany na licencji [Apache License 2.0][license]. P
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

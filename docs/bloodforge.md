@@ -1,7 +1,7 @@
 # Native Android projects with bloodforge.toml
 
-Existing Android projects need no changes. Studio reads their build scripts
-through the [project model](project-model.md). For a native project, put
+The native configuration is optional. Studio can read supported Gradle
+scripts through the [project model](project-model.md). For a native project, put
 `bloodforge.toml` in the project root alongside the `app/` directory.
 Studio reads the declarations directly and uses the same module graph,
 compilers, SDK tools, signing and APK cache.
@@ -32,6 +32,13 @@ An app also requires a target SDK. SDK levels must be integers from 21 to
 99 in ascending order, allowing equal values. The application ID defaults
 to the namespace. Set `applicationId` in `[app]` to override it. Use
 `kotlin = true` for a Kotlin module. The default is Java.
+
+To try this with a generated Java timer, create it with application ID
+`org.example.reader`. In a **new directory**, copy only the original
+`app/src/` tree to `app/src/` and save the example as `bloodforge.toml`
+beside `app/`. Keep the original project intact. Open the new directory
+in Studio, check the model status and build the debug variant after reviewing
+the project. Verify the APK and launch it before moving more settings.
 
 ## Replace custom generation with declarations
 
@@ -109,7 +116,12 @@ secrets out of these inputs.**
 
 Use `rawJson` for a task that copies a feature catalog into a generated
 Android raw resource and gives it a valid resource name. For example, add
-this table to the app and provide a UTF-8 JSON file in `config/`.
+this table to the app and save the following UTF-8 document as
+`config/feature-flags.catalog.json`.
+
+```json
+{"flags":["reader"]}
+```
 
 ```toml
 [app.rawJson]
@@ -135,6 +147,10 @@ colons in paths are unsupported.
 Unknown tables or keys, shell commands, arbitrary tasks, callback code and
 binary plugins have no implicit equivalents. For example, `[app.tasks.exec]`
 reports the table name and line and stops before building.
+
+Saving `bloodforge.toml` in the editor refreshes the project model.
+In a native project, saving a `.properties` or `.json` file also triggers a
+refresh. Check the Build panel for any new errors.
 
 The native reader checks the configuration and referenced files each time.
 Their contents contribute to the model fingerprint. Editing a value can

@@ -18,6 +18,11 @@ and Maven Central. The signed debug APK for the starter is
 
 ## How Studio chooses a build
 
+For projects configured with [`bloodforge.toml`](bloodforge.md), the native
+configuration is the only source of build settings. Studio reports invalid
+declarations without invoking a Gradle wrapper. Keep existing Gradle projects
+as they are unless you choose to convert a separate copy.
+
 For the generated project, Studio uses a native Blood worker and the Android
 tools directly. The generated scripts specify Android Gradle Plugin 8.7.3, compile and target SDK 35, minimum SDK 23
 and, for Kotlin, plugin 2.1.21. The direct build uses the platform JAR supplied
@@ -52,33 +57,6 @@ reason and stops. It never launches the project's wrapper or a managed
 Gradle executable. Review the [support matrix](support.md#when-a-project-needs-gradle)
 and run any required Gradle tasks separately. Do not deploy an older
 artifact left on disk after a failed build.
-
-## Native configuration preview
-
-[PR #69](https://github.com/mohakchakraborty2004/bloodroid-studio/pull/69)
-proposes a project-root `bloodforge.toml`. The reader in the measured
-`fd24374` build requires the original Gradle project files. Keep those
-files in place. Use a **separate copy** to try the proposal on a branch
-that includes the native reader.
-
-For a Java app with its sources under `app/src/main/`, the preview uses
-this configuration beside `app/`. Do not mix it with Gradle build or
-settings files in the same project.
-
-```toml
-[app]
-namespace = "org.example.reader"
-compileSdk = 35
-minSdk = 23
-targetSdk = 35
-versionCode = 1
-versionName = "1.0"
-```
-
-The [preview guide](https://github.com/mohakchakraborty2004/bloodroid-studio/blob/26c7b6fed24e02df53e9f6c45f51e5718a1f85af/docs/bloodforge.md)
-covers library modules, generated constants, string resources and JSON
-catalogs. Use project-relative input paths with forward slashes and no
-colons. Keep secrets out of generated APK resources and fields.
 
 ## Direct compilation and reuse
 

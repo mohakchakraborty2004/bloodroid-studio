@@ -22,7 +22,9 @@ Android SDK가 없어도 오프라인에서 Java, Kotlin, XML 파일을 편집�
 
 Studio는 지원하는 Gradle 스크립트와 컨벤션 플러그인을 직접 읽습니다. 래퍼가 있는 프로젝트에서도 여러 모듈로 구성된 앱을 빌드할 수 있습니다. 지원하지 않는 플러그인이나 사용자 지정 작업으로 빌드가 중단되면 Studio 외부에서 필요한 Gradle 작업을 실행하세요.
 
-[빌드 가이드][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [빌드 변형 (APK / AAB)][variants] · [C/C++][ndk] · [테스트 및 린트][checks]
+Gradle 스크립트가 없는 프로젝트에서는 루트 디렉터리에 [`bloodforge.toml`][config]을 넣으세요.
+
+[빌드 가이드][build] · [Maven][deps] · [빌드 변형 (APK / AAB)][variants] · [C/C++][ndk] · [테스트 및 린트][checks]
 
 [프로젝트 모델 읽기 · 중앙값 · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio는 [Apache License 2.0][license]에 따라 배포됩니다. 패
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

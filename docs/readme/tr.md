@@ -22,7 +22,9 @@ Sisteminiz için yayımlanmış bir paket seçip SHA-256 değerini doğrulayın.
 
 Studio, desteklenen Gradle betiklerini ve kural eklentilerini doğrudan okur. Projede Gradle Wrapper olsa bile birden fazla modülü olan uygulamaları derleyebilir. Derleme desteklenmeyen bir eklenti veya özel bir görev nedeniyle durursa gerekli Gradle görevlerini Studio dışında çalıştırın.
 
-[Derleme kılavuzu][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Derleme varyantları (APK / AAB)][variants] · [C/C++][ndk] · [Testler ve lint][checks]
+Gradle betiği olmayan bir projede [`bloodforge.toml`][config] dosyasını projenin kök dizinine yerleştirin.
+
+[Derleme kılavuzu][build] · [Maven][deps] · [Derleme varyantları (APK / AAB)][variants] · [C/C++][ndk] · [Testler ve lint][checks]
 
 [Proje modelini okuma süresi · medyan · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio, [Apache License 2.0][license] ile lisanslanmıştır. Paketler
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

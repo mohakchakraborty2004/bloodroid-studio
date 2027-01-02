@@ -22,7 +22,9 @@ Bloodroid Studio 是一款用於開發 Android 應用程式的桌面 IDE。Elect
 
 Studio 可直接讀取支援的 Gradle 指令碼和慣例外掛程式。即使專案中有 Gradle Wrapper，也能直接建構多模組應用程式。如果建構因未支援的外掛程式或自訂工作而停止，請在 Studio 外執行所需的 Gradle 工作。
 
-[建構指南][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [建構變體 (APK / AAB)][variants] · [C/C++][ndk] · [測試與 lint][checks]
+若專案不使用 Gradle 指令碼，請將 [`bloodforge.toml`][config] 放在專案根目錄。
+
+[建構指南][build] · [Maven][deps] · [建構變體 (APK / AAB)][variants] · [C/C++][ndk] · [測試與 lint][checks]
 
 [讀取專案模型 · 中位數 · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio 採用 [Apache License 2.0][license] 授權。安裝套件中�
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

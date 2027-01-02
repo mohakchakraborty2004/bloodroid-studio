@@ -22,7 +22,9 @@ Pilih paket yang telah dirilis untuk sistem Anda dan periksa nilai SHA-256. Kete
 
 Studio membaca langsung skrip Gradle dan plugin konvensi yang didukung. Studio dapat membangun aplikasi multimodul meski proyek memiliki wrapper. Jika build berhenti karena plugin yang tidak didukung atau tugas khusus, jalankan tugas Gradle yang diperlukan di luar Studio.
 
-[Panduan build][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Varian (APK / AAB)][variants] · [C/C++][ndk] · [Pengujian dan lint][checks]
+Untuk proyek tanpa skrip Gradle, letakkan [`bloodforge.toml`][config] di direktori utama proyek.
+
+[Panduan build][build] · [Maven][deps] · [Varian (APK / AAB)][variants] · [C/C++][ndk] · [Pengujian dan lint][checks]
 
 [Waktu membaca model proyek · median · 4 vCPU · n=9][measured]<br>
 AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
@@ -144,7 +146,7 @@ Bloodroid Studio dilisensikan di bawah [Apache License 2.0][license]. Paket meny
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../android-build.md#native-configuration-preview
+[config]: ../bloodforge.md
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
