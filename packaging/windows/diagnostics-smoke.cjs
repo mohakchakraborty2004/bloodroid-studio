@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
-const {startHost} = require('../../electron/host.cjs')
+const installed = path.resolve(process.env.STUDIO_SMOKE_APP)
+const {startHost} = require(path.join(installed, 'electron/host.cjs'))
 
 async function test(root) {
   for (const [folder, file, compiler, bad, fixed] of [
@@ -11,7 +12,7 @@ async function test(root) {
     ['Comet Project', 'MainActivity.kt', 'kotlinc', 'class MainActivity { val now = Missing() }', 'class MainActivity { val now = 1 }']
   ]) {
     const project = path.join(root, folder)
-    const host = startHost(root, project)
+    const host = startHost(installed, project)
     try {
       const {key, files} = await host.request('info')
       const source = files.find(name => name.endsWith(file))

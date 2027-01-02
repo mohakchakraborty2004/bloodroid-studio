@@ -66,17 +66,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
     & npm ci
     if ($LASTEXITCODE -ne 0) { throw 'Clean install failed' }
-    Copy-Item -LiteralPath "$PSScriptRoot/../../web" -Destination "$root/web" -Recurse
-    $env:STUDIO_SMOKE_ROOT = $root
-    & node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
-    if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke failed' }
-    $apk = Join-Path $env:BS_PROJECT 'app/build/outputs/apk/debug/app-debug.apk'
-    & "$sdkTools/zipalign.exe" -c 4 $apk
-    if ($LASTEXITCODE -ne 0) { throw 'Misaligned IDE APK' }
-    & "$env:JAVA_HOME/bin/java.exe" -jar "$sdkTools/lib/apksigner.jar" verify --verbose $apk
-    if ($LASTEXITCODE -ne 0) { throw 'IDE APK signature check failed' }
-    Write-Host "Verified IDE debug APK $((Get-FileHash -LiteralPath $apk).Hash)"
-
     Push-Location "$work/src"
     try {
         & $blood build bs.lifecycle.main --offline -o "$root/lifecycle.exe"
@@ -100,9 +89,7 @@ try {
     }
 
     $roaming = $env:APPDATA
-    # Keep the historical rebuild opt-in outside this experimental PR.
-    $renderer = $CompareRenderer -or (!$CompareStartup -and $env:GITHUB_REF -eq 'refs/pull/66/merge')
-    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root -CompareStartup:$CompareStartup -ReferenceFirst:$ReferenceFirst -CompareRenderer:$renderer
+    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root -SdkTools $sdkTools -CompareStartup:$CompareStartup -ReferenceFirst:$ReferenceFirst -CompareRenderer:$CompareRenderer
     $env:APPDATA = $roaming
     & node "$PSScriptRoot/kotlin-smoke.cjs" $root $sdkTools
     if ($LASTEXITCODE -ne 0) { throw "Kotlin setup or APK failed" }

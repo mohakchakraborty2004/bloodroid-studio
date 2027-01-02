@@ -1,21 +1,6 @@
 # Invoked by portable.ps1 after staging the candidate. No prebuilt workers.
-param([string]$Work, [string]$Root, [string]$Current, [switch]$ReferenceFirst, [switch]$CompareRenderer)
+param([string]$Work, [string]$Root, [string]$Current, [switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer)
 $ErrorActionPreference = 'Stop'
-$commit = '1fef5f92cc776344a5da084bbc7444adccb0c82a'
-$reference = Join-Path $Work 'reference'
-$repo = Join-Path $reference 'repo'
-$origin = 'https://github.com/mohakchakraborty2004/bloodroid-studio.git'
-git init --quiet $repo
-if ($LASTEXITCODE) { throw 'Cannot initialize reference checkout' }
-git -C $repo fetch --quiet --depth=1 --no-tags $origin $commit
-if ($LASTEXITCODE) { throw 'Cannot fetch migrated reference sources' }
-$tree = git -C $repo rev-parse "$commit^{tree}"
-if ($LASTEXITCODE -or $tree -ne '103bdbc293688b3640c73576d7655724aba99e36') {
-    throw 'Unexpected Windows reference tree'
-}
-git -C $repo checkout --quiet --detach $commit
-if ($LASTEXITCODE) { throw 'Cannot check out reference' }
-Write-Host "Startup reference $commit tree $tree"
 # PowerShell interop only, never staged. PROCESS_MEMORY_COUNTERS_EX2 separates
 # private resident bytes from the private commit charge, which includes paged data.
 Add-Type -Name StudioCounters -Namespace Probe -MemberDefinition @'
@@ -138,6 +123,31 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
         $studio.Dispose()
     }
 }
+
+# Integration CI measures only the installed candidate. Fetch historical
+# sources solely for an explicitly requested comparison.
+if (!$CompareStartup -and !$CompareRenderer) {
+    foreach ($round in 0..3) {
+        $null = Measure-StudioLaunch $Current 'current' $round
+    }
+    return
+}
+
+$commit = '1fef5f92cc776344a5da084bbc7444adccb0c82a'
+$reference = Join-Path $Work 'reference'
+$repo = Join-Path $reference 'repo'
+$origin = 'https://github.com/mohakchakraborty2004/bloodroid-studio.git'
+git init --quiet $repo
+if ($LASTEXITCODE) { throw 'Cannot initialize reference checkout' }
+git -C $repo fetch --quiet --depth=1 --no-tags $origin $commit
+if ($LASTEXITCODE) { throw 'Cannot fetch migrated reference sources' }
+$tree = git -C $repo rev-parse "$commit^{tree}"
+if ($LASTEXITCODE -or $tree -ne '103bdbc293688b3640c73576d7655724aba99e36') {
+    throw 'Unexpected Windows reference tree'
+}
+git -C $repo checkout --quiet --detach $commit
+if ($LASTEXITCODE) { throw 'Cannot check out reference' }
+Write-Host "Startup reference $commit tree $tree"
 
 if ($CompareRenderer) {
     & "$PSScriptRoot/renderer.ps1" -Work $Work -Root $Root -Current $Current -Repo $repo -Origin $origin

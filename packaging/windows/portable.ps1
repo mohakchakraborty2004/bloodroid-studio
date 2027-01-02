@@ -1,6 +1,6 @@
 # CI only. Install into a fresh path by extracting the experimental ZIP,
 # then launch the unmodified production entry point in a clean profile.
-param([string]$Work, [string]$Root, [switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer)
+param([string]$Work, [string]$Root, [string]$SdkTools, [switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer)
 $ErrorActionPreference = 'Stop'
 function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
     $stage = Join-Path $Folder 'staged'
@@ -16,8 +16,19 @@ function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
 
 Expand-StudioPackage $PSScriptRoot $Root $Work
 $dest = Join-Path $Work 'Portable Studio'
-if ($CompareStartup -or $CompareRenderer) {
-    & "$PSScriptRoot/startup.ps1" -Work $Work -Root $Root -Current $dest -ReferenceFirst:$ReferenceFirst -CompareRenderer:$CompareRenderer
+$env:STUDIO_SMOKE_APP = Join-Path $dest 'resources/app'
+$env:STUDIO_SMOKE_ROOT = $Root
+& node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
+if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke failed' }
+$apk = Join-Path $env:BS_PROJECT 'app/build/outputs/apk/debug/app-debug.apk'
+& "$SdkTools/zipalign.exe" -c 4 $apk
+if ($LASTEXITCODE -ne 0) { throw 'Misaligned IDE APK' }
+& "$env:JAVA_HOME/bin/java.exe" -jar "$SdkTools/lib/apksigner.jar" verify --verbose $apk
+if ($LASTEXITCODE -ne 0) { throw 'IDE APK signature check failed' }
+Write-Host "Verified IDE debug APK $((Get-FileHash -LiteralPath $apk).Hash)"
+
+if ($CompareStartup -or $CompareRenderer -or $env:GITHUB_ACTIONS) {
+    & "$PSScriptRoot/startup.ps1" -Work $Work -Root $Root -Current $dest -CompareStartup:$CompareStartup -ReferenceFirst:$ReferenceFirst -CompareRenderer:$CompareRenderer
     return
 }
 

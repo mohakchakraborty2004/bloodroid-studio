@@ -1898,12 +1898,13 @@ fn resources(mut g: Graph, mut log: str) -> str needs { bs.sys.Host } {
     if !failed.is_empty() { return failed }
     let made: Vec<str> = []
     if !bs.apk.gather(source, ".java", mut made, 0) { return "Invalid generated files" }
-    let own = bs.sys.join(bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/")), "R.java")
+    let own = "${bs.sys.join(source, bs.text.replace(g.spaces[0], ".", "/"))}/"
     let hashed: Vec<str> = []
+    let own_file = bs.sys.join(own, "R.java")
     let i: u64 = 0
     while i < made.len() {
         let rel = bs.sys.slice(made[i], source.len() + 1, made[i].len())
-        if bs.files.basename(made[i]) == "R.java" && (g.kinds[0] != 0 || made[i] != own) {
+        if bs.files.basename(made[i]) == "R.java" && (g.kinds[0] != 0 || made[i] != own_file) {
             let text = bs.sys.read(made[i], 67108864)
             let plain = bs.sys.join(bs.sys.join(g.dir, "rstub"), rel)
             let fixed = bs.sys.join(bs.sys.join(g.dir, "rfinal"), rel)

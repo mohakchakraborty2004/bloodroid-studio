@@ -4,10 +4,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {createHash} = require('node:crypto')
 const {execFileSync} = require('node:child_process')
-const {startHost} = require('../../electron/host.cjs')
+const installed = path.resolve(process.env.STUDIO_SMOKE_APP)
+const {startHost} = require(path.join(installed, 'electron/host.cjs'))
 
 async function test(root, sdkTools) {
-  const host = startHost(root, null)
+  const host = startHost(installed, null)
   try {
     const info = await host.request('info')
     const start = performance.now()

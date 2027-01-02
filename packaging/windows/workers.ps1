@@ -10,6 +10,11 @@ function Build-StudioWorkers($blood, $source, $packaging, $root, $src, [switch]$
     foreach ($file in (Get-Content -LiteralPath "$packaging/sources.list")) {
         Copy-Item -LiteralPath "$source/$file.blood" -Destination "$src"
     }
+    # The integrated resolver includes the release dependency report.
+    # Earlier migrated checkouts do not have this module.
+    if (Test-Path -LiteralPath "$source/deps_report.blood" -PathType Leaf) {
+        Copy-Item -LiteralPath "$source/deps_report.blood" -Destination "$src"
+    }
     $options = @('--offline')
     if ($OptimizeSize) { $options += '--opt=z' }
     Push-Location "$src"

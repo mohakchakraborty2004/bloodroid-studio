@@ -5,7 +5,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {createHash} = require('node:crypto')
 const {execFileSync} = require('node:child_process')
-const {startHost} = require('../../electron/host.cjs')
+const installed = path.resolve(process.env.STUDIO_SMOKE_APP)
+const {startHost} = require(path.join(installed, 'electron/host.cjs'))
 const {files} = require('../../tests/graph-fixture.cjs')
 
 async function test(root, sdkTools) {
@@ -21,7 +22,7 @@ async function test(root, sdkTools) {
       .replace('import com.example.feature.Greeter', '')
       .replace(/title = .*/, 'title = Words.shout("Native")'))
   }
-  const host = startHost(root, project)
+  const host = startHost(installed, project)
   try {
     const {key} = await host.request('info')
     const model = await host.request('model', {key})

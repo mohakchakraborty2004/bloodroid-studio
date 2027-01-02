@@ -4,6 +4,7 @@ const { once } = require('node:events')
 const path = require('node:path')
 const fs = require('node:fs')
 const root = process.env.STUDIO_SMOKE_ROOT
+const installed = path.resolve(process.env.STUDIO_SMOKE_APP)
 const project = path.join(root, 'Orbit Project')
 const apk = path.join(project, 'app/build/outputs/apk/debug/app-debug.apk')
 // Start without the runner's JDK or SDK hints. Stand in for the human
@@ -22,7 +23,7 @@ dialog.showOpenDialog = async (_win, {title}) => {
 fs.unlinkSync(apk)
 fs.symlinkSync(path.join(root, 'profile'), path.join(project, 'linked'), 'junction')
 app.setPath('userData', path.join(root, 'profile'))
-app.getAppPath = () => root
+app.getAppPath = () => installed
 dialog.showErrorBox = (title, message) => console.error(title, message)
 dialog.showMessageBox = async (_window, options) => ({
   response: options.message === 'Open a local terminal in this project?' && options.detail.endsWith(project) ? 1 : 0
@@ -56,7 +57,8 @@ app.once('browser-window-created', async (_event, window) => {
     app.exit(1)
   }
 })
-require('../../electron/main.cjs')
+console.log('Starting extracted application', installed)
+require(installed)
 
 // Use production controls and the isolated preload. Delete the first APK
 // before starting Electron so a stale direct build cannot satisfy this test.

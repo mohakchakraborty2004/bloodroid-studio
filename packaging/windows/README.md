@@ -11,7 +11,7 @@ Run `./packaging/windows/probe.ps1` from the repository root with PowerShell 7 o
 
 ## What the workflow verifies
 
-The script copies shared sources named in `sources.list` and the Windows adapters from `router/` and `apk/` to an isolated package. Blood compiles every staged worker with `--opt=z`. Compilation and Electron staging use the same worker list in `native.list`.
+The script copies shared sources named in `sources.list`, the resolver’s dependency report when present and the Windows adapters from `router/` and `apk/` to an isolated package. Blood compiles every staged worker with `--opt=z`. Compilation and Electron staging use the same worker list in `native.list`.
 
 | Area | Windows check |
 | --- | --- |
@@ -24,6 +24,8 @@ The script copies shared sources named in `sources.list` and the Windows adapter
 | Devices | Select standalone Platform Tools before configuring a JDK, check adb.exe version and inventory, test wireless confirmation, local mDNS availability, the pairing stdin protocol and invalid profiler targets. A connected device is not required. |
 | Terminal | Confirm trust, launch cmd.exe through ConPTY, exchange split and combined packets, resize and stop. |
 | Packaging | Stage Electron, workers, templates, editor and notices. Extract to a new path, start the production executable and check the project window and clean shutdown. |
+
+The desktop test loads the extracted manifest, Electron entry point, preload, editor and workers. The Kotlin build, module graph and diagnostics tests also use the extracted host and workers. CI also measures the production executable with one primer and three more fresh profiles. Historical comparisons are opt-in.
 
 The script verifies APK alignment and signatures independently using Android Build Tools. It logs build and startup times, ZIP and extracted bytes, and summed Electron working sets. Shared pages can count more than once. The JDK, Android SDK, Kotlin jars and Blood compiler are outside the portable package.
 
@@ -41,7 +43,7 @@ Every 50 ms the probe samples the combined working set of processes named Bloodr
 
 ## Isolating the renderer
 
-Run `./packaging/windows/probe.ps1 -CompareRenderer` on the same type of host. The experimental Windows PR runs this mode on Server 2025. The probe moves only the extracted `resources/app/web` directory between launches. All renderers use the same executable path, Electron installation, host code, optimized worker files and project. It checks the non-renderer files before and after the experiment and restores the original web directory. Historical renderers are diagnostic inputs only and are never distributed.
+Run `./packaging/windows/probe.ps1 -CompareRenderer` on the same type of host. The probe moves only the extracted `resources/app/web` directory between launches. All renderers use the same executable path, Electron installation, host code, optimized worker files and project. It checks the non-renderer files before and after the experiment and restores the original web directory. Historical renderers are diagnostic inputs only and are never distributed.
 
 Alongside the earlier and current Windows renderers it compares the shared base and the Tests and lint branch with the diagnostics fix at `d11f2a4`. When Windows still has the original `web/intelligence.js` from `1ab9eb9`, the probe also measures that pre-fix branch and a copy of the Windows renderer with only that file replaced from `d11f2a4`. The checkout and ZIP stay unchanged. Each renderer gets one primer followed by 12 matched rounds with balanced order. The probe logs renderer private working set at the end of each launch alongside the same memory and startup counters used above. The functional suite uses the full current application.
 
