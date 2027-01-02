@@ -1,5 +1,5 @@
 # Invoked by portable.ps1 after staging the candidate. No prebuilt workers.
-param([string]$Work, [string]$Root, [string]$Current, [switch]$ReferenceFirst)
+param([string]$Work, [string]$Root, [string]$Current, [switch]$ReferenceFirst, [switch]$CompareRenderer)
 $ErrorActionPreference = 'Stop'
 $commit = '1fef5f92cc776344a5da084bbc7444adccb0c82a'
 $reference = Join-Path $Work 'reference'
@@ -16,22 +16,6 @@ if ($LASTEXITCODE -or $tree -ne '103bdbc293688b3640c73576d7655724aba99e36') {
 git -C $repo checkout --quiet --detach $commit
 if ($LASTEXITCODE) { throw 'Cannot check out reference' }
 Write-Host "Startup reference $commit tree $tree"
-Build-StudioWorkers "$Work/toolchain/bin/blood.exe" "$repo/native" "$repo/packaging/windows" $reference "$reference/src"
-$previous = $env:NODE_PATH
-try {
-    # Both versions use the runtime from the same clean npm install.
-    $env:NODE_PATH = (Resolve-Path "$PSScriptRoot/../../node_modules").Path
-    Expand-StudioPackage "$repo/packaging/windows" $reference $reference
-} finally {
-    $env:NODE_PATH = $previous
-}
-
-# Isolate the compiler setting from the source changes since the reference.
-$control = Join-Path $Work 'control'
-Write-Host 'Control: current sources, default compiler optimization'
-Build-StudioWorkers "$Work/toolchain/bin/blood.exe" "$PSScriptRoot/../../native" $PSScriptRoot $control "$control/src"
-Expand-StudioPackage $PSScriptRoot $control $control
-
 # PowerShell interop only, never staged. PROCESS_MEMORY_COUNTERS_EX2 separates
 # private resident bytes from the private commit charge, which includes paged data.
 Add-Type -Name StudioCounters -Namespace Probe -MemberDefinition @'
@@ -143,6 +127,7 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
             privateResidentKiB = [math]::Round((Get-Median $privateResident) / 1KB)
             otherResidentKiB = [math]::Round((Get-Median $nonPrivateResident) / 1KB)
             rolesKiB = $roles
+            rendererKiB = $roles.renderer
             privateAtPeakKiB = [math]::Round($peakPrivate / 1KB)
             peakKiB = [math]::Round($peak / 1KB)
         }
@@ -153,6 +138,27 @@ function Measure-StudioLaunch($Package, $Label, $Pair) {
         $studio.Dispose()
     }
 }
+
+if ($CompareRenderer) {
+    & "$PSScriptRoot/renderer.ps1" -Work $Work -Root $Root -Current $Current -Repo $repo -Origin $origin
+    return
+}
+
+Build-StudioWorkers "$Work/toolchain/bin/blood.exe" "$repo/native" "$repo/packaging/windows" $reference "$reference/src"
+$previous = $env:NODE_PATH
+try {
+    # Both versions use the runtime from the same clean npm install.
+    $env:NODE_PATH = (Resolve-Path "$PSScriptRoot/../../node_modules").Path
+    Expand-StudioPackage "$repo/packaging/windows" $reference $reference
+} finally {
+    $env:NODE_PATH = $previous
+}
+
+# Isolate the compiler setting from the source changes since the reference.
+$control = Join-Path $Work 'control'
+Write-Host 'Control: current sources, default compiler optimization'
+Build-StudioWorkers "$Work/toolchain/bin/blood.exe" "$PSScriptRoot/../../native" $PSScriptRoot $control "$control/src"
+Expand-StudioPackage $PSScriptRoot $control $control
 
 $packages = @{
     reference = "$reference/Portable Studio"

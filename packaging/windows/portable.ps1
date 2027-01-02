@@ -1,6 +1,6 @@
 # CI only. Install into a fresh path by extracting the experimental ZIP,
 # then launch the unmodified production entry point in a clean profile.
-param([string]$Work, [string]$Root, [switch]$CompareStartup, [switch]$ReferenceFirst)
+param([string]$Work, [string]$Root, [switch]$CompareStartup, [switch]$ReferenceFirst, [switch]$CompareRenderer)
 $ErrorActionPreference = 'Stop'
 function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
     $stage = Join-Path $Folder 'staged'
@@ -16,8 +16,8 @@ function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
 
 Expand-StudioPackage $PSScriptRoot $Root $Work
 $dest = Join-Path $Work 'Portable Studio'
-if ($CompareStartup) {
-    & "$PSScriptRoot/startup.ps1" -Work $Work -Root $Root -Current $dest -ReferenceFirst:$ReferenceFirst
+if ($CompareStartup -or $CompareRenderer) {
+    & "$PSScriptRoot/startup.ps1" -Work $Work -Root $Root -Current $dest -ReferenceFirst:$ReferenceFirst -CompareRenderer:$CompareRenderer
     return
 }
 

@@ -29,7 +29,7 @@ The script verifies APK alignment and signatures independently using Android Bui
 
 ## Comparing packaged startup
 
-Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 host with Git and the Windows `PROCESS_MEMORY_COUNTERS_EX2` API. The Windows PR runs this comparison automatically on Server 2025. The same verified compiler and Electron runtime produce three disposable packages.
+Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 host with Git and the Windows `PROCESS_MEMORY_COUNTERS_EX2` API. The same verified compiler and Electron runtime produce three disposable packages.
 
 - `reference` rebuilds the migrated sources at `1fef5f9` from their pinned Git tree with the original compiler settings.
 - `control` uses the current sources with the original settings.
@@ -38,6 +38,12 @@ Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows
 The probe logs raw PE section sizes for builder and model. It starts each extracted executable once in round zero, starting with the current build. Add `-ReferenceFirst` to start with the reference on a second host. The summary excludes round zero and reports medians for eight rounds with balanced pairwise order, a fresh profile per launch and the same Orbit project. The timer starts at process launch and records the first visible window and the project title. A fresh profile does not flush the operating system file cache.
 
 Every 50 ms the probe samples the combined working set of processes named Bloodroid Studio. Peak is the largest sample through four seconds after the title appears. The private portion at that instant is logged separately. Idle uses medians from seconds three to four for total resident, private resident, remaining resident and private committed bytes. Private commit can include paged-out memory. The remaining working set can count shared pages more than once. A final snapshot groups private resident bytes by Electron process type. Samples exclude separate native workers and may miss brief spikes.
+
+## Isolating the renderer
+
+Run `./packaging/windows/probe.ps1 -CompareRenderer` on the same type of host. The experimental Windows PR runs this mode on Server 2025. The probe moves only the extracted `resources/app/web` directory between launches. All six renderers use the same executable path, Electron installation, host code, optimized worker files and project. It checks the non-renderer files before and after the experiment and restores the original web directory. Historical renderers are diagnostic inputs only and are never distributed.
+
+Alongside the earlier and current Windows renderers it compares the common shared base, the Tests and lint branch, the variants branch and their merge. Each renderer gets one primer followed by 12 matched rounds with balanced order. The probe logs renderer private working set at the end of each launch alongside the same memory and startup counters used above. The functional suite uses the full current application.
 
 ## Limits
 
