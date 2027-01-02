@@ -108,12 +108,14 @@ from the runtime libraries and their POMs.
 
 R8 holds the whole app in memory, so it is the largest step of a build. The
 release step starts after every compiler has exited, runs R8 on two threads
-and chooses an initial heap of 512 to 1000 MiB based on the size of the
-libraries. This leaves room for the editor, builder and native JVM allocations.
-If R8 runs out of heap and memory is available, Studio logs the retry and
-raises the heap by 25 percent. Setting `BS_R8_HEAP_MB` to a value of at
-least 256 fixes the heap and disables retries. The initial heap is separate
-from the total memory used by Studio and the build processes.
+and chooses an initial heap based on the size of the libraries. The heap
+starts between 512 and 1,000 MiB for APKs and up to 1,088 MiB for minified
+bundles. If R8 runs out of heap and memory is available, Studio logs the
+retry and raises the heap by up to 25 percent. Automatic retries stop at
+1,120 MiB to leave room for the editor, builder and native JVM allocations.
+If a larger project needs more memory, setting `BS_R8_HEAP_MB` to a value
+of at least 256 fixes the heap in MiB and disables retries. These limits
+apply to the JVM heap alone.
 
 Each variant keeps its own build state. After a build finishes, all workers
 exit. An unchanged variant reuses its recorded output.
