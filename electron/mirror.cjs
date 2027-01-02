@@ -1,3 +1,4 @@
+const { workerOptions, killWorker } = require('./platform.cjs')
 const { spawn } = require('node:child_process')
 
 // Read exactly one native packet per pull. Keep at most the unread tail of
@@ -46,9 +47,7 @@ function createMirror(router, cwd, env, timeout = 10_000) {
     child.stdout.destroy()
     child.stdin.destroy()
     const kill = setTimeout(() => {
-      if (child.pid && child.exitCode === null && !child.signalCode) {
-        try { process.kill(-child.pid, 'SIGKILL') } catch { /* already exited */ }
-      }
+      killWorker(child)
       child.stderr.destroy()
     }, 750)
     return closing = done.finally(() => clearTimeout(kill))
@@ -64,7 +63,7 @@ function createMirror(router, cwd, env, timeout = 10_000) {
     try {
       await done
       if (id !== sequence) throw new Error('Mirror cancelled')
-      const child = spawn(router, ['mirror'], { cwd, env, detached: true })
+      const child = spawn(router, ['mirror'], { cwd, env, ...workerOptions })
       const stream = current = { id, child, done: new Promise(resolve => child.once('close', resolve)) }
       function arm() {
         if (stream !== current) throw new Error('Mirror closed')

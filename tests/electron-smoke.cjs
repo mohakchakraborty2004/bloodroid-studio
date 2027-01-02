@@ -5,6 +5,7 @@ const { once } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { routerFixture } = require('./router-fixture.cjs')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodroid-desktop-'))
 app.setPath('userData', root)
@@ -14,7 +15,7 @@ fs.writeFileSync(path.join(root, 'web/index.html'),
   '<title>Studio</title><script type="module" src="/test.js"></script><body>Loading</body>')
 fs.writeFileSync(path.join(root, 'web/test.js'), "document.body.innerText = 'Ready'")
 fs.mkdirSync(path.join(root, 'build'))
-fs.writeFileSync(path.join(root, 'build/router'), `#!/usr/bin/env node
+routerFixture(root, `#!/usr/bin/env node
 const fs = require('node:fs')
 const request = JSON.parse(fs.readFileSync(0, 'utf8'))
 if (process.argv[2] === 'info' && !request.greeting) {
@@ -27,9 +28,9 @@ if (process.argv[2] === 'mirror') {
   setTimeout(() => {}, 60000)
   return
 }
-if (process.argv[2] === 'shutdown') fs.writeFileSync('shutdown', process.env.BS_SESSION)
+if (process.argv[2] === 'shutdown') fs.writeFileSync('shutdown.txt', process.env.BS_SESSION)
 console.log(JSON.stringify({argv:process.argv.slice(2),request}))
-`, { mode: 0o755 })
+`, ['info', 'mirror', 'shutdown'])
 const terminal = path.resolve(__dirname, '../build/terminal')
 if (fs.existsSync(terminal)) fs.copyFileSync(terminal, path.join(root,'build/terminal'))
 const selections = ['/tmp/Second project', null]
@@ -64,6 +65,10 @@ setTimeout(() => { console.error('Desktop test timed out'); app.quit() }, 15000)
 app.once('browser-window-created', async (_event, win) => {
   const web = win.webContents
   await Promise.all([once(win, 'show'), once(web, 'did-finish-load')])
+  console.log('Electron fixture ready', {
+    startupMs: Math.round(process.uptime() * 1000),
+    workingSetKiB: app.getAppMetrics().reduce((sum, proc) => sum + proc.memory.workingSetSize, 0)
+  })
   const prefs = web.getLastWebPreferences()
   assert.equal(prefs.nodeIntegration, false)
   assert.equal(prefs.contextIsolation, true)
@@ -96,8 +101,13 @@ app.once('browser-window-created', async (_event, win) => {
   await assert.rejects(web.executeJavaScript(start), /unavailable/)
   win.show()
   const shell = "bloodroid.terminalStart({key:'a'.repeat(32)})"
-  await assert.rejects(web.executeJavaScript(shell), /cancelled/)
-  assert.equal(confirmations, 1)
+  if (process.platform === 'win32') {
+    await assert.rejects(web.executeJavaScript(shell), /unavailable on Windows/)
+    assert.equal(confirmations, 0)
+  } else {
+    await assert.rejects(web.executeJavaScript(shell), /cancelled/)
+    assert.equal(confirmations, 1)
+  }
   if (fs.existsSync(terminal)) {
     const output = await web.executeJavaScript(`(async () => {
       const id = await ${shell}
@@ -148,7 +158,7 @@ app.on('quit', () => {
   try {
     assert.ok(passed)
     assert.equal(prompts, 2)
-    const session = fs.readFileSync(path.join(root, 'shutdown'), 'utf8')
+    const session = fs.readFileSync(path.join(root, 'shutdown.txt'), 'utf8')
     assert.ok(session && !fs.existsSync(session))
     console.log('Desktop smoke test passed')
   } catch (error) {

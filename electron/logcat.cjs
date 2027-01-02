@@ -1,3 +1,4 @@
+const { workerOptions, killWorker } = require('./platform.cjs')
 const { spawn } = require('node:child_process')
 
 // One native Logcat stream at a time. It exists only while the panel is
@@ -18,9 +19,7 @@ function createLogcat(router, cwd, env) {
     child.stdin.destroy()
     child.stdout.destroy()
     const kill = setTimeout(() => {
-      if (child.pid && child.exitCode === null && !child.signalCode) {
-        try { process.kill(-child.pid, 'SIGKILL') } catch { /* already exited */ }
-      }
+      killWorker(child)
       child.stderr.destroy()
     }, 750)
     return closing = done.finally(() => clearTimeout(kill))
@@ -36,7 +35,7 @@ function createLogcat(router, cwd, env) {
     try {
       await done
       if (id !== sequence) throw new Error('Logcat cancelled')
-      const child = spawn(router, ['logcat'], { cwd, detached: true,
+      const child = spawn(router, ['logcat'], { cwd, ...workerOptions,
         env: { ...env, BS_LOGCAT_KEY: args.key, BS_LOGCAT_SERIAL: args.serial } })
       const stream = current = { id, child, waiting: [], error: '',
         done: new Promise(resolve => child.once('close', resolve)) }

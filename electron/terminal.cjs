@@ -27,6 +27,7 @@ function createTerminal(cwd, env) {
   }
 
   async function start(args, confirm) {
+    if (process.platform === 'win32') throw new Error('The Bash terminal is unavailable on Windows')
     if (pending || session || !args || Object.keys(args).length !== 1 ||
         typeof args.key !== 'string' || !/^[0-9a-f]{32}$/.test(args.key)) {
       throw new Error('Terminal unavailable')
