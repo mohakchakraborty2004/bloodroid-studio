@@ -24,7 +24,8 @@ Intel workers are cross-compiled. The packaged app still targets macOS 13.
 Blood 0.0.30 cannot combine `--emit=ir` and `--opt=z`. The Mac build applies
 the compiler's size attributes to function definitions before invoking Clang
 with `-Oz`. Check these rules against `compiler/emit/cc/ir.blood` when updating
-the compiler pin.
+the compiler pin. Intel builds also align the thread-local data template to
+16 bytes and check both TLS sections after linking.
 The build replaces the runtime’s 32-bit address waits and wakes with
 `__ulock_wait2` and `__ulock_wake` in the emitted IR. It rejects unexpected
 `os_sync` calls and checks the deployment version and imports of every worker.

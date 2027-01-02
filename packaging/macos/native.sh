@@ -24,7 +24,6 @@ jobs=${JOBS:-2}
 mkdir -p "$work" "$XDG_CACHE_HOME"
 work=$(cd "$work" && pwd)
 
-
 for arch do
     case "$arch" in
         arm64) triple=arm64 zig=aarch64 ;;
@@ -40,7 +39,7 @@ for arch do
         mkdir -p "$ir"
         (cd native && "$root/blood" build "bs.$worker.main" --emit=ir --target="macos-$arch" -o "$ir/src")
         for source in "$ir"/src/*.ll; do
-            bash packaging/macos/ir.sh "$source" > "$ir/$(basename "$source")"
+            bash packaging/macos/ir.sh "$arch" "$source" > "$ir/$(basename "$source")"
         done
         if grep -n @os_sync_ "$ir"/*.ll >&2; then
             echo "native.sh: $worker needs a call that macOS 13 does not have" >&2
@@ -59,6 +58,10 @@ for arch do
             llvm-objdump-18 --macho --private-headers "$binary" > "$ir/headers"
         fi
         "$nm" -u "$binary" > "$ir/imports"
+        if [ "$arch" = x64 ] && ! awk -f packaging/macos/tls.awk "$ir/headers"; then
+            echo "native.sh: $binary requires 16-byte aligned thread-local storage" >&2
+            exit 1
+        fi
         if ! grep -Eq 'minos +13[.]0([.]0)?$' "$ir/headers" || grep -q os_sync_ "$ir/imports"; then
             echo "native.sh: $binary failed macOS 13 deployment checks" >&2
             exit 1
