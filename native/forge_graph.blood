@@ -765,6 +765,11 @@ fn wanted(g: Graph, i: u64, which: str, mut out: str) -> u64 needs { bs.sys.Host
     if !processors && g.kotlin[i] && !stdlib.is_empty() {
         out.push("{\"configuration\":\"api\",\"module\":\"org.jetbrains.kotlin:kotlin-stdlib:$stdlib\"}")
         count += 1
+        // Parcelize adds both a compiler plugin and annotations used by app sources.
+        if has(bs.forge_variant.words(g.plugs[i]), "parcelize") {
+            out.push(",{\"configuration\":\"implementation\",\"module\":\"org.jetbrains.kotlin:kotlin-parcelize-runtime:$stdlib\"}")
+            count += 1
+        }
     }
     let k: u64 = 0
     while k < deps.len() {
@@ -1005,7 +1010,7 @@ fn plugin_nodes(g: Graph, plugin: u64) -> Vec<u64> {
 // resolver or the Kotlin version changed and its answers are kept until then.
 fn resolve(mut g: Graph, hash: str, mut log: str) -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
-    let key = "plan-6\n$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
+    let key = "plan-7\n$hash\n${bs.forge_helper.stat_id(bs.sys.join(bs.sys.env("BS_BIN"), "deps"))}\n${kotlin_version()}\n${g.min}"
     let mark = bs.sys.join(g.dir, "plan.key")
     let fresh = bs.sys.read(mark, 65536) == key
     // Lint asks for the class path of one module. Only an APK needs DEX files.
