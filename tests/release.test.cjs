@@ -113,6 +113,10 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const out = (...parts) => path.join(root, 'app/build/outputs', ...parts)
   const signature = apk => run('apksigner', 'verify', '-v', '--min-sdk-version', '23', '--print-certs', apk)
 
+  edit('app/build.gradle', 'androidComponents {', `androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        variant.packaging.resources.excludes.addAll('META-INF/*.version')
+    }`)
   const paid = build('paidPlayRelease')
   assert.equal(paid.ok, true, paid.log)
   const apk = out('apk/paidPlay/release/app-paid-play-release.apk')
@@ -132,6 +136,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const lib = names.findIndex(n => n.endsWith('.so'))
   assert.ok(names.indexOf('classes.dex') < lib && lib < names.indexOf('resources.arsc'))
   assert.ok(names.includes('com/example/note.properties'))
+  assert.ok(!names.some(n => /^META-INF\/[^/]+\.version$/.test(n)))
   assert.ok(names.includes('assets/dexopt/baseline.prof'))
   const dex = run('unzip', '-p', apk, 'classes.dex')
   for (const text of ['paid paidPlay 100 https://release.example.com ', 'com/example/variants/MainActivity', 'com/example/kit/Reflected']) {
@@ -175,6 +180,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
     'base/assets/channel.txt', 'base/root/com/example/note.properties', 'BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map']) {
     assert.ok(packed.includes(name), name)
   }
+  assert.ok(!packed.some(n => /^base\/root\/META-INF\/[^/]+\.version$/.test(n)))
   assert.match(run('jarsigner', '-verify', aab), /jar verified/)
   // Nothing that is published names a folder of this computer.
   for (const file of [apk, aab]) {
@@ -188,6 +194,7 @@ test('release variants shrink, sign and bundle as Gradle does', real, t => {
   const staging = build('freePlayStaging')
   assert.equal(staging.ok, true, staging.log)
   assert.equal(staging.package, 'com.example.variants.free.staging')
+  assert.match(run('unzip', '-Z1', staging.apk), /^META-INF\/androidx.startup_startup-runtime\.version$/m)
   const plain = run('unzip', '-p', staging.apk, 'classes.dex')
   assert.ok(plain.includes('dead code'))
   assert.ok(shown(staging.apk, run('aapt2', 'dump', 'resources', staging.apk)).length < original.length)

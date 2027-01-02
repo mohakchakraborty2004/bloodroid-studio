@@ -39,6 +39,7 @@ pub struct Graph {
     pub flavors: Vec<str>
     pub types: Vec<str>
     pub variant: str
+    pub variant_excludes: Vec<str> = []
     // A variant that cannot be debugged is built for release. `minify` runs
     // R8 over the whole app instead of D8 over each module.
     pub release: bool
@@ -406,6 +407,13 @@ fn admit(mut g: Graph, m: str) -> str needs { bs.sys.Host } {
             let of = settings.type_of(pick.build_type)
             g.release = !bs.json.boolval(of, "debuggable")
             g.minify = bs.json.boolval(of, "minifyEnabled")
+            for item in bs.forge_variant.Android.parse(android).options {
+                if item.scope != "variant:${g.variant}" || item.name != "packaging.resources.excludes" { continue }
+                if item.op != "+" || item.value.contains("\n") || item.value.contains("\r") || item.value.starts_with("-") {
+                    return "${who}cannot apply packaging.resources.excludes for ${g.variant}"
+                }
+                if !item.value.is_empty() { g.variant_excludes.push(item.value.clone()) }
+            }
         } else {
             pick = bs.forge_variant.Android.parse(bs.json.field(g.models[0], "android")).matching(g.types[0], g.flavors[0], settings)
             if pick.flavors.starts_with("!") { return "$who${bs.sys.slice(pick.flavors, 1, pick.flavors.len())}" }
@@ -1301,6 +1309,7 @@ fn key(g: Graph, i: u64) -> str {
         out.push("\n")
         out.push(joined(g.predex, "\n"))
         out.push("\nexcludes ${bs.json.field(bs.json.field(g.models[0], "android"), "excludes")}")
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
     out.push("jvm ${g.jvm[i]}\n")
@@ -1354,6 +1363,7 @@ fn job(g: Graph, i: u64) -> str needs { bs.sys.Host } {
         push_lines(mut out, "dex", g.predex)
         // The app decides which library files stay out of the APK.
         push_lines(mut out, "exclude", strings(bs.json.field(bs.json.field(g.models[0], "android"), "excludes")))
+        push_lines(mut out, "exclude", g.variant_excludes)
         return out
     }
     push_lines(mut out, "resources", java_resources(g, i))

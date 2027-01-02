@@ -1757,7 +1757,11 @@ fn components(sc: bs.gradle_syntax.Script, st: u64, h: str, mut m: Mod, mut e: E
         }
         start = end + 1
     }
-    // What is left can only add BuildConfig fields, for every variant.
+    // Resolve packaging additions with the same selectors as beforeVariants.
+    if h == "onVariants" && t.contains("packaging.resources.excludes") {
+        queue_filter(sc, inner, arg(sc, st, 0), mut m)
+    }
+    // BuildConfig fields for every variant.
     if h == "onVariants" && t.contains("buildConfigFields") {
         let item = recv(46, "")
         let _ = enter(sc, inner, item, h, 46, "", mut m, mut e)
@@ -3195,6 +3199,7 @@ fn scope_member(scope: i32, sname: str, name: str, mut m: Mod, mut e: Env) -> Va
     if scope == 61 { return if name == "name" { val(1, sname) } else { val(0, "") } }
     if scope == 65 { return recv(65, if sname.ends_with("|") { bs.text.cat2(sname, name) } else { cat(sname, ".", name) }) }
     if scope == 64 {
+        if name == "packaging" { return recv(65, cat("variant:", part(sname, 0), "|packaging")) }
         if name == "name" { return val(1, part(sname, 0)) }
         if name == "buildType" { return val(1, part(sname, 1)) }
         if name == "flavorName" { return val(1, part(sname, 2)) }
