@@ -1,0 +1,27 @@
+namespace bs.bloodforge
+
+test "native declarations preserve quoted comment markers and reject malformed values" {
+    assert uncomment("label = \"A # B\" # after")? == "label = \"A # B\""
+    assert string("\"a\\\"b\\\\c\"")? == "a\"b\\c"
+    assert (uncomment("a = \"unterminated") catch { Invalid { .. } => "bad" }) == "bad"
+    assert (uncomment("a = \"\\n\"") catch { Invalid { .. } => "bad" }) == "bad"
+    assert (string("\"value\" extra") catch { Invalid { .. } => "bad" }) == "bad"
+    assert integer("2147483647")? == 2147483647
+    assert integer("-2147483648")? == -2147483648
+    for raw in ["01", "1.5", "2147483648", "-2147483649", "1+2"] {
+        assert (integer(raw) catch { Invalid { .. } => 9 }) == 9
+    }
+}
+
+test "native dependencies are data and cannot select task runners or processors" {
+    let m = bs.gradle_model.new_module(":app", "app", FILE)
+    setting(mut m, "implementation", "[\":network\", \"org.example:types:2.1\"]")?
+    assert m.dconf.len() == 2 && m.djson[0] == "\"kind\":\"project\",\"path\":\":network\""
+    assert m.djson[1].contains("\"version\":\"2.1\"")
+    for key in ["command", "plugins", "ksp", "annotationProcessor", "tasks"] {
+        let refused = false
+        setting(mut m, key, "[\"org.example:types:2.1\"]") catch { Invalid { reason } => { refused = reason.contains(key) } }
+        assert refused
+    }
+    assert m.dconf.len() == 2 && m.plugins.len() == 0
+}
