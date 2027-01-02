@@ -384,20 +384,20 @@ class NoteTest {
     assert.ok(fs.existsSync(path.join(tests.classes, name)), name)
   }
 
-  // A release cannot be desugared yet, and its licence list is not the placeholder of a debug build.
+  // Keep desugaring and the licence plugin enabled for the release build.
   fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
-  const release = () => build({}, {variant:'demoRelease'})
-  assert.match(release().log, /core library desugaring in a release or an App Bundle needs Gradle[^]*wrapper --console=plain :app:assembleDemoRelease/)
-  edit('app/build.gradle', 'coreLibraryDesugaringEnabled true', 'coreLibraryDesugaringEnabled false')
-  assert.match(release().log, /licence list of a release \(oss-licenses-plugin\) needs Gradle/)
-  edit('app/build.gradle', "    id 'com.google.android.gms.oss-licenses-plugin'", '')
   edit('app/build.gradle', 'buildTypes {', 'buildTypes { release { minifyEnabled false }\n       ')
   edit('app/google-services.json', 'com.example.multi.demo.debug', 'com.example.multi.demo')
-  const shipped = release()
+  const shipped = build({}, {variant:'demoRelease'})
   assert.equal(shipped.ok, true, shipped.log)
+  assert.doesNotMatch(shipped.log, /wrapper|Gradle build/)
   assert.match(shipped.log, /:feature · KSP/)
   const made = path.join(root, 'app/build/outputs/apk/demo/release/app-demo-release-unsigned.apk')
   const code = run('unzip', '-p', made, 'classes*.dex')
+  assert.ok(code.includes('Lj$/time/LocalDate;'))
+  const resources = run('aapt2', 'dump', 'resources', made)
+  assert.match(resources, /raw\/third_party_licenses/)
+  assert.match(resources, /raw\/third_party_license_metadata/)
   for (const name of ['Lcom/example/util/proto/Note;', 'Lcom/example/feature/CardJsonAdapter;']) assert.ok(code.includes(name), name)
 })
 
