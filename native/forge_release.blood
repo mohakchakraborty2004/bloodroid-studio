@@ -408,7 +408,7 @@ pub fn Plan.code(p: Plan, work: str, report: str, shrink: bool, site: Site, help
     let file = bs.sys.join(work, "shrink.args")
     if !bs.sys.write(file, lines) { fail Failed { message: "Cannot stage the release step" } }
     if helper.is_empty() { fail Failed { message: "Cannot prepare R8. The release step needs a JDK." } }
-    let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free)
+    let mb = bs.forge_r8.heap(size(p.runtime), site.heap, site.free, p.bundle && p.minify)
     loop {
         let a = bs.forge_r8.java(mb, "$helper:${p.r8}", "ForgeShrink")
         a.push(file.clone())
@@ -420,12 +420,14 @@ pub fn Plan.code(p: Plan, work: str, report: str, shrink: bool, site: Site, help
             return
         }
         if child.timed_out { fail Failed { message: "R8 timed out after an hour." } }
-        // Out of heap. One step up at a time, and never beyond free memory.
-        if child.code != 3 || site.heap > 0 { fail Failed { message: said(child) } }
+        if child.code != 3 || site.heap >= 256 { fail Failed { message: said(child) } }
+        if mb >= bs.forge_r8.AUTO_LIMIT {
+            fail Failed { message: "R8 exhausted its automatic heap limit of $mb MiB. Set BS_R8_HEAP_MB to a larger value if enough memory is available." }
+        }
         let .Some(next) = bs.forge_r8.more(mb, bs.forge_helper.available_mb()) else {
             fail Failed { message: "R8 needs more than $mb MiB and this computer has less free. Close other programs and build again." }
         }
-        log.push("R8 needed more than $mb MiB. Trying again with more.\n")
+        log.push("R8 needed more than $mb MiB. Trying again with $next MiB.\n")
         bs.apk.cleanup(bs.sys.join(work, "dex"))
         mb = next
     }

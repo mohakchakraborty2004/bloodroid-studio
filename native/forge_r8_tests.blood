@@ -9,16 +9,32 @@ test "only plain plugin releases choose an R8" {
 
 test "the heap follows the size of the code within what is free" {
     // A small app, the largest, and a computer with little memory.
-    assert heap(3 * 1048576, 0, 8000) == 512
-    assert heap(30 * 1048576, 0, 8000) == 894
-    assert heap(90 * 1048576, 0, 8000) == 1000
-    assert heap(90 * 1048576, 0, 1300) == 1000
-    assert heap(90 * 1048576, 0, 1200) == 944
-    assert heap(90 * 1048576, 0, 600) == 512
-    assert heap(90 * 1048576, 1500, 600) == 1500
-    assert heap(90 * 1048576, 100, 8000) == 1000
+    assert heap(3 * 1048576, 0, 8000, false) == 512
+    assert heap(30 * 1048576, 0, 8000, false) == 894
+    assert heap(90 * 1048576, 0, 8000, false) == 1000
+    assert heap(90 * 1048576, 0, 1300, false) == 1000
+    assert heap(90 * 1048576, 0, 1200, false) == 944
+    assert heap(90 * 1048576, 0, 600, false) == 512
+    assert heap(90 * 1048576, 1500, 600, false) == 1500
+    assert heap(90 * 1048576, 100, 8000, false) == 1000
+}
+
+test "large bundles get headroom without changing small builds or explicit heaps" {
+    assert heap(3 * 1048576, 0, 8000, true) == 512
+    assert heap(30 * 1048576, 0, 8000, true) == 894
+    assert heap(50 * 1048576, 0, 8000, true) == 1088
+    assert heap(50 * 1048576, 0, 1300, true) == 1044
+    assert heap(50 * 1048576, 0, 128, true) == 512
+    assert heap(50 * 1048576, 1500, 8000, true) == 1500
+}
+
+test "automatic heap retries stop within the Studio budget" {
     assert more(894, 8000) is .Some(1117)
-    assert more(1200, 1700) is .None
+    assert more(1000, 8000) is .Some(1120)
+    assert more(1088, 1376) is .Some(1120)
+    assert more(1088, 1375) is .None
+    assert more(1120, 8000) is .None
+    assert more(1200, 8000) is .None
 }
 
 test "the JVM of a release tool stays small beside its heap" {
