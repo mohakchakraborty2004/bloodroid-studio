@@ -1,16 +1,26 @@
 # CI only. Install into a fresh path by extracting the experimental ZIP,
 # then launch the unmodified production entry point in a clean profile.
-param([string]$Work, [string]$Root)
+param([string]$Work, [string]$Root, [switch]$CompareStartup)
 $ErrorActionPreference = 'Stop'
-$stage = Join-Path $Work 'staged'
-$archive = Join-Path $Work 'experimental.zip'
+function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
+    $stage = Join-Path $Folder 'staged'
+    $archive = Join-Path $Folder 'experimental.zip'
+    $dest = Join-Path $Folder 'Portable Studio'
+    & node "$Packaging/stage.cjs" "$BuildRoot/build" "$Work/toolchain" $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Windows staging failed' }
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $false)
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
+    $bytes = (Get-ChildItem -LiteralPath $dest -File -Recurse | Measure-Object Length -Sum).Sum
+    Write-Host "Experimental ZIP $((Get-Item -LiteralPath $archive).Length) bytes, extracted $bytes bytes"
+}
+
+Expand-StudioPackage $PSScriptRoot $Root $Work
 $dest = Join-Path $Work 'Portable Studio'
-& node "$PSScriptRoot/stage.cjs" "$Root/build" "$Work/toolchain" $stage
-if ($LASTEXITCODE -ne 0) { throw 'Windows staging failed' }
-[IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, 'Optimal', $false)
-[IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
-$bytes = (Get-ChildItem -LiteralPath $dest -File -Recurse | Measure-Object Length -Sum).Sum
-Write-Host "Experimental ZIP $((Get-Item -LiteralPath $archive).Length) bytes, extracted $bytes bytes"
+if ($CompareStartup) {
+    & "$PSScriptRoot/startup.ps1" -Work $Work -Root $Root -Current $dest
+    return
+}
+
 $env:APPDATA = Join-Path $Work 'clean-profile'
 New-Item -ItemType Directory -Path $env:APPDATA | Out-Null
 $timer = [Diagnostics.Stopwatch]::StartNew()

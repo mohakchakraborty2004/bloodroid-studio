@@ -1,5 +1,6 @@
 #Requires -Version 7
 # Disposable feasibility check. No distribution or published artifacts.
+param([switch]$CompareStartup)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Requires Windows x64'
@@ -45,29 +46,10 @@ try {
     }
 
     Write-Host "Studio sources: $(git rev-parse HEAD)"
-    if (!(Select-String -Quiet -LiteralPath "$source/package.blood" -Pattern 'toolchain: "0\.0\.30"')) {
-        throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
-    }
-    # Select the Windows system layer without modifying the Unix package.
+    . "$PSScriptRoot/workers.ps1"
     $root = Join-Path $work 'Studio probe'
-    New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
-    Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
-    Copy-Item -LiteralPath "$PSScriptRoot/apk/system.blood" -Destination "$work/src"
-    foreach ($file in (Get-Content -LiteralPath "$PSScriptRoot/sources.list")) {
-        Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
-    }
-    Push-Location "$work/src"
-    try {
-        foreach ($worker in (Get-Content -LiteralPath "$PSScriptRoot/native.list")) {
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
-            if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }
-            $bytes = (Get-Item -LiteralPath "$root/build/$worker.exe").Length
-            Write-Host "$worker compiled in $($timer.ElapsedMilliseconds) ms, $bytes bytes"
-        }
-    } finally {
-        Pop-Location
-    }
+    New-Item -ItemType Directory -Path "$root/profile" | Out-Null
+    Build-StudioWorkers $blood $source $PSScriptRoot $root "$work/src"
     & "$PSScriptRoot/apk.ps1" -Root $root
     $sdkTools = $env:BS_WIN_BUILD_TOOLS
     Remove-Item Env:BS_WIN_BUILD_TOOLS,Env:BS_ANDROID_JAR
@@ -118,7 +100,9 @@ try {
     }
 
     $roaming = $env:APPDATA
-    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root
+    # Keep the historical rebuild opt-in outside this experimental PR.
+    $compare = $CompareStartup -or $env:GITHUB_REF -eq 'refs/pull/66/merge'
+    & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root -CompareStartup:$compare
     $env:APPDATA = $roaming
     & node "$PSScriptRoot/kotlin-smoke.cjs" $root $sdkTools
     if ($LASTEXITCODE -ne 0) { throw "Kotlin setup or APK failed" }

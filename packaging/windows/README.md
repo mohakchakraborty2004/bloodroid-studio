@@ -27,6 +27,12 @@ The script copies shared sources named in `sources.list` and the Windows adapter
 
 The script verifies APK alignment and signatures independently using Android Build Tools. It logs build and startup times, ZIP and extracted bytes, and summed Electron working sets. Shared pages can count more than once. The JDK, Android SDK, Kotlin jars and Blood compiler are outside the portable package.
 
+## Comparing packaged startup
+
+Run `./packaging/windows/probe.ps1 -CompareStartup` on an otherwise idle Windows x64 runner with Git. The Windows PR runs this comparison automatically. It rebuilds the migrated reference at `1fef5f9` from its pinned Git tree using the same verified Blood compiler and Electron runtime as the current package. Neither ZIP is uploaded.
+
+The first launch of each extracted executable is logged as pair zero. The summary excludes that pair and reports medians for eight more pairs with alternating order, a fresh profile per launch and the same Orbit project. The timer starts at process launch and records the first visible window and the project title. Every 50 ms the probe samples the combined working set of processes named Bloodroid Studio. Peak is the largest sample through four seconds after the title appears. Idle is the median from seconds three to four. These samples exclude separate native workers, may double-count shared pages and may miss brief spikes. A fresh profile does not flush the operating system file cache.
+
 ## Limits
 
 This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK or a standalone Android Platform Tools folder. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.
