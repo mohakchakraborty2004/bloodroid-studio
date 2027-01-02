@@ -115,6 +115,24 @@ AntennaPod's `:parser:feed` (34 tests) on 2 cores with 4 GB, 1 January 2027. Tim
 | One method, nothing changed | 2.2–3.4 s, 214 MiB | not measured | not measured |
 | Android Lint | 4.3–6.3 s, 237 MiB | 42.2–43.8 s, 961 MiB | not measured |
 
+### Worker comparison on 2 January 2027
+
+The same AntennaPod module ran on the earlier PR workers and the Anomaly
+Blood 0.0.30 workers. Each cell gives median wall time and maximum sampled
+process-tree RSS over three runs after a warm-up. Both versions ran all 34
+tests and reported zero lint findings, matching Gradle. Six seconds after
+the runs, both had zero worker processes left.
+
+| Workload | Earlier workers | Anomaly Blood 0.0.30 |
+| --- | ---: | ---: |
+| Unit tests, 4 cores | 2,599 ms, 353.1 MiB | 2,593 ms, 352.7 MiB |
+| Unit tests, 2 cores and 4 GiB | 2,602 ms, 255.1 MiB | 2,578 ms, 254.9 MiB |
+| Lint, 4 cores | 3,115 ms, 356.6 MiB | 3,141 ms, 356.1 MiB |
+| Lint, 2 cores and 4 GiB | 3,184 ms, 251.6 MiB | 3,242 ms, 251.5 MiB |
+
+Lint took 26 ms and 58 ms longer at the median. The observed ranges overlap
+in each profile. Three samples cannot establish a consistent speed change.
+
 ## Limits
 
 - The debug variant only, with the flavor a build uses.
@@ -128,3 +146,16 @@ AntennaPod's `:parser:feed` (34 tests) on 2 cores with 4 GB, 1 January 2027. Tim
 
 `tests/tester.test.cjs` covers the worker, and `tests/tests-panel.test.cjs`
 drives the panel in a browser with a scripted worker.
+
+The reference runs compared individual outcomes against Gradle XML. All
+67 AntennaPod tests in `:parser:feed` and `:ui:chapters` matched. With the
+combined Compose and KSP support, both `:app-wearos` tests and 41 Now in
+Android tests across `:core:common`, `:core:domain`, `:core:data` and
+`:lint` matched without a Gradle fallback. All 16 fixture outcomes matched
+after mapping JUnit 5 display names to method names and invocation numbers.
+
+Standalone lint matched Gradle by issue ID, file name and line for
+Now in Android's `:core:data` (3) and `:core:notifications` (2), and
+AntennaPod's `:parser:feed`, `:ui:common` and `:net:common` (0 each).
+The emulator ran the ndk-samples native test and a fixture with one pass,
+one deliberate failure and one skip.
