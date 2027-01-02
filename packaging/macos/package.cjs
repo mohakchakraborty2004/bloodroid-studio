@@ -77,7 +77,7 @@ function bundle(arch, archive, blood, work, out) {
   stageApp(root, path.join(resources, 'app'), path.join(work, arch), 'darwin')
   run('rcodesign', ['sign', '--config-file', '/dev/null', app])
   const output = path.join(out, 'Bloodroid-Studio-' + version + '-' + arch + '.tar.xz')
-  const xz = arch === 'x64' ? 'xz -T2 --x86 --lzma2=preset=5' : 'xz -T2 -5'
+  const xz = arch === 'x64' ? 'xz -T2 --x86 --lzma2=preset=5' : 'xz -T2 -6'
   run('tar', ['-I', xz, '-cf', 'app.tar.xz', path.basename(app)])
   fs.renameSync(path.join(dir, 'app.tar.xz'), output)
   console.log(output, fs.statSync(output).size, 'bytes')
