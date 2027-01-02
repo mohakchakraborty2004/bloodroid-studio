@@ -1,0 +1,70 @@
+// Use the same Kotlin CLI and D8 pins as Unix. A build never initiates a
+// download, and no environment-supplied compiler path enters the classpath.
+namespace bs.tools
+
+fn kotlin_dir() -> str needs { std.sys.Env } { bs.sys.join(bs.sys.env("BS_DATA"), "kotlin/2.1.21") }
+
+fn kotlin_jar(i: u64) -> str needs { std.sys.Env } {
+    let jar = KOTLIN_JARS[i]
+    bs.sys.join(kotlin_dir(), "${jar.artifact}-${jar.version}.jar")
+}
+
+fn kotlin_cp() -> str needs { bs.sys.Host } {
+    let dir = kotlin_dir()
+    if !bs.sys.absolute(dir) || dir.contains(";") || !bs.sys.is_dir(dir) || bs.sys.is_link(dir) { return "" }
+    let cp = ""
+    for i in 0..INCREMENTAL {
+        let file = kotlin_jar(i)
+        if bs.artifact_digest.content(file) != KOTLIN_JARS[i].digest { return "" }
+        if i != R8 {
+            if !cp.is_empty() { cp.push(bs.sys.list_sep()) }
+            cp.push(file)
+        }
+    }
+    cp
+}
+
+fn fetch_kotlin() -> str needs { bs.sys.Host } {
+    let dir = kotlin_dir()
+    let curl = bs.sys.join(bs.sys.env("SystemRoot"), "System32/curl.exe")
+    if !bs.sys.absolute(curl) || !bs.sys.is_file(curl) { return "System curl.exe is required" }
+    let deadline = bs.sys.now_ms() + 95000
+    for i in 0..INCREMENTAL {
+        let file = kotlin_jar(i)
+        let jar = KOTLIN_JARS[i]
+        if bs.artifact_digest.content(file) == jar.digest { continue }
+        let remaining = deadline - bs.sys.now_ms()
+        if remaining < 1000 { return "Setup timed out. Retry to resume verified downloads." }
+        let host = if i == R8 { "https://dl.google.com/dl/android/maven2" } else { "https://repo.maven.apache.org/maven2" }
+        let name = "${jar.artifact}-${jar.version}.jar"
+        let url = "$host/${jar.group}/${jar.artifact}/${jar.version}/$name"
+        let partial = "$file.partial"
+        if bs.sys.is_link(file) || bs.sys.is_link(partial) { return "Linked tool path" }
+        if bs.sys.exists(partial) && !bs.sys.remove(partial) { return "Cannot clear incomplete download" }
+        let result = bs.sys.run([curl.clone(), "-q", "--proto", "=https", "--proto-redir", "=https",
+            "--fail", "--silent", "--show-error", "--location", "--retry", "2",
+            "--max-filesize", "${jar.size}", "--output", partial.clone(), url], dir, "", remaining, 4096)
+        if result.code != 0 || bs.artifact_digest.content(partial) != jar.digest || !bs.sys.rename(partial, file) {
+            bs.sys.remove(partial)
+            return "Cannot download, verify and install $name. ${result.err}"
+        }
+    }
+    ""
+}
+
+fn install(req: str) -> str needs { bs.sys.Host } {
+    if bs.json.get(req, "component") != "kotlin" { return bs.json.error("This download is unavailable on Windows.") }
+    if !bs.json.boolval(req, "network") { return bs.json.error("Confirm network access first.") }
+    let data = bs.sys.env("BS_DATA")
+    let dir = kotlin_dir()
+    if !bs.sys.absolute(data) || data.contains(";") || bs.sys.is_link(data) ||
+       bs.sys.is_link(bs.sys.join(data, "kotlin")) || bs.sys.is_link(dir) || !bs.sys.mkdirs(dir) {
+        return bs.json.error("Cannot access private Kotlin tools directory")
+    }
+    let lock = bs.sys.lock(bs.sys.join(data, ".sdk.lock"), true, false)
+    if lock < 0 { return bs.json.error("Another setup is running") }
+    let error = fetch_kotlin()
+    bs.sys.unlock(lock)
+    if !error.is_empty() { return bs.json.error(error) }
+    "{\"component\":\"kotlin\",\"active\":false,\"ok\":true,\"log\":\"Kotlin 2.1.21 and R8 8.7.18 verified.\"}"
+}

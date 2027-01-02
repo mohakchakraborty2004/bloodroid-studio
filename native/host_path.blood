@@ -10,3 +10,6 @@ pub fn volume_root(path: str) -> bool {
     if std.os.target() is .Windows { return std.path.is_root_in(.Windows, path) }
     path == "/"
 }
+
+// Separators for the Java launcher's classpath and source path options.
+pub fn list_sep() -> str { if std.os.target() is .Windows { ";" } else { ":" } }

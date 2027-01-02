@@ -53,7 +53,7 @@ try {
     New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/apk/system.blood" -Destination "$work/src"
-    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path','tree','workspace_worker') {
+    foreach ($file in 'router','json','device_text','builder','forge_res','build_cache','files','forge_manifest','gradle_model','forge_dex','apk','artifact_digest','scaffold','mem','forge_pack','gradle_toml','project_model','forge_helper','text','forge_graph','gradle_syntax','forge_code','forge_zip','model_store','forge_abi','host_path','tree','workspace_worker','kotlin_jars') {
         Copy-Item -LiteralPath "$source/$file.blood" -Destination "$work/src"
     }
     Push-Location "$work/src"
@@ -112,7 +112,11 @@ try {
         Pop-Location
     }
 
+    $roaming = $env:APPDATA
     & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root
+    $env:APPDATA = $roaming
+    & node "$PSScriptRoot/kotlin-smoke.cjs" $root $sdkTools
+    if ($LASTEXITCODE -ne 0) { throw "Kotlin setup or APK failed" }
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

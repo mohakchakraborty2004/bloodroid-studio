@@ -1,0 +1,33 @@
+namespace bs.tools
+
+// Only verified, named artifacts may enter the compiler classpath.
+struct Jar { group: str, artifact: str, version: str, size: u64, digest: str }
+
+const KOTLIN: str = "org/jetbrains/kotlin"
+const KOTLIN_JARS: [Jar; 16] = [
+    Jar { group: KOTLIN, artifact: "kotlin-script-runtime", version: "2.1.21", size: 43365, digest: "d8221f445854f30ac92c248d543609e0ecb5d85bb5ba34c043684b013cb5b897" },
+    Jar { group: KOTLIN, artifact: "kotlin-reflect", version: "1.6.10", size: 3038560, digest: "3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203" },
+    Jar { group: KOTLIN, artifact: "kotlin-stdlib", version: "2.1.21", size: 1724058, digest: "263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8" },
+    Jar { group: KOTLIN, artifact: "kotlin-daemon-embeddable", version: "2.1.21", size: 345429, digest: "9401effd82de8606df3289308a275cc1d3573768665ca5edd09dc319c71715f4" },
+    Jar { group: "org/jetbrains/intellij/deps", artifact: "trove4j", version: "1.0.20200330", size: 572985, digest: "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d" },
+    Jar { group: "org/jetbrains/kotlinx", artifact: "kotlinx-coroutines-core-jvm", version: "1.8.0", size: 1548360, digest: "9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5" },
+    Jar { group: "org/jetbrains", artifact: "annotations", version: "13.0", size: 17536, digest: "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478" },
+    Jar { group: KOTLIN, artifact: "kotlin-compiler-embeddable", version: "2.1.21", size: 56958642, digest: "67a2e3673765f097725608cc7c843b0d8fdd94bd9af41327211361614aa57d49" },
+    // D8 from Build Tools 34 cannot reliably parse Kotlin 2.1 metadata.
+    Jar { group: "com/android/tools", artifact: "r8", version: "8.7.18", size: 17650417, digest: "58366f77067207c39a17d469de7b05701d2877212a9c55201bcb0af43e59e903" },
+    // The Build Tools API keeps the compiler loaded in the build helper and
+    // compiles only what an edit changed. The helper checks these digests
+    // itself, and a build without them uses the command-line compiler.
+    Jar { group: KOTLIN, artifact: "kotlin-build-tools-api", version: "2.1.21", size: 38784, digest: "06bb6b3671d4bc3ba74c0e0efabbdcd555ccc2d4cc2ef67cd309c5738c8d1e54" },
+    Jar { group: KOTLIN, artifact: "kotlin-build-tools-impl", version: "2.1.21", size: 54480, digest: "e6c7f18a3228f56ca91400a54ddad21e1d789a9f9a07263b560c8c95347c63cd" },
+    Jar { group: KOTLIN, artifact: "kotlin-compiler-runner", version: "2.1.21", size: 19830, digest: "70a8972bb7be1b2bb098c9a5da70bec1dd44cb104d4da1aa6e33dc551028d49a" },
+    Jar { group: KOTLIN, artifact: "kotlin-daemon-client", version: "2.1.21", size: 242642, digest: "3070dd0359efe4a1348c0ce9b95b0324799765598bb7b6876f1549ab5347e94f" },
+    // Compiler plugins of the same release: Compose, kotlinx.serialization, Parcelize.
+    Jar { group: KOTLIN, artifact: "kotlin-compose-compiler-plugin-embeddable", version: "2.1.21", size: 859101, digest: "6719d2dd7620ae8cfd151b56d2d3c0cae57e642d2e728b272a0e86d18423276f" },
+    Jar { group: KOTLIN, artifact: "kotlin-serialization-compiler-plugin-embeddable", version: "2.1.21", size: 556989, digest: "d21480ecec14e022da202afbc409167c53c64ff640bfb21902230fedc6285de1" },
+    Jar { group: KOTLIN, artifact: "kotlin-parcelize-compiler", version: "2.1.21", size: 377586, digest: "0dfcb04c6150827dff861a58defada9485b1525a877bfaa20fcb0f0a90abe846" },
+]
+// The jars from here on speed up builds. The compiler runs without them.
+const INCREMENTAL: u64 = 9
+const STDLIB: u64 = 2
+const R8: u64 = 8
