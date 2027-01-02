@@ -829,7 +829,14 @@ androidComponents {
   assert.equal(app.enableKotlin, undefined)
   const kotlinOff = fs.readFileSync(path.join(f.root, 'app/build.gradle.kts'), 'utf8')
   f.write('app/build.gradle.kts', kotlinOff + '\nandroid { enableKotlin = false }\n')
-  assert.equal(f.module(f.call(), ':app').enableKotlin, false)
+  const disabled = f.module(f.call(), ':app')
+  assert.equal(disabled.enableKotlin, false)
+  f.write('app/build.gradle.kts', kotlinOff + '\nandroid { enableKotlin = true }\n')
+  const enabled = f.module(f.call(), ':app')
+  assert.equal(enabled.enableKotlin, undefined)
+  const { canonical, differences } = require('../perf/model.cjs')
+  assert.deepEqual(differences(canonical(enabled), canonical(app, true)), [])
+  assert.deepEqual(differences(canonical(disabled), canonical(enabled, true)).map(d => d[0]), ['.enableKotlin'])
   f.write('app/build.gradle.kts', kotlinOff)
 
   // Groovy options of the older plugin, and a value that cannot be followed.
