@@ -45,19 +45,27 @@ const special = new Map(Object.entries({
   Home:'\x01', End:'\x05'
 }))
 
-function keystroke(e) {
-  if (e.metaKey || e.altKey || e.isComposing || (e.shiftKey && e.key === 'Insert')) return
+function keystroke(e, posix) {
+  if (e.metaKey || e.isComposing || (e.shiftKey && e.key === 'Insert')) return
+  // Keep AltGr (Ctrl+Alt), modifier-only events and paste shortcuts out of the terminal.
+  if (e.altKey) {
+    if (posix && !e.ctrlKey && /^[^\p{C}]$/u.test(e.key)) return '\x1b' + e.key
+    return
+  }
   if (e.ctrlKey) {
     if (/^[a-z]$/i.test(e.key) && !e.shiftKey && e.key.toLowerCase() !== 'v')
       return String.fromCharCode(e.key.toUpperCase().charCodeAt(0) - 64)
     return
   }
+  if (posix && e.shiftKey && e.key === 'Tab') return '\x1b[Z'
   if (special.has(e.key)) return special.get(e.key)
   if (/^[^\p{C}]$/u.test(e.key)) return e.key
 }
 
 export function createTerminal({node, button, warn, getProject}) {
   const api = window.bloodroid
+  const posix = api.platform !== 'win32'
+  const leave = posix ? 'F6' : 'Shift+Tab'
   const root = node('section', '', 'local-terminal')
   const actions = node('div', '', 'actions')
   const start = button('Open terminal', launch, 'primary')
@@ -66,7 +74,7 @@ export function createTerminal({node, button, warn, getProject}) {
   status.setAttribute('role', 'status')
   const consoleView = node('pre')
   consoleView.tabIndex = 0
-  consoleView.setAttribute('aria-label', 'Local terminal. Type commands here. Ctrl+C interrupts.')
+  consoleView.setAttribute('aria-label', `Local terminal. Type commands here. Ctrl+C interrupts. ${leave} leaves the terminal.`)
   const before = node('span'), after = node('span'), caret = node('span', '', 'terminal-caret')
   const measure = node('span', 'M', 'terminal-measure')
   consoleView.append(before, caret, after, measure)
@@ -102,7 +110,7 @@ export function createTerminal({node, button, warn, getProject}) {
       s.id = id
       start.hidden = true
       close.hidden = consoleView.hidden = false
-      status.textContent = `Local ${api.platform === 'win32' ? 'cmd.exe' : 'Bash'} · Ctrl+C interrupts · Paste disabled`
+      status.textContent = `Local ${posix ? 'Bash' : 'cmd.exe'} · Ctrl+C interrupts · ${leave} leaves · Paste disabled`
       observer.observe(consoleView)
       resize()
       consoleView.focus()
@@ -165,11 +173,15 @@ export function createTerminal({node, button, warn, getProject}) {
 
   consoleView.onkeydown = event => {
     event.stopPropagation()
-    if (event.shiftKey && event.key === 'Tab') return
+    if (!posix && event.shiftKey && event.key === 'Tab') return
     event.preventDefault()
     const s = session
     if (!event.isTrusted || !current(s) || s.id == null || document.activeElement !== consoleView) return
-    const key = keystroke(event)
+    if (posix && event.key === 'F6' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      close.focus()
+      return
+    }
+    const key = keystroke(event, posix)
     if (!key) return
     if (s.queue.length >= 128) return reset('Terminal closed because input stalled.')
     s.queue.push(key)
