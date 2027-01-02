@@ -538,7 +538,7 @@ fn graph(request: str) -> str needs { bs.sys.Host } {
     bs.mem.put(mut a.out,"]")
     let dexing: i64 = 0
     if options.predex && fetch {
-        if !bs.deps_dex.run(mut w,mut dexed,options.min_sdk) { return refused(mut w) }
+        if !bs.deps_dex.run(mut w, mut dexed, options.min_sdk, bs.json.get(request, "desugarRules")) { return refused(mut w) }
         dexing = bs.sys.now_ms() - unpacking
         bs.mem.put(mut a.out,",\n\"dex\":[")
         for d in 0..dexed.jars.len() {

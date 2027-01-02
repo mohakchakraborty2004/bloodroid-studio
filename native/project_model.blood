@@ -732,6 +732,12 @@ fn rules(mut out: str, m: bs.gradle_model.Mod, name: str, key: str) {
     out.push("]")
 }
 
+// A setting that is only written when the build sets it.
+fn option(mut out: str, m: bs.gradle_model.Mod, name: str, key: str) {
+    let value = bs.gradle_model.get(m.keys, m.vals, key)
+    if len(value) > 0 { out.push(cat(if len(out) > 0 { "," } else { "" }, bs.json.quote(name), bs.text.cat2(":", bs.json.quote(value)))) }
+}
+
 fn flag(mut out: str, m: bs.gradle_model.Mod, label: str, key: str, default: bool) {
     let i = bs.gradle_model.index(m.keys, key)
     let on = if i < m.keys.len() { m.vals[i] == "true" } else { default }
@@ -1014,6 +1020,61 @@ pub fn render(m: bs.gradle_model.Mod, e: bs.gradle_model.Env) -> str {
     } else { out.push("null") }
     out.push(",")
     item(mut out, m, "jvmToolchain", "java.toolchain")
+    let args = ""
+    i = 0
+    while i < m.keys.len() {
+        if m.keys[i].starts_with("ksp.") {
+            args.push(cat(if len(args) > 0 { "," } else { "" }, bs.json.quote(cat(bs.text.sub(m.keys[i], 4, len(m.keys[i])), "=", m.vals[i])), ""))
+        }
+        i += 1
+    }
+    if len(args) > 0 { out.push(cat(",\"kspArgs\":[", args, "]")) }
+    if len(bs.gradle_model.get(m.keys, m.vals, "room.schema")) > 0 {
+        out.push(cat(",\"roomSchemaDirectory\":", bs.json.quote(bs.gradle_model.get(m.keys, m.vals, "room.schema")), ""))
+    }
+    if bs.gradle_model.has(m.plugins, "com.google.protobuf") {
+        out.push(cat(",\"protobuf\":{\"protoc\":", bs.json.quote(bs.gradle_model.get(m.keys, m.vals, "pb.protoc")), ",\"languages\":["))
+        let langs = ""
+        i = 0
+        while i < m.keys.len() {
+            if m.keys[i].starts_with("pb.lang.") {
+                let name = bs.text.sub(m.keys[i], 8, len(m.keys[i]))
+                let text = if m.vals[i].starts_with("-") { bs.text.cat2("-", name) } else { cat(name, ":", bs.text.sub(m.vals[i], 1, len(m.vals[i]))) }
+                langs.push(cat(if len(langs) > 0 { "," } else { "" }, bs.json.quote(text), ""))
+            }
+            i += 1
+        }
+        out.push(cat(langs, "]", ""))
+        if len(bs.gradle_model.get(m.keys, m.vals, "pb.plugins")) > 0 { out.push(",\"plugins\":true") }
+        if len(bs.gradle_model.get(m.keys, m.vals, "pb.local")) > 0 { out.push(",\"localCompiler\":true") }
+        out.push("}")
+    }
+    // What the Kotlin compiler and its Compose plugin are told.
+    rules(mut out, m, "compilerArgs", "kt.freeCompilerArgs")
+    rules(mut out, m, "optIn", "kt.optIn")
+    let more = ""
+    option(mut more, m, "languageVersion", "kt.languageVersion")
+    option(mut more, m, "apiVersion", "kt.apiVersion")
+    option(mut more, m, "progressiveMode", "kt.progressiveMode")
+    option(mut more, m, "javaParameters", "kt.javaParameters")
+    option(mut more, m, "moduleName", "kt.moduleName")
+    if len(more) > 0 { out.push(cat(",\"compilerOptions\":{", more, "}")) }
+    rules(mut out, m, "composeStability", "cc.stability")
+    rules(mut out, m, "composeFlags", "cc.flags")
+    let compose = ""
+    option(mut compose, m, "sourceInformation", "cc.includeSourceInformation")
+    option(mut compose, m, "generateFunctionKeyMetaClasses", "cc.generateFunctionKeyMetaClasses")
+    option(mut compose, m, "traceMarkersEnabled", "cc.includeTraceMarkers")
+    if len(compose) > 0 { out.push(cat(",\"composeCompiler\":{", compose, "}")) }
+    // The tool versions the build scripts name, when they name them.
+    if len(bs.gradle_model.kotlin_version(e)) > 0 { out.push(cat(",\"kotlinVersion\":", bs.json.quote(bs.gradle_model.kotlin_version(e)), "")) }
+    if bs.gradle_model.has(m.plugins, "com.google.devtools.ksp") && len(bs.gradle_model.ksp_version(e)) > 0 {
+        out.push(cat(",\"kspVersion\":", bs.json.quote(bs.gradle_model.ksp_version(e)), ""))
+    }
+    if bs.gradle_model.is_android(m) && len(bs.gradle_model.agp_version(e)) > 0 {
+        out.push(cat(",\"agpVersion\":", bs.json.quote(bs.gradle_model.agp_version(e)), ""))
+        if bs.gradle_model.get(m.keys, m.vals, "enableKotlin") == "false" { out.push(",\"enableKotlin\":false") }
+    }
     out.push(",\"dependencies\":[")
     let rows: Vec<str> = []
     i = 0

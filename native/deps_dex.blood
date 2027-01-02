@@ -1,9 +1,10 @@
 // Per-library dexing, cached by content. D8 runs once for a library and a
-// given D8, platform and minimum API, in at most four JVMs at a time:
-//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>]/<library>.zip
+// given D8, platform and minimum API, in at most two JVMs at a time:
+//   $BS_DATA/predex-v1/<D8>-<platform>-min<N>[-cp<classpath>][-dl<rules>]/<library>.zip
 // From API 24 a library dexes on its own. Below that, desugaring default
 // interface methods depends on the other libraries, so the whole classpath
-// is part of the key.
+// is part of the key. Core library desugaring always needs the classpath
+// and the exact D8 rules, regardless of minimum API.
 namespace bs.deps_dex
 
 pub struct Dex { pub jars: Vec<str>, pub names: Vec<str>, pub outs: Vec<str> }
@@ -35,7 +36,7 @@ fn platform() -> str needs { bs.sys.Host } {
     "/usr/lib/android-sdk/platforms/android-23/android.jar"
 }
 
-pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64) -> bool needs { bs.sys.Host } {
+pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64, rules: str) -> bool needs { bs.sys.Host } {
     if d.jars.len() == 0 { return true }
     let d8 = tool()
     let android = platform()
@@ -46,13 +47,18 @@ pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64) -> bool needs { 
         bs.deps_data.fail(mut w, "pre-dexing needs Java, D8 and an Android platform JAR without JVM option overrides")
         return false
     }
+    let desugared = !rules.is_empty()
+    if desugared && (!rules.starts_with("/") || !bs.sys.is_file(rules) || bs.sys.is_link(rules)) {
+        bs.deps_data.fail(mut w, "the rules of the desugared library are unavailable")
+        return false
+    }
     let root = bs.sys.join(bs.sys.parent(w.dir), "predex-v1")
     if bs.sys.is_link(root) || !bs.sys.mkdirs(root) { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
     let work = bs.deps_proc.temp(root)
     if work.is_empty() { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
     // The key covers the tools and, below API 24, every library name.
     let inputs: Vec<str> = [d8.clone(), android.clone()]
-    let shared = min_sdk < 24
+    let shared = min_sdk < 24 || desugared
     if shared {
         let list = bs.mem.new(65536)
         for i in 0..d.names.len() {
@@ -63,14 +69,17 @@ pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64) -> bool needs { 
         if !bs.sys.write(listing, bs.mem.text(list)) { bs.deps_data.fail(mut w, "cannot write dex cache"); return false }
         inputs.push(listing)
     }
+    if desugared { inputs.push(rules.clone()) }
     let sums = bs.deps_fetch.digests(w.deadline, work, inputs, false)
-    if sums.len() != inputs.len() || sums[0].len() < 32 || sums[1].len() < 32 || (shared && sums[2].len() < 32) {
+    if sums.len() != inputs.len() || sums[0].len() < 32 || sums[1].len() < 32 || (shared && sums[2].len() < 32) ||
+       (desugared && sums[3].len() < 32) {
         bs.deps_data.fail(mut w, "cannot fingerprint D8 or the Android platform")
         bs.deps_proc.remove_tree(work)
         return false
     }
     let config = "${sums[0][..32]}${sums[1][..32]}-min$min_sdk"
     if shared { config.push("-cp${sums[2][..32]}") }
+    if desugared { config.push("-dl${sums[3][..32]}") }
     let store = bs.sys.join(root, config)
     if bs.sys.is_link(store) || !bs.sys.mkdirs(store) { bs.deps_data.fail(mut w, "unsafe or unavailable dex cache"); return false }
     // Two capped JVMs at a time: a weak laptop has neither the cores nor
@@ -88,6 +97,7 @@ pub fn run(mut w: bs.deps_data.World, mut d: Dex, min_sdk: u64) -> bool needs { 
                 java.clone(), "-XX:TieredStopAtLevel=1", "-Xmx512m", "-XX:+UseSerialGC", "-Xss1m", "-XX:CICompilerCount=1", "-cp", d8.clone(),
                 "com.android.tools.r8.D8", "--lib", android.clone(), "--min-api", "$min_sdk"
             ]
+            if desugared { args.push("--desugared-lib"); args.push(rules.clone()) }
             if shared {
                 for k in 0..d.jars.len() {
                     if k != i {

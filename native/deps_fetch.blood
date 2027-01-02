@@ -193,13 +193,20 @@ fn share(files: [str], start: u64, count: u64) -> [str] {
 @derive(Copy)
 struct Status { file: u64 = 0, sum: u64 = 0, old: u64 = 0 }
 
+fn may_follow(status: Status, pinned: bool) -> bool {
+    (status.file is 301 | 302 | 307 | 308) && (pinned || status.sum == 200 || status.old == 200)
+}
+
 // One curl process transfers a whole wave in parallel over reused HTTP/2
-// connections. It never follows a redirect or reads a curl configuration
-// file, and it reports the final status of every transfer.
-fn transfer(mut w: bs.deps_data.World, work: str, config: str, mut statuses: Vec<Status>) -> bool needs { bs.sys.Host } {
-    let args = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--proto", "=https", "--parallel", "--parallel-max", "48",
+// connections. Follow redirects only for artifacts with a checksum from
+// the original repository. Never follow a redirect for a checksum itself.
+fn transfer(mut w: bs.deps_data.World, work: str, config: str, mut statuses: Vec<Status>, follow: bool) -> bool needs { bs.sys.Host } {
+    let args: Vec<str> = ["/usr/bin/curl", "-q", "--silent", "--globoff", "--proto", "=https", "--parallel", "--parallel-max", "48",
         "--connect-timeout", "10", "--max-time", "240", "--max-filesize", "268435456", "--retry", "2",
         "--write-out", "%{http_code} %{filename_effective}\\n", "--config", "-"]
+    if follow {
+        for arg in ["--location", "--proto-redir", "=https", "--max-redirs", "3"] { args.push(arg.clone()) }
+    }
     let left = w.deadline - bs.sys.now_ms()
     if left <= 0 {
         bs.deps_data.fail(mut w, "resolution time limit reached")
@@ -288,7 +295,17 @@ fn attempt(mut w: bs.deps_data.World, work: str, todo: [u64], number: u64) needs
     }
     if config.len() == 0 { return }
     let statuses = Vec.filled<Status>(todo.len(), Status {})
-    if !transfer(mut w, work, config, mut statuses) { return }
+    if !transfer(mut w, work, config, mut statuses, false) { return }
+    let redirected = ""
+    for i in 0..todo.len() {
+        let item = w.queue[todo[i]]
+        let got = statuses[i]
+        if !item.done && may_follow(got, item.sha != 0) {
+            let repo = repo_for(bs.deps_data.text(w, item.group), number)
+            redirected.push("url = \"${origin(repo)}${describe(w, todo[i])}\"\noutput = \"f$i\"\n")
+        }
+    }
+    if !redirected.is_empty() && !transfer(mut w, work, redirected, mut statuses, true) { return }
     let names: Vec<str> = []
     let owners: Vec<u64> = []
     let legacy: Vec<str> = []

@@ -1,0 +1,10 @@
+namespace bs.deps_fetch
+
+test "only redirects with an original checksum can be followed" {
+    assert !may_follow(Status { file: 302 }, false)
+    assert !may_follow(Status { file: 302, sum: 301 }, false)
+    assert may_follow(Status { file: 308 }, true)
+    assert may_follow(Status { file: 301, sum: 200 }, false)
+    assert may_follow(Status { file: 307, old: 200 }, false)
+    assert !may_follow(Status { file: 404, sum: 200 }, false)
+}
