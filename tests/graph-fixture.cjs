@@ -84,7 +84,7 @@ public class Store {
 
     public Store(Context context) { this.context = context; }
 
-    public String label() { String described = context.getString(R.string.core_label) + VERSION; return described; }
+    public String label() { return context.getString(R.string.core_label) + VERSION; }
 }
 `,
   'util/src/main/java/com/example/util/Words.kt': `package com.example.util

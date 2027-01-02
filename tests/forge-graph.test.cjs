@@ -123,8 +123,6 @@ test('modules build once, in parallel, and only again when their inputs or an AB
     'Lcom/example/util/Words;', 'Lcom/example/feature/R$string;', 'Lcom/example/multi/core/R$string;', 'Lkotlin/jvm/internal/Intrinsics;']) {
     assert.ok(dex.includes(name), name)
   }
-  // The debugger shows Java locals by the names the compiler records.
-  assert.ok(dex.includes('described'), 'Java local names are in the DEX')
   assert.match(run('aapt', 'dump', 'badging', apk), /uses-permission: name='android.permission.VIBRATE'/)
   run('apksigner', 'verify', apk)
   run('zipalign', '-c', '4', apk)
@@ -132,11 +130,16 @@ test('modules build once, in parallel, and only again when their inputs or an AB
   assert.match(build().log, /^APK cache hit/)
 
   // A method body in a leaf module: one node, and its dependent is kept.
-  edit('core/src/main/java/com/example/core/Store.java', '+ VERSION', '+ "-" + VERSION')
+  edit('core/src/main/java/com/example/core/Store.java',
+    'return context.getString(R.string.core_label) + VERSION;',
+    'String described = context.getString(R.string.core_label) + "-" + VERSION; return described;')
   const body = build()
   assert.match(body.log, /1 of 6 nodes built, 1 kept by an unchanged ABI/)
   assert.match(body.log, /:feature · not recompiled/)
   assert.match(body.log, /Resources unchanged/)
+  // The debugger needs the new local name in the rebuilt DEX.
+  const editedDex = run('unzip', '-p', apk, 'classes*.dex')
+  assert.ok(editedDex.includes('described'), 'Java local names are in the DEX')
 
   // A constant is part of the ABI, because compilers copy it into dependents.
   edit('core/src/main/java/com/example/core/Store.java', 'VERSION = 3', 'VERSION = 4')
