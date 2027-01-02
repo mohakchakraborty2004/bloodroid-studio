@@ -153,6 +153,8 @@ test "compiler plugin classes and Java resources stay out of the release" {
         let r = bs.sys.real(t.path())
         let text = STAGE.replace("\"/elsewhere/kit\"", "\"@/plugin\"").replace("\"native\":[]", "\"native\":[],\"side\":[false,true]")
         let p = staged(r, text)?
+        // The generic stage contains example paths to desugaring tools.
+        p.kjars = ""
         std.sys.Fs.make_dir_all("$r/plugin/classes")?
         let job = p.request("$r/w", "$r/w/report", false, site(r))?
         assert job.contains("program=$r/v/mod/app/classes")
