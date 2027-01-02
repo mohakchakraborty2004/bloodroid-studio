@@ -45,19 +45,19 @@ function project(t) {
   return {root, env, call, build, edit}
 }
 
-test('a project the graph cannot build goes to Gradle with the reason', t => {
+test('unsupported projects stop with the reason and never invoke Gradle', t => {
   const {root, build, edit} = project(t)
-  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
   edit('core/build.gradle', "compileSdk 35", "compileSdk 35\n    buildFeatures { dataBinding true }")
   const binding = build()
   assert.equal(binding.ok, false)
-  assert.match(binding.log, /:core: data binding, RenderScript and ML model binding need Gradle[^]*wrapper --console=plain :app:assembleDebug/)
+  assert.match(binding.log, /:core: data binding, RenderScript and ML model binding need Gradle/)
   edit('core/build.gradle', 'dataBinding true', 'dataBinding false')
   edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    kapt 'com.example:processor:1.0'")
-  assert.match(build().log, /wrapper --console=plain/)
+  assert.match(build().log, /:app: kapt dependencies need Gradle/)
   // The graph is off on request.
   edit('app/build.gradle', "\n    kapt 'com.example:processor:1.0'", '')
-  assert.match(build({BS_FORGE_GRAPH:'0'}).log, /wrapper --console=plain/)
+  assert.match(build({BS_FORGE_GRAPH:'0'}).log, /disabled by BS_FORGE_GRAPH/)
   assert.equal(fs.existsSync(path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')), false)
   // A Protobuf compiler plugin is refused by name, and so is a compiler that is not a Maven artifact.
   edit('util/build.gradle', "id 'org.jetbrains.kotlin.jvm'", "id 'org.jetbrains.kotlin.jvm'\n    id 'com.google.protobuf' version '0.9.6'")
@@ -66,10 +66,11 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
     plugins { grpc { artifact = 'io.grpc:protoc-gen-grpc-java:1.70.0' } }
 }
 `)
-  assert.match(build().log, /:util: Protobuf compiler plugins such as gRPC need Gradle[^]*wrapper/)
+  assert.match(build().log, /:util: Protobuf compiler plugins such as gRPC need Gradle/)
   edit('util/build.gradle', "    plugins { grpc { artifact = 'io.grpc:protoc-gen-grpc-java:1.70.0' } }\n", '')
   edit('util/build.gradle', "protoc { artifact = 'com.google.protobuf:protoc:4.29.2' }", "protoc { path = '/usr/bin/protoc' }")
   assert.match(build().log, /:util: Protobuf needs its compiler named as protoc \{ artifact/)
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
 })
 
 test('a single app with its own scripts builds and reuses its APK without invoking its wrapper', real, t => {
@@ -265,8 +266,9 @@ public class Job implements Runnable {
   assert.ok(run('unzip', '-p', apk, 'classes*.dex').includes('rowName'))
   // Rules the packager does not follow are refused by name, not skipped.
   edit('app/build.gradle', "excludes += ['kotlin/annotation/**'", "merges += ['META-INF/notes.txt']\n        excludes += ['kotlin/annotation/**'")
-  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
-  assert.match(build().log, /:app: packaging rules that merge files need Gradle[^]*wrapper/)
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
+  assert.match(build().log, /:app: packaging rules that merge files need Gradle/)
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
 })
 
 test('desugaring, Protobuf, symbol processing and the resources of Firebase plugins build without Gradle', real, t => {
@@ -404,11 +406,12 @@ class NoteTest {
   }
 
   // Keep desugaring and the licence plugin enabled for the release build.
-  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
   edit('app/build.gradle', 'buildTypes {', 'buildTypes { release { minifyEnabled false }\n       ')
   edit('app/google-services.json', 'com.example.multi.demo.debug', 'com.example.multi.demo')
   const shipped = build({}, {variant:'demoRelease'})
   assert.equal(shipped.ok, true, shipped.log)
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
   assert.doesNotMatch(shipped.log, /wrapper|Gradle build/)
   assert.match(shipped.log, /:feature · KSP/)
   const made = path.join(root, 'app/build/outputs/apk/demo/release/app-demo-release-unsigned.apk')

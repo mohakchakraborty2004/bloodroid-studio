@@ -11,14 +11,9 @@ namespace bs.forge_graph
 pub struct Outcome {
     pub result: str
     pub reason: str
-    // The same variant for Gradle: its task, and where the output goes with
-    // and without a signature.
-    pub task: str
-    pub target: str
-    pub plain: str
 }
 
-fn done(result: str, reason: str) -> Outcome { Outcome { result: result.clone(), reason: reason.clone(), task: "", target: "", plain: "" } }
+fn done(result: str, reason: str) -> Outcome { Outcome { result: result.clone(), reason: reason.clone() } }
 
 pub struct Graph {
     pub root: str
@@ -2907,7 +2902,7 @@ fn last_part(path: str) -> str {
 }
 
 // Builds the project when its model describes an app the graph supports.
-// `reason` says why not, and the caller then uses Gradle. Without a variant
+// `reason` describes any unsupported project feature. Without a variant
 // this is the default debug APK. `app` names the app in a project with
 // several. Without `output` it goes where the Android plugin puts it.
 pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi: str) -> Outcome needs { bs.sys.Host } {
@@ -2915,7 +2910,6 @@ pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi
     let mods = lower(items(bs.json.field(rec, "modules")))
     let target = output.clone()
     let plain = output.clone()
-    let task = ""
     let app = application(mods, named)
     if (!variant.is_empty() || bundle) && app < mods.len() {
         let android = bs.json.field(mods[app], "android")
@@ -2927,11 +2921,9 @@ pub fn build(root: str, output: str, named: str, variant: str, bundle: bool, abi
         plain = bs.sys.join(home, bs.forge_r8.output(name, pick.build_type, pick.flavors, bundle, false))
         let mapping = bs.sys.join(home, "build/outputs/mapping/${bs.forge_variant.name(pick.build_type, pick.flavors)}/mapping.txt")
         if output_linked(plain, root) || output_linked(mapping, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
-        task = "${val(mods[app], "path")}${if bundle { ":bundle" } else { ":assemble" }}${bs.forge_variant.first_case(bs.forge_variant.name(pick.build_type, pick.flavors), true)}"
         if output_linked(target, root) { return done(bs.apk.fail("Refusing symlink in the output path"), "") }
     }
-    let made = variant_build(root, target, plain, named, variant, bundle, abi, rec, mods)
-    Outcome { result: made.result, reason: made.reason, task: task, target: target.clone(), plain: plain.clone() }
+    variant_build(root, target, plain, named, variant, bundle, abi, rec, mods)
 }
 
 // A signed APK may travel with an external v4 signature. A minified build

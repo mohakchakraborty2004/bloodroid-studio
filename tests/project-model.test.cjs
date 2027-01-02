@@ -1371,10 +1371,13 @@ test('the direct builder takes plugins and identity from the model', t => {
   const built = run('build', { trust: true })
   if (!built.ok) assert.doesNotMatch(built.log, /Custom Android build requires Gradle/)
   else assert.match(built.log, /Project model read natively\./)
-  // A script the template check rejects still goes to Gradle exactly as before.
+  // A supported non-template script reaches the module graph.
   fs.appendFileSync(path.join(root, 'app/build.gradle'), '\nandroid { buildFeatures { viewBinding true } }\n')
   assert.equal(f.call('read', {}, { BS_PROJECT: root }).state, 'native')
-  assert.match(run('build', { trust: true }).log, /Custom Android build requires Gradle\.[^\n]*\nProvide gradlew or install Gradle in Studio\./)
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
+  const graph = run('build', { trust: true })
+  assert.doesNotMatch(graph.log, /Provide gradlew|Gradle exited|requires Gradle/)
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
 })
 
 test('real Gradle writes the model the reader produces', { skip: process.env.BS_MODEL_GRADLE ? false : 'set BS_MODEL_GRADLE=1 with BS_GRADLE or a gradlew in BS_MODEL_PROJECT' }, t => {

@@ -206,7 +206,7 @@ fn class_jar(path: str) -> bool needs { bs.sys.Host } {
 }
 
 fn fallback(reason: str) -> str {
-    let log = "Dependencies: ${reason}. Use Gradle for this build.\n"
+    let log = "Dependencies: ${reason}. This direct build cannot continue.\n"
     "{\"ok\":false,\"jars\":[],\"log\":${bs.json.quote(log)}}"
 }
 
@@ -277,7 +277,7 @@ fn summary(mut w: bs.deps_data.World, mut g: bs.deps_graph.Graph, start: i64) {
 }
 
 // The generated single-app project. Its direct builder compiles and dexes
-// class-only JARs, so any Android library in the graph still needs Gradle.
+// class-only JARs, so Android libraries need the module graph.
 fn resolve() -> str needs { bs.sys.Host } {
     let start = bs.sys.now_ms()
     let root = bs.sys.env("BS_PROJECT")
@@ -310,7 +310,8 @@ fn resolve() -> str needs { bs.sys.Host } {
     while i < g.order.len() {
         if bs.deps_graph.library(w,g,i) is .Some(c) {
             if w.components[c].kind == .Aar {
-                return fallback("${bs.deps_data.coordinate(w,c)} is an Android library (AAR), which this direct build cannot merge yet")
+                let log = "Dependencies: ${bs.deps_data.coordinate(w,c)} is an Android library (AAR) and needs the module graph."
+                return "{\"ok\":false,\"needsGraph\":true,\"jars\":[],\"log\":${bs.json.quote(log)}}"
             }
         }
         i += 1

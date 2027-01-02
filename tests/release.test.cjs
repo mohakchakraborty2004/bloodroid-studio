@@ -49,7 +49,7 @@ function project(t) {
   return {home, root, env, call, build, edit}
 }
 
-test('variants come from build types, flavor dimensions and filters, and Gradle gets the same task', t => {
+test('variants come from build types, flavor dimensions and filters, and unsupported variants never invoke Gradle', t => {
   const {root, call, build, edit} = project(t)
   const {variants} = call('model', 'read', {})
   assert.equal(variants.module, ':app')
@@ -80,7 +80,7 @@ test('variants come from build types, flavor dimensions and filters, and Gradle 
   }
 
   // Options that would change the output are never left out in silence.
-  fs.writeFileSync(path.join(root, 'gradlew'), 'echo "wrapper $@" >&2\nexit 7\n')
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
   for (const [after, line, reason] of [
     ['android {', "splits { abi { enable true; reset(); include 'arm64-v8a' } }", /splits, which make several APKs, need Gradle/],
     ['android {', "dynamicFeatures = [':kit']", /dynamic feature modules need Gradle/],
@@ -92,14 +92,19 @@ test('variants come from build types, flavor dimensions and filters, and Gradle 
     edit('app/build.gradle', after, after + '\n' + line)
     const refused = build('paidPlayRelease')
     assert.match(refused.log, reason)
-    assert.match(refused.log, /wrapper --console=plain :app:assemblePaidPlayRelease/)
+    assert.equal(refused.ok, false)
+    assert.equal(refused.apk, '')
     edit('app/build.gradle', after + '\n' + line, after)
   }
 
-  // What the graph cannot build reaches Gradle as the task of that variant.
+  // Both APK and App Bundle diagnostics name the offending module.
   edit('kit/build.gradle', "compileSdk 36", "compileSdk 36\n    buildFeatures { dataBinding true }")
-  assert.match(build('paidPlayRelease').log, /:kit: data binding, RenderScript and ML model binding need Gradle[^]*wrapper --console=plain :app:assemblePaidPlayRelease/)
-  assert.match(build('paidPlayRelease', {bundle:true}).log, /wrapper --console=plain :app:bundlePaidPlayRelease/)
+  for (const bundle of [false, true]) {
+    const refused = build('paidPlayRelease', {bundle})
+    assert.equal(refused.ok, false)
+    assert.match(refused.log, /:kit: data binding, RenderScript and ML model binding need Gradle/)
+  }
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
 })
 
 test('release variants shrink, sign and bundle as Gradle does', real, t => {

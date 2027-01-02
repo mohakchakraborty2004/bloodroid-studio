@@ -37,7 +37,7 @@ dimension, or the ones marked `isDefault`.
 
 A library module follows the app's build type and flavors. Where it has no
 match, `matchingFallbacks` and `missingDimensionStrategy` decide, and without
-them the build goes to Gradle with the reason.
+them the build stops with the reason.
 
 ## Shrinking
 
@@ -126,12 +126,11 @@ In bundles, Studio omits paths to the original resource files.
 
 ![AntennaPod's release build, made without Gradle, on Android 15](images/release-antennapod.png)
 
-## When Gradle still builds
+## Unsupported release builds
 
 The [limits of the module graph](module-builds.md) hold for every variant.
-Projects using kapt or data binding need Gradle. Studio then runs
-`assemble<Variant>` or
-`bundle<Variant>` and the log starts with the reason.
+For unsupported features such as kapt in the module graph or data binding,
+Studio names the module and stops before publishing an APK or App Bundle.
 
 Left out of the outputs, without effect on the app:
 

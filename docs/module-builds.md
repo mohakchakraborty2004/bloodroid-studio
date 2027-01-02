@@ -57,7 +57,7 @@ external libraries.
 
 The same graph compiles the [tests](tests.md) of a module.
 
-Anything else uses Gradle, and the Gradle log starts with the reason, for
+The builder stops on unsupported features and reports the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
 source sets of the variant that is built, data binding, kapt,
 Protobuf compiler plugins such as gRPC, packaging rules that merge files, file dependencies, a Java
@@ -65,7 +65,8 @@ level above Studio's JDK, plugins the graph does not know, and a module the
 project model could not read. A generated single app keeps the direct build
 described in [Android debug builds](android-build.md). An app with its own
 scripts uses the graph even if it is the only module in the project.
-Set `BS_FORGE_GRAPH=0` to use Gradle for custom projects.
+Setting `BS_FORGE_GRAPH=0` disables the custom debug graph. Studio never
+launches a project wrapper or an installed Gradle executable.
 
 ## What runs again
 
@@ -303,8 +304,7 @@ here and 2.4 s for Gradle's.
   `enableAndroidTestCoverage`).
 - The Room plugin's schema files are not written to the project.
 - `allWarningsAsErrors` is not applied: warnings never stop a build here.
-- A project with more than 90 modules uses Gradle: it would need a DEX merge
-  step, which is not there.
+- The graph supports at most 400 modules.
 - Libraries are merged into the manifest in the order the resolver lists
   them, which is not always Gradle's order. The elements are the same.
 - A Kotlin Multiplatform library whose Android part is an empty "anchor"
