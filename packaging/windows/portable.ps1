@@ -17,7 +17,6 @@ function Expand-StudioPackage($Packaging, $BuildRoot, $Folder) {
 Expand-StudioPackage $PSScriptRoot $Root $Work
 $dest = Join-Path $Work 'Portable Studio'
 $env:STUDIO_SMOKE_APP = Join-Path $dest 'resources/app'
-$env:STUDIO_SMOKE_ROOT = $Root
 & node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
 if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke failed' }
 $apk = Join-Path $env:BS_PROJECT 'app/build/outputs/apk/debug/app-debug.apk'

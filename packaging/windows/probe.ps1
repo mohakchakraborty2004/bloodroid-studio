@@ -49,6 +49,7 @@ try {
     . "$PSScriptRoot/workers.ps1"
     $root = Join-Path $work 'Studio probe'
     New-Item -ItemType Directory -Path "$root/profile" | Out-Null
+    $env:STUDIO_SMOKE_ROOT = $root
     Build-StudioWorkers $blood $source $PSScriptRoot $root "$work/src" -OptimizeSize
     & "$PSScriptRoot/apk.ps1" -Root $root
     $sdkTools = $env:BS_WIN_BUILD_TOOLS
