@@ -63,7 +63,7 @@ for arch do
             exit 1
         fi
         printf '%s\0' "$ir"/*.ll | xargs -0 -P "$jobs" -I {} "$clang" -target "$triple-apple-macosx13.0" \
-            -O2 -ffp-contract=off -ffunction-sections -fdata-sections -Wno-override-module -c {} -o {}.o
+            -Oz -ffp-contract=off -ffunction-sections -fdata-sections -Wno-override-module -c {} -o {}.o
         binary=$work/$arch/$worker
         if [ "$clang" = clang ]; then
             clang -target "$triple-apple-macosx13.0" -Wl,-dead_strip "$ir"/*.o -o "$binary"
