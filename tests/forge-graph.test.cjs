@@ -229,7 +229,7 @@ public class Job implements Runnable {
     public void run() { }
 }
 `)
-  edit('core/src/main/java/com/example/core/Store.java', 'public String label() { String described = context.getString(R.string.core_label) + VERSION; return described; }',
+  edit('core/src/main/java/com/example/core/Store.java', 'public String label() { return context.getString(R.string.core_label) + VERSION; }',
     `public String label() {
         com.example.multi.core.databinding.StoreRowBinding row =
             com.example.multi.core.databinding.StoreRowBinding.inflate(android.view.LayoutInflater.from(context));
