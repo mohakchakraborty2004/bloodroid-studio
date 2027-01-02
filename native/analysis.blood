@@ -97,7 +97,16 @@ fn analyze(path: str, text: str) -> str {
 }
 
 fn dispatch(op: str, request: str) -> str needs { bs.sys.Host } {
-    if op == "analyze" { return analyze(bs.json.get(request, "path"), bs.json.get(request, "text")) }
+    if op == "analyze" {
+        let path = bs.json.get(request, "path")
+        let raw = bs.json.field(request, "text")
+        // field validates the complete string. Plain text can stay in the
+        // request buffer, including large single-line comments.
+        if raw.len() >= 2 && raw.byte(0) == '"' && !raw.contains("\\") {
+            return analyze(path, raw[1..raw.len()-1])
+        }
+        return analyze(path, if raw == "null" { "" } else { bs.json.unquote(raw) })
+    }
     let root = bs.sys.env("BS_PROJECT")
     if root.is_empty() { return bs.json.error("Open a project first") }
     if op == "search" { return bs.project_search.search(root, request) }

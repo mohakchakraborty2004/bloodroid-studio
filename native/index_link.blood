@@ -57,9 +57,9 @@ fn prune(s: bs.index_store.Index) needs { bs.sys.Host } {
     let home = bs.sys.parent(own)
     for name in bs.sys.list(home) {
         let folder = "$home/$name"
-        if folder == own || bs.sys.is_link(folder) { continue }
+        if name.len() != 16 || folder == own || bs.sys.is_link(folder) { continue }
         let root = bs.index_store.state_root(bs.sys.read("$folder/state", 65536))
-        if !root.starts_with("/") || bs.sys.exists(root) || name != bs.index_store.hash(root) { continue }
+        if !root.starts_with("/") || bs.sys.exists(root) { continue }
         let records = "$folder/d"
         if bs.sys.is_link(records) { continue }
         for fan in bs.sys.list(records) {
@@ -80,10 +80,11 @@ fn top_level(row: [u8]) -> bool {
     i < row.len() && row[i] == '\t'
 }
 
+// Android generates the same Java identifier for dots, hyphens and underscores.
 fn folded(value: str) -> str {
     let out = bs.mem.new(value.len())
     let bytes: [u8] = value
-    for c in bytes { out.push_byte(std.text.ascii_lower(c)) }
+    for c in bytes { out.push_byte(if c == '.' || c == '-' { '_' } else { c }) }
     bs.mem.text(out)
 }
 

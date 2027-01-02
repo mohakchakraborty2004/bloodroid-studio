@@ -331,6 +331,15 @@ test('code actions use the index once a project exceeds the listing limit', t =>
     [['Screen2x7', 'class', 'm2/src/main/java/com/app/m2/Screen2x7.kt']])
 })
 
+test('a memory ceiling below the worker footprint forces resumable indexing', t => {
+  const { write, index } = project(t)
+  app(write, 1, 4)
+  const stepped = index({ BS_INDEX_MEMORY_MB: '1' })
+  assert.ok(stepped.steps > 1, 'the ceiling splits the pass')
+  assert.equal(stepped.result.symbols.length, 4)
+  assert.deepEqual(stepped.result.diagnostics, [])
+})
+
 test('a step stays within its memory ceiling', { skip: !fs.existsSync('/usr/bin/time') }, t => {
   const { base, root, data, write } = project(t)
   const body = Array.from({ length: 120 }, (_, i) => `    fun f${i}(a: Int, b: Int): Int { val s = a + b * ${i}; return s }`).join('\n')
@@ -355,7 +364,8 @@ test('a step stays within its memory ceiling', { skip: !fs.existsSync('/usr/bin/
     peak = Math.max(peak, kib)
     assert.ok(++steps < 2000)
   }
-  assert.ok(steps > 1, 'the ceiling splits the pass')
+  // A worker that reuses scratch memory may finish below the limit in a single pass.
+  assert.ok(steps > 1 || peak < 32 * 1024, `single pass used ${peak} KiB`)
   // One file may be read past the ceiling before the step yields.
   assert.ok(peak < 48 * 1024, `peak ${peak} KiB`)
 })
