@@ -22,9 +22,10 @@ Android SDK がなくても、オフラインで Java、Kotlin、XML の編集�
 
 Studio は対応する Gradle スクリプトや規約プラグインを直接読み取ります。ラッパーがあっても、複数のモジュールからなるアプリをビルドできます。未対応のプラグインや独自のタスクでビルドが停止した場合は、Studio の外で必要な Gradle タスクを実行してください。
 
-Gradle スクリプトを使わない場合は、プロジェクトのルートに [`bloodforge.toml`][config] を置きます。
+[ビルドガイド][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [ビルド バリアント (APK / AAB)][variants] · [C/C++][ndk] · [テストと lint][checks]
 
-[ビルドガイド][build] · [Maven][deps] · [ビルド バリアント (APK / AAB)][variants] · [C/C++][ndk] · [テストと lint][checks]
+[プロジェクトモデルの読み取り · 中央値 · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## 最初のアプリを実行する
 
@@ -143,7 +144,7 @@ Bloodroid Studio は [Apache License 2.0][license] の下で提供されてい�
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

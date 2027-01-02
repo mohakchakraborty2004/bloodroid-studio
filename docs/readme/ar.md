@@ -24,9 +24,10 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 يقرأ Studio سكربتات Gradle وإضافات الإعداد المشتركة التي يدعمها مباشرةً. يمكنه بناء تطبيقات متعددة الوحدات حتى بوجود Gradle Wrapper. إذا توقف البناء بسبب إضافة غير مدعومة أو مهمة مخصصة، فشغّل مهام Gradle المطلوبة خارج Studio.
 
-للمشاريع التي لا تستخدم سكربتات Gradle، ضع ملف [`bloodforge.toml`][config] في المجلد الجذر للمشروع.
+[دليل البناء][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [متغيرات البناء (APK / AAB)][variants] · [C/C++][ndk] · [الاختبارات وفحص الشيفرة][checks]
 
-[دليل البناء][build] · [Maven][deps] · [متغيرات البناء (APK / AAB)][variants] · [C/C++][ndk] · [الاختبارات وفحص الشيفرة][checks]
+[قراءة نموذج المشروع · الوسيط · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## تشغيل تطبيقك الأول
 
@@ -159,7 +160,7 @@ Bloodroid Studio مرخَّص بموجب [Apache License 2.0][license]. تتضم
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

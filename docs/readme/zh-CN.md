@@ -22,9 +22,10 @@ Bloodroid Studio 是一款用于 Android 开发的桌面 IDE。运行在沙盒�
 
 Studio 可直接读取受支持的 Gradle 脚本和约定插件。即使项目中有 Gradle Wrapper，也可以直接构建多模块应用。如果构建因不受支持的插件或自定义任务而停止，请在 Studio 外运行所需的 Gradle 任务。
 
-对于不使用 Gradle 脚本的项目，请将 [`bloodforge.toml`][config] 放在项目根目录。
+[构建指南][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [构建变体 (APK / AAB)][variants] · [C/C++][ndk] · [测试与 lint][checks]
 
-[构建指南][build] · [Maven][deps] · [构建变体 (APK / AAB)][variants] · [C/C++][ndk] · [测试与 lint][checks]
+[读取项目模型 · 中位数 · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## 运行你的第一个应用
 
@@ -143,7 +144,7 @@ Bloodroid Studio 基于 [Apache License 2.0][license] 授权。安装包中包�
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

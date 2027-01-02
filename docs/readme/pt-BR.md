@@ -22,9 +22,10 @@ Escolha um pacote publicado para seu sistema e confira a soma SHA-256. Os pacote
 
 O Studio lê diretamente os scripts do Gradle e os plugins de convenção compatíveis. Ele pode compilar apps com vários módulos mesmo quando o projeto inclui o wrapper. Se a compilação parar por causa de um plugin incompatível ou de uma tarefa personalizada, execute as tarefas necessárias do Gradle fora do Studio.
 
-Em projetos sem scripts do Gradle, coloque [`bloodforge.toml`][config] na raiz do projeto.
+[Guia de compilação][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Variantes (APK / AAB)][variants] · [C/C++][ndk] · [Testes e lint][checks]
 
-[Guia de compilação][build] · [Maven][deps] · [Variantes (APK / AAB)][variants] · [C/C++][ndk] · [Testes e lint][checks]
+[Leitura do modelo do projeto · mediana · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Executar seu primeiro aplicativo
 
@@ -143,7 +144,7 @@ O Bloodroid Studio é licenciado sob a [Apache License 2.0][license]. Os pacotes
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

@@ -22,9 +22,10 @@ Android SDK ছাড়াও অফলাইনে Java, Kotlin ও XML ফা
 
 Studio সরাসরি সমর্থিত Gradle স্ক্রিপ্ট ও কনভেনশন প্লাগইন পড়ে। প্রজেক্টে র‍্যাপার থাকলেও এটি একাধিক মডিউলের অ্যাপ বিল্ড করতে পারে। অসমর্থিত প্লাগইন বা নিজস্ব টাস্কের কারণে বিল্ড থেমে গেলে প্রয়োজনীয় Gradle টাস্কগুলো Studio-র বাইরে চালান।
 
-Gradle স্ক্রিপ্ট ছাড়া প্রজেক্টের মূল ফোল্ডারে [`bloodforge.toml`][config] রাখুন।
+[বিল্ড নির্দেশিকা][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [বিল্ড ভ্যারিয়েন্ট (APK / AAB)][variants] · [C/C++][ndk] · [টেস্ট ও লিন্ট][checks]
 
-[বিল্ড নির্দেশিকা][build] · [Maven][deps] · [বিল্ড ভ্যারিয়েন্ট (APK / AAB)][variants] · [C/C++][ndk] · [টেস্ট ও লিন্ট][checks]
+[প্রজেক্ট মডেল পড়ার সময় · মধ্যক · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## আপনার প্রথম অ্যাপ চালান
 
@@ -143,7 +144,7 @@ Bloodroid Studio [Apache License 2.0][license]-এর অধীনে লাই�
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

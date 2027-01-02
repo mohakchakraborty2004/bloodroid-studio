@@ -24,9 +24,10 @@ Built with [orchestrator.inc](https://orchestrator.inc)
 
 Studio اسکریپت‌های Gradle و افزونه‌های قراردادی پشتیبانی‌شده را مستقیماً می‌خواند. حتی اگر پروژه Gradle Wrapper داشته باشد، Studio می‌تواند برنامه‌های چندماژولی را بسازد. اگر ساخت به‌دلیل افزونه‌ای پشتیبانی‌نشده یا کاری سفارشی متوقف شد، کارهای لازم Gradle را بیرون از Studio اجرا کنید.
 
-در پروژه‌های بدون اسکریپت Gradle، فایل [`bloodforge.toml`][config] را در پوشهٔ اصلی پروژه قرار دهید.
+[راهنمای ساخت][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [گونه‌های ساخت (APK / AAB)][variants] · [C/C++][ndk] · [آزمون‌ها و لینت][checks]
 
-[راهنمای ساخت][build] · [Maven][deps] · [گونه‌های ساخت (APK / AAB)][variants] · [C/C++][ndk] · [آزمون‌ها و لینت][checks]
+[خواندن مدل پروژه · میانه · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## اولین برنامهٔ خود را اجرا کنید
 
@@ -159,7 +160,7 @@ Bloodroid Studio تحت [Apache License 2.0][license] منتشر می‌شود. 
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

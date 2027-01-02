@@ -22,9 +22,10 @@ Android SDK के बिना भी आप ऑफ़लाइन काम �
 
 Studio समर्थित Gradle स्क्रिप्ट और कन्वेंशन प्लगइन सीधे पढ़ता है। प्रोजेक्ट में रैपर होने पर भी यह कई मॉड्यूल वाले ऐप बना सकता है। अगर किसी असमर्थित प्लगइन या कस्टम टास्क की वजह से बिल्ड रुक जाए, तो ज़रूरी Gradle टास्क Studio के बाहर चलाएँ।
 
-Gradle स्क्रिप्ट के बिना प्रोजेक्ट बनाने के लिए [`bloodforge.toml`][config] को प्रोजेक्ट के रूट फ़ोल्डर में रखें।
+[बिल्ड गाइड][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [बिल्ड वैरिएंट (APK / AAB)][variants] · [C/C++][ndk] · [टेस्ट और लिंट][checks]
 
-[बिल्ड गाइड][build] · [Maven][deps] · [बिल्ड वैरिएंट (APK / AAB)][variants] · [C/C++][ndk] · [टेस्ट और लिंट][checks]
+[प्रोजेक्ट मॉडल पढ़ने का समय · माध्यिका · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## अपना पहला ऐप चलाएँ
 
@@ -143,7 +144,7 @@ Bloodroid Studio [Apache License 2.0][license] के अंतर्गत ल�
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

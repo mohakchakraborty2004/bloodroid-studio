@@ -22,9 +22,10 @@ Scegli un pacchetto pubblicato per il tuo sistema e verifica il valore SHA-256. 
 
 Studio legge direttamente gli script Gradle e i plugin di convenzione supportati. Può compilare app con più moduli anche in presenza del wrapper. Se la compilazione si interrompe a causa di un plugin non supportato o di un’attività personalizzata, esegui le attività Gradle necessarie al di fuori di Studio.
 
-Per un progetto senza script Gradle, colloca [`bloodforge.toml`][config] nella radice del progetto.
+[Guida alla compilazione][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Varianti (APK / AAB)][variants] · [C/C++][ndk] · [Test e lint][checks]
 
-[Guida alla compilazione][build] · [Maven][deps] · [Varianti (APK / AAB)][variants] · [C/C++][ndk] · [Test e lint][checks]
+[Lettura del modello del progetto · mediana · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Esegui la tua prima app
 
@@ -143,7 +144,7 @@ Bloodroid Studio è distribuito con la [Apache License 2.0][license]. I pacchett
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

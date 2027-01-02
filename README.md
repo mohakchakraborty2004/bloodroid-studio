@@ -22,9 +22,10 @@ Check the version and CPU architecture on the release page before downloading. V
 
 Studio reads supported Gradle scripts and convention plugins directly. It can build apps with multiple modules even when the project has a wrapper. Choose a build variant for an APK or App Bundle. The **Tests** panel runs unit tests, device tests and Android Lint. If the builder stops on an unsupported plugin or custom task, run the required Gradle tasks outside Studio.
 
-For a project without Gradle scripts, put [`bloodforge.toml`][config] in the project root.
+[Build guide][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Variants (APK / AAB)][variants] · [C/C++][ndk] · [Tests and lint][checks]
 
-[Build guide][build] · [Maven][deps] · [Variants (APK / AAB)][variants] · [C/C++][ndk] · [Tests and lint][checks]
+[Project model read · median · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Run your first app
 
@@ -149,7 +150,7 @@ Bloodroid Studio is licensed under the [Apache License 2.0][license]. Packages i
 [variants]: docs/release-builds.md
 [ndk]: docs/native-builds.md
 [checks]: docs/tests.md
-[config]: docs/bloodforge.md
+[config]: docs/android-build.md#native-configuration-preview
 [install]: docs/installer.md
 [workspace]: docs/workspace.png
 [indexing]: docs/images/large-project/editing-while-indexing.png

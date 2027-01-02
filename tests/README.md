@@ -36,7 +36,7 @@ inside Studio, see the [Tests panel](../docs/tests.md).
 | Native reading of Gradle scripts, convention plugins, unread modules and model caching | `project-model.test.cjs` |
 | Dependency graphs: versions, platforms, exclusions, module metadata, catalogs, Android libraries, pre-dexing | `deps-graph.test.cjs`, `../native/deps_tests.blood` |
 | Module builds: unsupported features, parallel nodes, ABI-based skipping, per-module DEX, memory bound | `forge-graph.test.cjs` |
-| Native project declarations, scoped inputs, configuration errors and documentation examples | `bloodforge.test.cjs`, `readme.test.cjs` |
+| README translations, release links and performance tables | `readme.test.cjs` |
 | Build variants, release signing, shrinking and bundles | `release.test.cjs` |
 | Native code: CMake, ndk-build, prefab modules, ABI filters, packaging, Ninja after an edit | `native-build.test.cjs` |
 | Unit tests, device tests and Android Lint: worker, unsupported test builds, Tests panel | `tester.test.cjs`, `tests-panel.test.cjs` |

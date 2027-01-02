@@ -22,9 +22,10 @@ Choisissez un paquet publié pour votre système et vérifiez son empreinte SHA-
 
 Studio lit directement les scripts Gradle et les plugins de convention pris en charge. Il peut compiler des applications multimodules même en présence du wrapper. Si la compilation s’arrête à cause d’un plugin non pris en charge ou d’une tâche personnalisée, exécutez les tâches Gradle nécessaires en dehors de Studio.
 
-Pour un projet sans scripts Gradle, placez [`bloodforge.toml`][config] à la racine du projet.
+[Guide de compilation][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Variantes (APK / AAB)][variants] · [C/C++][ndk] · [Tests et lint][checks]
 
-[Guide de compilation][build] · [Maven][deps] · [Variantes (APK / AAB)][variants] · [C/C++][ndk] · [Tests et lint][checks]
+[Lecture du modèle du projet · médiane · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Exécuter votre première application
 
@@ -143,7 +144,7 @@ Bloodroid Studio est distribué sous la [licence Apache 2.0][license]. Les paque
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

@@ -22,9 +22,10 @@ Bloodroid Studio — настільне середовище розробки з
 
 Studio читає підтримувані скрипти Gradle й плагіни домовленостей безпосередньо. Вона може зібрати багатомодульний застосунок, навіть якщо проєкт містить обгортку Gradle. Якщо збірка зупинилася через непідтримуваний плагін або нестандартне завдання, запустіть потрібні завдання Gradle поза Studio.
 
-У проєкті без скриптів Gradle розмістіть файл [`bloodforge.toml`][config] у кореневому каталозі проєкту.
+[Посібник зі збирання][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Варіанти збирання (APK / AAB)][variants] · [C/C++][ndk] · [Тести й lint][checks]
 
-[Посібник зі збирання][build] · [Maven][deps] · [Варіанти збирання (APK / AAB)][variants] · [C/C++][ndk] · [Тести й lint][checks]
+[Читання моделі проєкту · медіана · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Запуск першого застосунку
 
@@ -143,7 +144,7 @@ Bloodroid Studio поширюється за ліцензією [Apache License 
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png

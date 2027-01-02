@@ -22,9 +22,10 @@ Wähle ein veröffentlichtes Paket für dein System und prüfe die SHA-256-Summe
 
 Studio liest unterstützte Gradle-Skripte und Konventions-Plugins direkt. Es kann Apps mit mehreren Modulen auch dann selbst bauen, wenn ein Wrapper vorhanden ist. Wenn der Build wegen eines nicht unterstützten Plugins oder eines eigenen Tasks abbricht, führe die nötigen Gradle-Tasks außerhalb von Studio aus.
 
-Bei Projekten ohne Gradle-Skripte legst du [`bloodforge.toml`][config] im Projektstamm ab.
+[Build-Anleitung][build] · [`bloodforge.toml` · PR #69][config] · [Maven][deps] · [Build-Varianten (APK / AAB)][variants] · [C/C++][ndk] · [Tests und Lint][checks]
 
-[Build-Anleitung][build] · [Maven][deps] · [Build-Varianten (APK / AAB)][variants] · [C/C++][ndk] · [Tests und Lint][checks]
+[Projektmodell einlesen · Median · 4 vCPU · n=9][measured]<br>
+AntennaPod **22.175 ms** · Now in Android **23.623 ms** · Thunderbird **117.663 ms**
 
 ## Deine erste App ausführen
 
@@ -143,7 +144,7 @@ Bloodroid Studio steht unter der [Apache License 2.0][license]. Die Pakete entha
 [variants]: ../release-builds.md
 [ndk]: ../native-builds.md
 [checks]: ../tests.md
-[config]: ../bloodforge.md
+[config]: ../android-build.md#native-configuration-preview
 [install]: ../installer.md
 [workspace]: ../workspace.png
 [indexing]: ../images/large-project/editing-while-indexing.png
