@@ -1,0 +1,81 @@
+// Additional Windows adapters used by the direct APK probe in a private,
+// disposable directory. No changes to the Unix builder or its process path.
+namespace bs.sys
+
+pub fn now_ms() -> i64 { (std.perf.now_ns() / 1000000).to_i64() }
+
+pub fn parent(path: str) -> str {
+    std.path.parent_in(.Windows, path) catch { std.NotFound => "" }
+}
+
+pub fn mkdirs(path: str) -> bool needs { Host } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn list(path: str) -> Vec<str> needs { Host } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
+    [entry.name.clone() for entry in entries]
+}
+
+pub fn is_link(path: str) -> bool needs { Host } {
+    try { std.sys.Fs.stat(path)?.kind is .Symlink } catch { std.sys.IoError { .. } => true }
+}
+
+pub fn write(path: str, data: [u8]) -> bool needs { Host } { atomic(path, data) }
+
+pub fn mkdtemp(pattern: str) -> str needs { Host } {
+    if !pattern.ends_with("XXXXXX") { return "" }
+    try {
+        let path = "${pattern[..pattern.len() - 6]}${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.os.mkdir(path, 448)?
+        path
+    } catch { std.os.Errno { .. } => "" }
+}
+
+// fchmod maps only the read-only attribute on Windows. The test key's
+// access control comes from the private runner profile, never from mode bits.
+pub fn chmod(path: str, mode: u32) -> bool needs { Host } {
+    let fd = std.os.open_bytes(path, std.os.O_RDWR | std.os.o_nofollow(), 0) catch { std.os.Errno { .. } => return false }
+    let raw = std.os.into_raw(move fd)
+    let ok = try { std.os.fchmod(raw, mode)?; true } catch { std.os.Errno { .. } => false }
+    std.os.close_quiet(std.os.from_raw(raw))
+    ok
+}
+
+pub fn link(from: str, to: str) -> bool needs { Host } {
+    try { std.os.link(from, to)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn which(name: str) -> str needs { Host } {
+    let dir = match name {
+        "javac" | "java" | "keytool" => join(env("JAVA_HOME"), "bin")
+        "aapt" | "zipalign" | "d8" | "apksigner" => env("BS_WIN_BUILD_TOOLS")
+        _ => return ""
+    }
+    if !std.path.is_fully_qualified_win(dir) { return "" }
+    // apk.blood locates the jars relative to these launchers. Never execute a batch file.
+    let file = join(dir, if name is "d8" | "apksigner" { "$name.bat" } else { "$name.exe" })
+    if is_file(file) { file } else { "" }
+}
+
+pub fn run(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    if args.len() == 0 || input.len() > 0 || timeout_ms <= 0 { return failure(false) }
+    let binary = if std.path.is_fully_qualified_win(args[0]) { args[0].clone() } else { which(args[0]) }
+    if !binary.ends_with(".exe") { return failure(false) }
+    let cmd = std.sys.command(binary)
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, timeout_ms.to_u64() * 1000000)
+    let result = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { kind, .. } => return failure(kind is .TimedOut) }
+    let code = match result.status { .Code { code } => code.to_i32(), _ => -1 }
+    Output {
+        code: if result.truncated || result.timed_out { -1 } else { code },
+        timed_out: result.timed_out, truncated: result.truncated,
+        out: std.text.from_utf8_lossy(result.stdout), err: std.text.from_utf8_lossy(result.stderr)
+    }
+}
+
+// The direct test treats exceeding the capture cap as failure.
+pub fn run_tail(args: [str], dir: str, input: str, timeout_ms: i64, limit: u64) -> Output needs { Host } {
+    run(args, dir, input, timeout_ms, limit)
+}

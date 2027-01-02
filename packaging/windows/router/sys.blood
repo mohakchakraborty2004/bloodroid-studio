@@ -95,6 +95,7 @@ pub fn unlock(raw: i32) needs { Host } {
 pub struct Output {
     pub code: i32
     pub out: str
+    pub err: str = ""
     pub timed_out: bool
     pub truncated: bool
 }

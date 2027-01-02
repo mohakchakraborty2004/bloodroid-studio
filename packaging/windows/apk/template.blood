@@ -1,0 +1,39 @@
+// Integration test for native/apk.blood, separate from the full builder.
+// Source, build and debug keystore directories are fresh for every CI run.
+namespace bs.template
+
+fn build(dir: str) -> str needs { bs.sys.Host } {
+    let work = bs.sys.join(dir, "output")
+    let src = bs.sys.join(dir, "main")
+    let id = "com.example.orbit"
+    let log = ""
+    let start = bs.sys.now_ms()
+    if !bs.sys.mkdirs(work) { return bs.apk.fail("Cannot create build folder") }
+    let error = bs.apk.resources(src, work, id)
+    if error != "" { return bs.apk.fail("Resources: $error") }
+    bs.apk.timing(mut log, "Resources", start)
+    let files: Vec<str> = [bs.sys.join(src, "MainActivity.java")]
+    if !bs.apk.gather(bs.sys.join(work, "gen"), ".java", mut files, 0) || files.len() < 2 {
+        return bs.apk.fail("No generated resource sources")
+    }
+    error = bs.apk.compile(work, files, [], [], mut log)
+    if error != "" { return bs.apk.fail("Java: $error") }
+    let dex = bs.sys.now_ms()
+    error = bs.apk.dex(work, [])
+    if error != "" { return bs.apk.fail("D8: $error") }
+    bs.apk.timing(mut log, "DEX", dex)
+    error = bs.apk.ensure_key()
+    if error != "" { return bs.apk.fail(error) }
+    error = bs.apk.pack(work, mut log)
+    if error != "" { return bs.apk.fail("Pack: $error") }
+    bs.apk.verify(bs.sys.join(work, "signed.apk"), log)
+}
+
+pub fn main() -> u8 {
+    provide { bs.sys.Host } {
+        let dir = bs.sys.env("STUDIO_SMOKE_ROOT")
+        if !std.path.is_fully_qualified_win(dir) || bs.sys.env("HOME") != bs.sys.join(dir, "profile") { return 1 }
+        let result = build(dir)
+        if bs.sys.write_fd(1, result) && bs.json.boolval(result, "ok") { 0 } else { 1 }
+    }
+}

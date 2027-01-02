@@ -1,0 +1,37 @@
+// ConPTY lifecycle check for Windows x64. No shell, project or user input.
+namespace console
+
+extern service Kernel {
+    fn pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn create(size: u32, input: u64, output: u64, flags: u32, mut handle: u64) -> i32 = "CreatePseudoConsole"
+    fn resize(handle: u64, size: u32) -> i32 = "ResizePseudoConsole"
+    fn release(handle: u64) = "ClosePseudoConsole"
+}
+
+// COORD passed by value is two little-endian 16-bit fields.
+fn size(cols: u32, rows: u32) -> u32 { cols | (rows << 16) }
+
+pub fn main() -> u8 {
+    provide { Kernel } {
+        let input: u64 = 0
+        let writer: u64 = 0
+        let output: u64 = 0
+        let reader: u64 = 0
+        let console: u64 = 0
+        if Kernel.pipe(mut input, mut writer, 0, 0) == 0 { return 1 }
+        if Kernel.pipe(mut reader, mut output, 0, 0) == 0 {
+            Kernel.close(input)
+            Kernel.close(writer)
+            return 2
+        }
+        let result = Kernel.create(size(80, 24), input, output, 0, mut console)
+        Kernel.close(input)
+        Kernel.close(output)
+        let ok = result == 0 && Kernel.resize(console, size(120, 32)) == 0
+        if result == 0 { Kernel.release(console) }
+        Kernel.close(writer)
+        Kernel.close(reader)
+        if ok { 0 } else { 3 }
+    }
+}

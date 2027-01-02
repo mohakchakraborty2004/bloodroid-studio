@@ -49,7 +49,7 @@ try {
         throw 'Expected migrated Studio sources pinned to Anomaly Blood 0.0.30'
     }
     # Select the Windows system layer without modifying the Unix package.
-    $root = "$work/Studio probe"
+    $root = Join-Path $work 'Studio probe'
     New-Item -ItemType Directory -Path "$root/build","$root/profile" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot/router" -Destination "$work/src" -Recurse
     foreach ($file in 'router','json','device_text') {
@@ -76,6 +76,28 @@ try {
     & node node_modules/electron/cli.js "$PSScriptRoot/desktop-smoke.cjs"
     if ($LASTEXITCODE -ne 0) { throw 'Desktop startup failed' }
 
+    Push-Location "$work/src"
+    try {
+        & $blood build bs.lifecycle.main --offline -o "$root/lifecycle.exe"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile process lifecycle test' }
+        & "$root/lifecycle.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Process lifecycle failed at step $LASTEXITCODE" }
+        Write-Host 'Native lock contention, release, output cap and timeout passed'
+    } finally {
+        Pop-Location
+    }
+    Copy-Item -LiteralPath "$PSScriptRoot/console" -Destination "$work/console" -Recurse
+    Push-Location "$work/console"
+    try {
+        & $blood build console.main --offline -o "$work/conpty.exe"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot compile ConPTY probe' }
+        & "$work/conpty.exe"
+        if ($LASTEXITCODE -ne 0) { throw "ConPTY failed at step $LASTEXITCODE" }
+        Write-Host 'ConPTY create, resize and close passed'
+    } finally {
+        Pop-Location
+    }
+
     # Probe the unported builder independently. Surface any new failure.
     Push-Location $source
     try {
@@ -87,7 +109,7 @@ try {
                 ForEach-Object { $_.Groups[1].Value }
             $known = 'mkdtemp','mkstemp','waitpid','kill','usleep','syscall','getdtablesize','fork','setsid','lstat','flock','setenv','poll','pipe','link'
             if (!$symbols -or ($symbols | Where-Object { $_ -notin $known })) { throw 'Unexpected builder failure' }
-            $message = "Windows APK build blocked by POSIX symbols: $($symbols -join ', '). No Windows package."
+            $message = "Full Studio builder blocked by POSIX symbols: $($symbols -join ', '). No Windows package."
             Write-Host "::warning::$message"
             if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $message }
         } else {
@@ -96,6 +118,7 @@ try {
     } finally {
         Pop-Location
     }
+    & "$PSScriptRoot/apk.ps1" -Blood $blood -Work $work -Root $root -Source $source
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }
