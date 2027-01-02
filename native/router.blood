@@ -320,7 +320,8 @@ fn route(op: str, req: str) -> str needs { bs.sys.Host } {
 // The request on stdin, or "" when it is not UTF-8 text of an accepted size.
 fn request() -> str needs { bs.sys.C } {
     let input = bs.sys.read_fd_bytes(0, 8388609)
-    std.text.from_utf8(input) catch { std.Malformed { .. } => "" }
+    if input.len() > 8388608 { return "" }
+    input.into_str() catch { std.Malformed { .. } => "" }
 }
 
 pub fn main() -> u8 {
