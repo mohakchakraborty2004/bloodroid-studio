@@ -74,6 +74,7 @@ try {
     $env:APPDATA = Join-Path $root 'roaming'
     New-Item -ItemType Directory -Path $env:APPDATA | Out-Null
     & node "$PSScriptRoot/relay-smoke.cjs" $root
+    if ($LASTEXITCODE -ne 0) { throw "ConPTY protocol check failed" }
     & node "$PSScriptRoot/native-smoke.cjs" $root
     if ($LASTEXITCODE -ne 0) { throw 'Native smoke failed' }
     & npm ci
@@ -112,7 +113,6 @@ try {
     }
 
     & "$PSScriptRoot/portable.ps1" -Work $work.FullName -Root $root
-    if (Test-Path "$root/terminal-failed") { throw 'ConPTY relay failed' }
 } finally {
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

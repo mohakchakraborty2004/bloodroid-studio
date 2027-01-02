@@ -35,14 +35,7 @@ app.once('browser-window-created', async (_event, window) => {
       apkBytes: fs.statSync(apk).size,
       workingSetKiB: app.getAppMetrics().reduce((sum, proc) => sum + proc.memory.workingSetSize, 0)
     })
-    try {
-      await web.executeJavaScript(`(${terminalSmoke})()`)
-    } catch (error) {
-      console.error(error)
-      fs.writeFileSync(path.join(root, 'terminal-failed'), String(error))
-      app.quit()
-      return
-    }
+    await web.executeJavaScript(`(${terminalSmoke})()`)
     console.log('ConPTY trusted shell, resize, project working directory, arithmetic and stop passed')
     app.quit()
   } catch (error) {
