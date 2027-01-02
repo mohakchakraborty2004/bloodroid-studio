@@ -257,7 +257,9 @@ test('a release uses L8 for Java time and packages licences of its runtime libra
   const read = pattern => execFileSync('unzip', ['-p', result.apk, pattern], {env, maxBuffer:64 << 20})
   const dex = read('classes*.dex').toString('latin1')
   assert.ok(dex.includes('Lj$/time/LocalDate;'))
-  assert.ok(!dex.includes('Lj$/time/chrono/HijrahDate;'))
+  // Chronology lookup can retain other calendars, including HijrahDate.
+  // Flow is part of the same desugared library and unrelated to LocalDate.
+  assert.ok(!dex.includes('Lj$/util/concurrent/Flow;'))
   const table = execFileSync('aapt2', ['dump', 'resources', result.apk], {env, encoding:'utf8'})
   const resource = name => read(new RegExp('raw/' + name + '[^]*?\\(file\\) (\\S+)').exec(table)[1])
   const text = resource('third_party_licenses')
