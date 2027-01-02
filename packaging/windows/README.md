@@ -45,6 +45,8 @@ Run `./packaging/windows/probe.ps1 -CompareRenderer` on the same type of host. T
 
 Alongside the earlier and current Windows renderers it compares the shared base and the Tests and lint branch. While the current diagnostics file matches that pinned branch, the probe also tests disposable copies of both with an empty lint redraw guard. It never patches the packaged application or the checkout. Each renderer gets one primer followed by 12 matched rounds with balanced order. The probe logs renderer private working set at the end of each launch alongside the same memory and startup counters used above. The functional suite uses the full current application.
 
+The probe also starts a separate Electron process with the extracted app and another new profile for each Windows renderer. It records process time to the editor’s Ready status and times switching to Java, editing the timer and opening the Tests panel through two animation frames. It restores the edit without saving. The earlier renderer has no Tests panel. The Windows worker list excludes the native tester, so the panel check uses fixture responses for module discovery and a lint warning followed by a clean report. This measures UI behavior only. It does not run Android Lint or a device test.
+
 ## Limits
 
 This is a disposable CI build. There is no signed Windows installer or release archive. Use local drive paths. The Setup dialog can select an existing SDK and JDK or a standalone Android Platform Tools folder. It cannot download them. The graph check covers local project dependencies and the pinned Kotlin runtime. It excludes external Maven dependencies, Android library manifest merging and Gradle execution.

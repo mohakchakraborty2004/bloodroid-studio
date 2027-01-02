@@ -69,6 +69,19 @@ try {
             try {
                 $sample = Measure-StudioLaunch $Current $label $pair
                 if ($pair) { $results += $sample }
+
+                # Keep interaction and fixture instrumentation out of startup
+                # and working set measurements. Never reuse a measured profile.
+                if ($label -in 'reference','current','guard') {
+                    $ui = Join-Path $Work "ui-$pair-$label"
+                    New-Item -ItemType Directory -Path $ui | Out-Null
+                    $roaming = $env:APPDATA
+                    try {
+                        $env:APPDATA = $ui
+                        & node node_modules/electron/cli.js "$PSScriptRoot/first-use.cjs" "$Current/resources/app" $ui $label $pair --project "$Root/Orbit Project"
+                        if ($LASTEXITCODE) { throw "First use failed for $label round $pair" }
+                    } finally { $env:APPDATA = $roaming }
+                }
             } finally {
                 [IO.Directory]::Move($web, $source)
             }
