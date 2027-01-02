@@ -1,5 +1,13 @@
 namespace bs.forge_graph
 
+test "Kotlin has room for JVM adapters within the compiler budget" {
+    let kotlin = tool("compiler.jar", "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", ["-Xshare:auto"])
+    assert has(kotlin, "-Xmx496m") && has(kotlin, "-XX:ReservedCodeCacheSize=64m")
+    assert !has(kotlin, "-Xmx512m") && has(kotlin, "-Xshare:auto")
+    let d8 = tool("r8.jar", "com.android.tools.r8.D8", [])
+    assert has(d8, "-Xmx512m") && !has(d8, "-XX:ReservedCodeCacheSize=64m")
+}
+
 test "kotlin-test gets exactly one framework adapter for the selected suite" {
     let base = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test\",\"version\":\"2.1.21\"}"
     let explicit = "{\"configuration\":\"testImplementation\",\"group\":\"org.jetbrains.kotlin\",\"name\":\"kotlin-test-junit5\"}"
