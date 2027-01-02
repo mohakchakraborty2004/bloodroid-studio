@@ -21,11 +21,11 @@ Replace `all` with `arm64` or `x64` to build one architecture. The build emits L
 The official compiler for Apple Silicon requires macOS 15. With Xcode command
 line tools installed, run `sh build.sh` there to build the arm64 desktop workers.
 Intel workers are cross-compiled. The packaged app still targets macOS 13.
-Blood 0.0.30 cannot combine `--emit=ir` and `--opt=z`. The Apple Silicon build applies
+Blood 0.0.30 cannot combine `--emit=ir` and `--opt=z`. The Mac build applies
 the compiler's size attributes to function definitions before invoking Clang
 with `-Oz`. Check these rules against `compiler/emit/cc/ir.blood` when updating
-the compiler pin. Intel uses the original LLVM attributes and retains local
-symbols with the same Clang optimization level.
+the compiler pin. Intel builds also align the thread-local data template to
+16 bytes and check both TLS sections after linking.
 The build replaces the runtime’s 32-bit address waits and wakes with
 `__ulock_wait2` and `__ulock_wake` in the emitted IR. It rejects unexpected
 `os_sync` calls and checks the deployment version and imports of every worker.
@@ -40,4 +40,4 @@ Extract each archive into a separate empty directory. From the repository root, 
 node tests/installer-mac.cjs "/path/to/Bloodroid Studio.app" arm64
 ```
 
-The Node check examines Mach-O architectures, ad-hoc CodeDirectory page hashes, sealed resource hashes, helper names, links and worker presence. On macOS, also run `codesign --verify --deep --strict --verbose=2 "Bloodroid Studio.app"`, launch from Finder and exercise the Android tool setup and USB flow. Linux cross-build checks cannot establish Gatekeeper acceptance or native macOS runtime behavior.
+The Node check examines Mach-O architectures, ad-hoc CodeDirectory page hashes, sealed resource hashes, helper names, links and worker presence. For every signed Intel worker it checks TLS alignment using awk and either otool on macOS or llvm-objdump-18 on Linux. On macOS, also run `codesign --verify --deep --strict --verbose=2 "Bloodroid Studio.app"`, launch from Finder and exercise the Android tool setup and USB flow. Linux cross-build checks cannot establish Gatekeeper acceptance or native macOS runtime behavior.

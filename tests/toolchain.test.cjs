@@ -176,6 +176,7 @@ test('macOS IR combines timed and untimed waits even with different declaration 
   {skip:process.platform === 'win32'}, () => {
     const lines = [
       'attributes #0 = { nounwind }',
+      '@__blood_steps_left = hidden thread_local(initialexec) global i64 -1, align 8',
       'declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32) nounwind',
       'declare i32 @os_sync_wait_on_address_with_timeout(i64, i64, i64, i32, i32, i64)',
       'declare i32 @os_sync_wake_by_address_all(ptr, i64, i32) nounwind',
@@ -187,10 +188,21 @@ test('macOS IR combines timed and untimed waits even with different declaration 
       const r = spawnSync('bash', ['packaging/macos/ir.sh', arch], {cwd:root, input:input + '\n', encoding:'utf8'})
       assert.equal(r.status, 0, r.stderr)
       assert.doesNotMatch(r.stdout, /@os_sync_/)
-      assert.equal(r.stdout.includes('minsize'), arch === 'arm64')
+      assert.ok(r.stdout.includes('minsize'))
+      assert.ok(r.stdout.includes('i64 -1, align ' + (arch === 'x64' ? 16 : 8)))
       assert.equal(r.stdout.match(/declare i32 @__ulock_wait2/g)?.length, 1)
       assert.equal(r.stdout.match(/declare i32 @__ulock_wake/g)?.length, 1)
       assert.ok(r.stdout.includes('%r_66_addr = inttoptr i64 %r_64 to ptr'))
       assert.ok(r.stdout.includes('%r_66 = call i32 @__ulock_wait2(i32 1, ptr %r_66_addr, i64 %r_60, i64 %r_65, i64 0)'))
     }
   })
+
+test('Intel Mach-O thread offsets preserve vector alignment', {skip:process.platform === 'win32'}, () => {
+  function check(base, bss) {
+    const input = `sectname __thread_data\naddr ${base}\nsectname __thread_bss\naddr ${bss}\n`
+    return spawnSync('awk', ['-f', 'packaging/macos/tls.awk'], {cwd:root, input}).status
+  }
+  assert.equal(check('0x10002a938', '0x10002a950'), 1)
+  assert.equal(check('0x10002a940', '0x10002a958'), 1)
+  assert.equal(check('0x10002a940', '0x10002a950'), 0)
+})
