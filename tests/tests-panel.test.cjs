@@ -158,6 +158,14 @@ browserSuite('Tests panel', browserTest => {
       model.finish()
     })
     await page.waitForFunction(() => /1 lint problem/.test(document.querySelector('.tp-state').textContent))
+    // An incomplete analysis must leave the last successful report in place.
+    await page.click('text=Run Android Lint')
+    await page.waitForFunction(() => model.runs.length === 3)
+    await page.evaluate(() => {
+      model.events.push({t:'error',text:'Android Lint could not finish analysis.'})
+      model.finish()
+    })
+    await page.waitForFunction(() => /Lint could not run/.test(document.querySelector('.tp-state').textContent))
     await page.click('[data-tool=Problems]')
     assert.match(await page.textContent('#output'), /Needs API 34 \[NewApi\]/)
     await page.click('#output .hit')
