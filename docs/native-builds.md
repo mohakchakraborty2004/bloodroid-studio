@@ -69,9 +69,55 @@ State is kept in the Studio data directory under
 | After an edit of one file | 1.6–5.5 s, 45 MiB | 21.9–35.2 s, 793 MiB | 4.5–5.6 s, holds 0.7–1.1 GiB afterwards |
 | Unchanged | 0.1–0.3 s | not measured | not measured |
 
+### NDK worker comparison on 2 January 2027
+
+The earlier PR workers and the Anomaly Blood 0.0.30 workers built
+`:hello-jniCallback:app` for five ABIs. Each clean run started with an empty
+app build directory in the Studio cache and prepared dependency DEX files.
+All four signed APKs had the same SHA-256 digest. Cached rows give the
+median time and maximum process-tree RSS of three runs after a warm-up.
+
+| Build | Earlier workers | Anomaly Blood 0.0.30 |
+| --- | ---: | ---: |
+| Clean, 4 cores | 11,593 ms, 476.2 MiB | 11,659 ms, 424.9 MiB |
+| Clean, 2 cores and 4 GiB | 12,582 ms, 499.5 MiB | 12,201 ms, 472.1 MiB |
+| Cached, 4 cores | 50 ms, 10.7 MiB | 42 ms, 7.9 MiB |
+| Cached, 2 cores and 4 GiB | 49 ms, 10.4 MiB | 42 ms, 7.9 MiB |
+
+Dependency preparation can dominate the first build. Before both caches
+were warm, one four-core run of the new worker took 40.9 s, including
+29.6 s in dependency resolution. That run peaked at 580 MiB.
+
+### Module graph comparison on 2 January 2027
+
+The four-module fixture in `perf/forge/graph.cjs` used the same inputs on
+main (`f285298`) and the Anomaly Blood 0.0.30 build (`3348924`). Each
+cell shows elapsed time in milliseconds and peak process-tree RSS in MiB.
+The unchanged build ended before the first 25 ms memory sample.
+
+| Build | Main, 4 cores | PR, 4 cores | Main, 2 cores and 4 GiB | PR, 2 cores and 4 GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Clean | 9,351 / 461 | 9,462 / 440 | 10,669 / 325 | 10,555 / 336 |
+| Unchanged | 11 / — | 6 / — | 10 / — | 5 / — |
+| String edit | 507 / 56 | 389 / 55 | 425 / 56 | 412 / 55 |
+| Leaf method edit | 1,193 / 110 | 1,158 / 110 | 1,328 / 111 | 1,369 / 110 |
+| App method edit | 3,560 / 313 | 3,634 / 314 | 3,920 / 278 | 4,016 / 304 |
+| Leaf ABI change | 8,454 / 313 | 8,488 / 325 | 8,883 / 254 | 8,974 / 248 |
+
+Each profile ran once after warming dependencies. The two-core app edit
+was repeated three more times because the initial peak differed by 38 MiB.
+Its cells show the median time and maximum peak over those four edits.
+Both versions rebuilt one node per edit. The PR took 96 ms longer at the
+median and used 26 MiB more at peak on this workload.
+
 ## Checks
 
 ```sh
 node --test tests/native-build.test.cjs
 BS_GRAPH_APK=1 node --test tests/native-build.test.cjs    # builds with CMake and ndk-build
 ```
+
+The ndk-samples comparison used Gradle-built APKs for `endless-tunnel`,
+`native-audio`, `teapots:classic-teapot` and `unit-test`. The library paths
+and ABIs matched. All 19 libraries matched byte for byte after removing
+symbols and build IDs with the NDK's `llvm-objcopy`.
