@@ -38,7 +38,7 @@ test "options of the lint block are joined" {
 test "only findings of the checked module become problems" {
     let report = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<issues format=\"6\" by=\"lint 31.13.0\">\n\n    <issue\n        id=\"ObsoleteSdkInt\"\n        severity=\"Warning\"\n        message=\"Unnecessary; `SDK_INT` is always &gt;= 21\"\n        category=\"Performance\"\n        summary=\"Obsolete SDK_INT Version Check\"\n        explanation=\"Long &quot;text&quot;\"\n        errorLine1=\"x\">\n        <location\n            file=\"/p/app/src/main/java/A.kt\"\n            line=\"12\"\n            column=\"9\"/>\n    </issue>\n\n    <issue id=\"X\" severity=\"Error\" message=\"other module\" summary=\"s\" explanation=\"e\">\n        <location file=\"/p/lib/src/B.kt\" line=\"1\" column=\"2\"/>\n    </issue>\n\n    <issue id=\"M\" severity=\"Error\" message=\"staged\" summary=\"s\" explanation=\"e\">\n        <location file=\"/s/lint/manifests/_app/AndroidManifest.xml\" line=\"3\" column=\"4\"/>\n    </issue>\n\n    <issue id=\"N\" severity=\"Information\" message=\"no place\" summary=\"s\" explanation=\"e\">\n    </issue>\n\n    <issue id=\"R\" severity=\"Warning\" message=\"relative\" summary=\"s\" explanation=\"e\">\n        <location file=\"build.gradle\"/>\n    </issue>\n</issues>\n"
     let found = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", [])
-    let deps = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", ["/p/lib/"])
+    let deps = issues(report, "/p", "/p/app", "/s/lint/manifests/_app", [library("/p/lib", "/s/lint/manifests/_lib", .None)])
     assert deps.len() == 4 && deps[1].file == "lib/src/B.kt"
     assert found.len() == 3
     assert found[0].id == "ObsoleteSdkInt" && found[0].severity == "Warning"
@@ -94,4 +94,20 @@ test "incomplete reports and internal errors cannot clear diagnostics" {
     assert report_error(report, found).contains("Kotlin analysis failed")
     assert !report_error("<issues>", []).is_empty()
     assert report_error("<issues></issues>", []).is_empty()
+}
+
+test "each dependency keeps its own suppressions and manifest location" {
+    let android = std.json.Cursor.new(b"{\"settings\":[{\"key\":\"lint.disable\",\"value\":\"ParcelClassLoader\"},{\"key\":\"lint.checkOnly\",\"value\":\"Parcel\"},{\"key\":\"lint.checkOnly\",\"value\":\"ParcelClassLoader\"}]}")
+    let report = """
+        <issues>
+            <issue id="ParcelClassLoader"><location file="/p/model/src/Model.java"/></issue>
+            <issue id="ParcelClassLoader"><location file="/p/app/src/App.java"/></issue>
+            <issue id="Other"><location file="/p/model/src/Model.java"/></issue>
+            <issue id="Parcel"><location file="/s/model/AndroidManifest.xml" line="4"/></issue>
+        </issues>
+        """
+    let found = issues(report, "/p", "/p/app", "/s/app", [library("/p/model", "/s/model", .Some(android))])
+    assert found.len() == 2
+    assert found[0].id == "ParcelClassLoader" && found[0].file == "app/src/App.java"
+    assert found[1].file == "model/src/main/AndroidManifest.xml" && found[1].line == 4
 }
