@@ -55,7 +55,7 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
   edit('core/build.gradle', 'dataBinding true', 'dataBinding false')
   edit('app/build.gradle', "implementation project(':feature')", "implementation project(':feature')\n    kapt 'com.example:processor:1.0'")
   assert.match(build().log, /wrapper --console=plain/)
-  // The graph is off on request, and a single app with a wrapper keeps the wrapper.
+  // The graph is off on request.
   edit('app/build.gradle', "\n    kapt 'com.example:processor:1.0'", '')
   assert.match(build({BS_FORGE_GRAPH:'0'}).log, /wrapper --console=plain/)
   assert.equal(fs.existsSync(path.join(root, 'app/build/outputs/apk/debug/app-debug.apk')), false)
@@ -70,6 +70,25 @@ test('a project the graph cannot build goes to Gradle with the reason', t => {
   edit('util/build.gradle', "    plugins { grpc { artifact = 'io.grpc:protoc-gen-grpc-java:1.70.0' } }\n", '')
   edit('util/build.gradle', "protoc { artifact = 'com.google.protobuf:protoc:4.29.2' }", "protoc { path = '/usr/bin/protoc' }")
   assert.match(build().log, /:util: Protobuf needs its compiler named as protoc \{ artifact/)
+})
+
+test('a single app with its own scripts builds and reuses its APK without invoking its wrapper', real, t => {
+  const {root, build, edit} = project(t)
+  edit('settings.gradle', "include ':app', ':feature', ':core', ':util'", "include ':app'")
+  edit('app/build.gradle', "implementation project(':feature')", '')
+  fs.writeFileSync(path.join(root, 'app/src/main/java/com/example/multi/MainActivity.kt'),
+    'package com.example.multi\nclass MainActivity : android.app.Activity()\n')
+  fs.writeFileSync(path.join(root, 'gradlew'), 'touch ran-wrapper\nexit 7\n')
+  const first = build()
+  assert.equal(first.ok, true, first.log)
+  assert.match(first.log, /Module graph of 1 module from the project model/)
+  assert.equal(first.package, 'com.example.multi')
+  assert.equal(first.sha256, createHash('sha256').update(fs.readFileSync(first.apk)).digest('hex'))
+  const again = build()
+  assert.equal(again.ok, true, again.log)
+  assert.match(again.log, /APK cache hit/)
+  assert.equal(again.sha256, first.sha256)
+  assert.equal(fs.existsSync(path.join(root, 'ran-wrapper')), false)
 })
 
 test('modules build once, in parallel, and only again when their inputs or an ABI below them change', real, t => {

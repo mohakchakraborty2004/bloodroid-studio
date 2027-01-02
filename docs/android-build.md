@@ -36,8 +36,9 @@ this exact line.
 dependencies { implementation fileTree(dir: 'libs', include: ['*.jar']) }
 ```
 
-A project wrapper takes precedence. For custom scripts, extra debug sources,
-native libraries or unsupported dependencies, Studio uses the wrapper or
+A wrapper added to an unchanged Studio template takes precedence. For other
+projects Studio tries the module graph, including for a single app. If the
+graph cannot build a project, Studio uses the wrapper or
 the managed Gradle launcher. It requests `:app:assembleDebug` and expects the
 standard debug output path. If Gradle is unavailable, install it in Studio
 or supply a compatible project wrapper. A failed build returns the error

@@ -59,14 +59,13 @@ The same graph compiles the [tests](tests.md) of a module.
 
 Anything else uses Gradle, and the Gradle log starts with the reason, for
 example `:feature: kapt dependencies need Gradle`. The reasons are custom
-source sets of the variant that is built, data binding, AIDL, kapt,
-Protobuf compiler plugins such as gRPC, core library desugaring in a release
-or an App Bundle, packaging rules that merge files, file dependencies, a Java
+source sets of the variant that is built, data binding, kapt,
+Protobuf compiler plugins such as gRPC, packaging rules that merge files, file dependencies, a Java
 level above Studio's JDK, plugins the graph does not know, and a module the
 project model could not read. A generated single app keeps the direct build
-described in [Android debug builds](android-build.md), and a single app with
-custom scripts keeps its Gradle wrapper. Set `BS_FORGE_GRAPH=0` to always use Gradle for projects
-with modules.
+described in [Android debug builds](android-build.md). An app with its own
+scripts uses the graph even if it is the only module in the project.
+Set `BS_FORGE_GRAPH=0` to use Gradle for custom projects.
 
 ## What runs again
 

@@ -2965,10 +2965,6 @@ fn variant_build(root: str, signed: str, plain: str, named: str, variant: str, b
     let unsupported = collect(mut g, mods, named)
     if !unsupported.is_empty() { return done("", unsupported) }
     g.only = abi.clone()
-    // A single app with its own scripts keeps its wrapper, as documented,
-    // unless it was named, a variant is asked for or it has native code.
-    if g.paths.len() < 2 && named.is_empty() && variant.is_empty() && !bundle && !output.is_empty() &&
-       !bs.forge_ndk.uses(bs.json.field(bs.json.field(g.models[0], "android"), "settings")) { return done("", "") }
     if output.is_empty() { output = app_output(g) }
     if linked(output, root) { return done(bs.apk.fail("Refusing symlink in APK output path"), "") }
     let android = bs.json.field(g.models[0], "android")
@@ -2998,7 +2994,7 @@ fn make(mut g: Graph, signed: str, plain: str, bundle: bool, hash: str, start: i
     let at_end = whole(g) || bundle
     let lock = bs.sys.lock(bs.sys.join(dir, "lock"), true, true)
     let log = ""
-    log.push("Module graph of ${digits(g.paths.len())} modules from the project model.\n")
+    log.push("Module graph of ${digits(g.paths.len())} ${if g.paths.len() == 1 { "module" } else { "modules" }} from the project model.\n")
     let plugins = strings(bs.json.field(g.models[0], "plugins"))
     if has(plugins, "com.google.firebase.firebase-perf") {
         log.push("Not in this build: the network and @AddTrace timing that Firebase Performance's Gradle plugin adds to classes. The app runs the same.\n")

@@ -354,9 +354,10 @@ fn build(req: str) -> str needs { bs.sys.Host } {
     if simple { suffix = bs.scaffold.trim(bs.sys.slice(script, prefix.len(), script.len())).to_owned() }
     if custom_project(root,src) || (!suffix.is_empty() && !suffix.starts_with("dependencies")) ||
        (!simple && (bs.sys.exists(bs.sys.join(root,"settings.gradle")) || bs.sys.exists(bs.sys.join(root,"app/build.gradle")))) {
-        // An app with modules or its own scripts builds as a module graph
-        // when the project model describes all of it.
-        if bs.sys.env("BS_FORGE_GRAPH") != "0" {
+        // Keep an explicit wrapper added to an otherwise unchanged Studio
+        // template. Custom scripts can use the graph even with just one app.
+        let wrapped_template = simple && suffix.is_empty() && bs.sys.exists(bs.sys.join(root, "gradlew"))
+        if !wrapped_template && bs.sys.env("BS_FORGE_GRAPH") != "0" {
             let graph = bs.forge_graph.build(root, output, "", "", false, abi)
             if !graph.result.is_empty() { return graph.result }
             if !graph.reason.is_empty() {
