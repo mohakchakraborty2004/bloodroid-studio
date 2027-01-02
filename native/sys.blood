@@ -236,7 +236,11 @@ pub fn write(path: str, data: [u8]) -> bool needs { Host } {
 // An open private file named by the pattern with its XXXXXX replaced.
 pub struct Temp { pub fd: i32, pub path: str }
 
-pub fn save_lock(dir: i32) -> bool needs { Host } {
+pub fn save_replace(dir: std.os.DirFd, tmp: str, root: str, path: str, name: str) -> bool needs { Host } {
+    try { dir.rename_at_bytes(tmp, dir, name)?; true } catch { std.os.Errno { .. } => false }
+}
+
+pub fn save_lock(dir: i32, root: str, path: str) -> bool needs { Host } {
     C.flock(dir, std.os.LOCK_EX | std.os.LOCK_NB) == 0
 }
 

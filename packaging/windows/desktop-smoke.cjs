@@ -11,6 +11,9 @@ fs.symlinkSync(path.join(root, 'profile'), path.join(project, 'linked'), 'juncti
 app.setPath('userData', path.join(root, 'profile'))
 app.getAppPath = () => root
 dialog.showErrorBox = (title, message) => console.error(title, message)
+dialog.showMessageBox = async (_window, options) => ({
+  response: options.message === 'Open a local terminal in this project?' && options.detail.endsWith(project) ? 1 : 0
+})
 setTimeout(() => { console.error('Windows startup timed out'); app.exit(1) }, 120000)
 app.once('browser-window-created', async (_event, window) => {
   try {
@@ -32,6 +35,8 @@ app.once('browser-window-created', async (_event, window) => {
       apkBytes: fs.statSync(apk).size,
       workingSetKiB: app.getAppMetrics().reduce((sum, proc) => sum + proc.memory.workingSetSize, 0)
     })
+    await web.executeJavaScript(`(${terminalSmoke})()`)
+    console.log('ConPTY trusted shell, resize, project working directory, arithmetic and stop passed')
     app.quit()
   } catch (error) {
     console.error(error)
@@ -91,4 +96,25 @@ async function editAndBuild(project) {
   $('#submit').click()
   await until('build', () => $('#status').textContent === 'build completed', 60000)
   return {openMs:Math.round(opened-start), buildMs:Math.round(performance.now()-build)}
+}
+
+async function terminalSmoke() {
+  const api = window.bloodroid
+  const {key} = await api.request('info')
+  const id = await api.terminalStart({key})
+  try {
+    await api.terminalResize(id, 160, 32)
+    await api.terminalWrite(id, 'echo %CD%\r')
+    await api.terminalWrite(id, 'set /a 481*7\r')
+    let output = ''
+    while (!output.includes('3367') || !output.includes('Orbit Project')) {
+      output += await Promise.race([
+        api.terminalRead(id),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ConPTY timeout ' + output.slice(-200))), 8000))
+      ])
+      if (output.length > 65536) throw new Error('Unexpected output from ConPTY')
+    }
+  } finally {
+    await api.terminalStop(id)
+  }
 }

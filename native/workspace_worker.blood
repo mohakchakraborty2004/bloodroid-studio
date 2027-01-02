@@ -102,13 +102,13 @@ fn place(dir: std.os.DirFd, tmp: str, root: str, path: str, stamp: str) -> str n
         return try { dir.link_at_bytes(tmp, dir, name, 0)?; "" } catch { std.os.Errno { .. } => bs.json.error("File already exists or cannot be created") }
     }
     if stamp != bs.files.stamp(root, path) { return stale(path) }
-    try { dir.rename_at_bytes(tmp, dir, name)?; "" } catch { std.os.Errno { .. } => bs.json.error("Could not replace file") }
+    if bs.sys.save_replace(dir, tmp, root, path, name) { "" } else { bs.json.error("Could not replace file") }
 }
 
 // An empty expected revision creates the file.
 fn publish(dir: i32, root: str, path: str, data: str, expected: str) -> str needs { bs.sys.Host } {
     // Serialize the compare-and-replace step across independent Studio windows.
-    if !bs.sys.save_lock(dir) { return bs.json.error("Another save is in progress. Retry.") }
+    if !bs.sys.save_lock(dir, root, path) { return bs.json.error("Another save is in progress. Retry.") }
     let permissions: i32 = 384
     let stamp = ""
     if expected.len() > 0 {

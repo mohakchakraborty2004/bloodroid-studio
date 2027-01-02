@@ -87,11 +87,34 @@ pub fn lstat(path: str) -> Option<[i64; 32]> needs { Host } {
     .Some(words)
 }
 
+// DirFd.rename_at_bytes returns ENOSYS on Windows in Blood 0.0.30.
+// Pin every ancestor without FILE_SHARE_DELETE, opening reparse points
+// themselves and refusing them. The one-shot worker holds these handles
+// through publication and cleanup, then exits.
+fn pin(parent_path: str) -> bool needs { Host } {
+    if parent_path.len() < 4 || parent_path.byte(1) != ':' { return false }
+    for i in 3..=parent_path.len() {
+        if i < parent_path.len() && parent_path.byte(i) != '\\' { continue }
+        let wide = std.sys.utf8_to_utf16_nul(parent_path[..i].clone())
+        let handle = Win.open_dir(wide, 0x80, 3, .None, 3, 0x02200000, 0)
+        if handle == 0xffffffffffffffff { return false }
+        let info: [u32; 13] = [0; 13]
+        if Win.info(handle, mut info) == 0 || info[0] & 0x410 != 0x10 { return false }
+    }
+    true
+}
+
+pub fn save_replace(dir: std.os.DirFd, tmp: str, root: str, path: str, name: str) -> bool needs { Host } {
+    let dest = join(root, path)
+    let source = join(parent(dest), tmp)
+    !is_link(source) && is_file(source) && rename(source, dest)
+}
+
 // LockFileEx requires a file. Hold one per user across sessions until the
 // one-shot workspace process exits. No lock files in the project itself.
-pub fn save_lock(dir: i32) -> bool needs { Host } {
+pub fn save_lock(dir: i32, root: str, path: str) -> bool needs { Host } {
     let data = env("BS_DATA")
-    dir >= 0 && absolute(data) && mkdirs(data) && lock(join(data, "save.lock"), true, false) >= 0
+    dir >= 0 && pin(parent(join(root, path)).to_owned()) && absolute(data) && mkdirs(data) && lock(join(data, "save.lock"), true, false) >= 0
 }
 
 pub struct Temp { pub fd: i32, pub path: str }

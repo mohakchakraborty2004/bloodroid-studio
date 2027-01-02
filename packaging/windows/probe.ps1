@@ -58,7 +58,7 @@ try {
     }
     Push-Location "$work/src"
     try {
-        foreach ($worker in 'router','tools','builder','workspace') {
+        foreach ($worker in 'router','tools','builder','workspace','terminal') {
             $timer = [Diagnostics.Stopwatch]::StartNew()
             & $blood build "bs.$worker.main" --offline -o "$root/build/$worker.exe"
             if ($LASTEXITCODE -ne 0) { throw "Cannot build Windows $worker" }

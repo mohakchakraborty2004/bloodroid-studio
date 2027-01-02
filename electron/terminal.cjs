@@ -27,7 +27,6 @@ function createTerminal(cwd, env) {
   }
 
   async function start(args, confirm) {
-    if (process.platform === 'win32') throw new Error('The Bash terminal is unavailable on Windows')
     if (pending || session || !args || Object.keys(args).length !== 1 ||
         typeof args.key !== 'string' || !/^[0-9a-f]{32}$/.test(args.key)) {
       throw new Error('Terminal unavailable')
@@ -38,8 +37,8 @@ function createTerminal(cwd, env) {
       await closing
       if (pending.cancelled || !await confirm(key) || pending.cancelled) throw new Error('Terminal cancelled')
       const id = randomInt(1, 2 ** 47)
-      const child = spawn(path.join(env.BS_BIN, 'terminal'), [], {
-        cwd, env, detached:true, stdio:['pipe','pipe','ignore']
+      const child = spawn(path.join(env.BS_BIN, process.platform === 'win32' ? 'terminal.exe' : 'terminal'), [], {
+        cwd, env, detached:process.platform !== 'win32', windowsHide:true, stdio:['pipe','pipe','ignore']
       })
       const done = new Promise(resolve => child.once('close', resolve))
       const output = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]()

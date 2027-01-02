@@ -102,7 +102,7 @@ export function createTerminal({node, button, warn, getProject}) {
       s.id = id
       start.hidden = true
       close.hidden = consoleView.hidden = false
-      status.textContent = 'Local Bash · Ctrl+C interrupts · Paste disabled'
+      status.textContent = `Local ${api.platform === 'win32' ? 'cmd.exe' : 'Bash'} · Ctrl+C interrupts · Paste disabled`
       observer.observe(consoleView)
       resize()
       consoleView.focus()

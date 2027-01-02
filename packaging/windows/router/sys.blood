@@ -2,7 +2,12 @@
 // shares native/router.blood, json.blood and device_text.blood with Unix.
 namespace bs.sys
 
+@repr(transparent)
+pub struct Pointer { priv addr: u64 }
+
 pub extern service Win {
+    fn open_dir(@ptr path: [u16], access: u32, share: u32, security: Option<Pointer>, action: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn info(handle: u64, @ptr mut info: [u32]) -> i32 = "GetFileInformationByHandle"
     fn memory(process: u64, @ptr mut counters: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo"
     fn process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
     fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
