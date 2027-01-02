@@ -73,8 +73,10 @@ Findings are marked in the editor and listed under **Problems** with their
 issue ID and an explanation. They stay until the file is edited or lint runs
 again. Lint never runs by itself.
 
-`disable`, `enable`, `checkOnly`, `baseline` and `lintConfig` of the `lint`
-block are followed.
+Studio reads `disable`, `enable`, `checkOnly`, `baseline`, `lintConfig` and
+`checkDependencies` from the `lint` block. With `checkDependencies` enabled,
+the results include source and resource findings from project dependencies.
+An internal lint error or incomplete report leaves existing diagnostics in place.
 
 Differences from `gradlew lintDebug`:
 
@@ -82,7 +84,9 @@ Differences from `gradlew lintDebug`:
   `AndroidGradlePluginVersion`. Findings about the target SDK are shown in the
   manifest.
 - Test sources are not checked.
-- One module is checked at a time. Modules below it are seen as classes.
+- The selected module and its dependencies share a source analysis session.
+  Library manifests and resources keep their own module settings. The standalone
+  project description does not include asset folders.
 
 ## How it works
 

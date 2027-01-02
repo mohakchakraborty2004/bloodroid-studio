@@ -20,3 +20,16 @@ test "a test framework from a different flavor does not select the adapter" {
     assert free.contains("\"kotlin-test-junit\"") && free.contains("\"2.1.21\"")
     assert test_framework([ng, base], "test", "debug", "paid", "2.1.21").contains("\"kotlin-test-testng\"")
 }
+
+test "walk through newly admitted modules and stop at an existing node" {
+    provide { bs.sys.Host } {
+        let g = graph("/p", "/tmp")
+        g.suite = "lint"
+        let a = "{\"path\":\":a\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":b\"}]}"
+        let b = "{\"path\":\":b\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"implementation\",\"path\":\":c\"}]}"
+        let c = "{\"path\":\":c\",\"dependencies\":[{\"kind\":\"project\",\"configuration\":\"api\",\"path\":\":a\"}]}"
+        assert enlist(mut g, a).is_empty()
+        assert reach(mut g, [a, b, c]).is_empty()
+        assert g.paths.len() == 3 && g.paths[2] == ":c"
+    }
+}
