@@ -66,10 +66,12 @@ for arch do
             -Oz -ffp-contract=off -ffunction-sections -fdata-sections -Wno-override-module -c {} -o {}.o
         binary=$work/$arch/$worker
         if [ "$clang" = clang ]; then
-            clang -target "$triple-apple-macosx13.0" -Wl,-dead_strip "$ir"/*.o -o "$binary"
+            clang -target "$triple-apple-macosx13.0" -Wl,-dead_strip,-x "$ir"/*.o -o "$binary"
             otool -l "$binary" > "$ir/headers"
         else
             zig cc -target "$zig-macos.13.0" -Os -Wl,-dead_strip -Wl,-headerpad,0x1000 "$ir"/*.o -o "$binary"
+            # Drop private symbols before package.cjs signs the bundle.
+            llvm-strip-18 -x "$binary"
             llvm-objdump-18 --macho --private-headers "$binary" > "$ir/headers"
         fi
         "$nm" -u "$binary" > "$ir/imports"
